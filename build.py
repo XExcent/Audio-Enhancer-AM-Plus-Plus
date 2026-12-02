@@ -11,7 +11,7 @@ root = Path(__file__).resolve().parent
 p = argparse.ArgumentParser()
 p.add_argument("--ampp", required=True, type=Path, help="AM++ v1.7.1 checkout")
 p.add_argument("--sdk", required=True, type=Path, help="Android SDK with platform 37 and Build Tools 37.0.0")
-p.add_argument("--out", type=Path, default=root / "StreamQuality-0.1.0.zip")
+p.add_argument("--out", type=Path, default=root / "StreamQuality-0.2.0.zip")
 args = p.parse_args()
 android = next(x for x in (args.sdk / "platforms").glob("android-37*/android.jar") if x.is_file())
 jdk = Path(shutil.which("javac")).parent

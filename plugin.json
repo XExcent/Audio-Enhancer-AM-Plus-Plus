@@ -4,9 +4,9 @@
   "id": "local.ampp.streamquality",
   "name": "在线音质锁定",
   "author": "Codex",
-  "versionName": "0.1.0",
-  "versionCode": 1,
+  "versionName": "0.2.0",
+  "versionCode": 2,
   "entryClass": "local.ampp.quality.QualityPlugin",
   "minAndroidApi": 26,
-  "description": "Apple Music 7.0.3（1626）在线选轨，可固定 AAC、无损、高解析度无损或 Dolby Atmos。"
+  "description": "Apple Music 7.0.3（1626）在线选轨。支持杜比优先，缺少可播放的杜比音轨时按指定无损或 Hi-Res 档位回退。"
 }
