@@ -4,9 +4,9 @@
   "id": "local.ampp.streamquality",
   "name": "在线音质锁定",
   "author": "Codex",
-  "versionName": "0.4.0",
-  "versionCode": 4,
+  "versionName": "0.5.0",
+  "versionCode": 5,
   "entryClass": "local.ampp.quality.QualityPlugin",
   "minAndroidApi": 26,
-  "description": "按蜂窝、Wi-Fi 与下载配置音质回退顺序和开关，支持跟随 Wi-Fi、确认保存及实际播放音轨提示。"
+  "description": "分场景音质回退、确认保存与音轨提示；新增 USB 原样输出开关，自动检测 Bit-perfect 支持和当前输出匹配状态。"
 }

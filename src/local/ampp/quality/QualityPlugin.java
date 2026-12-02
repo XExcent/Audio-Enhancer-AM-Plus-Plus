@@ -14,6 +14,7 @@ import java.util.*;
 public final class QualityPlugin extends AmppPlugin {
     private PluginContext runtime;
     private AtomicFile settings;
+    private UsbOutput usbOutput = UsbOutput.unavailable("正在检测 USB 音频设备");
     private volatile Settings config = Settings.migrated(Mode.ORIGINAL);
     private volatile String last = "等待下一首在线歌曲选轨";
     private final EnumMap<Mode,Object> qualities = new EnumMap<>(Mode.class);
@@ -65,6 +66,8 @@ public final class QualityPlugin extends AmppPlugin {
         installSelector();
         new DownloadPolicy(context, () -> config.effective(Settings.Scene.DOWNLOAD)).install();
         new PlaybackNotifications(context).install();
+        usbOutput = UsbOutput.create(context);
+        usbOutput.setEnabled(config.usbEnabled);
     }
 
     private void installPolicy() throws Exception {
@@ -263,6 +266,7 @@ public final class QualityPlugin extends AmppPlugin {
             stream.write(next.encode());
             settings.finishWrite(stream);
             config = next;
+            usbOutput.setEnabled(next.usbEnabled);
             last = "等待下一首在线歌曲选轨";
             return true;
         } catch (IOException e) {
@@ -272,6 +276,7 @@ public final class QualityPlugin extends AmppPlugin {
         }
     }
 
+    UsbOutput.Status usbStatus() { return usbOutput.status(); }
     Settings currentSettings() { return config; }
     String selectionRecord() { return last; }
     @Override public PluginSettingsSession createSettings(Context context) {

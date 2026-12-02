@@ -59,8 +59,12 @@ final class Settings {
     }
 
     private final EnumMap<Scene, Route> routes;
-    final boolean cellularSame, downloadSame;
+    final boolean cellularSame, downloadSame, usbEnabled;
     Settings(Map<Scene, Route> routes, boolean cellularSame, boolean downloadSame) {
+        this(routes, cellularSame, downloadSame, false);
+    }
+    Settings(Map<Scene, Route> routes, boolean cellularSame, boolean downloadSame, boolean usbEnabled) {
+        this.usbEnabled = usbEnabled;
         this.routes = new EnumMap<>(Scene.class);
         this.routes.putAll(routes);
         for (Scene scene : Scene.values()) Objects.requireNonNull(this.routes.get(scene));
@@ -75,11 +79,14 @@ final class Settings {
     Settings withRoute(Scene scene, Route route) {
         EnumMap<Scene, Route> changed = new EnumMap<>(routes);
         changed.put(scene, route);
-        return new Settings(changed, cellularSame, downloadSame);
+        return new Settings(changed, cellularSame, downloadSame, usbEnabled);
     }
     Settings withSame(Scene scene, boolean same) {
         return new Settings(routes, scene == Scene.CELLULAR ? same : cellularSame,
-                scene == Scene.DOWNLOAD ? same : downloadSame);
+                scene == Scene.DOWNLOAD ? same : downloadSame, usbEnabled);
+    }
+    Settings withUsb(boolean enabled) {
+        return new Settings(routes, cellularSame, downloadSame, enabled);
     }
     static Settings migrated(Mode old) {
         List<Mode> order = new ArrayList<>();
@@ -99,6 +106,7 @@ final class Settings {
     byte[] encode() throws IOException {
         Properties properties = new Properties();
         properties.setProperty("version", "1");
+        properties.setProperty("usbEnabled", Boolean.toString(usbEnabled));
         for (Scene scene : Scene.values()) properties.setProperty(scene.name(), stored(scene).encode());
         properties.setProperty("cellularSame", Boolean.toString(cellularSame));
         properties.setProperty("downloadSame", Boolean.toString(downloadSame));
@@ -113,6 +121,7 @@ final class Settings {
         EnumMap<Scene, Route> routes = new EnumMap<>(Scene.class);
         for (Scene scene : Scene.values()) routes.put(scene, Route.decode(properties.getProperty(scene.name(), "")));
         return new Settings(routes, Boolean.parseBoolean(properties.getProperty("cellularSame")),
-                Boolean.parseBoolean(properties.getProperty("downloadSame")));
+                Boolean.parseBoolean(properties.getProperty("downloadSame")),
+                Boolean.parseBoolean(properties.getProperty("usbEnabled", "false")));
     }
 }

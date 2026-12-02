@@ -14,6 +14,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import dev.amenhancer.plugin.api.PluginSettingsSession
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -43,12 +44,19 @@ private fun bridge(name: String, type: Class<*>, value: Any) {
 private fun QualityPage(context: Context, plugin: QualityPlugin) {
     var draft by remember { mutableStateOf(plugin.currentSettings()) }
     var scene by remember { mutableStateOf(Settings.Scene.CELLULAR) }
+    var usb by remember { mutableStateOf(plugin.usbStatus()) }
     var saving by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val scenes = remember { Settings.Scene.values().toList() }
     val list = rememberLazyListState()
     val same = draft.same(scene)
     val route = draft.effective(scene)
+    LaunchedEffect(plugin) {
+        while (true) {
+            usb = plugin.usbStatus()
+            delay(500)
+        }
+    }
     LaunchedEffect(list) {
         snapshotFlow {
             if (list.firstVisibleItemIndex > 0) 1f
@@ -138,6 +146,24 @@ private fun QualityPage(context: Context, plugin: QualityPlugin) {
                                 }
                             }
                         }
+                    }
+                    item("usb") {
+                        SmallTitle(text = "USB 音频输出")
+                        Card(Modifier.fillMaxWidth()) {
+                            SwitchPreference(
+                                title = "USB 原样输出",
+                                summary = usb.message + if (draft.usbEnabled != plugin.currentSettings().usbEnabled)
+                                    "\n点击确定后应用开关修改" else "",
+                                checked = draft.usbEnabled,
+                                enabled = usb.supported && !saving,
+                                onCheckedChange = { draft = draft.withUsb(it) },
+                            )
+                        }
+                        Text(
+                            text = "连接小尾巴后自动检测。系统支持且本次输出格式匹配时申请 Bit-perfect。",
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        )
                     }
                     item("save-help") {
                         Text(
