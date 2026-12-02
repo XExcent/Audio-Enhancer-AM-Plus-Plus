@@ -44,6 +44,6 @@ subprocess.run([str(jdk/'javac.exe'),'@'+str(javac_args)],check=True)
 with zipfile.ZipFile(out/'plugin.jar','w') as z:
  for f in classes.rglob('*.class'):z.write(f,f.relative_to(classes).as_posix())
 run(['-cp',str(sdk/'build-tools/37.0.0/lib/d8.jar'),'com.android.tools.r8.D8','--release','--min-api','26','--lib',str(android),*[v for f in refs if f!=android for v in ('--classpath',str(f))],'--output',str(out/'code.jar'),str(out/'plugin.jar')])
-with zipfile.ZipFile(root/'StreamQuality-0.5.0.zip','w',zipfile.ZIP_DEFLATED) as z:
+with zipfile.ZipFile(root/'AudioEnhancer-0.6.0.zip','w',zipfile.ZIP_DEFLATED) as z:
  z.write(root/'plugin.json','plugin.json');z.write(out/'code.jar','code.jar');z.write(root/'LICENSE','assets/licenses/LICENSE');z.write(root/'THIRD_PARTY_NOTICES.md','assets/licenses/THIRD_PARTY_NOTICES.md')
 print('BUILT')
