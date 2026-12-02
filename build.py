@@ -1,44 +1,48 @@
-"""Build against the plugin-api sources from the AM++ v1.7.1 release."""
-import argparse
 from pathlib import Path
-import os
-import subprocess
-import zipfile
-import tempfile
-import shutil
-
-root = Path(__file__).resolve().parent
-p = argparse.ArgumentParser()
-p.add_argument("--ampp", required=True, type=Path, help="AM++ v1.7.1 checkout")
-p.add_argument("--sdk", required=True, type=Path, help="Android SDK with platform 37 and Build Tools 37.0.0")
-p.add_argument("--out", type=Path, default=root / "StreamQuality-0.2.0.zip")
-args = p.parse_args()
-android = next(x for x in (args.sdk / "platforms").glob("android-37*/android.jar") if x.is_file())
-jdk = Path(shutil.which("javac")).parent
-suffix = ".exe" if os.name == "nt" else ""
-def run(tool, *arguments):
-    subprocess.run([str(jdk / (tool + suffix)), *map(str, arguments)], check=True)
-
-def jar_tree(destination, directory):
-    with zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED) as z:
-        for file in sorted(directory.rglob("*.class")):
-            z.write(file, file.relative_to(directory).as_posix())
-
-with tempfile.TemporaryDirectory() as tmp:
-    tmp = Path(tmp)
-    sdk_classes, plugin_classes = tmp/"sdk", tmp/"plugin"
-    sdk_classes.mkdir()
-    plugin_classes.mkdir()
-    sdk_src = args.ampp / "plugin-api/src/main/java"
-    run("javac", "--release", "8", "-encoding", "UTF-8", "-cp", android, "-d", sdk_classes, *sorted(sdk_src.rglob("*.java")))
-    jar_tree(tmp/"sdk.jar", sdk_classes)
-    run("javac", "--release", "8", "-encoding", "UTF-8", "-cp", os.pathsep.join(map(str,[android,tmp/"sdk.jar"])),
-        "-d", plugin_classes, *sorted((root/"src").rglob("*.java")))
-    jar_tree(tmp/"plugin.jar", plugin_classes)
-    run("java", "-cp", args.sdk/"build-tools/37.0.0/lib/d8.jar", "com.android.tools.r8.D8",
-        "--release", "--min-api", 26, "--lib", android, "--classpath", tmp/"sdk.jar",
-        "--output", tmp/"code.jar", tmp/"plugin.jar")
-    with zipfile.ZipFile(args.out, "w", zipfile.ZIP_DEFLATED) as z:
-        z.write(root/"plugin.json", "plugin.json")
-        z.write(tmp/"code.jar", "code.jar")
-print(args.out.resolve())
+import zipfile,subprocess,os,re,json
+import argparse
+parser=argparse.ArgumentParser()
+parser.add_argument('--sdk',required=True,type=Path)
+parser.add_argument('--gradle-cache',type=Path,default=Path.home()/'.gradle/caches/modules-2/files-2.1')
+args=parser.parse_args()
+root=Path(__file__).resolve().parent
+cache=args.gradle_cache
+out=(root/'build').resolve();out.mkdir(exist_ok=True)
+refs=[]
+pinned=json.loads((root/'build-dependencies.json').read_text(encoding='utf8'))
+groups=['org.jetbrains.compose','androidx.compose','androidx.lifecycle','androidx.savedstate','androidx.annotation','androidx.collection','androidx.core','androidx.activity','androidx.navigationevent','top.yukonga.miuix.kmp','org.jetbrains.kotlinx','org.jetbrains.kotlin','org.jetbrains','io.github.kyant0']
+for group in cache.iterdir():
+ if not any(group.name==g or group.name.startswith(g+'.') for g in groups):continue
+ for artifact in group.iterdir():
+  if any(x in artifact.name for x in ['desktop','compiler','gradle','plugin','klib','metadata','tooling']):continue
+  version=pinned.get(group.name+'/'+artifact.name)
+  versions=[] if version is None else [artifact/version]
+  if not versions:continue
+  for f in versions[0].rglob('*'):
+   if f.name.endswith(('-sources.jar','-javadoc.jar')):continue
+   if f.suffix=='.jar':refs.append(f)
+   if f.suffix=='.aar':
+    with zipfile.ZipFile(f) as z:
+     if 'classes.jar' in z.namelist():
+      target=out/(group.name+'-'+artifact.name+'.jar');target.write_bytes(z.read('classes.jar'));refs.append(target)
+sdk=args.sdk
+android=sdk/'platforms/android-37.0/android.jar'
+sdkjar=root/'lib/ampp-plugin-api-v1.jar'
+refs+=[android,sdkjar]
+compiler=next((cache/'org.jetbrains.kotlin/kotlin-compiler-embeddable/2.4.10').rglob('*.jar'))
+compose=next((cache/'org.jetbrains.kotlin/kotlin-compose-compiler-plugin-embeddable/2.4.10').rglob('*.jar'))
+jdk=Path(__import__('shutil').which('javac')).parent
+classes=out/'classes';classes.mkdir(exist_ok=True)
+cp=os.pathsep.join(map(str,refs))
+def run(args):
+ argfile=out/'args.txt';argfile.write_text('\n'.join('"'+str(a).replace('\\','/').replace('"','\\"')+'"' for a in args),encoding='utf8')
+ subprocess.run([str(jdk/'java.exe'),'@'+str(argfile)],check=True)
+run(['-Xmx2g','-cp',os.pathsep.join([str(compiler),cp]),'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler','-no-stdlib','-no-reflect','-jvm-target','17','-Xplugin='+str(compose),'-classpath',cp,'-d',str(classes),*map(str,(root/'src').rglob('*.kt')),*map(str,(root/'src').rglob('*.java'))])
+javac_args=out/'javac.txt';javac_args.write_text('\n'.join('"'+str(a).replace('\\','/')+'"' for a in ['--release','17','-encoding','UTF-8','-cp',str(classes)+os.pathsep+cp,'-d',str(classes),*map(str,(root/'src').rglob('*.java'))]),encoding='utf8')
+subprocess.run([str(jdk/'javac.exe'),'@'+str(javac_args)],check=True)
+with zipfile.ZipFile(out/'plugin.jar','w') as z:
+ for f in classes.rglob('*.class'):z.write(f,f.relative_to(classes).as_posix())
+run(['-cp',str(sdk/'build-tools/37.0.0/lib/d8.jar'),'com.android.tools.r8.D8','--release','--min-api','26','--lib',str(android),*[v for f in refs if f!=android for v in ('--classpath',str(f))],'--output',str(out/'code.jar'),str(out/'plugin.jar')])
+with zipfile.ZipFile(root/'StreamQuality-0.3.0.zip','w',zipfile.ZIP_DEFLATED) as z:
+ z.write(root/'plugin.json','plugin.json');z.write(out/'code.jar','code.jar');z.write(root/'LICENSE','assets/licenses/LICENSE');z.write(root/'THIRD_PARTY_NOTICES.md','assets/licenses/THIRD_PARTY_NOTICES.md')
+print('BUILT')

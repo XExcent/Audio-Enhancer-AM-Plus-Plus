@@ -264,84 +264,10 @@ public final class QualityPlugin extends AmppPlugin {
         }
     }
 
+    Mode currentMode() { return mode; }
+    String selectionRecord() { return last; }
+    boolean saveMode(Mode next) { return save(next); }
     @Override public PluginSettingsSession createSettings(Context context) {
-        ScrollView scroll = new ScrollView(context);
-        LinearLayout panel = new LinearLayout(context);
-        panel.setOrientation(LinearLayout.VERTICAL);
-        int pad = Math.round(context.getResources().getDisplayMetrics().density * 16);
-        panel.setPadding(pad, pad, pad, pad);
-        scroll.addView(panel);
-        TextView hint = new TextView(context);
-        hint.setText("Wi-Fi 和移动数据共用所选档位。请切换到一首未下载的歌曲试听。选择杜比后可设置回退档位。");
-        panel.addView(hint);
-        RadioGroup choices = new RadioGroup(context);
-        panel.addView(choices);
-        for (Mode option : Mode.values()) {
-            if (option.fallback == null) addOption(context, choices, option, option.label);
-        }
-        TextView fallbackTitle = new TextView(context);
-        fallbackTitle.setText("没有可播放的杜比音轨时");
-        panel.addView(fallbackTitle);
-        RadioGroup fallback = new RadioGroup(context);
-        panel.addView(fallback);
-        addOption(context, fallback, Mode.ATMOS, "停止播放");
-        addOption(context, fallback, Mode.ATMOS_LOSSLESS, "回退到无损");
-        addOption(context, fallback, Mode.ATMOS_HI_RES, "回退到高解析度无损");
-        TextView status = new TextView(context);
-        status.setText(last);
-        panel.addView(status);
-        Button refresh = new Button(context);
-        refresh.setText("刷新选轨记录");
-        refresh.setOnClickListener(v -> status.setText(last));
-        panel.addView(refresh);
-        class Controls {
-            boolean syncing;
-            void sync() {
-                syncing = true;
-                checkOption(choices, mode.primary());
-                boolean showFallback = mode.primary() == Mode.ATMOS;
-                fallbackTitle.setVisibility(showFallback ? View.VISIBLE : View.GONE);
-                fallback.setVisibility(showFallback ? View.VISIBLE : View.GONE);
-                if (showFallback) checkOption(fallback, mode);
-                status.setText(last);
-                syncing = false;
-            }
-            void change(Mode next) {
-                if (syncing) return;
-                if (next != mode && !save(next)) Toast.makeText(context, "无法保存设置", Toast.LENGTH_SHORT).show();
-                sync();
-            }
-        }
-        Controls controls = new Controls();
-        controls.sync();
-        choices.setOnCheckedChangeListener((group, id) -> {
-            RadioButton button = group.findViewById(id);
-            if (button != null) controls.change((Mode)button.getTag());
-        });
-        fallback.setOnCheckedChangeListener((group, id) -> {
-            RadioButton button = group.findViewById(id);
-            if (button != null) controls.change((Mode)button.getTag());
-        });
-        return new PluginSettingsSession() {
-            public View getView() { return scroll; }
-            public void close() {
-                choices.setOnCheckedChangeListener(null);
-                fallback.setOnCheckedChangeListener(null);
-                refresh.setOnClickListener(null);
-            }
-        };
-    }
-
-    private static void addOption(Context context, RadioGroup group, Mode value, String label) {
-        RadioButton button = new RadioButton(context);
-        button.setId(View.generateViewId());
-        button.setText(label);
-        button.setTag(value);
-        group.addView(button);
-    }
-
-    private static void checkOption(RadioGroup group, Mode value) {
-        View option = group.findViewWithTag(value);
-        if (option != null) group.check(option.getId());
+        return new QualitySettings(context, this);
     }
 }
