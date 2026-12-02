@@ -1,0 +1,112 @@
+package local.ampp.quality;
+
+import android.os.Handler;
+import android.os.Looper;
+import android.widget.Toast;
+import dev.amenhancer.plugin.api.*;
+import java.lang.reflect.*;
+import java.util.*;
+
+final class PlaybackNotifications {
+    private final PluginContext runtime;
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final Map<Object, State> states = Collections.synchronizedMap(new WeakHashMap<>());
+    private volatile boolean closed;
+    private static final class State {
+        final LinkedHashMap<Long, Object> formats = new LinkedHashMap<>();
+        String shown = "";
+    }
+    PlaybackNotifications(PluginContext runtime) { this.runtime = runtime; }
+    private Class<?> type(String name) throws ClassNotFoundException {
+        return Class.forName(name, false, runtime.getHostClassLoader());
+    }
+    private static Field field(Class<?> owner, String name) throws Exception {
+        Field field = owner.getDeclaredField(name);
+        field.setAccessible(true);
+        return field;
+    }
+    private State state(Object player) {
+        synchronized (states) { return states.computeIfAbsent(player, key -> new State()); }
+    }
+    void install() throws Exception {
+        Class<?> player = type("com.apple.android.music.playback.player.ExoMediaPlayer");
+        Class<?> format = type("com.google.android.exoplayer2.Format");
+        Field queue = field(player, "playbackQueueId");
+        Field ready = field(player, "playWhenReady"), playbackState = field(player, "playbackState");
+        Field rate = format.getField("sampleRate"), depth = format.getField("bitDepth"), bitrate = format.getField("bitrate");
+        Field mime = format.getField("sampleMimeType"), codec = format.getField("codecs");
+        Class<?> codecType = type("com.apple.android.music.playback.player.AudioCodec");
+        String alac = (String)codecType.getField("AUDIO_CODEC_ALAC").get(null);
+        Method stop = player.getDeclaredMethod("stop");
+        class Announce {
+            void show(Object owner) throws Exception {
+                if (!ready.getBoolean(owner) || playbackState.getInt(owner) != 3) return;
+                State state = state(owner);
+                synchronized (state) {
+                    long id = queue.getLong(owner);
+                    Object f = state.formats.get(id);
+                    if (f == null) return;
+                    int hz = rate.getInt(f), bits = depth.getInt(f), bps = bitrate.getInt(f);
+                    String label;
+                    if ("audio/eac3-joc".equals(mime.get(f))) label = "空间音频 · Dolby Atmos";
+                    else if (alac.equals(codec.get(f))) label = hz > 48000 ? "高解析度无损" : "无损";
+                    else if ("audio/mp4a-latm".equals(mime.get(f))) label = bps >= 256000 ? "高质量 AAC" : "高效 AAC";
+                    else label = String.valueOf(mime.get(f));
+                    String detail = label + (hz > 0 ? " · " + hz + " Hz" : "")
+                            + (bits > 0 ? " · " + bits + " bit" : "") + (bps > 0 ? " · " + bps / 1000 + " kb/s" : "");
+                    String key = id + "/" + detail;
+                    if (key.equals(state.shown)) return;
+                    state.shown = key;
+                    toast("正在播放：" + detail);
+                }
+            }
+        }
+        Announce announce = new Announce();
+        runtime.getHooks().observe(player.getDeclaredMethod("onAudioInputFormatChanged", Object.class, format), new PluginObserver() {
+            @Override public void after(PluginObservation call) throws Exception {
+                Object[] args = call.getArguments();
+                if (!(args[0] instanceof Long) || args[1] == null) return;
+                State state = state(call.getReceiver());
+                synchronized (state) {
+                    state.formats.put((Long)args[0], args[1]);
+                    while (state.formats.size() > 16) state.formats.remove(state.formats.keySet().iterator().next());
+                }
+                announce.show(call.getReceiver());
+            }
+        });
+        for (Method event : new Method[]{
+                player.getDeclaredMethod("onPlayerStateChanged", boolean.class, int.class),
+                player.getDeclaredMethod("onIsPlayingChanged", boolean.class),
+                player.getDeclaredMethod("onRenderedAudioFirstFrame"),
+                player.getDeclaredMethod("onPositionDiscontinuity", int.class)}) {
+            runtime.getHooks().observe(event, new PluginObserver() {
+                @Override public void after(PluginObservation call) throws Exception {
+                    if (event.getName().equals("onPositionDiscontinuity") && (int)call.getArguments()[0] == 0) {
+                        State state = state(call.getReceiver());
+                        synchronized (state) { state.shown = ""; }
+                    }
+                    announce.show(call.getReceiver());
+                }
+            });
+        }
+        runtime.getHooks().hook(player.getDeclaredMethod("onPlayerError", type("com.google.android.exoplayer2.ExoPlaybackException")), true, new PluginHook() {
+            @Override public void before(PluginCall call) throws Exception {
+                Throwable error = (Throwable)call.getArguments()[0];
+                for (int i = 0; error != null && i < 16; i++, error = error.getCause()) {
+                    if (error instanceof NoTrackException) {
+                        stop.invoke(call.getReceiver());
+                        call.returnResult(null);
+                        toast("无可选择的音轨，已停止播放");
+                        return;
+                    }
+                }
+            }
+        });
+        runtime.onClose(() -> { closed = true; main.removeCallbacksAndMessages(null); states.clear(); });
+    }
+    private void toast(String text) {
+        main.post(() -> {
+            if (!closed) Toast.makeText(runtime.getApplication(), text, Toast.LENGTH_LONG).show();
+        });
+    }
+}

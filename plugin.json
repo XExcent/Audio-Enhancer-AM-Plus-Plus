@@ -4,9 +4,9 @@
   "id": "local.ampp.streamquality",
   "name": "在线音质锁定",
   "author": "Codex",
-  "versionName": "0.3.0",
-  "versionCode": 3,
+  "versionName": "0.4.0",
+  "versionCode": 4,
   "entryClass": "local.ampp.quality.QualityPlugin",
   "minAndroidApi": 26,
-  "description": "Apple Music 7.0.3（1626）在线选轨。支持杜比优先，缺少可播放的杜比音轨时按指定无损或 Hi-Res 档位回退。"
+  "description": "按蜂窝、Wi-Fi 与下载配置音质回退顺序和开关，支持跟随 Wi-Fi、确认保存及实际播放音轨提示。"
 }

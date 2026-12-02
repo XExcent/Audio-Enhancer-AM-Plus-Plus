@@ -2,11 +2,11 @@ package local.ampp.quality;
 
 enum Mode {
     ORIGINAL("跟随 Apple Music", (String) null),
-    EFFICIENT("高效 AAC", "HIGH_EFFICIENCY"),
-    HIGH("高音质 AAC", "HIGH_QUALITY"),
-    LOSSLESS("无损 ALAC（最高 48 kHz）", "LOSSLESS"),
-    HI_RES("高解析度无损 ALAC（高于 48 kHz）", "HIGH_RES_LOSSLESS"),
-    ATMOS("杜比全景声（Dolby Atmos）", "LOSSLESS"),
+    EFFICIENT("高效", "HIGH_EFFICIENCY"),
+    HIGH("高质量", "HIGH_QUALITY"),
+    LOSSLESS("无损", "LOSSLESS"),
+    HI_RES("高解析度无损", "HIGH_RES_LOSSLESS"),
+    ATMOS("空间音频", "LOSSLESS"),
     ATMOS_LOSSLESS("杜比优先，回退无损", LOSSLESS),
     ATMOS_HI_RES("杜比优先，回退高解析度无损", HI_RES);
 

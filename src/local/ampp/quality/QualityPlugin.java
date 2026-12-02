@@ -14,7 +14,7 @@ import java.util.*;
 public final class QualityPlugin extends AmppPlugin {
     private PluginContext runtime;
     private AtomicFile settings;
-    private volatile Mode mode = Mode.ORIGINAL;
+    private volatile Settings config = Settings.migrated(Mode.ORIGINAL);
     private volatile String last = "等待下一首在线歌曲选轨";
     private final EnumMap<Mode,Object> qualities = new EnumMap<>(Mode.class);
     private static final String PLAY = "com.apple.android.music.playback.";
@@ -29,12 +29,17 @@ public final class QualityPlugin extends AmppPlugin {
         m.setAccessible(true);
         return m;
     }
-    private interface OverrideValue { Object get(PluginCall call, Mode choice) throws Exception; }
+    private Method wifiConnected;
+    private Settings.Route streamingRoute(Object context) throws Exception {
+        Settings snapshot = config;
+        Settings.Scene scene = (boolean)wifiConnected.invoke(context) ? Settings.Scene.WIFI : Settings.Scene.CELLULAR;
+        return snapshot.effective(scene);
+    }
+    private interface OverrideValue { Object get(PluginCall call, Settings.Route route) throws Exception; }
     private void override(Method target, OverrideValue value) {
         runtime.getHooks().hook(target, true, new PluginHook() {
             @Override public void before(PluginCall call) throws Exception {
-                Mode choice = mode;
-                if (choice != Mode.ORIGINAL) call.returnResult(value.get(call, choice));
+                call.returnResult(value.get(call, streamingRoute(call.getReceiver())));
             }
         });
     }
@@ -45,56 +50,56 @@ public final class QualityPlugin extends AmppPlugin {
                 || !"7.0.3".equals(context.getHostVersionName()) || context.getHostVersionCode() != 1626) {
             throw new PluginUnsupportedException("需要 Apple Music 7.0.3（1626）");
         }
-        settings = new AtomicFile(new File(context.getDataDirectory(), "stream-mode"));
+        settings = new AtomicFile(new File(context.getDataDirectory(), "routes-v1"));
         try {
-            mode = Mode.valueOf(new String(settings.readFully(), StandardCharsets.US_ASCII));
+            config = Settings.decode(settings.readFully());
         } catch (FileNotFoundException firstRun) {
-            mode = Mode.ORIGINAL;
-        } catch (IOException | IllegalArgumentException invalid) {
-            context.log("无法读取档位，使用原生设置", invalid);
+            AtomicFile legacy = new AtomicFile(new File(context.getDataDirectory(), "stream-mode"));
+            try {
+                config = Settings.migrated(Mode.valueOf(new String(legacy.readFully(), StandardCharsets.US_ASCII)));
+            } catch (FileNotFoundException noLegacy) {
+                config = Settings.migrated(Mode.ORIGINAL);
+            }
         }
         installPolicy();
         installSelector();
+        new DownloadPolicy(context, () -> config.effective(Settings.Scene.DOWNLOAD)).install();
+        new PlaybackNotifications(context).install();
     }
 
     private void installPolicy() throws Exception {
         Class<?> base = type(PLAY + "player.BaseMediaPlayerContext");
         Class<?> quality = type(PLAY + "model.AudioQuality");
         Class<?> dolby = type(PLAY + "model.DolbyAtmosState");
+        wifiConnected = method(base, "isConnectedToWifi");
         Object on = dolby.getField("ALWAYS_ON").get(null);
         Object off = dolby.getField("OFF").get(null);
-        for (Mode choice : Mode.values()) {
-            if (choice.quality != null) qualities.put(choice, quality.getField(choice.quality).get(null));
-        }
+        for (Mode choice : Settings.TIERS) qualities.put(choice, quality.getField(choice.quality).get(null));
         Method enhanced = method(base, "isEnhancedAudioEnabled");
         Method capable = method(type("com.apple.android.music.util.AudioDeviceCapabilities"), "isDolbyAtmosAvailable");
         Method qualityValue = method(quality, "getValue");
-        override(method(base, "getAudioQualitySetting"), (call, choice) -> qualities.get(choice));
-        override(method(base, "getDolbyAtmosState"), (call, choice) -> choice.primary() == Mode.ATMOS ? on : off);
-        override(method(base, "isLosslessEnabled"), (call, choice) ->
-                choice.enhanced() && (boolean) enhanced.invoke(call.getReceiver()));
-        // Use the native HLS music path for fixed AAC as well as enhanced audio.
-        override(method(base, "shouldStreamHlsAlways"), (call, choice) -> true);
+        override(method(base, "getAudioQualitySetting"), (call, route) -> qualities.get(route.requestStereo()));
+        override(method(base, "getDolbyAtmosState"), (call, route) -> route.active().contains(Mode.ATMOS) ? on : off);
+        override(method(base, "isLosslessEnabled"), (call, route) ->
+                (route.active().contains(Mode.LOSSLESS) || route.active().contains(Mode.HI_RES))
+                && (boolean) enhanced.invoke(call.getReceiver()));
+        override(method(base, "shouldStreamHlsAlways"), (call, route) -> true);
         for (String name : new String[]{"getHlsVariant", "getPreferredVariant"}) {
             boolean hls = name.equals("getHlsVariant");
-            override(method(base, name, boolean.class), (call, choice) -> {
+            override(method(base, name, boolean.class), (call, route) -> {
                 boolean flag = (boolean) call.getArguments()[0];
-                if (choice.enhanced() && !(boolean) enhanced.invoke(call.getReceiver())) {
-                    return qualityValue.invoke(qualities.get(Mode.HIGH));
-                }
-                if (choice.primary() == Mode.ATMOS && (hls ? !flag : flag) && (boolean) capable.invoke(null)) {
-                    return 4; // the host's Atmos variant
-                }
-                return qualityValue.invoke(qualities.get(choice));
+                if (route.active().contains(Mode.ATMOS) && (hls ? !flag : flag)
+                        && (boolean)enhanced.invoke(call.getReceiver()) && (boolean)capable.invoke(null)) return 4;
+                return qualityValue.invoke(qualities.get(route.requestStereo()));
             });
         }
     }
 
     // selectTracks calls selectAllTracks synchronously. Keep the winning tier local to that invocation.
     private static final class SelectionPass {
-        final Mode policy;
+        final Settings.Route policy;
         Mode selected;
-        SelectionPass(Mode policy) { this.policy = policy; }
+        SelectionPass(Settings.Route policy) { this.policy = policy; }
     }
     private final ThreadLocal<ArrayDeque<SelectionPass>> passes = new ThreadLocal<>();
 
@@ -146,9 +151,9 @@ public final class QualityPlugin extends AmppPlugin {
                 return choice.matches((boolean)aac.invoke(null, f), (boolean)alac.invoke(null, f),
                         (boolean)atmos.invoke(owner, f), rate.getInt(f), bitrate.getInt(f));
             }
-            void reject(PluginCall call, Mode choice) throws Exception {
-                last = "无法锁定：" + choice.label + "。本次在线选轨已停止。";
-                call.throwException((Throwable) makeError.invoke(null, new IOException(last)));
+            void reject(PluginCall call, Settings.Route choice) throws Exception {
+                last = "无可选择的音轨，已停止播放";
+                call.throwException((Throwable) makeError.invoke(null, new NoTrackException(last)));
             }
         }
         StreamingSong streaming = new StreamingSong();
@@ -157,20 +162,16 @@ public final class QualityPlugin extends AmppPlugin {
             @Override public void after(PluginCall call) throws Exception {
                 ArrayDeque<SelectionPass> stack = passes.get();
                 SelectionPass pass = stack == null ? null : stack.peek();
-                Mode choice = pass == null ? mode : pass.policy;
+                Settings.Route choice = pass == null ? streamingRoute(player.get(call.getReceiver())) : pass.policy;
                 Object[] args = call.getArguments();
-                if (choice == Mode.ORIGINAL || call.getThrowable() != null || streaming.get(call, args[4]) == null) return;
+                if (call.getThrowable() != null || streaming.get(call, args[4]) == null) return;
                 Object owner = call.getReceiver(), pc = player.get(owner);
-                Mode primary = choice.primary();
-                boolean lossless = (primary == Mode.LOSSLESS || primary == Mode.HI_RES || choice.fallback != null)
-                        && (boolean)losslessAllowed.invoke(pc);
-                boolean primaryAllowed = primary == Mode.ATMOS
-                        ? (boolean)spatialAllowed.invoke(pc) && (boolean)atmosAllowed.invoke(owner)
-                        : !primary.enhanced() || lossless;
+                boolean lossless = (boolean)losslessAllowed.invoke(pc);
+                boolean spatial = (boolean)spatialAllowed.invoke(pc) && (boolean)atmosAllowed.invoke(owner);
                 Object[] definitions = ((Object[])call.getResult()).clone();
                 int[][][] support = (int[][][])args[1];
-                Candidate preferred = new Candidate();
-                Candidate alternative = new Candidate();
+                EnumMap<Mode, Candidate> candidates = new EnumMap<>(Mode.class);
+                for (Mode tier : choice.active()) candidates.put(tier, new Candidate());
                 for (int r = 0; r < definitions.length; r++) {
                     if ((int)rendererType.invoke(args[0], r) != 1) continue;
                     definitions[r] = null;
@@ -181,14 +182,13 @@ public final class QualityPlugin extends AmppPlugin {
                         for (int t = 0; t < trackCount.getInt(tg); t++) {
                             if ((support[r][g][t] & 7) != 4) continue;
                             Object f = getFormat.invoke(tg, t);
-                            Candidate best;
-                            if (primaryAllowed && streaming.matches(primary, owner, f)) {
-                                best = preferred;
-                            } else if (choice.fallback != null && lossless && streaming.matches(choice.fallback, owner, f)) {
-                                best = alternative;
-                            } else {
-                                continue;
+                            Candidate best = null;
+                            for (Mode tier : choice.active()) {
+                                if (tier == Mode.ATMOS && !spatial) continue;
+                                if ((tier == Mode.LOSSLESS || tier == Mode.HI_RES) && !lossless) continue;
+                                if (streaming.matches(tier, owner, f)) { best = candidates.get(tier); break; }
                             }
+                            if (best == null) continue;
                             if (!exceed.getBoolean(args[3]) && !within.getBoolean(assess.newInstance(f, args[3], support[r][g][t]))) continue;
                             int hz = rate.getInt(f), bits = depth.getInt(f), bps = bitrate.getInt(f);
                             if (!best.prefer(hz, bits, bps)) continue;
@@ -197,37 +197,45 @@ public final class QualityPlugin extends AmppPlugin {
                         }
                     }
                 }
-                Candidate best = preferred.renderer >= 0 ? preferred : alternative;
+                Candidate best = new Candidate();
+                Mode selectedTier = null;
+                for (Mode tier : choice.active()) {
+                    if (candidates.get(tier).renderer >= 0) {
+                        best = candidates.get(tier);
+                        selectedTier = tier;
+                        break;
+                    }
+                }
                 if (best.renderer < 0) {
                     streaming.reject(call, choice);
                     return;
                 }
                 definitions[best.renderer] = define.newInstance(best.group, new int[]{best.index});
-                if (pass != null) pass.selected = best == preferred ? primary : choice.fallback;
+                if (pass != null) pass.selected = selectedTier;
                 call.returnResult(definitions);
             }
         });
         // The host applies renderer overrides and constructs bandwidth selections after selectAllTracks.
         // Validate the effective result and publish its format only after those steps.
         runtime.getHooks().hook(method(parent, "selectTracks", mapped, int[][][].class, int[].class, period), true, new PluginHook() {
-            @Override public void before(PluginCall call) {
+            @Override public void before(PluginCall call) throws Exception {
                 if (!selector.isInstance(call.getReceiver())) return;
                 ArrayDeque<SelectionPass> stack = passes.get();
                 if (stack == null) {
                     stack = new ArrayDeque<>();
                     passes.set(stack);
                 }
-                stack.push(new SelectionPass(mode));
+                stack.push(new SelectionPass(streamingRoute(player.get(call.getReceiver()))));
             }
             @Override @SuppressWarnings("unchecked") public void after(PluginCall call) throws Exception {
                 if (!selector.isInstance(call.getReceiver())) return;
                 ArrayDeque<SelectionPass> stack = passes.get();
                 SelectionPass pass = stack == null ? null : stack.pop();
                 if (stack != null && stack.isEmpty()) passes.remove();
-                Mode choice = pass == null ? mode : pass.policy;
-                Mode expected = pass == null ? choice.primary() : pass.selected;
+                Settings.Route choice = pass == null ? streamingRoute(player.get(call.getReceiver())) : pass.policy;
+                Mode expected = pass == null ? null : pass.selected;
                 Object[] args = call.getArguments();
-                if (choice == Mode.ORIGINAL || call.getThrowable() != null) return;
+                if (call.getThrowable() != null) return;
                 Object song = streaming.get(call, args[3]);
                 if (song == null) return;
                 Object owner = call.getReceiver(), effective = null;
@@ -242,19 +250,19 @@ public final class QualityPlugin extends AmppPlugin {
                 Map<Long,Object> targetFormats = (Map<Long,Object>)targets.get(owner);
                 targetFormats.put((Long)parse.invoke(owner, getId.invoke(song)), effective);
                 int hz = rate.getInt(effective), bits = depth.getInt(effective), bps = bitrate.getInt(effective);
-                last = (expected == choice.fallback ? "杜比不可用，已回退：" : "最近一次选轨：") + expected.label + (hz > 0 ? " · " + hz + " Hz" : "")
+                last = "最近一次选轨：" + expected.label + (hz > 0 ? " · " + hz + " Hz" : "")
                         + (bits > 0 ? " · " + bits + " bit" : "") + (bps > 0 ? " · " + bps / 1000 + " kb/s" : "");
             }
         });
     }
 
-    private boolean save(Mode next) {
+    boolean saveSettings(Settings next) {
         FileOutputStream stream = null;
         try {
             stream = settings.startWrite();
-            stream.write(next.name().getBytes(StandardCharsets.US_ASCII));
+            stream.write(next.encode());
             settings.finishWrite(stream);
-            mode = next;
+            config = next;
             last = "等待下一首在线歌曲选轨";
             return true;
         } catch (IOException e) {
@@ -264,9 +272,8 @@ public final class QualityPlugin extends AmppPlugin {
         }
     }
 
-    Mode currentMode() { return mode; }
+    Settings currentSettings() { return config; }
     String selectionRecord() { return last; }
-    boolean saveMode(Mode next) { return save(next); }
     @Override public PluginSettingsSession createSettings(Context context) {
         return new QualitySettings(context, this);
     }

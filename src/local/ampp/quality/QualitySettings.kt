@@ -9,14 +9,17 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import dev.amenhancer.plugin.api.PluginSettingsSession
-import kotlinx.coroutines.delay
-import top.yukonga.miuix.kmp.basic.Card
-import top.yukonga.miuix.kmp.basic.Scaffold
-import top.yukonga.miuix.kmp.basic.SmallTitle
-import top.yukonga.miuix.kmp.basic.Text
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import top.yukonga.miuix.kmp.basic.*
 import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
+import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.*
 
 internal class QualitySettings(context: Context, plugin: QualityPlugin) : PluginSettingsSession {
@@ -38,23 +41,14 @@ private fun bridge(name: String, type: Class<*>, value: Any) {
 
 @Composable
 private fun QualityPage(context: Context, plugin: QualityPlugin) {
-    var choice by remember { mutableStateOf(plugin.currentMode()) }
-    var record by remember { mutableStateOf(plugin.selectionRecord()) }
-    val modes = remember { Mode.values().filter { it.fallback == null } }
-    val fallbacks = remember { listOf(Mode.ATMOS, Mode.ATMOS_LOSSLESS, Mode.ATMOS_HI_RES) }
+    var draft by remember { mutableStateOf(plugin.currentSettings()) }
+    var scene by remember { mutableStateOf(Settings.Scene.CELLULAR) }
+    var saving by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val scenes = remember { Settings.Scene.values().toList() }
     val list = rememberLazyListState()
-    fun save(next: Mode) {
-        if (plugin.saveMode(next)) {
-            choice = plugin.currentMode()
-            record = plugin.selectionRecord()
-        } else Toast.makeText(context, "保存失败，请重试", Toast.LENGTH_SHORT).show()
-    }
-    LaunchedEffect(plugin) {
-        while (true) {
-            record = plugin.selectionRecord()
-            delay(500)
-        }
-    }
+    val same = draft.same(scene)
+    val route = draft.effective(scene)
     LaunchedEffect(list) {
         snapshotFlow {
             if (list.firstVisibleItemIndex > 0) 1f
@@ -67,63 +61,105 @@ private fun QualityPage(context: Context, plugin: QualityPlugin) {
             containerColor = MiuixTheme.colorScheme.surface,
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
         ) { padding ->
-            LazyColumn(
-                state = list,
-                modifier = Modifier.fillMaxSize().padding(padding),
-                contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 28.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                item("quality") {
-                    SmallTitle(text = "在线播放")
-                    Card(modifier = Modifier.fillMaxWidth()) {
-                        OverlayDropdownPreference(
-                            title = "播放音质",
-                            summary = "Wi-Fi 和移动数据共用所选档位",
-                            items = modes.map { it.label },
-                            selectedIndex = modes.indexOf(choice.primary()).coerceAtLeast(0),
-                            onSelectedIndexChange = { index ->
-                                modes.getOrNull(index)?.let { selected ->
-                                    if (selected != choice.primary()) save(selected)
-                                }
-                            },
-                        )
-                        if (choice.primary() == Mode.ATMOS) {
+            Column(Modifier.fillMaxSize().padding(padding)) {
+                LazyColumn(
+                    state = list,
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    contentPadding = PaddingValues(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    item("scene") {
+                        SmallTitle(text = "网络与下载")
+                        Card(Modifier.fillMaxWidth()) {
                             OverlayDropdownPreference(
-                                title = "杜比不可用时",
-                                summary = "每首歌优先选杜比，再尝试回退档位",
-                                items = listOf("停止播放", "回退到无损", "回退到 Hi-Res 无损"),
-                                selectedIndex = fallbacks.indexOf(choice).coerceAtLeast(0),
-                                onSelectedIndexChange = { index -> fallbacks.getOrNull(index)?.let { save(it) } },
+                                title = "选择网络制式 / 下载",
+                                items = scenes.map { it.label },
+                                selectedIndex = scenes.indexOf(scene),
+                                enabled = !saving,
+                                onSelectedIndexChange = { index -> scenes.getOrNull(index)?.let { scene = it } },
                             )
+                            if (scene != Settings.Scene.WIFI) {
+                                SwitchPreference(
+                                    title = "与 Wi-Fi 流播放相同",
+                                    summary = "使用 Wi-Fi 的音质顺序与开关",
+                                    checked = same,
+                                    enabled = !saving,
+                                    onCheckedChange = { draft = draft.withSame(scene, it) },
+                                )
+                            }
                         }
                     }
-                    Text(
-                        text = "选择后自动保存。切换到一首未下载的歌曲，以新的设置选轨。",
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                    )
-                }
-                item("record") {
-                    SmallTitle(text = "最近一次选轨")
-                    Card(modifier = Modifier.fillMaxWidth()) {
-                        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Text(text = record)
-                            Text(
-                                text = "此页自动更新。预载可能使记录对应下一首歌；记录反映播放器选中的输入音轨。",
-                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                            )
-                        }
-                    }
-                }
-                item("fallback-help") {
-                    if (choice.fallback == Mode.HI_RES) {
+                    item("route") {
+                        SmallTitle(text = "音质回退路线")
                         Text(
-                            text = "回退 Hi-Res 需要高于 48 kHz 的无损音轨。歌曲只提供普通无损时会停止本次选轨。",
+                            text = if (same) "当前采用 Wi-Fi 排序。关闭上方开关后可单独调整。"
+                                else "从上到下依次尝试。使用箭头调整顺序；关闭的音质移至末尾。",
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        )
+                        Card(Modifier.fillMaxWidth()) {
+                            route.order.forEachIndexed { index, tier ->
+                                key(tier) {
+                                    val active = index < route.enabledCount
+                                    Column(Modifier.alpha(if (same || !active) 0.4f else 1f)) {
+                                        SwitchPreference(
+                                            title = tier.label,
+                                            summary = if (!active) "已关闭" else when (tier) {
+                                                Mode.HI_RES -> "ALAC · 高于 48 kHz"
+                                                Mode.LOSSLESS -> "ALAC · 最高 48 kHz"
+                                                Mode.ATMOS -> "Dolby Atmos"
+                                                Mode.HIGH -> "AAC · 至少 256 kb/s"
+                                                else -> "AAC · 低于 256 kb/s"
+                                            },
+                                            checked = active,
+                                            enabled = !same && !saving,
+                                            onCheckedChange = { enabled ->
+                                                draft = draft.withRoute(scene, route.toggle(tier, enabled))
+                                            },
+                                        )
+                                        if (active) {
+                                            Row(
+                                                Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
+                                                horizontalArrangement = Arrangement.End,
+                                            ) {
+                                                IconButton(
+                                                    enabled = !same && !saving && index > 0,
+                                                    onClick = { draft = draft.withRoute(scene, route.move(index, index - 1)) },
+                                                    modifier = Modifier.semantics { contentDescription = "上移" + tier.label },
+                                                ) { Text("↑") }
+                                                IconButton(
+                                                    enabled = !same && !saving && index + 1 < route.enabledCount,
+                                                    onClick = { draft = draft.withRoute(scene, route.move(index, index + 1)) },
+                                                    modifier = Modifier.semantics { contentDescription = "下移" + tier.label },
+                                                ) { Text("↓") }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    item("save-help") {
+                        Text(
+                            text = "点击确定后保存全部场景。流播放在后续选轨时应用，下载在新任务选轨时应用。全部关闭或没有匹配音轨时，播放会停止，下载会失败。",
                             modifier = Modifier.padding(horizontal = 16.dp),
                             color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                         )
                     }
                 }
+                Button(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 16.dp),
+                    enabled = !saving,
+                    onClick = {
+                        val snapshot = draft
+                        saving = true
+                        scope.launch {
+                            val success = withContext(Dispatchers.IO) { plugin.saveSettings(snapshot) }
+                            saving = false
+                            Toast.makeText(context, if (success) "已保存全部音质设置" else "保存失败，请重试", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                ) { Text(if (saving) "正在保存" else "确定") }
             }
         }
     }
