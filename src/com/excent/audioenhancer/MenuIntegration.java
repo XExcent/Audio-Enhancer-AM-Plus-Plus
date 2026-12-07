@@ -143,7 +143,8 @@ public final class MenuIntegration implements AutoCloseable {
                 settings.enabled(Settings.Feature.QUICK_MENU),
                 settings.enabled(Settings.Feature.FAST_MENU),
                 settings.enabled(Settings.Feature.QUICK_ANIMATION),
-                settings.enabled(Settings.Feature.FAST_ANIMATION));
+                settings.enabled(Settings.Feature.FAST_ANIMATION),
+                settings.enabled(Settings.Feature.LIQUID_GLASS_MENU));
     }
 
     /**
@@ -276,6 +277,7 @@ public final class MenuIntegration implements AutoCloseable {
         Field queueField = declaredField(player, "playbackQueueId");
         Field readyField = declaredField(player, "playWhenReady");
         Field stateField = declaredField(player, "playbackState");
+        Field currentFormatField = optionalDeclaredField(player, "currentTrackFormat");
         Field rateField = format.getField("sampleRate");
         Field depthField = format.getField("bitDepth");
         Field bitrateField = format.getField("bitrate");
@@ -295,6 +297,9 @@ public final class MenuIntegration implements AutoCloseable {
                 synchronized (st) {
                     long qid = queueField.getLong(owner);
                     Object f = st.formats.get(qid);
+                    if (f == null && currentFormatField != null) {
+                        f = currentFormatField.get(owner);
+                    }
                     if (f != null && playingOrReady) {
                         int hz = rateField.getInt(f);
                         int bits = depthField.getInt(f);
@@ -327,8 +332,8 @@ public final class MenuIntegration implements AutoCloseable {
                         try {
                             Object owner = call.getReceiver();
                             Object[] args = call.getArguments();
-                            if (owner == null || args.length < 2 || !(args[0] instanceof Long) || args[1] == null) return;
-                            long queueId = (Long) args[0];
+                            if (owner == null || args.length < 2 || args[1] == null) return;
+                            long queueId = args[0] instanceof Long ? (Long) args[0] : 0L;
                             if (queueId <= 0L) {
                                 long live = queueField.getLong(owner);
                                 if (live > 0L) queueId = live;
@@ -347,6 +352,7 @@ public final class MenuIntegration implements AutoCloseable {
                 }));
         for (java.lang.reflect.Method event : new java.lang.reflect.Method[]{
                 player.getDeclaredMethod("onPlayerStateChanged", boolean.class, int.class),
+                player.getDeclaredMethod("onIsPlayingChanged", boolean.class),
                 player.getDeclaredMethod("onRenderedAudioFirstFrame"),
                 player.getDeclaredMethod("onPositionDiscontinuity", int.class)}) {
             fallbackFormatRegs.add(runtime.getHooks().observe(event, new PluginObserver() {
@@ -376,6 +382,16 @@ public final class MenuIntegration implements AutoCloseable {
         Field f = owner.getDeclaredField(name);
         f.setAccessible(true);
         return f;
+    }
+
+    private static Field optionalDeclaredField(Class<?> owner, String name) {
+        try {
+            Field f = owner.getDeclaredField(name);
+            f.setAccessible(true);
+            return f;
+        } catch (NoSuchFieldException ignored) {
+            return null;
+        }
     }
 
     static MenuPlaybackSnapshot adaptSessionSnapshot(PlaybackSession.Snapshot s) {
@@ -483,7 +499,10 @@ public final class MenuIntegration implements AutoCloseable {
     }
 
     private static MenuQualityTier classifyRawFormat(String mime, String codecs, String alac, int hz, int bps) {
-        if ("audio/eac3-joc".equals(mime)) return MenuQualityTier.ATMOS;
+        if ("audio/eac3-joc".equals(mime) || "audio/eac3".equals(mime) || "audio/ac3".equals(mime)
+                || "ec-3".equals(codecs) || "ac-3".equals(codecs)) {
+            return MenuQualityTier.ATMOS;
+        }
         if ("audio/alac".equals(mime) || (alac != null && alac.equals(codecs))) {
             return hz > 48000 ? MenuQualityTier.HI_RES : MenuQualityTier.LOSSLESS;
         }
@@ -495,7 +514,8 @@ public final class MenuIntegration implements AutoCloseable {
     }
 
     private static String displayCodec(String mime, String codecs, String alac) {
-        if ("audio/eac3-joc".equals(mime)) return "Dolby Atmos";
+        if ("audio/eac3-joc".equals(mime) || "ec-3".equals(codecs)) return "Dolby Atmos";
+        if ("audio/eac3".equals(mime) || "audio/ac3".equals(mime) || "ac-3".equals(codecs)) return "Dolby Audio";
         if ("audio/alac".equals(mime) || (alac != null && alac.equals(codecs))) return "ALAC";
         if ("audio/mp4a-latm".equals(mime) || "audio/mp4a".equals(mime)) return "AAC";
         return codecs != null && !codecs.isEmpty() ? codecs : mime;

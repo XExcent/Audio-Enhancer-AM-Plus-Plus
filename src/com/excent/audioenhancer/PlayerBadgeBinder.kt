@@ -2,6 +2,7 @@ package com.excent.audioenhancer
 
 import android.annotation.SuppressLint
 import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.graphics.drawable.Drawable
 import android.os.Build
 import android.os.Bundle
@@ -11,6 +12,7 @@ import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -52,6 +54,53 @@ internal object PlayerBadgePolicy {
             MenuQualityTier.NONE, MenuQualityTier.OTHER -> PlayerBadgeVisualMode.NATIVE_UNMODIFIED
         }
     }
+
+    /**
+     * Falls back to Apple Music's live Y0 state model when ExoPlayer format callbacks arrive late
+     * (e.g., when a feature toggle changes mid-song or periodUid is omitted).
+     */
+    fun resolveEffectiveFormat(
+        snapshotFormat: MenuRenderedFormat,
+        nativeVariant: Int,
+        y0BitDepth: Int,
+        y0SampleRate: Int,
+        y0Codec: String?,
+        y0HasActiveTrack: Boolean,
+    ): MenuRenderedFormat {
+        if (snapshotFormat.active) return snapshotFormat
+        val cleanCodec = y0Codec?.takeIf { it.isNotBlank() } ?: ""
+        val tier = when (nativeVariant) {
+            2 -> MenuQualityTier.LOSSLESS
+            3 -> MenuQualityTier.HI_RES
+            4, 5 -> MenuQualityTier.ATMOS
+            1 -> MenuQualityTier.HIGH
+            0 -> if (y0HasActiveTrack) MenuQualityTier.EFFICIENT else MenuQualityTier.NONE
+            else -> MenuQualityTier.NONE
+        }
+        if (tier == MenuQualityTier.NONE) return snapshotFormat
+        val effectiveCodec = if (cleanCodec.isNotEmpty()) {
+            cleanCodec
+        } else {
+            when (nativeVariant) {
+                2, 3 -> "audio/alac"
+                4 -> "audio/eac3-joc"
+                5 -> "audio/eac3"
+                else -> "audio/mp4a-latm"
+            }
+        }
+        return MenuRenderedFormat(
+            tier = tier,
+            codec = effectiveCodec,
+            sampleRateHz = y0SampleRate.coerceAtLeast(0),
+            bitDepth = y0BitDepth.coerceAtLeast(0),
+            bitrateBps = 0,
+            title = null,
+            encodingSummary = null,
+            sourceNote = null,
+            playbackQueueId = snapshotFormat.playbackQueueId,
+            active = true,
+        )
+    }
 }
 
 /**
@@ -79,6 +128,11 @@ internal class PlayerBadgeBinder(
     private lateinit var fieldPresenter: Field        // q8.pb.h0 (com.apple.android.music.player.e1)
     private lateinit var fieldNativeClick: Field      // q8.qb.n0 (U8.b, View.OnClickListener)
     private lateinit var fieldNativeVariant: Field    // Y0.W (int audio variant)
+    private var fieldY0BitDepth: Field? = null        // Y0.T (int bitDepth)
+    private var fieldY0SampleRate: Field? = null      // Y0.U (int sampleRate)
+    private var fieldY0Codec: Field? = null           // Y0.V (String codecMimeType)
+    private var fieldY0Duration: Field? = null        // Y0.c (int duration)
+    private var fieldY0Live: Field? = null            // Y0.a (boolean live)
     private var methodPresenterContext: Method? = null // e1.K() -> Context
 
     @Throws(ReflectiveOperationException::class)
@@ -99,6 +153,11 @@ internal class PlayerBadgeBinder(
 
         val y0Class = Class.forName("com.apple.android.music.player.Y0", false, loader)
         fieldNativeVariant = y0Class.getDeclaredField("W").apply { isAccessible = true }
+        fieldY0BitDepth = runCatching { y0Class.getDeclaredField("T").apply { isAccessible = true } }.getOrNull()
+        fieldY0SampleRate = runCatching { y0Class.getDeclaredField("U").apply { isAccessible = true } }.getOrNull()
+        fieldY0Codec = runCatching { y0Class.getDeclaredField("V").apply { isAccessible = true } }.getOrNull()
+        fieldY0Duration = runCatching { y0Class.getDeclaredField("c").apply { isAccessible = true } }.getOrNull()
+        fieldY0Live = runCatching { y0Class.getDeclaredField("a").apply { isAccessible = true } }.getOrNull()
         methodPresenterContext = runCatching {
             Class.forName("com.apple.android.music.player.e1", false, loader)
                 .getMethod("K").apply { isAccessible = true }
@@ -154,6 +213,12 @@ internal class PlayerBadgeBinder(
         val nativeClick = fieldNativeClick.get(binding) as? View.OnClickListener
         val stateModel = fieldStateModel.get(binding)
         val nativeVariant = if (stateModel != null) runCatching { fieldNativeVariant.getInt(stateModel) }.getOrDefault(-1) else -1
+        val y0BitDepth = if (stateModel != null) runCatching { fieldY0BitDepth?.getInt(stateModel) ?: 0 }.getOrDefault(0) else 0
+        val y0SampleRate = if (stateModel != null) runCatching { fieldY0SampleRate?.getInt(stateModel) ?: 0 }.getOrDefault(0) else 0
+        val y0Codec = if (stateModel != null) runCatching { fieldY0Codec?.get(stateModel) as? String }.getOrNull() else null
+        val y0Duration = if (stateModel != null) runCatching { fieldY0Duration?.getInt(stateModel) ?: 0 }.getOrDefault(0) else 0
+        val y0Live = if (stateModel != null) runCatching { fieldY0Live?.getBoolean(stateModel) ?: false }.getOrDefault(false) else false
+        val y0HasActiveTrack = y0Duration > 0 || y0SampleRate > 0 || !y0Codec.isNullOrBlank() || y0Live
         val presenter = fieldPresenter.get(binding)
 
         val bound = synchronized(bindings) {
@@ -174,8 +239,12 @@ internal class PlayerBadgeBinder(
         }
         bound.nativeClickListener = nativeClick
         bound.nativeVariant = nativeVariant
+        bound.y0BitDepth = y0BitDepth
+        bound.y0SampleRate = y0SampleRate
+        bound.y0Codec = y0Codec
+        bound.y0HasActiveTrack = y0HasActiveTrack
         bound.presenter = presenter
-        bound.apply(configSupplier(), snapshotSupplier(), force = false)
+        bound.apply(configSupplier(), snapshotSupplier(), force = false, fromHostBind = true)
     }
 
     private inner class BoundBadge(
@@ -187,6 +256,10 @@ internal class PlayerBadgeBinder(
     ) : View.OnAttachStateChangeListener {
         var nativeClickListener: View.OnClickListener? = null
         var nativeVariant: Int = -1
+        var y0BitDepth: Int = 0
+        var y0SampleRate: Int = 0
+        var y0Codec: String? = null
+        var y0HasActiveTrack: Boolean = false
         var presenter: Any? = null
 
         // Captured native baselines before any plugin visual mutation.
@@ -208,8 +281,11 @@ internal class PlayerBadgeBinder(
         private val originalWithTextLongClickable: Boolean = withTextBadge.isLongClickable
         private val originalIconVisibility: Int = badgeIcon?.visibility ?: View.VISIBLE
         private val originalIconDrawable: Drawable? = badgeIcon?.drawable
+        private val originalBadgeTextMarginStart: Int =
+            (badgeText.layoutParams as? ViewGroup.MarginLayoutParams)?.marginStart ?: 0
 
         private var visualMutated = false
+        private var dolbyStyledUiMode: Int = Int.MIN_VALUE
         private var listenersInstalled = false
         private var ownsTouch = false
         private var ownsClick = false
@@ -227,9 +303,23 @@ internal class PlayerBadgeBinder(
         private val withTextTouch = BadgeTouchController(withTextBadge, isNoTextDolby = false)
         private val noTextTouch = BadgeTouchController(noTextBadge, isNoTextDolby = true)
 
-        fun apply(config: MenuConfig, snapshot: MenuPlaybackSnapshot, force: Boolean) {
-            val format = snapshot.renderedFormat
+        fun apply(
+            config: MenuConfig,
+            snapshot: MenuPlaybackSnapshot,
+            force: Boolean,
+            fromHostBind: Boolean = false,
+        ) {
+            val format = PlayerBadgePolicy.resolveEffectiveFormat(
+                snapshotFormat = snapshot.renderedFormat,
+                nativeVariant = nativeVariant,
+                y0BitDepth = y0BitDepth,
+                y0SampleRate = y0SampleRate,
+                y0Codec = y0Codec,
+                y0HasActiveTrack = y0HasActiveTrack,
+            )
+            val effectiveSnapshot = withEffectiveFormat(snapshot, format)
             val unchanged = !force &&
+                !fromHostBind &&
                 config == lastConfig &&
                 format == lastFormat &&
                 nativeVariant == lastVariantApplied &&
@@ -241,7 +331,30 @@ internal class PlayerBadgeBinder(
             lastVariantApplied = nativeVariant
 
             applyVisuals(config, format)
-            applyInteractionHooks(config, snapshot)
+            applyInteractionHooks(config, effectiveSnapshot)
+        }
+
+        private fun withEffectiveFormat(
+            snapshot: MenuPlaybackSnapshot,
+            format: MenuRenderedFormat,
+        ): MenuPlaybackSnapshot {
+            if (format == snapshot.renderedFormat) return snapshot
+            return MenuPlaybackSnapshot(
+                renderedFormat = format,
+                orderedCandidates = snapshot.orderedCandidates,
+                takeoverState = snapshot.takeoverState,
+                canSwitchTrack = snapshot.canSwitchTrack,
+                switchUnavailableReason = snapshot.switchUnavailableReason,
+                sessionId = snapshot.sessionId,
+            )
+        }
+
+        private fun setBadgeTextMarginStart(startPx: Int) {
+            val lp = badgeText.layoutParams as? ViewGroup.MarginLayoutParams ?: return
+            if (lp.marginStart != startPx) {
+                lp.marginStart = startPx
+                badgeText.layoutParams = lp
+            }
         }
 
         private fun applyVisuals(config: MenuConfig, format: MenuRenderedFormat) {
@@ -257,42 +370,51 @@ internal class PlayerBadgeBinder(
             val context = withTextBadge.context
             when (mode) {
                 PlayerBadgeVisualMode.EXTENDED_DOLBY -> {
-                    val density = context.resources.displayMetrics.density
-                    val padH = (8f * density).roundToInt()
-                    val padV = (3f * density).roundToInt()
-                    resources.dolbyNowPlayingIcon(context)?.let { noTextBadge.setImageDrawable(it) }
-                    noTextBadge.background = resources.losslessBadgePillBackground(context) ?: originalNoTextBackground
-                    noTextBadge.setPadding(padH, padV, padH, padV)
-                    resources.loadColorStateList(context, PlayerBadgeResources.COLOR_SELECTOR_AUDIO_BADGE)
-                        ?.let { noTextBadge.imageTintList = it }
+                    val nightMode = context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+                    if (dolbyStyledUiMode != nightMode) {
+                        val padH = resources.badgePillHorizontalPaddingPx(context)
+                        val padV = resources.badgePillVerticalPaddingPx(context)
+                        resources.dolbyNowPlayingIcon(context)?.let { noTextBadge.setImageDrawable(it) }
+                        noTextBadge.background = resources.losslessBadgePillBackground(context) ?: originalNoTextBackground
+                        noTextBadge.setPadding(padH, padV, padH, padV)
+                        resources.loadColorStateList(context, PlayerBadgeResources.COLOR_SELECTOR_AUDIO_BADGE)
+                            ?.let { noTextBadge.imageTintList = it }
+                        dolbyStyledUiMode = nightMode
+                    }
                     noTextBadge.visibility = View.VISIBLE
                     withTextBadge.visibility = View.GONE
                     karaokeBadge?.visibility = View.INVISIBLE
                     visualMutated = true
                 }
-                PlayerBadgeVisualMode.EXTENDED_HIGH_QUALITY -> {
-                    restoreNoTextVisualsOnly()
-                    badgeIcon?.visibility = View.GONE
-                    badgeText.text = resources.badgeLabel(context, MenuQualityTier.HIGH)
-                    withTextBadge.visibility = View.VISIBLE
-                    noTextBadge.visibility = View.GONE
-                    karaokeBadge?.visibility = View.INVISIBLE
-                    visualMutated = true
-                }
+                PlayerBadgeVisualMode.EXTENDED_HIGH_QUALITY,
                 PlayerBadgeVisualMode.EXTENDED_STANDARD -> {
+                    val tier = if (mode == PlayerBadgeVisualMode.EXTENDED_HIGH_QUALITY) {
+                        MenuQualityTier.HIGH
+                    } else {
+                        MenuQualityTier.EFFICIENT
+                    }
                     restoreNoTextVisualsOnly()
                     badgeIcon?.visibility = View.GONE
-                    badgeText.text = resources.badgeLabel(context, MenuQualityTier.EFFICIENT)
+                    setBadgeTextMarginStart(0)
+                    val label = resources.badgeLabel(context, tier)
+                    if (badgeText.text?.toString() != label) {
+                        badgeText.text = label
+                    }
+                    badgeText.visibility = View.VISIBLE
                     withTextBadge.visibility = View.VISIBLE
                     noTextBadge.visibility = View.GONE
                     karaokeBadge?.visibility = View.INVISIBLE
                     visualMutated = true
                 }
-                else -> Unit
+                PlayerBadgeVisualMode.NATIVE_UNMODIFIED,
+                PlayerBadgeVisualMode.PRESERVE_LOSSLESS,
+                PlayerBadgeVisualMode.PRESERVE_HI_RES -> Unit
             }
         }
 
         private fun restoreNoTextVisualsOnly() {
+            if (dolbyStyledUiMode == Int.MIN_VALUE) return
+            dolbyStyledUiMode = Int.MIN_VALUE
             noTextBadge.background = originalNoTextBackground
             noTextBadge.setPadding(
                 originalNoTextPadding[0],
@@ -309,6 +431,7 @@ internal class PlayerBadgeBinder(
         private fun restoreNativeVisuals() {
             visualMutated = false
             restoreNoTextVisualsOnly()
+            setBadgeTextMarginStart(originalBadgeTextMarginStart)
             badgeIcon?.visibility = originalIconVisibility
             if (originalIconDrawable != null) {
                 badgeIcon?.setImageDrawable(originalIconDrawable)
@@ -317,12 +440,14 @@ internal class PlayerBadgeBinder(
             when (nativeVariant) {
                 2 -> {
                     badgeText.text = resources.badgeLabel(withTextBadge.context, MenuQualityTier.LOSSLESS)
+                    badgeText.visibility = View.VISIBLE
                     withTextBadge.visibility = View.VISIBLE
                     noTextBadge.visibility = View.GONE
                     karaokeBadge?.visibility = View.INVISIBLE
                 }
                 3 -> {
                     badgeText.text = resources.badgeLabel(withTextBadge.context, MenuQualityTier.HI_RES)
+                    badgeText.visibility = View.VISIBLE
                     withTextBadge.visibility = View.VISIBLE
                     noTextBadge.visibility = View.GONE
                     karaokeBadge?.visibility = View.INVISIBLE
@@ -376,8 +501,12 @@ internal class PlayerBadgeBinder(
             noTextBadge.accessibilityDelegate = createAccessibilityDelegate(noTextBadge, config, snapshot)
 
             val description = buildAccessibilityDescription(snapshot)
-            withTextBadge.contentDescription = description
-            noTextBadge.contentDescription = description
+            withTextBadge.contentDescription.let { existing ->
+                if (existing?.toString() != description) withTextBadge.contentDescription = description
+            }
+            noTextBadge.contentDescription.let { existing ->
+                if (existing?.toString() != description) noTextBadge.contentDescription = description
+            }
             listenersInstalled = true
         }
 
@@ -480,7 +609,16 @@ internal class PlayerBadgeBinder(
 
         private fun openMenu(anchor: View, mode: MenuPresentationMode, isTouchDrag: Boolean) {
             val hostContext = resolveHostContext(anchor)
-            val snapshot = onRefreshRequest()
+            val rawSnapshot = onRefreshRequest()
+            val effectiveFormat = PlayerBadgePolicy.resolveEffectiveFormat(
+                snapshotFormat = rawSnapshot.renderedFormat,
+                nativeVariant = nativeVariant,
+                y0BitDepth = y0BitDepth,
+                y0SampleRate = y0SampleRate,
+                y0Codec = y0Codec,
+                y0HasActiveTrack = y0HasActiveTrack,
+            )
+            val snapshot = withEffectiveFormat(rawSnapshot, effectiveFormat)
             val config = configSupplier()
             overlayHost.show(
                 anchorView = anchor,

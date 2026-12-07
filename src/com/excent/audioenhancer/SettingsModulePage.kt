@@ -609,6 +609,19 @@ internal fun MenuModulePage(
                 },
             )
         }
+        SmallTitle(text = "菜单样式")
+        Card(Modifier.fillMaxWidth()) {
+            SwitchPreference(
+                title = "液态玻璃菜单",
+                summary = "开启后使用液态玻璃及 Miuix 菜单样式，关闭后使用 Apple Music 原生样式",
+                checked = saved.checked(Settings.Feature.LIQUID_GLASS_MENU),
+                enabled = menuEnabled && !busy,
+                onCheckedChange = {
+                    if (!menuEnabled || busy) return@SwitchPreference
+                    toggleFeature(Settings.Feature.LIQUID_GLASS_MENU, it)
+                },
+            )
+        }
     }
 }
 

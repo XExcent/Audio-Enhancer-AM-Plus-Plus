@@ -61,10 +61,14 @@ public final class MenuAndPlayerBadgeTest {
         assertTrue(!def.longPressMenuEnabled, "longPressMenuEnabled defaults false");
         assertTrue(!def.shortPressSharedElementEnabled, "shortPressSharedElementEnabled defaults false");
         assertTrue(!def.longPressSharedElementEnabled, "longPressSharedElementEnabled defaults false");
+        assertTrue(!def.liquidGlassMenuEnabled, "liquidGlassMenuEnabled defaults false");
 
         MenuConfig onlyLong = def.withLongPressMenu(true);
         assertTrue(onlyLong.longPressMenuEnabled && !onlyLong.shortPressMenuEnabled,
                 "short-press and long-press switches are independent");
+        MenuConfig onlyGlass = def.withLiquidGlassMenu(true);
+        assertTrue(onlyGlass.liquidGlassMenuEnabled && !onlyGlass.shortPressMenuEnabled,
+                "liquid glass menu toggle is independent");
         MenuConfig onlyShortShared = def.withShortPressSharedElement(true);
         assertTrue(onlyShortShared.sharedElementEnabled(MenuPresentationMode.SHORT_PRESS_FULL),
                 "short-press shared element enabled");
@@ -87,6 +91,13 @@ public final class MenuAndPlayerBadgeTest {
         assertTrue(!mapped.shortPressSharedElementEnabled, "QUICK_ANIMATION gated by parent QUICK_MENU");
         assertTrue(mapped.longPressMenuEnabled, "FAST_MENU maps to longPressMenuEnabled");
         assertTrue(mapped.longPressSharedElementEnabled, "FAST_ANIMATION maps to longPressSharedElementEnabled");
+        assertTrue(!mapped.liquidGlassMenuEnabled, "LIQUID_GLASS_MENU off keeps liquidGlassMenuEnabled false");
+
+        Settings sWithGlass = sMenuAndFast.withSwitch(Settings.Feature.LIQUID_GLASS_MENU, true);
+        assertTrue(MenuIntegration.fromSettings(sWithGlass).liquidGlassMenuEnabled,
+                "LIQUID_GLASS_MENU on maps to liquidGlassMenuEnabled");
+        assertTrue(!MenuIntegration.fromSettings(sWithGlass.withSwitch(Settings.Feature.MENU, false)).liquidGlassMenuEnabled,
+                "LIQUID_GLASS_MENU gated by MENU master switch");
 
         // Verify candidate order is preserved dynamically (no hardcoded static 5 tiers).
         List<MenuTrackCandidate> input = new ArrayList<>();
@@ -167,6 +178,41 @@ public final class MenuAndPlayerBadgeTest {
         assertEquals(PlayerBadgeVisualMode.EXTENDED_STANDARD,
                 PlayerBadgePolicy.INSTANCE.resolveVisualMode(on, activeFormat(MenuQualityTier.EFFICIENT)),
                 "EFFICIENT uses extended Standard badge");
+
+        // Verify Y0 fallback format resolution (when ExoPlayer format callback has not populated snapshot)
+        MenuRenderedFormat activeSnapshot = activeFormat(MenuQualityTier.LOSSLESS);
+        assertEquals(activeSnapshot,
+                PlayerBadgePolicy.INSTANCE.resolveEffectiveFormat(activeSnapshot, 0, 0, 44100, "aac", true),
+                "active snapshot takes precedence over Y0 variant");
+
+        assertTrue(!PlayerBadgePolicy.INSTANCE.resolveEffectiveFormat(inactive, 0, 0, 0, null, false).active,
+                "variant 0 with no active track stays inactive");
+        MenuRenderedFormat eff0 = PlayerBadgePolicy.INSTANCE.resolveEffectiveFormat(inactive, 0, 0, 44100, "audio/mp4a-latm", true);
+        assertEquals(MenuQualityTier.EFFICIENT, eff0.tier, "variant 0 with active Y0 track resolves to EFFICIENT");
+        assertEquals(PlayerBadgeVisualMode.EXTENDED_STANDARD, PlayerBadgePolicy.INSTANCE.resolveVisualMode(on, eff0),
+                "variant 0 active Y0 track shows extended Standard badge");
+
+        MenuRenderedFormat eff1 = PlayerBadgePolicy.INSTANCE.resolveEffectiveFormat(inactive, 1, 0, 44100, null, true);
+        assertEquals(MenuQualityTier.HIGH, eff1.tier, "variant 1 resolves to HIGH");
+        assertEquals(PlayerBadgeVisualMode.EXTENDED_HIGH_QUALITY, PlayerBadgePolicy.INSTANCE.resolveVisualMode(on, eff1),
+                "variant 1 shows extended High Quality badge");
+
+        assertEquals(PlayerBadgeVisualMode.PRESERVE_LOSSLESS,
+                PlayerBadgePolicy.INSTANCE.resolveVisualMode(on,
+                        PlayerBadgePolicy.INSTANCE.resolveEffectiveFormat(inactive, 2, 24, 48000, "audio/alac", true)),
+                "variant 2 preserves LOSSLESS");
+        assertEquals(PlayerBadgeVisualMode.PRESERVE_HI_RES,
+                PlayerBadgePolicy.INSTANCE.resolveVisualMode(on,
+                        PlayerBadgePolicy.INSTANCE.resolveEffectiveFormat(inactive, 3, 24, 192000, "audio/alac", true)),
+                "variant 3 preserves HI_RES");
+        assertEquals(PlayerBadgeVisualMode.EXTENDED_DOLBY,
+                PlayerBadgePolicy.INSTANCE.resolveVisualMode(on,
+                        PlayerBadgePolicy.INSTANCE.resolveEffectiveFormat(inactive, 4, 0, 48000, "audio/eac3-joc", true)),
+                "variant 4 shows extended Dolby badge");
+        assertEquals(PlayerBadgeVisualMode.EXTENDED_DOLBY,
+                PlayerBadgePolicy.INSTANCE.resolveVisualMode(on,
+                        PlayerBadgePolicy.INSTANCE.resolveEffectiveFormat(inactive, 5, 0, 48000, "audio/eac3", true)),
+                "variant 5 shows extended Dolby badge");
     }
 
     private static MenuRenderedFormat activeFormat(MenuQualityTier tier) {
@@ -286,6 +332,17 @@ public final class MenuAndPlayerBadgeTest {
         MenuMaterialDecision d6 = MenuMaterialPolicy.INSTANCE.resolve(new MenuMaterialProbe(
                 35, false, false, false, false, 0, false, null));
         assertEquals(MenuMaterialTier.UNAVAILABLE, d6.getTier(), "reports UNAVAILABLE when all 3 tiers fail");
+
+        // Liquid glass menu disabled -> always uses Apple Music native style (even when glass + Miuix available)
+        MenuMaterialDecision dNative = MenuMaterialPolicy.INSTANCE.resolve(new MenuMaterialProbe(
+                35, true, true, true, true, 4, true, 0xFF1C1C1E, false));
+        assertEquals(MenuMaterialTier.APPLE_MUSIC_BOTTOM_BAR, dNative.getTier(),
+                "liquidGlassMenuEnabled=false selects Apple Music native style");
+
+        MenuMaterialDecision dNativeMissing = MenuMaterialPolicy.INSTANCE.resolve(new MenuMaterialProbe(
+                35, true, true, true, true, 4, true, null, false));
+        assertEquals(MenuMaterialTier.UNAVAILABLE, dNativeMissing.getTier(),
+                "liquidGlassMenuEnabled=false reports UNAVAILABLE if native surface unresolved");
 
         // Verify AM++ drawBackdrop-*$default parameter index & bitmask logic for BOTH 16-param and 18-param builds.
         List<String> params16 = Arrays.asList(

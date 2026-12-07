@@ -23,7 +23,7 @@ import java.util.WeakHashMap
 /**
  * Pure capability probe inputs for deterministic material-tier resolution tests.
  */
-internal data class MenuMaterialProbe(
+internal data class MenuMaterialProbe @JvmOverloads constructor(
     val sdkInt: Int,
     val hardwareAccelerated: Boolean,
     val amppGlassEnabledInPrefs: Boolean,
@@ -32,6 +32,7 @@ internal data class MenuMaterialProbe(
     val amppPanelBlurDp: Int,
     val miuixAvailable: Boolean,
     val appleMusicBottomBarColor: Int?,
+    val liquidGlassMenuEnabled: Boolean = true,
 )
 
 internal data class MenuMaterialDecision(
@@ -50,6 +51,22 @@ internal data class MenuMaterialDecision(
  */
 internal object MenuMaterialPolicy {
     fun resolve(probe: MenuMaterialProbe): MenuMaterialDecision {
+        if (!probe.liquidGlassMenuEnabled) {
+            if (probe.appleMusicBottomBarColor != null) {
+                return MenuMaterialDecision(
+                    tier = MenuMaterialTier.APPLE_MUSIC_BOTTOM_BAR,
+                    panelBlurDp = 0,
+                    appleMusicSurfaceColor = probe.appleMusicBottomBarColor,
+                    reason = "Liquid glass menu disabled; using Apple Music native style",
+                )
+            }
+            return MenuMaterialDecision(
+                tier = MenuMaterialTier.UNAVAILABLE,
+                panelBlurDp = 0,
+                appleMusicSurfaceColor = null,
+                reason = "Liquid glass menu disabled and Apple Music native surface color unresolved",
+            )
+        }
         if (probe.sdkInt >= 33 &&
             probe.hardwareAccelerated &&
             probe.amppGlassEnabledInPrefs &&
@@ -168,7 +185,23 @@ internal object MenuMaterialResolver {
         activity: Activity,
         sourceView: View,
         resources: PlayerBadgeResources,
+        liquidGlassMenuEnabled: Boolean = true,
     ): MenuMaterialDecision {
+        if (!liquidGlassMenuEnabled) {
+            return MenuMaterialPolicy.resolve(
+                MenuMaterialProbe(
+                    sdkInt = Build.VERSION.SDK_INT,
+                    hardwareAccelerated = sourceView.isHardwareAccelerated,
+                    amppGlassEnabledInPrefs = false,
+                    amppGlassRuntimeHealthy = false,
+                    amppBackdropAvailable = false,
+                    amppPanelBlurDp = 0,
+                    miuixAvailable = false,
+                    appleMusicBottomBarColor = resources.nativeBottomBarSurfaceColor(activity),
+                    liquidGlassMenuEnabled = false,
+                ),
+            )
+        }
         val prefs = runCatching {
             activity.applicationContext.getSharedPreferences(AMPP_PREFS_NAME, Context.MODE_PRIVATE)
         }.getOrNull()
@@ -195,6 +228,7 @@ internal object MenuMaterialResolver {
             amppPanelBlurDp = panelBlurDp,
             miuixAvailable = isMiuixAvailable(),
             appleMusicBottomBarColor = resources.nativeBottomBarSurfaceColor(activity),
+            liquidGlassMenuEnabled = true,
         )
         return MenuMaterialPolicy.resolve(probe)
     }

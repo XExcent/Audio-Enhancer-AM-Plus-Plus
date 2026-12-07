@@ -58,9 +58,11 @@ public final class NativeQualityPageChecks {
             NativeQualityPage page = new NativeQualityPage(rt.contextProxy(), active::get);
             page.install();
 
-            ok(rt.activeCount() == 2, "installs 2 hooks (top-level + 2nd-level): " + rt.activeCount());
-            ok(rt.allNonExclusive(), "both native settings hooks are non-exclusive");
-            ok(rt.hasHookOn("SettingsViewModel", "getPreferenceItems"), "hooks public SettingsViewModel.getPreferenceItems");
+            ok(rt.activeCount() == 3, "installs 3 hooks (audio category + downloads category + 2nd-level): " + rt.activeCount());
+            ok(rt.allNonExclusive(), "all native settings hooks are non-exclusive");
+            ok(rt.hasHookOn("SettingsViewModel", "getAudioCategory"), "hooks SettingsViewModel.getAudioCategory");
+            ok(rt.hasHookOn("SettingsViewModel", "getDownloadsCategory"), "hooks SettingsViewModel.getDownloadsCategory");
+            ok(!rt.hasHookOn("SettingsViewModel", "getPreferenceItems"), "never hooks SettingsViewModel.getPreferenceItems");
             ok(rt.hasHookOn("AudioQualitySettingsViewModel", "getPreferenceItems"), "hooks public AudioQualitySettingsViewModel.getPreferenceItems");
 
             Class<?> actionCls = loader.loadClass("oi.a");
@@ -72,21 +74,21 @@ public final class NativeQualityPageChecks {
 
             // 1. Active 1st-level takeover disables spatial toggles & audio quality link only
             Object topVm = loader.loadClass(MODEL + "SettingsViewModel").getDeclaredConstructor().newInstance();
-            Method topMethod = null;
-            for (Method m : topVm.getClass().getDeclaredMethods()) {
-                if ("getPreferenceItems".equals(m.getName())) {
-                    topMethod = m;
-                    break;
-                }
-            }
-            ok(topMethod != null, "resolved SettingsViewModel.getPreferenceItems");
-            Method finalTopMethod = topMethod;
-            List<Object> topResult = (List<Object>) rt.dispatch(finalTopMethod, topVm,
-                    new Object[]{action, action},
-                    () -> finalTopMethod.invoke(topVm, action, action));
-            ok(topResult.size() == 2, "top-level returns 2 categories");
+            Method audioCatMethod = topVm.getClass().getDeclaredMethod(
+                    "getAudioCategory", actionCls, actionCls, actionCls, String.class, boolean.class, boolean.class);
+            audioCatMethod.setAccessible(true);
+            Method dlCatMethod = topVm.getClass().getDeclaredMethod(
+                    "getDownloadsCategory", actionCls, actionCls, actionCls, String.class,
+                    boolean.class, boolean.class, boolean.class, boolean.class);
+            dlCatMethod.setAccessible(true);
+            Object audioCat = rt.dispatch(audioCatMethod, topVm,
+                    new Object[]{action, action, action, "", true, true},
+                    () -> audioCatMethod.invoke(topVm, action, action, action, "", true, true));
+            Object dlCat = rt.dispatch(dlCatMethod, topVm,
+                    new Object[]{action, action, action, "", true, false, false, false},
+                    () -> dlCatMethod.invoke(topVm, action, action, action, "", true, false, false, false));
 
-            List<?> audioRows = (List<?>) catCls.getField("c").get(topResult.get(0));
+            List<?> audioRows = (List<?>) catCls.getField("c").get(audioCat);
             Object qualityRow = audioRows.get(0);
             Object atmosRow = audioRows.get(1);
             Object crossFadeRow = audioRows.get(2);
@@ -108,7 +110,7 @@ public final class NativeQualityPageChecks {
             ok("交叉渐强".equals(toggleCls.getField("c").get(crossFadeRow)), "unrelated row untouched");
             ok(toggleCls.getField("e").getBoolean(crossFadeRow), "unrelated row stays enabled");
 
-            List<?> dlRows = (List<?>) catCls.getField("c").get(topResult.get(1));
+            List<?> dlRows = (List<?>) catCls.getField("c").get(dlCat);
             Object dlAtmosRow = dlRows.get(0);
             ok("下载空间音频".equals(toggleCls.getField("c").get(dlAtmosRow)), "download atmos title kept");
             ok("该选项已被音质增强插件接管".equals(toggleCls.getField("d").get(dlAtmosRow)), "download atmos shows takeover notice");
@@ -170,13 +172,18 @@ public final class NativeQualityPageChecks {
 
             // 5. Inactive takeover restores both 1st-level and 2nd-level natively
             active.set(false);
-            List<Object> topNative = (List<Object>) rt.dispatch(finalTopMethod, topVm,
-                    new Object[]{action, action},
-                    () -> finalTopMethod.invoke(topVm, action, action));
-            List<?> nativeAudioRows = (List<?>) catCls.getField("c").get(topNative.get(0));
+            Object nativeAudioCat = rt.dispatch(audioCatMethod, topVm,
+                    new Object[]{action, action, action, "", true, true},
+                    () -> audioCatMethod.invoke(topVm, action, action, action, "", true, true));
+            Object nativeDlCat = rt.dispatch(dlCatMethod, topVm,
+                    new Object[]{action, action, action, "", true, false, false, false},
+                    () -> dlCatMethod.invoke(topVm, action, action, action, "", true, false, false, false));
+            List<?> nativeAudioRows = (List<?>) catCls.getField("c").get(nativeAudioCat);
             ok(linkCls.getField("d").getBoolean(nativeAudioRows.get(0)), "native 1st-level quality re-enabled");
             ok(linkCls.getField("j").get(nativeAudioRows.get(0)) != null, "native 1st-level click restored");
             ok(toggleCls.getField("e").getBoolean(nativeAudioRows.get(1)), "native 1st-level atmos re-enabled");
+            List<?> nativeDlRows = (List<?>) catCls.getField("c").get(nativeDlCat);
+            ok(toggleCls.getField("e").getBoolean(nativeDlRows.get(0)), "native 1st-level download atmos re-enabled");
 
             subVm.getClass().getField("lossless").setBoolean(subVm, true);
             List<Object> subNative = (List<Object>) rt.dispatch(subMethod, subVm,
@@ -482,20 +489,27 @@ public final class NativeQualityPageChecks {
                 "package com.apple.android.music.settings2.model;\n"
               + "import java.util.*; import oi.a; import oi.l;\n"
               + "public final class SettingsViewModel {\n"
-              + "  public final List<b> getPreferenceItems(a onQuality, a onDownloads) {\n"
+              + "  private b_a getAudioCategory(a onQuality, a onCrossFade, a onEq, String cfSummary, boolean spatialAvail, boolean spatialEnabled) {\n"
               + "    l noopToggle = v -> null;\n"
               + "    int brSharedPlaylist = 256;\n"
               + "    List audio = List.of(\n"
               + "      new b_b_b(\"音频质量\", \"无损\", true, \"无损\", null, onQuality, brSharedPlaylist),\n"
-              + "      new b_b_e(true, \"空间音频\", \"自动\", true, noopToggle),\n"
+              + "      new b_b_e(spatialEnabled, \"空间音频\", \"自动\", true, noopToggle),\n"
               + "      new b_b_e(false, \"交叉渐强\", \"关\", true, noopToggle)\n"
               + "    );\n"
+              + "    return new b_a(\"音频\", audio, null, 8);\n"
+              + "  }\n"
+              + "  private b_a getDownloadsCategory(a onDownloaded, a onLoc, a onImages, String locSummary, boolean spatialAvail, boolean dlSpatialEnabled, boolean pinsEnabled, boolean pinsRowEnabled) {\n"
+              + "    l noopToggle = v -> null;\n"
               + "    List dl = List.of(\n"
-              + "      new b_b_e(false, \"下载空间音频\", null, true, noopToggle)\n"
+              + "      new b_b_e(dlSpatialEnabled, \"下载空间音频\", null, true, noopToggle)\n"
               + "    );\n"
+              + "    return new b_a(\"下载\", dl, null, 8);\n"
+              + "  }\n"
+              + "  public final List<b> getPreferenceItems(a onQuality, a onDownloads) {\n"
               + "    return List.of(\n"
-              + "      new b_a(\"音频\", audio, null, 8),\n"
-              + "      new b_a(\"下载\", dl, null, 8)\n"
+              + "      getAudioCategory(onQuality, null, null, \"\", true, true),\n"
+              + "      getDownloadsCategory(onDownloads, null, null, \"\", true, false, false, false)\n"
               + "    );\n"
               + "  }\n"
               + "}");

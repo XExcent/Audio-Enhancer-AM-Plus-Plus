@@ -7,9 +7,11 @@ import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.drawable.Drawable
+import android.util.TypedValue
 import android.view.View
 import java.lang.reflect.Method
 import java.util.Locale
+import kotlin.math.roundToInt
 
 /**
  * Verified Apple Music 7.0.3 (1626) resource and navigation lookups.
@@ -70,6 +72,27 @@ internal class PlayerBadgeResources(
 
     fun audioBadgeIconId(context: Context): Int = resolveId(context, ID_AUDIO_BADGE_ICON)
     fun settingsAudioQualityId(context: Context): Int = resolveId(context, ID_SETTINGS_AUDIO_QUALITY)
+
+    fun badgePillHorizontalPaddingPx(context: Context): Int =
+        loadDimenPx(
+            context,
+            DIMEN_LOSSLESS_BADGE_HORIZ_MARGIN,
+            (7f * context.resources.displayMetrics.density).roundToInt(),
+        )
+
+    fun badgePillVerticalPaddingPx(context: Context): Int =
+        loadDimenPx(
+            context,
+            DIMEN_LOSSLESS_BADGE_VERT_MARGIN,
+            (3.5f * context.resources.displayMetrics.density).roundToInt(),
+        )
+
+    fun nativeCornerRadiusDp(context: Context): Float {
+        val id = resolveDimenId(context, DIMEN_CORNER_RADIUS_XL)
+        if (id == 0) return 14f
+        val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
+        return runCatching { context.resources.getDimension(id) / density }.getOrDefault(14f)
+    }
 
     fun losslessNowPlayingIcon(context: Context): Drawable? = loadDrawable(context, DRAWABLE_NOWPLAYING_LOSSLESS)
     fun dolbyNowPlayingIcon(context: Context): Drawable? = loadDrawable(context, DRAWABLE_NOWPLAYING_DOLBY)
@@ -149,20 +172,64 @@ internal class PlayerBadgeResources(
         return parts.joinToString(" · ")
     }
 
+    private fun isNightMode(context: Context): Boolean =
+        (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+
     /**
-     * Resolves Apple Music 1626 native bottom bar surface color (R.color.background_color_layer1).
+     * Resolves Apple Music 1626 native bottom bar / sheet surface color.
      */
     fun nativeBottomBarSurfaceColor(context: Context): Int? {
-        val id = resolveColorId(context, COLOR_BACKGROUND_LAYER1)
-        if (id == 0) return null
-        return runCatching { context.getColor(id) }.getOrNull()
+        for (name in arrayOf(COLOR_BACKGROUND_LAYER1, COLOR_APPLE_MATERIAL_BG)) {
+            val id = resolveColorId(context, name)
+            if (id != 0) {
+                runCatching { return context.getColor(id) }
+            }
+        }
+        return null
+    }
+
+    fun nativeSurfaceStrokeColor(context: Context): Int {
+        val fallback = if (isNightMode(context)) 0x33FFFFFF else 0x1A000000
+        return loadColor(context, COLOR_APPLE_MATERIAL_STROKE, fallback)
     }
 
     fun nativeDividerColor(context: Context): Int {
-        val isDark = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
-            Configuration.UI_MODE_NIGHT_YES
-        val fallback = if (isDark) Color.argb(46, 255, 255, 255) else Color.argb(28, 0, 0, 0)
-        return loadColor(context, COLOR_DIVIDER_LIGHT_DARK, fallback)
+        for (name in arrayOf(COLOR_TRANSLUCENT_SEPARATOR, COLOR_SEPARATOR)) {
+            val id = resolveColorId(context, name)
+            if (id != 0) {
+                runCatching { return context.getColor(id) }
+            }
+        }
+        return if (isNightMode(context)) 0xFF38383A.toInt() else 0xFFC6C6C8.toInt()
+    }
+
+    fun nativeLabelColor(context: Context): Int {
+        val fallback = if (isNightMode(context)) Color.WHITE else Color.BLACK
+        return loadColor(context, COLOR_LABEL, fallback)
+    }
+
+    fun nativeSecondaryLabelColor(context: Context): Int {
+        val fallback = if (isNightMode(context)) 0x99EBEBF5.toInt() else 0x993C3C43.toInt()
+        return loadColor(context, COLOR_SECONDARY_LABEL, fallback)
+    }
+
+    fun nativeHighlightColor(context: Context): Int {
+        val fallback = if (isNightMode(context)) 0x14FFFFFF else 0x0D000000
+        return loadColor(context, COLOR_TRACK_HIGHLIGHT, fallback)
+    }
+
+    fun nativeAccentColor(context: Context): Int {
+        val typed = TypedValue()
+        if (context.theme.resolveAttribute(android.R.attr.colorAccent, typed, true)) {
+            if (typed.resourceId != 0) {
+                runCatching { return context.getColor(typed.resourceId) }
+            }
+            if (typed.type >= TypedValue.TYPE_FIRST_COLOR_INT && typed.type <= TypedValue.TYPE_LAST_COLOR_INT) {
+                return typed.data
+            }
+        }
+        return 0xFFFA233B.toInt()
     }
 
     /**
@@ -223,8 +290,18 @@ internal class PlayerBadgeResources(
         const val STRING_HIGH_EFFICIENCY_TITLE = "settings_streaming_option_high_efficiency_title"
 
         const val COLOR_BACKGROUND_LAYER1 = "background_color_layer1"
-        const val COLOR_DIVIDER_LIGHT_DARK = "divider_color"
+        const val COLOR_APPLE_MATERIAL_BG = "apple_material_background"
+        const val COLOR_APPLE_MATERIAL_STROKE = "apple_material_stroke"
+        const val COLOR_LABEL = "label_color"
+        const val COLOR_SECONDARY_LABEL = "secondary_label_color"
+        const val COLOR_SEPARATOR = "separator_color"
+        const val COLOR_TRANSLUCENT_SEPARATOR = "translucent_separator_color"
+        const val COLOR_TRACK_HIGHLIGHT = "track_highlight_color"
         const val COLOR_SELECTOR_AUDIO_BADGE = "selector_audio_badge"
+
+        const val DIMEN_CORNER_RADIUS_XL = "corner_radius_xl"
+        const val DIMEN_LOSSLESS_BADGE_HORIZ_MARGIN = "lossless_badge_horiz_margin"
+        const val DIMEN_LOSSLESS_BADGE_VERT_MARGIN = "lossless_badge_vert_margin"
 
         fun findActivity(context: Context?): Activity? {
             var current = context

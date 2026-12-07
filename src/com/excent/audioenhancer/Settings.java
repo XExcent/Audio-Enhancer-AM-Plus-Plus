@@ -7,7 +7,7 @@ final class Settings {
     enum Feature {
         QUALITY(null), USB(null), MENU(null), TOAST(null),
         BIT_PERFECT(USB), EXTENDED_BADGE(MENU), QUICK_MENU(MENU), FAST_MENU(MENU),
-        QUICK_ANIMATION(QUICK_MENU), FAST_ANIMATION(FAST_MENU);
+        QUICK_ANIMATION(QUICK_MENU), FAST_ANIMATION(FAST_MENU), LIQUID_GLASS_MENU(MENU);
 
         final Feature parent;
         Feature(Feature parent) { this.parent = parent; }

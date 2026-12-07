@@ -62,6 +62,7 @@ import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -212,8 +213,14 @@ internal fun MenuAnchoredOverlayContent(
         val activeBackdrop = state.backdropSession
         val isGlass = state.materialDecision.tier == MenuMaterialTier.AMPP_BOTTOM_BAR_GLASS &&
             activeBackdrop != null
-        val isAppleBar = state.materialDecision.tier == MenuMaterialTier.APPLE_MUSIC_BOTTOM_BAR
-        val cornerDp = if (isGlass) 22f else 16f
+        val isAppleNative = state.materialDecision.tier == MenuMaterialTier.APPLE_MUSIC_BOTTOM_BAR
+        val cornerDp = remember(isGlass, isAppleNative, hostContext) {
+            when {
+                isGlass -> 22f
+                isAppleNative -> resources.nativeCornerRadiusDp(hostContext)
+                else -> 16f
+            }
+        }
 
         val placement = remember(state.anchorBounds, state.safeWindowBounds, measuredSize, gapPx, marginPx) {
             MenuAnchorLayout.calculate(
@@ -252,8 +259,8 @@ internal fun MenuAnchoredOverlayContent(
         }
 
         val squircleEnabled = isSquircleEnabled()
-        val shape = remember(sharedFrame.cornerRadiusDp, isGlass, squircleEnabled, density) {
-            if (isGlass || !squircleEnabled) {
+        val shape = remember(sharedFrame.cornerRadiusDp, isGlass, isAppleNative, squircleEnabled, density) {
+            if (isGlass || isAppleNative || !squircleEnabled) {
                 // com.kyant.backdrop lens refraction requires Outline.Rounded (RoundedCornerShape).
                 RoundedCornerShape(sharedFrame.cornerRadiusDp.dp)
             } else {
@@ -274,8 +281,14 @@ internal fun MenuAnchoredOverlayContent(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .graphicsLayer { alpha = dimProgress.value * (if (isGlass) 0.32f else 1f) }
-                    .background(if (isGlass) Color.Black else MiuixTheme.colorScheme.windowDimming)
+                    .graphicsLayer {
+                        alpha = dimProgress.value * when {
+                            isGlass -> 0.32f
+                            isAppleNative -> 0.40f
+                            else -> 1f
+                        }
+                    }
+                    .background(if (isGlass || isAppleNative) Color.Black else MiuixTheme.colorScheme.windowDimming)
                     .pointerInput(state.visible) {
                         detectTapGestures(onTap = { if (state.visible) onDismissRequest() })
                     },
@@ -365,12 +378,12 @@ internal fun MenuAnchoredOverlayContent(
                             onFailure = onAmppBackdropRuntimeFailed,
                         ) ?: miuixSurfaceModifier(baseSurfaceModifier, shape, MiuixTheme.colorScheme.surfaceContainer)
                     }
-                    isAppleBar && state.materialDecision.appleMusicSurfaceColor != null -> {
+                    isAppleNative && state.materialDecision.appleMusicSurfaceColor != null -> {
                         MenuMaterialResolver.appleMusicBottomBarModifier(
                             modifier = baseSurfaceModifier,
                             shape = shape,
                             surfaceColorArgb = state.materialDecision.appleMusicSurfaceColor,
-                            dividerColorArgb = resources.nativeDividerColor(hostContext),
+                            dividerColorArgb = resources.nativeSurfaceStrokeColor(hostContext),
                         )
                     }
                     else -> miuixSurfaceModifier(baseSurfaceModifier, shape, MiuixTheme.colorScheme.surfaceContainer)
@@ -378,22 +391,33 @@ internal fun MenuAnchoredOverlayContent(
 
                 val contentColor = when {
                     isGlass -> if (isDark) Color.White else Color(0xFF141414)
+                    isAppleNative -> Color(resources.nativeLabelColor(hostContext))
                     else -> MiuixTheme.colorScheme.onSurfaceContainer
                 }
                 val summaryColor = when {
                     isGlass -> if (isDark) Color.White.copy(alpha = 0.72f) else Color(0xFF141414).copy(alpha = 0.68f)
+                    isAppleNative -> Color(resources.nativeSecondaryLabelColor(hostContext))
                     else -> MiuixTheme.colorScheme.onSurfaceVariantSummary
                 }
-                val accentColor = MiuixTheme.colorScheme.primary
-                val dividerColor = if (isGlass) {
-                    if (isDark) Color.White.copy(alpha = 0.16f) else Color.Black.copy(alpha = 0.10f)
+                val disabledColor = if (isAppleNative) {
+                    summaryColor.copy(alpha = 0.55f)
                 } else {
-                    MiuixTheme.colorScheme.dividerLine
+                    MiuixTheme.colorScheme.disabledOnSecondaryVariant
                 }
-                val hoverFill = if (isGlass) {
-                    if (isDark) Color.White.copy(alpha = 0.16f) else Color.Black.copy(alpha = 0.08f)
+                val accentColor = if (isAppleNative) {
+                    Color(resources.nativeAccentColor(hostContext))
                 } else {
-                    MiuixTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f)
+                    MiuixTheme.colorScheme.primary
+                }
+                val dividerColor = when {
+                    isGlass -> if (isDark) Color.White.copy(alpha = 0.16f) else Color.Black.copy(alpha = 0.10f)
+                    isAppleNative -> Color(resources.nativeDividerColor(hostContext))
+                    else -> MiuixTheme.colorScheme.dividerLine
+                }
+                val hoverFill = when {
+                    isGlass -> if (isDark) Color.White.copy(alpha = 0.16f) else Color.Black.copy(alpha = 0.08f)
+                    isAppleNative -> Color(resources.nativeHighlightColor(hostContext))
+                    else -> MiuixTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f)
                 }
 
                 Column(
@@ -414,6 +438,7 @@ internal fun MenuAnchoredOverlayContent(
                         hostContext = hostContext,
                         resources = resources,
                         inCancelZone = state.dragging && state.inCancelZone,
+                        isAppleNative = isAppleNative,
                         contentColor = contentColor,
                         summaryColor = summaryColor,
                         accentColor = accentColor,
@@ -444,6 +469,15 @@ internal fun MenuAnchoredOverlayContent(
                             )
                         } else {
                             candidates.forEachIndexed { index, candidate ->
+                                if (isAppleNative && index > 0) {
+                                    Spacer(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .padding(start = 16.dp)
+                                            .height(0.5.dp)
+                                            .background(dividerColor),
+                                    )
+                                }
                                 val rowEnabled = candidate.available && state.snapshot.canSwitchTrack
                                 val isHovered = state.hoveredItemId == candidate.id
                                 MenuCandidateRow(
@@ -454,6 +488,7 @@ internal fun MenuAnchoredOverlayContent(
                                     isLast = index == totalRows - 1,
                                     contentColor = contentColor,
                                     summaryColor = summaryColor,
+                                    disabledColor = disabledColor,
                                     accentColor = accentColor,
                                     hoverFill = hoverFill,
                                     onBoundsChanged = { bounds -> onItemBoundsChanged(candidate.id, bounds, rowEnabled) },
@@ -530,6 +565,7 @@ internal fun MenuAnchoredOverlayContent(
                             settingsLabel = resources.settingsButtonLabel(hostContext),
                             okLabel = resources.okButtonLabel(hostContext),
                             isGlass = isGlass,
+                            isAppleNative = isAppleNative,
                             isDark = isDark,
                             contentColor = contentColor,
                             accentColor = accentColor,
@@ -559,6 +595,7 @@ private fun MenuHeaderSection(
     hostContext: Context,
     resources: PlayerBadgeResources,
     inCancelZone: Boolean,
+    isAppleNative: Boolean,
     contentColor: Color,
     summaryColor: Color,
     accentColor: Color,
@@ -576,6 +613,72 @@ private fun MenuHeaderSection(
         takeover.manualOverrideActive -> "本次播放已手动切换"
         takeover.autoTakeoverActive -> "自动接管生效中"
         else -> "自动接管未开启"
+    }
+
+    if (isAppleNative && mode == MenuPresentationMode.SHORT_PRESS_FULL) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 18.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            if (disclosureDrawable != null) {
+                NativeDrawableIcon(
+                    drawable = disclosureDrawable,
+                    tint = contentColor,
+                    modifier = Modifier.size(width = 48.dp, height = 36.dp),
+                )
+                Spacer(Modifier.height(10.dp))
+            }
+            Text(
+                text = title,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold,
+                color = contentColor,
+                textAlign = TextAlign.Center,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (encoding.isNotBlank()) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = encoding,
+                    fontSize = 15.sp,
+                    color = summaryColor,
+                    textAlign = TextAlign.Center,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (!format.sourceNote.isNullOrBlank()) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = format.sourceNote,
+                    fontSize = 14.sp,
+                    color = summaryColor,
+                    textAlign = TextAlign.Center,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = statusText,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                color = if (takeover.autoTakeoverActive && !takeover.bypassedForCurrentPlay) accentColor else summaryColor,
+                textAlign = TextAlign.Center,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Spacer(
+            Modifier
+                .fillMaxWidth()
+                .height(0.5.dp)
+                .background(dividerColor),
+        )
+        return
     }
 
     Column(
@@ -681,6 +784,7 @@ private fun MenuCandidateRow(
     isLast: Boolean,
     contentColor: Color,
     summaryColor: Color,
+    disabledColor: Color,
     accentColor: Color,
     hoverFill: Color,
     onBoundsChanged: (MenuBounds) -> Unit,
@@ -689,12 +793,12 @@ private fun MenuCandidateRow(
     val topPad = if (isFirst) 14.dp else DropdownDefaults.MiddleVerticalPadding
     val bottomPad = if (isLast) 14.dp else DropdownDefaults.MiddleVerticalPadding
     val titleColor = when {
-        !enabled -> MiuixTheme.colorScheme.disabledOnSecondaryVariant
+        !enabled -> disabledColor
         candidate.selected -> accentColor
         else -> contentColor
     }
     val subColor = when {
-        !enabled -> MiuixTheme.colorScheme.disabledOnSecondaryVariant
+        !enabled -> disabledColor
         candidate.selected -> accentColor.copy(alpha = 0.85f)
         else -> summaryColor
     }
@@ -773,7 +877,7 @@ private fun MenuCandidateRow(
                     .size(DropdownDefaults.CheckIconSize),
                 imageVector = MiuixIcons.Basic.Check,
                 colorFilter = BlendModeColorFilter(
-                    if (enabled) accentColor else MiuixTheme.colorScheme.disabledOnSecondaryVariant,
+                    if (enabled) accentColor else disabledColor,
                     BlendMode.SrcIn,
                 ),
                 contentDescription = null,
@@ -831,12 +935,56 @@ private fun MenuNativeFooterButtons(
     settingsLabel: String,
     okLabel: String,
     isGlass: Boolean,
+    isAppleNative: Boolean,
     isDark: Boolean,
     contentColor: Color,
     accentColor: Color,
     onOpenSettings: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    if (isAppleNative) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.End,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(role = Role.Button, onClick = onOpenSettings)
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                    .semantics { contentDescription = settingsLabel },
+            ) {
+                Text(
+                    text = settingsLabel,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = accentColor,
+                    maxLines = 1,
+                )
+            }
+            Spacer(Modifier.width(4.dp))
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(role = Role.Button, onClick = onDismiss)
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                    .semantics { contentDescription = okLabel },
+            ) {
+                Text(
+                    text = okLabel,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = accentColor,
+                    maxLines = 1,
+                )
+            }
+        }
+        return
+    }
+
     val pillShape = RoundedCornerShape(12.dp)
     val secondaryBg = when {
         isGlass -> if (isDark) Color.White.copy(alpha = 0.14f) else Color.Black.copy(alpha = 0.08f)

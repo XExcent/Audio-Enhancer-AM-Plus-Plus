@@ -67,8 +67,8 @@ final class PlaybackNotifications implements AutoCloseable {
                 try {
                     Object owner = call.getReceiver();
                     Object[] args = call.getArguments();
-                    if (owner == null || args.length < 2 || !(args[0] instanceof Long) || args[1] == null) return;
-                    long queueId = (Long) args[0];
+                    if (owner == null || args.length < 2 || args[1] == null) return;
+                    long queueId = args[0] instanceof Long ? (Long) args[0] : 0L;
                     if (queueId <= 0L) {
                         long live = queue.getLong(owner);
                         if (live > 0L) queueId = live;

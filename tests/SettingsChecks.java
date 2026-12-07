@@ -55,6 +55,19 @@ public final class SettingsChecks {
             }
         }
 
+        Settings glassOn = defaults.withSwitch(Settings.Feature.MENU, true)
+                .withSwitch(Settings.Feature.LIQUID_GLASS_MENU, true);
+        check(glassOn.enabled(Settings.Feature.LIQUID_GLASS_MENU), "liquid glass menu enabled under MENU");
+        check(!glassOn.withSwitch(Settings.Feature.MENU, false).enabled(Settings.Feature.LIQUID_GLASS_MENU),
+                "liquid glass menu gated by MENU");
+        Settings glassReloaded = Settings.decode(glassOn.encode());
+        check(glassReloaded.enabled(Settings.Feature.LIQUID_GLASS_MENU), "liquid glass menu survives encode/decode");
+        String legacyV2 = new String(glassOn.encode(), java.nio.charset.StandardCharsets.ISO_8859_1)
+                .replaceFirst("LIQUID_GLASS_MENU=true\\r?\\n?", "");
+        Settings legacyDecoded = Settings.decode(legacyV2.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
+        check(!legacyDecoded.checked(Settings.Feature.LIQUID_GLASS_MENU),
+                "legacy v2 properties without LIQUID_GLASS_MENU default to false");
+
         // Verify all three runtime-effect save toasts and feature timing classification.
         check("已保存并启用设置".equals(QualityPlugin.SAVED_ON), "SAVED_ON wording");
         check("已保存并停用设置".equals(QualityPlugin.SAVED_OFF), "SAVED_OFF wording");

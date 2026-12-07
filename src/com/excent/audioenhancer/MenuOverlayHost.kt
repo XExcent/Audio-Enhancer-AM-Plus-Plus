@@ -87,7 +87,7 @@ internal class MenuOverlayHost(
             dismissInternal(immediate = true)
 
             val sourceView = decor.getChildAt(0) ?: activity.findViewById(android.R.id.content) ?: decor
-            val materialDecision = MenuMaterialResolver.probe(activity, sourceView, resources)
+            val materialDecision = MenuMaterialResolver.probe(activity, sourceView, resources, config.liquidGlassMenuEnabled)
             lastResolvedTier = materialDecision.tier
             if (materialDecision.tier == MenuMaterialTier.UNAVAILABLE) {
                 runtime.log("音质菜单三级材质全部不可用：${materialDecision.reason}", null)
@@ -318,6 +318,42 @@ internal class MenuOverlayHost(
                 dismissInternal(immediate = true)
                 return
             }
+            if (config.liquidGlassMenuEnabled != uiState.value.config.liquidGlassMenuEnabled) {
+                val nextDecision = MenuMaterialResolver.probe(
+                    activity = activity,
+                    sourceView = sourceView,
+                    resources = resources,
+                    liquidGlassMenuEnabled = config.liquidGlassMenuEnabled,
+                )
+                if (nextDecision.tier == MenuMaterialTier.UNAVAILABLE) {
+                    dismissInternal(immediate = true)
+                    return
+                }
+                if (nextDecision.tier == MenuMaterialTier.AMPP_BOTTOM_BAR_GLASS) {
+                    if (backdropSession == null) {
+                        val started = MenuMaterialResolver.startAmppBackdrop(sourceView) { error ->
+                            main.post { downgradeFromAmppGlass(error) }
+                        }
+                        if (started != null) {
+                            backdropSession = started
+                        } else {
+                            uiState.value = uiState.value.copy(config = config)
+                            downgradeFromAmppGlass(IllegalStateException("AM++ ViewBackdrop unavailable"))
+                            return
+                        }
+                    }
+                } else {
+                    backdropSession?.close()
+                    backdropSession = null
+                }
+                lastResolvedTier = nextDecision.tier
+                uiState.value = uiState.value.copy(
+                    config = config,
+                    materialDecision = nextDecision,
+                    backdropSession = backdropSession,
+                )
+                return
+            }
             uiState.value = uiState.value.copy(config = config)
         }
 
@@ -423,6 +459,7 @@ internal class MenuOverlayHost(
             if (destroyed) return
             backdropSession?.close()
             backdropSession = null
+            val liquidGlassEnabled = uiState.value.config.liquidGlassMenuEnabled
             val fallbackDecision = MenuMaterialPolicy.resolve(
                 MenuMaterialProbe(
                     sdkInt = Build.VERSION.SDK_INT,
@@ -431,8 +468,9 @@ internal class MenuOverlayHost(
                     amppGlassRuntimeHealthy = false,
                     amppBackdropAvailable = false,
                     amppPanelBlurDp = 0,
-                    miuixAvailable = true,
+                    miuixAvailable = liquidGlassEnabled,
                     appleMusicBottomBarColor = resources.nativeBottomBarSurfaceColor(activity),
+                    liquidGlassMenuEnabled = liquidGlassEnabled,
                 ),
             )
             lastResolvedTier = fallbackDecision.tier

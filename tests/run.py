@@ -19,7 +19,17 @@ def verify_apk_contract(apk_path: Path, aapt2_path: Path):
         "drawable/ic_disclosure_dolby",
         "drawable/bg_lossless_audio_badge",
         "color/background_color_layer1",
+        "color/apple_material_background",
+        "color/apple_material_stroke",
+        "color/label_color",
+        "color/secondary_label_color",
+        "color/separator_color",
+        "color/translucent_separator_color",
+        "color/track_highlight_color",
         "color/selector_audio_badge",
+        "dimen/corner_radius_xl",
+        "dimen/lossless_badge_horiz_margin",
+        "dimen/lossless_badge_vert_margin",
         "string/player_lossless_indicator",
         "string/player_hi_res_lossless_indicator",
         "string/settings",
@@ -85,6 +95,7 @@ def verify_apk_contract(apk_path: Path, aapt2_path: Path):
                 "Lcom/apple/android/music/playback/util/HlsDownloadInfo;",
                 "Lcom/apple/android/music/playback/player/PlayerTrackSelector;",
                 "Lcom/apple/android/music/playback/player/BaseMediaPlayerContext;",
+                "Lcom/apple/android/music/playback/player/ExoMediaPlayer;",
             }
             for i in range(c_cnt):
                 ci = struct.unpack_from("<I", d, c_off + i * 32)[0]
@@ -113,16 +124,20 @@ def verify_apk_contract(apk_path: Path, aapt2_path: Path):
         "Lcom/apple/android/music/playback/player/datasource/PlayerHlsDataSourceFactory;",
         "Lcom/apple/android/music/playback/util/HlsDownloadInfo;",
         "Lcom/apple/android/music/playback/player/PlayerTrackSelector;",
+        "Lcom/apple/android/music/playback/player/ExoMediaPlayer;",
     }
     expected_methods = {
         ("Lq8/qb;", "l"), ("LM9/p;", "a"),
-        ("Lcom/apple/android/music/settings2/model/SettingsViewModel;", "getPreferenceItems"),
+        ("Lcom/apple/android/music/settings2/model/SettingsViewModel;", "getAudioCategory"),
+        ("Lcom/apple/android/music/settings2/model/SettingsViewModel;", "getDownloadsCategory"),
         ("Lcom/apple/android/music/settings2/model/AudioQualitySettingsViewModel;", "getPreferenceItems"),
         ("Lcom/apple/android/music/playback/player/datasource/PlayerHlsDataSourceFactory;", "getDedicateDownloadedPlaylist"),
         ("Lcom/apple/android/music/playback/util/HlsDownloadInfo;", "isValid"),
         ("Lcom/apple/android/music/playback/player/PlayerTrackSelector;", "findRenderer"),
         ("Lcom/apple/android/music/playback/player/PlayerTrackSelector;", "shouldCrossFadeToNextItem"),
         ("Lcom/apple/android/music/playback/player/BaseMediaPlayerContext;", "canMakeNetworkRequestWithCurrentConditions"),
+        ("Lcom/apple/android/music/playback/player/ExoMediaPlayer;", "onAudioInputFormatChanged"),
+        ("Lcom/apple/android/music/playback/player/ExoMediaPlayer;", "onIsPlayingChanged"),
     }
     has_presenter_context_k = any(
         (owner, "K") in found_methods
@@ -133,7 +148,13 @@ def verify_apk_contract(apk_path: Path, aapt2_path: Path):
     expected_fields = {
         ("Lq8/pb;", "X"), ("Lq8/pb;", "Y"), ("Lq8/pb;", "Z"), ("Lq8/pb;", "b0"),
         ("Lq8/pb;", "g0"), ("Lq8/pb;", "h0"), ("Lq8/qb;", "n0"),
+        ("Lcom/apple/android/music/player/Y0;", "T"),
+        ("Lcom/apple/android/music/player/Y0;", "U"),
+        ("Lcom/apple/android/music/player/Y0;", "V"),
         ("Lcom/apple/android/music/player/Y0;", "W"),
+        ("Lcom/apple/android/music/player/Y0;", "c"),
+        ("Lcom/apple/android/music/player/Y0;", "a"),
+        ("Lcom/apple/android/music/playback/player/ExoMediaPlayer;", "currentTrackFormat"),
         ("Lcom/apple/android/music/playback/player/datasource/PlayerHlsDataSourceFactory;", "hlsDownloadInfo"),
         ("Lcom/apple/android/music/playback/player/datasource/PlayerHlsDataSourceFactory;", "playerContext"),
         ("Lcom/apple/android/music/playback/player/PlayerTrackSelector;", "fadeControl"),
@@ -271,7 +292,9 @@ def main():
         (stubs_dir / "q8").mkdir(parents=True)
         (stubs_dir / "com/apple/android/music/player").mkdir(parents=True)
         (stubs_dir / "com/apple/android/music/player/Y0.java").write_text(
-            "package com.apple.android.music.player;\npublic final class Y0 { public int W; }\n", encoding="utf8"
+            "package com.apple.android.music.player;\n"
+            "public final class Y0 { public int T; public int U; public String V; public int W; public int c; public boolean a; }\n",
+            encoding="utf8",
         )
         (stubs_dir / "com/apple/android/music/player/e1.java").write_text(
             "package com.apple.android.music.player;\nimport android.content.Context;\npublic final class e1 { public Context K() { return null; } }\n", encoding="utf8"

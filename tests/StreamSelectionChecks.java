@@ -302,6 +302,29 @@ public final class StreamSelectionChecks {
                     "host-disallowed enhanced modes filtered out");
 
             ss.close();
+
+            // Mid-song format event with null / non-Long periodUid hydrates active item and records actualFormat
+            StreamSelection midSong = new StreamSelection(rt.contextProxy(), () -> interactiveOnly);
+            midSong.start();
+            ok(!midSong.snapshot().hasItem(), "fresh mid-song StreamSelection starts without item");
+            Object song5 = world.newSongItem("1005", "Mid-Song Track", "Artist", false);
+            world.fireRawAudioInputFormatChanged(105L, song5, null, world.fmtHigh());
+            PlaybackSession.Snapshot midSnap1 = midSong.snapshot();
+            ok(midSnap1.hasItem() && midSnap1.item.queueId == 105L, "null periodUid hydrated mid-song item");
+            ok(midSnap1.actualFormat != null && midSnap1.actualFormat.mode == Mode.HIGH,
+                    "null periodUid recorded actualFormat");
+            midSong.close();
+
+            StreamSelection midSongNonLong = new StreamSelection(rt.contextProxy(), () -> interactiveOnly);
+            midSongNonLong.start();
+            ok(!midSongNonLong.snapshot().hasItem(), "fresh non-Long StreamSelection starts without item");
+            Object song6 = world.newSongItem("1006", "Non-Long UID", "Artist", false);
+            world.fireRawAudioInputFormatChanged(106L, song6, "opaque-period-uid", world.fmtAtmos());
+            PlaybackSession.Snapshot midSnap2 = midSongNonLong.snapshot();
+            ok(midSnap2.hasItem() && midSnap2.item.queueId == 106L, "non-Long periodUid hydrated mid-song item");
+            ok(midSnap2.actualFormat != null && midSnap2.actualFormat.mode == Mode.ATMOS,
+                    "non-Long periodUid fell back to live playbackQueueId");
+            midSongNonLong.close();
         }
 
         private void testAutomaticPriorityAndFailureStopHandler(ClassLoader loader) throws Exception {
@@ -1342,6 +1365,23 @@ public final class StreamSelectionChecks {
                     Method m = cls(PLAY + "player.ExoMediaPlayer")
                             .getDeclaredMethod("onAudioInputFormatChanged", Object.class, cls(EXO + "Format"));
                     rt.dispatch(m, exoMediaPlayer, new Object[]{queueId, format}, () -> null);
+                } catch (Throwable t) {
+                    throw new RuntimeException(t);
+                }
+            }
+
+            void fireRawAudioInputFormatChanged(long queueId, Object mediaItem, Object periodUid, Object format)
+                    throws Exception {
+                Object qItem = cls(PLAY + "model.PlayerQueueItem")
+                        .getDeclaredConstructor(long.class, cls(PLAY + "model.PlayerMediaItem"))
+                        .newInstance(queueId, mediaItem);
+                setField(exoMediaPlayer, "playbackQueueId", queueId);
+                setField(exoMediaPlayer, "currentQueueItem", qItem);
+                setField(exoMediaPlayer, "playbackState", 3);
+                try {
+                    Method m = cls(PLAY + "player.ExoMediaPlayer")
+                            .getDeclaredMethod("onAudioInputFormatChanged", Object.class, cls(EXO + "Format"));
+                    rt.dispatch(m, exoMediaPlayer, new Object[]{periodUid, format}, () -> null);
                 } catch (Throwable t) {
                     throw new RuntimeException(t);
                 }

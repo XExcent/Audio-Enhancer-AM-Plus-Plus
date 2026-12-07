@@ -19,7 +19,7 @@ final class NativeQualityPage implements AutoCloseable {
     private final Field linkTitle, linkSummary, linkValue, linkArtwork, linkG, linkH, linkI;
     private final Resources resources;
     private final int spatial, downloadSpatial, quality;
-    private final List<PluginRegistration> registrations = new ArrayList<>(2);
+    private final List<PluginRegistration> registrations = new ArrayList<>(3);
 
     NativeQualityPage(PluginContext context, BooleanSupplier active) throws ReflectiveOperationException {
         this.context = context;
@@ -62,26 +62,16 @@ final class NativeQualityPage implements AutoCloseable {
     }
 
     void install() throws ReflectiveOperationException {
-        // Hook public final ViewModel entry points instead of private category builders to avoid ART inlining.
+        // Hook category builders instead of SettingsViewModel.getPreferenceItems to avoid colliding with AM++.
         Class<?> vmTop = type(MODEL + "SettingsViewModel");
-        Method topItems = findUniquePreferenceItemsMethod(vmTop);
+        Method audioCategory = findUniqueMethod(vmTop, "getAudioCategory", category);
+        Method downloadsCategory = findUniqueMethod(vmTop, "getDownloadsCategory", category);
         Class<?> vmQuality = type(MODEL + "AudioQualitySettingsViewModel");
         Class<?> action = type("oi.a");
         Method qualityItems = vmQuality.getDeclaredMethod("getPreferenceItems", action, action, action);
 
-        registrations.add(context.getHooks().hook(topItems, false, new PluginHook() {
-            @Override public void after(PluginCall call) {
-                try {
-                    if (!active.getAsBoolean() || call.getThrowable() != null) return;
-                    Object result = call.getResult();
-                    if (!(result instanceof List<?>)) return;
-                    List<Object> replaced = transformTopLevelItems((List<?>) result);
-                    if (replaced != null) call.returnResult(replaced);
-                } catch (Throwable error) {
-                    context.log("接管一级设置页失败", error);
-                }
-            }
-        }));
+        registrations.add(hookTopLevelCategory(audioCategory, false, "接管一级音频设置分类失败"));
+        registrations.add(hookTopLevelCategory(downloadsCategory, true, "接管一级下载设置分类失败"));
 
         registrations.add(context.getHooks().hook(qualityItems, false, new PluginHook() {
             @Override public void after(PluginCall call) {
@@ -98,72 +88,78 @@ final class NativeQualityPage implements AutoCloseable {
         }));
     }
 
-    private static Method findUniquePreferenceItemsMethod(Class<?> owner) throws NoSuchMethodException {
+    private PluginRegistration hookTopLevelCategory(Method target, boolean downloads, String errorLog) {
+        return context.getHooks().hook(target, false, new PluginHook() {
+            @Override public void after(PluginCall call) {
+                try {
+                    if (!active.getAsBoolean() || call.getThrowable() != null) return;
+                    Object replaced = transformTopLevelCategory(call.getResult(), downloads);
+                    if (replaced != null) call.returnResult(replaced);
+                } catch (Throwable error) {
+                    context.log(errorLog, error);
+                }
+            }
+        });
+    }
+
+    private static Method findUniqueMethod(Class<?> owner, String name, Class<?> expectedReturnType)
+            throws NoSuchMethodException {
         Method found = null;
         for (Method candidate : owner.getDeclaredMethods()) {
-            if ("getPreferenceItems".equals(candidate.getName()) && List.class.isAssignableFrom(candidate.getReturnType())) {
+            if (name.equals(candidate.getName()) && expectedReturnType.isAssignableFrom(candidate.getReturnType())) {
                 if (found != null) {
-                    throw new NoSuchMethodException(owner.getName() + ".getPreferenceItems is ambiguous");
+                    throw new NoSuchMethodException(owner.getName() + "." + name + " is ambiguous");
                 }
                 found = candidate;
             }
         }
         if (found == null) {
-            throw new NoSuchMethodException(owner.getName() + ".getPreferenceItems");
+            throw new NoSuchMethodException(owner.getName() + "." + name);
         }
         return found;
     }
 
-    List<Object> transformTopLevelItems(List<?> items) throws ReflectiveOperationException {
-        if (items == null || items.isEmpty()) return null;
-        String spatialTitle = resources.getString(spatial);
-        String downloadSpatialTitle = resources.getString(downloadSpatial);
-        String audioQualityTitle = resources.getString(quality);
-        List<Object> changedItems = null;
-        for (int catIndex = 0; catIndex < items.size(); catIndex++) {
-            Object elem = items.get(catIndex);
-            if (!category.isInstance(elem)) continue;
-            List<?> rows = (List<?>) categoryItems.get(elem);
-            if (rows == null || rows.isEmpty()) continue;
-            List<Object> changedRows = null;
-            for (int rowIndex = 0; rowIndex < rows.size(); rowIndex++) {
-                Object row = rows.get(rowIndex);
-                Object replacement = null;
-                if (toggle.isInstance(row)) {
-                    Object titleObj = toggleTitle.get(row);
-                    if (spatialTitle.equals(titleObj) || downloadSpatialTitle.equals(titleObj)) {
-                        Object callback = onChanged.get(row);
-                        if (callback != null) {
-                            replacement = toggleCopy.newInstance(
-                                    checked.getBoolean(row),
-                                    (String) titleObj,
-                                    NOTICE,
-                                    false,
-                                    callback);
-                        }
-                    }
-                } else if (link.isInstance(row)) {
-                    Object titleObj = linkTitle.get(row);
-                    if (audioQualityTitle.equals(titleObj)) {
-                        replacement = disabledLinkCopy(row, (String) titleObj, NOTICE);
+    Object transformTopLevelCategory(Object elem, boolean downloads) throws ReflectiveOperationException {
+        if (!category.isInstance(elem)) return null;
+        List<?> rows = (List<?>) categoryItems.get(elem);
+        if (rows == null || rows.isEmpty()) return null;
+        String spatialTitle = resources.getString(downloads ? downloadSpatial : spatial);
+        String audioQualityTitle = downloads ? null : resources.getString(quality);
+        List<Object> changedRows = null;
+        for (int rowIndex = 0; rowIndex < rows.size(); rowIndex++) {
+            Object row = rows.get(rowIndex);
+            Object replacement = null;
+            if (toggle.isInstance(row)) {
+                Object titleObj = toggleTitle.get(row);
+                if (spatialTitle.equals(titleObj)) {
+                    Object callback = onChanged.get(row);
+                    if (callback != null) {
+                        replacement = toggleCopy.newInstance(
+                                checked.getBoolean(row),
+                                (String) titleObj,
+                                NOTICE,
+                                false,
+                                callback);
                     }
                 }
-                if (replacement != null) {
-                    if (changedRows == null) changedRows = new ArrayList<>(rows);
-                    changedRows.set(rowIndex, replacement);
+            } else if (!downloads && link.isInstance(row)) {
+                Object titleObj = linkTitle.get(row);
+                if (audioQualityTitle.equals(titleObj)) {
+                    replacement = disabledLinkCopy(row, (String) titleObj, NOTICE);
                 }
             }
-            if (changedRows != null) {
-                if (changedItems == null) changedItems = new ArrayList<>(items);
-                Object titleObj = categoryTitle.get(elem);
-                changedItems.set(catIndex, categoryCopy.newInstance(
-                        titleObj != null ? (String) titleObj : "",
-                        changedRows,
-                        (CharSequence) categoryFooter.get(elem),
-                        0));
+            if (replacement != null) {
+                if (changedRows == null) changedRows = new ArrayList<>(rows);
+                changedRows.set(rowIndex, replacement);
             }
         }
-        return changedItems;
+        if (changedRows == null) return null;
+        Object titleObj = categoryTitle.get(elem);
+        return categoryCopy.newInstance(
+                titleObj != null ? (String) titleObj : "",
+                changedRows,
+                (CharSequence) categoryFooter.get(elem),
+                0);
     }
 
     List<Object> transformAudioQualityItems(List<?> items) throws ReflectiveOperationException {

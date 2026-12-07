@@ -40,12 +40,13 @@ enum class MenuPresentationMode {
  * Independent feature switches for player badge presentation, menus, and optional shared-element transitions.
  * All switches default to false so host views remain untouched until explicitly enabled.
  */
-class MenuConfig(
+class MenuConfig @JvmOverloads constructor(
     @JvmField val extendedBadgesEnabled: Boolean,
     @JvmField val shortPressMenuEnabled: Boolean,
     @JvmField val longPressMenuEnabled: Boolean,
     @JvmField val shortPressSharedElementEnabled: Boolean,
     @JvmField val longPressSharedElementEnabled: Boolean,
+    @JvmField val liquidGlassMenuEnabled: Boolean = false,
 ) {
     fun withExtendedBadges(enabled: Boolean): MenuConfig = MenuConfig(
         extendedBadgesEnabled = enabled,
@@ -53,6 +54,7 @@ class MenuConfig(
         longPressMenuEnabled = longPressMenuEnabled,
         shortPressSharedElementEnabled = shortPressSharedElementEnabled,
         longPressSharedElementEnabled = longPressSharedElementEnabled,
+        liquidGlassMenuEnabled = liquidGlassMenuEnabled,
     )
 
     fun withShortPressMenu(enabled: Boolean): MenuConfig = MenuConfig(
@@ -61,6 +63,7 @@ class MenuConfig(
         longPressMenuEnabled = longPressMenuEnabled,
         shortPressSharedElementEnabled = shortPressSharedElementEnabled,
         longPressSharedElementEnabled = longPressSharedElementEnabled,
+        liquidGlassMenuEnabled = liquidGlassMenuEnabled,
     )
 
     fun withLongPressMenu(enabled: Boolean): MenuConfig = MenuConfig(
@@ -69,6 +72,7 @@ class MenuConfig(
         longPressMenuEnabled = enabled,
         shortPressSharedElementEnabled = shortPressSharedElementEnabled,
         longPressSharedElementEnabled = longPressSharedElementEnabled,
+        liquidGlassMenuEnabled = liquidGlassMenuEnabled,
     )
 
     fun withShortPressSharedElement(enabled: Boolean): MenuConfig = MenuConfig(
@@ -77,6 +81,7 @@ class MenuConfig(
         longPressMenuEnabled = longPressMenuEnabled,
         shortPressSharedElementEnabled = enabled,
         longPressSharedElementEnabled = longPressSharedElementEnabled,
+        liquidGlassMenuEnabled = liquidGlassMenuEnabled,
     )
 
     fun withLongPressSharedElement(enabled: Boolean): MenuConfig = MenuConfig(
@@ -85,6 +90,16 @@ class MenuConfig(
         longPressMenuEnabled = longPressMenuEnabled,
         shortPressSharedElementEnabled = shortPressSharedElementEnabled,
         longPressSharedElementEnabled = enabled,
+        liquidGlassMenuEnabled = liquidGlassMenuEnabled,
+    )
+
+    fun withLiquidGlassMenu(enabled: Boolean): MenuConfig = MenuConfig(
+        extendedBadgesEnabled = extendedBadgesEnabled,
+        shortPressMenuEnabled = shortPressMenuEnabled,
+        longPressMenuEnabled = longPressMenuEnabled,
+        shortPressSharedElementEnabled = shortPressSharedElementEnabled,
+        longPressSharedElementEnabled = longPressSharedElementEnabled,
+        liquidGlassMenuEnabled = enabled,
     )
 
     fun sharedElementEnabled(mode: MenuPresentationMode): Boolean = when (mode) {
@@ -99,7 +114,8 @@ class MenuConfig(
             shortPressMenuEnabled == other.shortPressMenuEnabled &&
             longPressMenuEnabled == other.longPressMenuEnabled &&
             shortPressSharedElementEnabled == other.shortPressSharedElementEnabled &&
-            longPressSharedElementEnabled == other.longPressSharedElementEnabled
+            longPressSharedElementEnabled == other.longPressSharedElementEnabled &&
+            liquidGlassMenuEnabled == other.liquidGlassMenuEnabled
     }
 
     override fun hashCode(): Int {
@@ -108,12 +124,14 @@ class MenuConfig(
         result = 31 * result + longPressMenuEnabled.hashCode()
         result = 31 * result + shortPressSharedElementEnabled.hashCode()
         result = 31 * result + longPressSharedElementEnabled.hashCode()
+        result = 31 * result + liquidGlassMenuEnabled.hashCode()
         return result
     }
 
     override fun toString(): String =
         "MenuConfig(extended=$extendedBadgesEnabled, short=$shortPressMenuEnabled, long=$longPressMenuEnabled, " +
-            "shortShared=$shortPressSharedElementEnabled, longShared=$longPressSharedElementEnabled)"
+            "shortShared=$shortPressSharedElementEnabled, longShared=$longPressSharedElementEnabled, " +
+            "liquidGlass=$liquidGlassMenuEnabled)"
 
     companion object {
         private val DEFAULT = MenuConfig(
@@ -122,6 +140,7 @@ class MenuConfig(
             longPressMenuEnabled = false,
             shortPressSharedElementEnabled = false,
             longPressSharedElementEnabled = false,
+            liquidGlassMenuEnabled = false,
         )
 
         @JvmStatic

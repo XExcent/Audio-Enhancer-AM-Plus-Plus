@@ -525,13 +525,16 @@ final class StreamSelection implements AutoCloseable {
                     Object player = call.getReceiver();
                     rememberPlayer(player);
                     Object[] args = call.getArguments();
-                    if (args.length < 2 || !(args[0] instanceof Long) || args[1] == null) return;
-                    long queueId = (Long) args[0];
+                    if (args.length < 2 || args[1] == null) return;
+                    long queueId = args[0] instanceof Long ? (Long) args[0] : 0L;
                     if (queueId <= 0L && player != null) {
                         long liveQueueId = t.exoPlaybackQueueId.getLong(player);
                         if (liveQueueId > 0L) queueId = liveQueueId;
                     }
                     if (queueId < 0L) return;
+                    if (player != null && !session.snapshot().hasItem()) {
+                        syncPlayerPositionEvent(t, player, -1, true);
+                    }
                     Object selector = player != null ? t.exoTrackSelector.get(player) : null;
                     PlaybackSession.FormatInfo info = toFormatInfo(t, selector, args[1]);
                     session.onAudioInputFormatChanged(queueId, info);

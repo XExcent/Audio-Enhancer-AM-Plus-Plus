@@ -1,5 +1,27 @@
 # 更新日志
 
+## 1.0.2
+
+基于 1.0.1 解决与 AM++ 的设置页 Hook 冲突、修复播放器扩展音质标识失效，并新增音质菜单原生/液态玻璃样式切换，继续适配 Apple Music Android 7.0.3（1626）与 AM++ 1.7.1。
+
+### 冲突与设置接管
+
+- 一级原生设置页接管改用宿主分类构造器 `SettingsViewModel.getAudioCategory` 与 `SettingsViewModel.getDownloadsCategory`（保留二级页 `AudioQualitySettingsViewModel.getPreferenceItems`），彻底避开 AM++ 自身 Hook 的 `SettingsViewModel.getPreferenceItems` 共享目标冲突。
+
+### 扩展音质标识修复
+
+- 修复宿主 `q8.W2.I` 将非无损曲目 `audio_badge_text` 设为 `View.GONE` 且 `q8.qb.l()` 周期性重置视图可见性与点击监听导致的扩展标识失效，并清除非无损标识的左侧图标留白与杜比胶囊重复重绘。
+- 为 `PlayerBadgePolicy` 增加基于 `Y0` 状态字段（`W`/`T`/`U`/`V`/`c`/`a`）的格式回退，并为 `MenuIntegration` 与 `StreamSelection` / `PlaybackNotifications` 补充 `ExoMediaPlayer.currentTrackFormat`、`onIsPlayingChanged` 监听、非 `Long`/空 `periodUid` 兼容及播中状态同步。
+
+### 音质菜单样式开关
+
+- 在「音质选择菜单」新增「液态玻璃菜单」开关（默认关闭）：开启后保持与 1.0.1 一致的 AM++ 液态玻璃 / Miuix 菜单样式；关闭后采用 Apple Music 1626 原生菜单样式（复用宿主 `background_color_layer1` / `apple_material_background` / `corner_radius_xl` / `dialog_quality_disclosure` 居中头部排版与原生分隔线及按钮样式）。
+
+### 验证说明
+
+- 481 项本地自动化检查及 Apple Music 1626 APK 契约验证已通过（95 项配置与保存提示、214 项选轨、115 项菜单与徽标、57 项一/二级原生设置接管检查；核验 37 项资源、14 个类、12 个方法、34 个字段）。
+- AM++ 冲突解除、扩展标识显示与交互、原生/液态玻璃样式效果、真实曲目切换、预见式返回手势及 USB DAC 等仍待真机验收。详见 [README](README.md)。
+
 ## 1.0.1
 
 基于 1.0.0 修复原生二级设置页接管、插件选轨播放、重启提示及设置页预见式返回问题，继续适配 Apple Music Android 7.0.3（1626）与 AM++ 1.7.1。
