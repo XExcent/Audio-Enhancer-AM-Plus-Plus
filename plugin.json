@@ -4,9 +4,9 @@
   "id": "com.excent.audioenhancer",
   "name": "音质增强",
   "author": "Excent",
-  "versionName": "0.6.0",
-  "versionCode": 6,
+  "versionName": "1.0.0",
+  "versionCode": 8,
   "entryClass": "com.excent.audioenhancer.QualityPlugin",
   "minAndroidApi": 26,
-  "description": "分场景音质回退与长按拖动排序，接管原生音频质量设置，支持音轨提示与 USB 原样输出能力检测。"
+  "description": "独立启用音质选择增强、实验性 USB 音频输出、播放器音质选择菜单和音轨提示。"
 }

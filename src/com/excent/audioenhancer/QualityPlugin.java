@@ -1,279 +1,210 @@
 package com.excent.audioenhancer;
 
 import android.content.Context;
-import android.util.AtomicFile;
-import android.util.Pair;
-import android.view.View;
-import android.widget.*;
 import dev.amenhancer.plugin.api.*;
-import java.io.*;
-import java.lang.reflect.*;
-import java.util.*;
+import java.io.IOException;
+import java.util.EnumMap;
+import java.util.function.Consumer;
+import static com.excent.audioenhancer.Settings.Feature.*;
 
 public final class QualityPlugin extends AmppPlugin {
+    private static final String SAVED_ON = "已保存并启用设置";
+    private static final String SAVED_OFF = "已保存并停用设置";
     private PluginContext runtime;
-    private AtomicFile settings;
-    private UsbOutput usbOutput = UsbOutput.unavailable("正在检测 USB 音频设备");
+    private SettingsStore store;
     private volatile Settings config = Settings.defaults();
-    private volatile String last = "等待下一首在线歌曲选轨";
-    private final EnumMap<Mode,Object> qualities = new EnumMap<>(Mode.class);
-    private static final String PLAY = "com.apple.android.music.playback.";
-    private static final String EXO = "com.google.android.exoplayer2.";
-    private static final String SELECT = EXO + "trackselection.DefaultTrackSelector";
+    private final EnumMap<Settings.Feature, String> errors = new EnumMap<>(Settings.Feature.class);
+    private QualityTakeover quality;
+    private UsbOutput usb;
+    private PlaybackNotifications notifications;
+    private StreamSelection selection;
+    private MenuIntegration menu;
+    private boolean closed;
 
-    private Class<?> type(String name) throws ClassNotFoundException {
-        return Class.forName(name, false, runtime.getHostClassLoader());
-    }
-    private static Method method(Class<?> owner, String name, Class<?>... args) throws ReflectiveOperationException {
-        Method m = owner.getDeclaredMethod(name, args);
-        m.setAccessible(true);
-        return m;
-    }
-    private Method wifiConnected;
-    private Settings.Route streamingRoute(Object context) throws Exception {
-        Settings snapshot = config;
-        Settings.Scene scene = (boolean)wifiConnected.invoke(context) ? Settings.Scene.WIFI : Settings.Scene.CELLULAR;
-        return snapshot.effective(scene);
-    }
-    private interface OverrideValue { Object get(PluginCall call, Settings.Route route) throws Exception; }
-    private void override(Method target, OverrideValue value) {
-        runtime.getHooks().hook(target, true, new PluginHook() {
-            @Override public void before(PluginCall call) throws Exception {
-                call.returnResult(value.get(call, streamingRoute(call.getReceiver())));
-            }
-        });
-    }
-
-    @Override public void onLoad(PluginContext context) throws Exception {
-        runtime = context;
+    @Override public synchronized void onLoad(PluginContext context) throws Exception {
         if (!"com.apple.android.music".equals(context.getHostPackageName())
-                || !"7.0.3".equals(context.getHostVersionName()) || context.getHostVersionCode() != 1626) {
+                || !"7.0.3".equals(context.getHostVersionName()) || context.getHostVersionCode() != 1626)
             throw new PluginUnsupportedException("需要 Apple Music 7.0.3（1626）");
-        }
-        settings = new AtomicFile(new File(context.getDataDirectory(), "routes-v1"));
+        runtime = context;
+        store = new SettingsStore(runtime.getDataDirectory());
         try {
-            config = Settings.decode(settings.readFully());
-        } catch (FileNotFoundException firstRun) {
-            config = Settings.defaults();
+            config = store.read();
+        } catch (IOException | IllegalArgumentException problem) {
+            runtime.log("无法读取模块配置，本次使用默认设置", problem);
         }
-        new NativeQualityPage(context).install();
-        installPolicy();
-        installSelector();
-        new DownloadPolicy(context, () -> config.effective(Settings.Scene.DOWNLOAD)).install();
-        new PlaybackNotifications(context).install();
-        usbOutput = UsbOutput.create(context);
-        usbOutput.setEnabled(config.usbEnabled);
-    }
-
-    private void installPolicy() throws Exception {
-        Class<?> base = type(PLAY + "player.BaseMediaPlayerContext");
-        Class<?> quality = type(PLAY + "model.AudioQuality");
-        Class<?> dolby = type(PLAY + "model.DolbyAtmosState");
-        wifiConnected = method(base, "isConnectedToWifi");
-        Object on = dolby.getField("ALWAYS_ON").get(null);
-        Object off = dolby.getField("OFF").get(null);
-        for (Mode choice : Settings.TIERS) qualities.put(choice, quality.getField(choice.quality).get(null));
-        Method enhanced = method(base, "isEnhancedAudioEnabled");
-        Method capable = method(type("com.apple.android.music.util.AudioDeviceCapabilities"), "isDolbyAtmosAvailable");
-        Method qualityValue = method(quality, "getValue");
-        override(method(base, "getAudioQualitySetting"), (call, route) -> qualities.get(route.requestStereo()));
-        override(method(base, "getDolbyAtmosState"), (call, route) -> route.active().contains(Mode.ATMOS) ? on : off);
-        override(method(base, "isLosslessEnabled"), (call, route) ->
-                (route.active().contains(Mode.LOSSLESS) || route.active().contains(Mode.HI_RES))
-                && (boolean) enhanced.invoke(call.getReceiver()));
-        override(method(base, "shouldStreamHlsAlways"), (call, route) -> true);
-        for (String name : new String[]{"getHlsVariant", "getPreferredVariant"}) {
-            boolean hls = name.equals("getHlsVariant");
-            override(method(base, name, boolean.class), (call, route) -> {
-                boolean flag = (boolean) call.getArguments()[0];
-                if (route.active().contains(Mode.ATMOS) && (hls ? !flag : flag)
-                        && (boolean)enhanced.invoke(call.getReceiver()) && (boolean)capable.invoke(null)) return 4;
-                return qualityValue.invoke(qualities.get(route.requestStereo()));
-            });
+        context.onClose(this::close);
+        for (Settings.Feature module : new Settings.Feature[]{QUALITY, USB, MENU, TOAST}) {
+            if (!config.checked(module)) continue;
+            try {
+                apply(module, config);
+            } catch (Exception | LinkageError failure) {
+                try {
+                    apply(module, config.withSwitch(module, false));
+                } catch (Exception | LinkageError cleanup) {
+                    failure.addSuppressed(cleanup);
+                }
+                errors.put(module, "已保存的设置未能启用，请查看插件日志");
+                runtime.log("无法启动模块 " + module, failure);
+            }
         }
     }
 
-    // selectTracks calls selectAllTracks synchronously. Keep the winning tier local to that invocation.
-    private static final class SelectionPass {
-        final Settings.Route policy;
-        Mode selected;
-        SelectionPass(Settings.Route policy) { this.policy = policy; }
-    }
-    private final ThreadLocal<ArrayDeque<SelectionPass>> passes = new ThreadLocal<>();
-
-    private static final class Candidate {
-        int renderer = -1, index, rate, depth, bitrate;
-        Object group;
-        boolean prefer(int hz, int bits, int bps) {
-            if (renderer < 0 || hz != rate) return renderer < 0 || hz > rate;
-            return bits != depth ? bits > depth : bps > bitrate;
-        }
-    }
-
-    private void installSelector() throws Exception {
-        Class<?> selector = type(PLAY + "player.PlayerTrackSelector");
-        Class<?> parent = type(SELECT), mapped = type(EXO + "trackselection.MappingTrackSelector$MappedTrackInfo");
-        Class<?> group = type(EXO + "source.TrackGroup"), groups = type(EXO + "source.TrackGroupArray");
-        Class<?> format = type(EXO + "Format"), params = type(SELECT + "$Parameters");
-        Class<?> period = type(EXO + "source.MediaSource$MediaPeriodId");
-        Class<?> item = type(PLAY + "model.PlayerMediaItem"), score = type(SELECT + "$AudioTrackScore");
-        Class<?> selection = type(EXO + "trackselection.TrackSelection");
-        Constructor<?> define = type(EXO + "trackselection.TrackSelection$Definition").getConstructor(group, int[].class);
-        Constructor<?> assess = score.getConstructor(format, params, int.class);
-        Field groupCount = groups.getField("length"), trackCount = group.getField("length");
-        Field rate = format.getField("sampleRate"), depth = format.getField("bitDepth"), bitrate = format.getField("bitrate");
-        Field within = score.getField("isWithinConstraints"), exceed = params.getField("exceedAudioConstraintsIfNecessary");
-        Method getGroup = method(groups, "get", int.class), getFormat = method(group, "getFormat", int.class);
-        Method rendererType = method(mapped, "getRendererType", int.class), rendererGroups = method(mapped, "getTrackGroups", int.class);
-        Method disabled = method(params, "getRendererDisabled", int.class);
-        Method aac = method(selector, "isAac", format), alac = method(selector, "isAlac", format);
-        Method atmos = method(selector, "isDolbyAtmosStream", format), atmosAllowed = method(selector, "isDolbyAtmosEnabled");
-        Method getItem = method(selector, "getCurrentItem", period);
-        Method getType = method(item, "getType"), download = method(item, "getDownloadMediaAssetType");
-        Method getId = method(item, "getSubscriptionStoreId"), parse = method(selector, "parseLong", String.class);
-        Method makeError = method(type(EXO + "ExoPlaybackException"), "createForSource", IOException.class);
-        Method fixedLength = method(selection, "length"), selectedFormat = method(selection, "getFormat", int.class);
-        Field player = selector.getDeclaredField("playerContext"), targets = selector.getDeclaredField("targetedTrackFormat");
-        player.setAccessible(true);
-        targets.setAccessible(true);
-        Class<?> playerContext = type(PLAY + "player.MediaPlayerContext");
-        Method losslessAllowed = method(playerContext, "isLosslessEnabled"), spatialAllowed = method(playerContext, "isAtmosEnabled");
-
-        class StreamingSong {
-            Object get(PluginCall call, Object periodId) throws Exception {
-                if (!selector.isInstance(call.getReceiver()) || periodId == null) return null;
-                Object song = getItem.invoke(call.getReceiver(), periodId);
-                return song != null && (int)getType.invoke(song) == 1 && (int)download.invoke(song) != 2 ? song : null;
-            }
-            boolean matches(Mode choice, Object owner, Object f) throws Exception {
-                return choice.matches((boolean)aac.invoke(null, f), (boolean)alac.invoke(null, f),
-                        (boolean)atmos.invoke(owner, f), rate.getInt(f), bitrate.getInt(f));
-            }
-            void reject(PluginCall call, Settings.Route choice) throws Exception {
-                last = "无可选择的音轨，已停止播放";
-                call.throwException((Throwable) makeError.invoke(null, new NoTrackException(last)));
-            }
-        }
-        StreamingSong streaming = new StreamingSong();
-        // Choose a single supported track across all audio renderers, after the host has populated its queue metadata.
-        runtime.getHooks().hook(method(parent, "selectAllTracks", mapped, int[][][].class, int[].class, params, period), true, new PluginHook() {
-            @Override public void after(PluginCall call) throws Exception {
-                ArrayDeque<SelectionPass> stack = passes.get();
-                SelectionPass pass = stack == null ? null : stack.peek();
-                Settings.Route choice = pass == null ? streamingRoute(player.get(call.getReceiver())) : pass.policy;
-                Object[] args = call.getArguments();
-                if (call.getThrowable() != null || streaming.get(call, args[4]) == null) return;
-                Object owner = call.getReceiver(), pc = player.get(owner);
-                boolean lossless = (boolean)losslessAllowed.invoke(pc);
-                boolean spatial = (boolean)spatialAllowed.invoke(pc) && (boolean)atmosAllowed.invoke(owner);
-                Object[] definitions = ((Object[])call.getResult()).clone();
-                int[][][] support = (int[][][])args[1];
-                EnumMap<Mode, Candidate> candidates = new EnumMap<>(Mode.class);
-                for (Mode tier : choice.active()) candidates.put(tier, new Candidate());
-                for (int r = 0; r < definitions.length; r++) {
-                    if ((int)rendererType.invoke(args[0], r) != 1) continue;
-                    definitions[r] = null;
-                    if ((boolean)disabled.invoke(args[3], r)) continue;
-                    Object all = rendererGroups.invoke(args[0], r);
-                    for (int g = 0; g < groupCount.getInt(all); g++) {
-                        Object tg = getGroup.invoke(all, g);
-                        for (int t = 0; t < trackCount.getInt(tg); t++) {
-                            if ((support[r][g][t] & 7) != 4) continue;
-                            Object f = getFormat.invoke(tg, t);
-                            Candidate best = null;
-                            for (Mode tier : choice.active()) {
-                                if (tier == Mode.ATMOS && !spatial) continue;
-                                if ((tier == Mode.LOSSLESS || tier == Mode.HI_RES) && !lossless) continue;
-                                if (streaming.matches(tier, owner, f)) { best = candidates.get(tier); break; }
-                            }
-                            if (best == null) continue;
-                            if (!exceed.getBoolean(args[3]) && !within.getBoolean(assess.newInstance(f, args[3], support[r][g][t]))) continue;
-                            int hz = rate.getInt(f), bits = depth.getInt(f), bps = bitrate.getInt(f);
-                            if (!best.prefer(hz, bits, bps)) continue;
-                            best.renderer = r; best.group = tg; best.index = t;
-                            best.rate = hz; best.depth = bits; best.bitrate = bps;
-                        }
-                    }
-                }
-                Candidate best = new Candidate();
-                Mode selectedTier = null;
-                for (Mode tier : choice.active()) {
-                    if (candidates.get(tier).renderer >= 0) {
-                        best = candidates.get(tier);
-                        selectedTier = tier;
-                        break;
-                    }
-                }
-                if (best.renderer < 0) {
-                    streaming.reject(call, choice);
-                    return;
-                }
-                definitions[best.renderer] = define.newInstance(best.group, new int[]{best.index});
-                if (pass != null) pass.selected = selectedTier;
-                call.returnResult(definitions);
-            }
-        });
-        // The host applies renderer overrides and constructs bandwidth selections after selectAllTracks.
-        // Validate the effective result and publish its format only after those steps.
-        runtime.getHooks().hook(method(parent, "selectTracks", mapped, int[][][].class, int[].class, period), true, new PluginHook() {
-            @Override public void before(PluginCall call) throws Exception {
-                if (!selector.isInstance(call.getReceiver())) return;
-                ArrayDeque<SelectionPass> stack = passes.get();
-                if (stack == null) {
-                    stack = new ArrayDeque<>();
-                    passes.set(stack);
-                }
-                stack.push(new SelectionPass(streamingRoute(player.get(call.getReceiver()))));
-            }
-            @Override @SuppressWarnings("unchecked") public void after(PluginCall call) throws Exception {
-                if (!selector.isInstance(call.getReceiver())) return;
-                ArrayDeque<SelectionPass> stack = passes.get();
-                SelectionPass pass = stack == null ? null : stack.pop();
-                if (stack != null && stack.isEmpty()) passes.remove();
-                Settings.Route choice = pass == null ? streamingRoute(player.get(call.getReceiver())) : pass.policy;
-                Mode expected = pass == null ? null : pass.selected;
-                Object[] args = call.getArguments();
-                if (call.getThrowable() != null) return;
-                Object song = streaming.get(call, args[3]);
-                if (song == null) return;
-                Object owner = call.getReceiver(), effective = null;
-                Object[] selected = (Object[])((Pair<?,?>)call.getResult()).second;
-                for (int r = 0; r < selected.length; r++) {
-                    Object track = selected[r];
-                    if (track == null || (int)rendererType.invoke(args[0], r) != 1) continue;
-                    if (effective != null || (int)fixedLength.invoke(track) != 1) { streaming.reject(call, choice); return; }
-                    effective = selectedFormat.invoke(track, 0);
-                }
-                if (effective == null || expected == null || !streaming.matches(expected, owner, effective)) { streaming.reject(call, choice); return; }
-                Map<Long,Object> targetFormats = (Map<Long,Object>)targets.get(owner);
-                targetFormats.put((Long)parse.invoke(owner, getId.invoke(song)), effective);
-                int hz = rate.getInt(effective), bits = depth.getInt(effective), bps = bitrate.getInt(effective);
-                last = "最近一次选轨：" + expected.label + (hz > 0 ? " · " + hz + " Hz" : "")
-                        + (bits > 0 ? " · " + bits + " bit" : "") + (bps > 0 ? " · " + bps / 1000 + " kb/s" : "");
-            }
-        });
-    }
-
-    boolean saveSettings(Settings next) {
-        FileOutputStream stream = null;
-        try {
-            stream = settings.startWrite();
-            stream.write(next.encode());
-            settings.finishWrite(stream);
-            config = next;
-            usbOutput.setEnabled(next.usbEnabled);
-            last = "等待下一首在线歌曲选轨";
-            return true;
-        } catch (IOException e) {
-            if (stream != null) settings.failWrite(stream);
-            runtime.log("音质设置保存失败", e);
-            return false;
-        }
-    }
-
-    UsbOutput.Status usbStatus() { return usbOutput.status(); }
     Settings currentSettings() { return config; }
-    String selectionRecord() { return last; }
+    synchronized String moduleStatus(Settings.Feature module) { return errors.getOrDefault(module, ""); }
+    synchronized UsbOutput.Status usbStatus() {
+        return usb == null ? new UsbOutput.Status(false, "USB 音频输出已关闭") : usb.status();
+    }
+    synchronized AutoCloseable observeUsbStatus(Consumer<UsbOutput.Status> observer) {
+        if (usb != null) return usb.observe(observer);
+        observer.accept(usbStatus());
+        return () -> {};
+    }
+
+    synchronized String setSwitch(Settings.Feature feature, boolean checked) {
+        if (closed) return "设置页面已关闭";
+        if (feature.parent != null && !config.enabled(feature.parent)) return "请先启用上级设置";
+        Settings previous = config;
+        Settings next = previous.withSwitch(feature, checked);
+        Settings.Feature module = feature;
+        while (module.parent != null) module = module.parent;
+        try {
+            store.write(next);
+        } catch (IOException | RuntimeException failure) {
+            runtime.log("保存设置失败", failure);
+            return "保存失败，请重试";
+        }
+        config = next;
+        try {
+            apply(module, next);
+            errors.remove(module);
+            return checked ? SAVED_ON : SAVED_OFF;
+        } catch (Exception | LinkageError failure) {
+            config = previous;
+            try {
+                apply(module, previous);
+                store.write(previous);
+            } catch (Exception | LinkageError rollback) {
+                failure.addSuppressed(rollback);
+                errors.put(module, "设置未完全恢复，请重启 Apple Music 后检查");
+                runtime.log("恢复设置失败", failure);
+                return errors.get(module);
+            }
+            runtime.log("应用设置失败 " + feature, failure);
+            return "设置未能生效，已恢复原配置，请查看插件日志";
+        }
+    }
+
+    synchronized String saveRoutes(Settings draft) {
+        if (closed || quality == null) return "音质接管未启用，路线未保存";
+        Settings next = config.withRoutesFrom(draft);
+        try {
+            store.write(next);
+            config = next;
+            return SAVED_ON;
+        } catch (IOException | RuntimeException failure) {
+            runtime.log("保存音质路线失败", failure);
+            return "保存失败，请重试";
+        }
+    }
+
+    private void apply(Settings.Feature module, Settings next) throws Exception {
+        switch (module) {
+            case QUALITY:
+                if (!next.checked(QUALITY) && quality != null) {
+                    quality.close();
+                    quality = null;
+                }
+                configureSelection(next.checked(QUALITY), menu != null && interactive(next));
+                if (next.checked(QUALITY) && quality == null) {
+                    QualityTakeover candidate = new QualityTakeover(runtime, this::currentSettings);
+                    candidate.install();
+                    quality = candidate;
+                }
+                if (menu != null) menu.configure(next, selection);
+                break;
+            case USB:
+                if (next.checked(USB)) {
+                    if (usb == null) usb = UsbOutput.create(runtime);
+                    usb.setEnabled(next.enabled(BIT_PERFECT));
+                } else if (usb != null) {
+                    usb.setEnabled(false);
+                    usb.close();
+                    usb = null;
+                }
+                break;
+            case TOAST:
+                if (next.checked(TOAST) && notifications == null) {
+                    PlaybackNotifications candidate = new PlaybackNotifications(runtime);
+                    try {
+                        candidate.install();
+                        notifications = candidate;
+                    } catch (Exception | LinkageError failure) {
+                        candidate.close();
+                        throw failure;
+                    }
+                } else if (!next.checked(TOAST) && notifications != null) {
+                    notifications.close();
+                    notifications = null;
+                }
+                break;
+            case MENU:
+                configureMenu(next);
+                break;
+            default:
+                throw new IllegalArgumentException("Expected a module");
+        }
+    }
+
+    private static boolean interactive(Settings settings) {
+        return settings.enabled(QUICK_MENU) || settings.enabled(FAST_MENU);
+    }
+
+    private void configureSelection(boolean automatic, boolean interactive) throws Exception {
+        if (!automatic && !interactive) {
+            if (selection != null) selection.close();
+            selection = null;
+            return;
+        }
+        if (selection == null) {
+            StreamSelection candidate = new StreamSelection(runtime, this::currentSettings);
+            try {
+                candidate.configure(automatic, interactive);
+                candidate.start();
+                selection = candidate;
+            } catch (Exception | LinkageError failure) {
+                candidate.close();
+                throw failure;
+            }
+        } else selection.configure(automatic, interactive);
+    }
+
+    private void configureMenu(Settings next) throws Exception {
+        boolean active = interactive(next) || next.enabled(EXTENDED_BADGE);
+        if (!active && menu != null) {
+            menu.close();
+            menu = null;
+        }
+        configureSelection(quality != null, interactive(next));
+        if (active) {
+            if (menu == null) menu = new MenuIntegration(runtime);
+            menu.configure(next, selection);
+        }
+    }
+
+    private synchronized void close() {
+        closed = true;
+        if (menu != null) menu.close();
+        if (quality != null) quality.close();
+        if (selection != null) selection.close();
+        if (notifications != null) notifications.close();
+        if (usb != null) usb.close();
+        menu = null;
+        quality = null;
+        selection = null;
+        notifications = null;
+        usb = null;
+    }
+
     @Override public PluginSettingsSession createSettings(Context context) {
         return new QualitySettings(context, this);
     }

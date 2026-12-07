@@ -7,7 +7,8 @@ import dev.amenhancer.plugin.api.*;
 import java.lang.reflect.*;
 import java.util.*;
 
-final class PlaybackNotifications {
+final class PlaybackNotifications implements AutoCloseable {
+    private final HookGroup registrations = new HookGroup();
     private final PluginContext runtime;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Map<Object, State> states = Collections.synchronizedMap(new WeakHashMap<>());
@@ -37,7 +38,6 @@ final class PlaybackNotifications {
         Field mime = format.getField("sampleMimeType"), codec = format.getField("codecs");
         Class<?> codecType = type("com.apple.android.music.playback.player.AudioCodec");
         String alac = (String)codecType.getField("AUDIO_CODEC_ALAC").get(null);
-        Method stop = player.getDeclaredMethod("stop");
         class Announce {
             void show(Object owner) throws Exception {
                 if (!ready.getBoolean(owner) || playbackState.getInt(owner) != 3) return;
@@ -50,7 +50,7 @@ final class PlaybackNotifications {
                     String label;
                     if ("audio/eac3-joc".equals(mime.get(f))) label = "空间音频 · Dolby Atmos";
                     else if (alac.equals(codec.get(f))) label = hz > 48000 ? "高解析度无损" : "无损";
-                    else if ("audio/mp4a-latm".equals(mime.get(f))) label = bps >= 256000 ? "高质量 AAC" : "高效 AAC";
+                    else if ("audio/mp4a-latm".equals(mime.get(f))) label = bps <= 0 ? "AAC" : bps >= 256000 ? "高质量 AAC" : "高效 AAC";
                     else label = String.valueOf(mime.get(f));
                     String detail = label + (hz > 0 ? " · " + hz + " Hz" : "")
                             + (bits > 0 ? " · " + bits + " bit" : "") + (bps > 0 ? " · " + bps / 1000 + " kb/s" : "");
@@ -62,7 +62,7 @@ final class PlaybackNotifications {
             }
         }
         Announce announce = new Announce();
-        runtime.getHooks().observe(player.getDeclaredMethod("onAudioInputFormatChanged", Object.class, format), new PluginObserver() {
+        registrations.add(runtime.getHooks().observe(player.getDeclaredMethod("onAudioInputFormatChanged", Object.class, format), new PluginObserver() {
             @Override public void after(PluginObservation call) throws Exception {
                 Object[] args = call.getArguments();
                 if (!(args[0] instanceof Long) || args[1] == null) return;
@@ -73,13 +73,13 @@ final class PlaybackNotifications {
                 }
                 announce.show(call.getReceiver());
             }
-        });
+        }));
         for (Method event : new Method[]{
                 player.getDeclaredMethod("onPlayerStateChanged", boolean.class, int.class),
                 player.getDeclaredMethod("onIsPlayingChanged", boolean.class),
                 player.getDeclaredMethod("onRenderedAudioFirstFrame"),
                 player.getDeclaredMethod("onPositionDiscontinuity", int.class)}) {
-            runtime.getHooks().observe(event, new PluginObserver() {
+            registrations.add(runtime.getHooks().observe(event, new PluginObserver() {
                 @Override public void after(PluginObservation call) throws Exception {
                     if (event.getName().equals("onPositionDiscontinuity") && (int)call.getArguments()[0] == 0) {
                         State state = state(call.getReceiver());
@@ -87,22 +87,35 @@ final class PlaybackNotifications {
                     }
                     announce.show(call.getReceiver());
                 }
-            });
+            }));
         }
-        runtime.getHooks().hook(player.getDeclaredMethod("onPlayerError", type("com.google.android.exoplayer2.ExoPlaybackException")), true, new PluginHook() {
+    }
+    /** Required playback error feedback belongs to automatic selection, independent of format announcements. */
+    static PluginRegistration installStopHandler(PluginContext runtime) throws ReflectiveOperationException {
+        ClassLoader loader = runtime.getHostClassLoader();
+        Class<?> player = Class.forName("com.apple.android.music.playback.player.ExoMediaPlayer", false, loader);
+        Class<?> errorType = Class.forName("com.google.android.exoplayer2.ExoPlaybackException", false, loader);
+        Method stop = player.getDeclaredMethod("stop");
+        Handler main = new Handler(Looper.getMainLooper());
+        return runtime.getHooks().hook(player.getDeclaredMethod("onPlayerError", errorType), false, new PluginHook() {
             @Override public void before(PluginCall call) throws Exception {
                 Throwable error = (Throwable)call.getArguments()[0];
                 for (int i = 0; error != null && i < 16; i++, error = error.getCause()) {
                     if (error instanceof NoTrackException) {
                         stop.invoke(call.getReceiver());
                         call.returnResult(null);
-                        toast("无可选择的音轨，已停止播放");
+                        main.post(() -> Toast.makeText(runtime.getApplication(), "无可选择的音轨，已停止播放", Toast.LENGTH_LONG).show());
                         return;
                     }
                 }
             }
         });
-        runtime.onClose(() -> { closed = true; main.removeCallbacksAndMessages(null); states.clear(); });
+    }
+    @Override public void close() {
+        closed = true;
+        registrations.close();
+        main.removeCallbacksAndMessages(null);
+        states.clear();
     }
     private void toast(String text) {
         main.post(() -> {

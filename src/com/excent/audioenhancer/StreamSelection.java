@@ -1,0 +1,1385 @@
+package com.excent.audioenhancer;
+
+import dev.amenhancer.plugin.api.*;
+import java.io.IOException;
+import java.lang.ref.WeakReference;
+import java.lang.reflect.*;
+import java.util.*;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
+
+/**
+ * Shared stream-selection runtime for Apple Music 7.0.3 (1626).
+ *
+ * <p>Serves both automatic quality selection and interactive per-song quality switching
+ * through a single hook owner with on-demand registration and full reverse rollback via
+ * {@link PluginRegistration#close()}.
+ */
+final class StreamSelection implements AutoCloseable {
+    private static final String PLAY = "com.apple.android.music.playback.";
+    private static final String EXO = "com.google.android.exoplayer2.";
+    private static final String SELECT = EXO + "trackselection.DefaultTrackSelector";
+    private static final String NO_TRACK_MESSAGE = "无可选择的音轨，已停止播放";
+
+    private final PluginContext runtime;
+    private final Supplier<Settings> settingsSupplier;
+    private final PlaybackSession session = new PlaybackSession();
+
+    private final Object lifecycleLock = new Object();
+    private final List<PluginRegistration> sharedRegistrations = new ArrayList<>();
+    private PluginRegistration stopHandlerRegistration;
+    private HostTargets targets;
+
+    private boolean configured;
+    private volatile boolean started;
+    private volatile boolean installed;
+    private volatile boolean automaticEnabled;
+    private volatile boolean interactiveEnabled;
+
+    private final AtomicReference<WeakReference<Object>> activePlayerRef = new AtomicReference<>();
+    private final ThreadLocal<ArrayDeque<SelectionFrame>> passes = new ThreadLocal<>();
+
+    StreamSelection(PluginContext runtime, Supplier<Settings> settings) {
+        this.runtime = Objects.requireNonNull(runtime, "runtime");
+        this.settingsSupplier = Objects.requireNonNull(settings, "settings");
+    }
+
+    void start() throws Exception {
+        synchronized (lifecycleLock) {
+            if (started) return;
+            if (targets == null) {
+                targets = HostTargets.resolve(runtime.getHostClassLoader());
+            }
+            if (!configured) {
+                Settings initial = safeSettings();
+                automaticEnabled = initial.enabled(Settings.Feature.QUALITY);
+                interactiveEnabled = initial.enabled(Settings.Feature.QUICK_MENU)
+                        || initial.enabled(Settings.Feature.FAST_MENU)
+                        || initial.enabled(Settings.Feature.EXTENDED_BADGE);
+            }
+            started = true;
+            try {
+                reconcileHooksLocked();
+            } catch (Throwable error) {
+                started = false;
+                throw error instanceof Exception ? (Exception) error : new RuntimeException(error);
+            }
+        }
+    }
+
+    void configure(boolean automatic, boolean interactive) {
+        synchronized (lifecycleLock) {
+            configured = true;
+            boolean prevAuto = automaticEnabled;
+            boolean prevInteractive = interactiveEnabled;
+            automaticEnabled = automatic;
+            interactiveEnabled = interactive;
+            if (!started) return;
+            try {
+                reconcileHooksLocked();
+            } catch (Throwable error) {
+                automaticEnabled = prevAuto;
+                interactiveEnabled = prevInteractive;
+                try {
+                    reconcileHooksLocked();
+                } catch (Throwable rollbackError) {
+                    closeAllLocked();
+                    runtime.log("音质选轨回滚失败，已释放注册", rollbackError);
+                }
+                runtime.log("音质选轨配置切换失败", error);
+                throw new IllegalStateException("音质选轨配置切换失败", error);
+            }
+        }
+    }
+
+    @Override public void close() {
+        synchronized (lifecycleLock) {
+            started = false;
+            closeAllLocked();
+        }
+    }
+
+    PlaybackSession.Snapshot snapshot() {
+        return session.snapshot();
+    }
+
+    String selectionRecord() {
+        return session.selectionRecord();
+    }
+
+    PluginRegistration addListener(Consumer<PlaybackSession.Snapshot> listener) {
+        Runnable remove = session.addListener(listener);
+        return remove::run;
+    }
+
+    PlaybackSession.SwitchResult selectMode(long expectedSessionId, Mode mode) {
+        refreshHostSwitchAvailability(activePlayer());
+        PlaybackSession.ReloadRequest req = session.requestManualMode(expectedSessionId, mode);
+        if (!req.needsHostReload) {
+            return req.result;
+        }
+        return executeHostReload(req);
+    }
+
+    PlaybackSession.SwitchResult restoreNative(long expectedSessionId) {
+        refreshHostSwitchAvailability(activePlayer());
+        PlaybackSession.ReloadRequest req = session.requestRestoreNative(expectedSessionId);
+        if (!req.needsHostReload) {
+            return req.result;
+        }
+        return executeHostReload(req);
+    }
+
+    private void reconcileHooksLocked() throws Exception {
+        boolean needShared = automaticEnabled || interactiveEnabled;
+        if (!needShared) {
+            closeAllLocked();
+            return;
+        }
+        if (targets == null) {
+            targets = HostTargets.resolve(runtime.getHostClassLoader());
+        }
+
+        List<PluginRegistration> stagedShared = null;
+        if (!installed) {
+            stagedShared = new ArrayList<>();
+            try {
+                installSharedHooks(targets, stagedShared);
+            } catch (Throwable error) {
+                closeReverse(stagedShared);
+                throw error instanceof Exception ? (Exception) error : new RuntimeException(error);
+            }
+        }
+
+        PluginRegistration stagedStop = null;
+        if (automaticEnabled && stopHandlerRegistration == null) {
+            try {
+                stagedStop = PlaybackNotifications.installStopHandler(runtime);
+            } catch (Throwable error) {
+                if (stagedShared != null) closeReverse(stagedShared);
+                throw error instanceof Exception ? (Exception) error : new RuntimeException(error);
+            }
+        }
+
+        if (stagedShared != null) {
+            sharedRegistrations.addAll(stagedShared);
+            installed = true;
+        }
+        if (stagedStop != null) {
+            stopHandlerRegistration = stagedStop;
+        } else if (!automaticEnabled && stopHandlerRegistration != null) {
+            closeQuietly(stopHandlerRegistration);
+            stopHandlerRegistration = null;
+        }
+
+        session.setConfiguration(true, automaticEnabled, interactiveEnabled);
+        refreshHostSwitchAvailability(activePlayer());
+    }
+
+    private void closeAllLocked() {
+        installed = false;
+        if (stopHandlerRegistration != null) {
+            closeQuietly(stopHandlerRegistration);
+            stopHandlerRegistration = null;
+        }
+        closeReverse(sharedRegistrations);
+        activePlayerRef.set(null);
+        passes.remove();
+        session.setConfiguration(false, false, false);
+    }
+
+    private static void closeReverse(List<PluginRegistration> registrations) {
+        for (int i = registrations.size() - 1; i >= 0; i--) {
+            closeQuietly(registrations.get(i));
+        }
+        registrations.clear();
+    }
+
+    private static void closeQuietly(PluginRegistration registration) {
+        if (registration == null) return;
+        try {
+            registration.close();
+        } catch (Throwable ignored) {
+            // Continue rolling back remaining registrations.
+        }
+    }
+
+    private Settings safeSettings() {
+        Settings current = settingsSupplier.get();
+        return current != null ? current : Settings.defaults();
+    }
+
+    private Settings.Route streamingRoute(Object playerContext) throws Exception {
+        Settings snapshot = safeSettings();
+        boolean wifi = (boolean) targets.isConnectedToWifi.invoke(playerContext);
+        return snapshot.effective(wifi ? Settings.Scene.WIFI : Settings.Scene.CELLULAR);
+    }
+
+    private Object activePlayer() {
+        WeakReference<Object> ref = activePlayerRef.get();
+        return ref == null ? null : ref.get();
+    }
+
+    private void rememberPlayer(Object player) {
+        if (player == null || targets == null || !targets.exoMediaPlayer.isInstance(player)) return;
+        Object current = activePlayer();
+        if (current != player) {
+            activePlayerRef.set(new WeakReference<>(player));
+        }
+        refreshHostSwitchAvailability(player);
+    }
+
+    private void refreshHostSwitchAvailability(Object player) {
+        HostTargets t = this.targets;
+        if (!started || !installed || t == null) {
+            session.setHostSwitchAvailability(false, "选轨入口未启用");
+            return;
+        }
+        if (t.reload == null) {
+            session.setHostSwitchAvailability(false, t.reloadUnavailableReason);
+            return;
+        }
+        if (player == null) {
+            session.setHostSwitchAvailability(false, "播放器实例尚未就绪");
+            return;
+        }
+        try {
+            int state = t.exoPlaybackState.getInt(player);
+            int windowCount = t.exoPlaybackWindowCount.getInt(player);
+            boolean dynamic = t.exoCurrentWindowDynamic.getBoolean(player);
+            Object mediaSource = t.exoMediaSource.get(player);
+            Object innerPlayer = t.exoInnerPlayer.get(player);
+            Object eventHandler = t.exoEventHandler.get(player);
+            if (innerPlayer == null || eventHandler == null) {
+                session.setHostSwitchAvailability(false, "播放器内部调度句柄不可用");
+            } else if (dynamic) {
+                session.setHostSwitchAvailability(false, "直播流不支持切换音质");
+            } else if (state == 1 || state == 4 || mediaSource == null || windowCount <= 0) {
+                session.setHostSwitchAvailability(false, "播放器未处于可重载播放状态");
+            } else {
+                session.setHostSwitchAvailability(true, null);
+            }
+        } catch (Throwable error) {
+            session.setHostSwitchAvailability(false, "读取播放器状态失败：" + error.getClass().getSimpleName());
+        }
+    }
+
+    private PlaybackSession.SwitchResult executeHostReload(PlaybackSession.ReloadRequest req) {
+        HostTargets t = this.targets;
+        Object exoPlayer = activePlayer();
+        if (t == null || t.reload == null) {
+            return session.failReload(req, t == null ? "选轨目标未初始化" : t.reloadUnavailableReason);
+        }
+        if (exoPlayer == null) {
+            return session.failReload(req, "未捕获到当前播放器实例");
+        }
+        try {
+            Object eventHandler = t.exoEventHandler.get(exoPlayer);
+            if (eventHandler == null) {
+                return session.failReload(req, "播放器事件处理器不可用");
+            }
+            Runnable reloadAction = () -> performHostReloadOnPlayerThread(t, exoPlayer, req);
+            boolean posted = (boolean) t.reload.handlerPost.invoke(eventHandler, reloadAction);
+            if (!posted) {
+                return session.failReload(req, "播放器事件队列已退出，无法派发重载");
+            }
+            return req.result;
+        } catch (Throwable error) {
+            runtime.log("派发音质切换重载失败", error);
+            return session.failReload(req, "派发宿主重载失败：" + error.getClass().getSimpleName());
+        }
+    }
+
+    private void performHostReloadOnPlayerThread(HostTargets t, Object exoPlayer, PlaybackSession.ReloadRequest req) {
+        if (!session.isReloadCurrent(req.sessionId, req.reloadToken, req.queueId)) {
+            return;
+        }
+        try {
+            long liveQueueId = t.exoPlaybackQueueId.getLong(exoPlayer);
+            int state = t.exoPlaybackState.getInt(exoPlayer);
+            int windowCount = t.exoPlaybackWindowCount.getInt(exoPlayer);
+            boolean dynamic = t.exoCurrentWindowDynamic.getBoolean(exoPlayer);
+            Object innerPlayer = t.exoInnerPlayer.get(exoPlayer);
+            if (liveQueueId != req.queueId) {
+                return;
+            }
+            if (innerPlayer == null || dynamic || state == 1 || state == 4 || windowCount <= 0) {
+                session.failReload(req, "播放器状态已变化，无法重载当前条目");
+                return;
+            }
+            long posMs = (long) t.exoGetCurrentPosition.invoke(exoPlayer);
+            long durationMs = (long) t.exoGetDuration.invoke(exoPlayer);
+            int windowIndex = t.exoPlaybackWindowIndex.getInt(exoPlayer);
+            Object replacement = t.reload.createReplacementMediaSource(t, exoPlayer);
+            t.exoMediaSource.set(exoPlayer, replacement);
+            // Verified 1626 ExoPlayerImpl.prepare(source, resetPosition=false, resetState=false):
+            // cleanly tears down renderers & MediaPeriods (avoiding ProtectedSampleStream NPE) while
+            // preserving timeline, playbackQueueId, playWhenReady, and current position.
+            t.reload.exoPrepare.invoke(innerPlayer, replacement, Boolean.FALSE, Boolean.FALSE);
+            // Guard against 1626 PlaybackAssetMediaPeriod.selectTracks ms-vs-us startPosition bug
+            // when startPositionUs is numerically smaller than item.getDuration() (ms).
+            if (posMs > 0L && durationMs > 0L && posMs * 1000L < durationMs && windowIndex >= 0) {
+                t.reload.playerSeekTo.invoke(innerPlayer, windowIndex, posMs);
+            }
+        } catch (Throwable error) {
+            runtime.log("执行音质切换重载失败", error);
+            session.failReload(req, "宿主重载执行失败：" + error.getClass().getSimpleName());
+        }
+    }
+
+    private SelectionFrame currentFrame() {
+        ArrayDeque<SelectionFrame> stack = passes.get();
+        return stack == null ? null : stack.peek();
+    }
+
+    private void installSharedHooks(HostTargets t, List<PluginRegistration> out) {
+        PluginHooks hooks = runtime.getHooks();
+
+        // 1. BaseMediaPlayerContext policy hooks (non-exclusive for coexistence).
+        out.add(hooks.hook(t.shouldStreamHlsAlways, false, new PluginHook() {
+            @Override public void before(PluginCall call) {
+                if (automaticEnabled || interactiveEnabled) {
+                    call.returnResult(Boolean.TRUE);
+                }
+            }
+        }));
+        out.add(hooks.hook(t.getAudioQualitySetting, false, new PluginHook() {
+            @Override public void before(PluginCall call) throws Exception {
+                Object result = policyAudioQuality(t, call.getReceiver());
+                if (result != null) call.returnResult(result);
+            }
+        }));
+        out.add(hooks.hook(t.getDolbyAtmosState, false, new PluginHook() {
+            @Override public void before(PluginCall call) throws Exception {
+                Object result = policyAtmosState(t, call.getReceiver());
+                if (result != null) call.returnResult(result);
+            }
+        }));
+        out.add(hooks.hook(t.isLosslessEnabledBase, false, new PluginHook() {
+            @Override public void before(PluginCall call) throws Exception {
+                Boolean result = policyLosslessEnabled(t, call.getReceiver());
+                if (result != null) call.returnResult(result);
+            }
+        }));
+        out.add(hooks.hook(t.getHlsVariant, false, new PluginHook() {
+            @Override public void before(PluginCall call) throws Exception {
+                Integer result = policyVariant(t, call.getReceiver(), (boolean) call.getArguments()[0], true);
+                if (result != null) call.returnResult(result);
+            }
+        }));
+        out.add(hooks.hook(t.getPreferredVariant, false, new PluginHook() {
+            @Override public void before(PluginCall call) throws Exception {
+                Integer result = policyVariant(t, call.getReceiver(), (boolean) call.getArguments()[0], false);
+                if (result != null) call.returnResult(result);
+            }
+        }));
+
+        // 2. MappingTrackSelector.selectTracks observer: discovers ALL real host-permitted,
+        //    renderer-supported candidates BEFORE findRenderer locks a TrackGroup to one renderer.
+        out.add(hooks.observe(t.mappingSelectTracks, new PluginObserver() {
+            @Override public void before(PluginObservation call) throws Exception {
+                if (!t.playerTrackSelector.isInstance(call.getReceiver())) return;
+                Object selector = call.getReceiver();
+                Object[] args = call.getArguments();
+                Object[] caps = (Object[]) args[0];
+                Object trackGroupArray = args[1];
+                Object periodId = args[2];
+                Object mediaPlayer = t.selectorPlayer.get(selector);
+                rememberPlayer(mediaPlayer);
+
+                SelectionFrame frame = beginSelectionFrame(t, selector, caps, trackGroupArray, periodId);
+                ArrayDeque<SelectionFrame> stack = passes.get();
+                if (stack == null) {
+                    stack = new ArrayDeque<>();
+                    passes.set(stack);
+                }
+                stack.push(frame);
+            }
+
+            @Override public void after(PluginObservation call) {
+                if (!t.playerTrackSelector.isInstance(call.getReceiver())) return;
+                ArrayDeque<SelectionFrame> stack = passes.get();
+                if (stack != null && !stack.isEmpty()) {
+                    stack.pop();
+                    if (stack.isEmpty()) passes.remove();
+                }
+            }
+        }));
+
+        // 3. PlayerTrackSelector.findRenderer hook: steers TrackGroup to a renderer that actually
+        //    supports the chosen Mode (e.g. SVMediaCodecAudioRenderer for Atmos, SVAudioRendererV2 for ALAC).
+        out.add(hooks.hook(t.findRenderer, false, new PluginHook() {
+            @Override public void before(PluginCall call) {
+                SelectionFrame frame = currentFrame();
+                if (frame == null || frame.selector != call.getReceiver()) return;
+                if (frame.plannedCandidate == null) return;
+                if (frame.effectiveDecision != PlaybackSession.ControlMode.MANUAL
+                        && frame.effectiveDecision != PlaybackSession.ControlMode.AUTOMATIC) return;
+                Object trackGroup = call.getArguments()[1];
+                if (trackGroup == frame.plannedCandidate.group) {
+                    call.returnResult(frame.plannedCandidate.renderer);
+                }
+            }
+        }));
+
+        // 4. DefaultTrackSelector.selectAllTracks hook: applies manual or automatic track selection.
+        out.add(hooks.hook(t.selectAllTracks, false, new PluginHook() {
+            @Override public void after(PluginCall call) throws Exception {
+                if (call.getThrowable() != null || !t.playerTrackSelector.isInstance(call.getReceiver())) return;
+                SelectionFrame frame = currentFrame();
+                if (frame == null || frame.selector != call.getReceiver()) return;
+                if (frame.effectiveDecision != PlaybackSession.ControlMode.MANUAL
+                        && frame.effectiveDecision != PlaybackSession.ControlMode.AUTOMATIC) {
+                    return;
+                }
+                applyTrackSelection(t, call, frame);
+            }
+        }));
+
+        // 5. DefaultTrackSelector.selectTracks hook: validates effective track, updates host
+        //    targetedTrackFormat, and atomically publishes candidates & selection to PlaybackSession.
+        out.add(hooks.hook(t.defaultSelectTracks, false, new PluginHook() {
+            @Override public void after(PluginCall call) throws Exception {
+                if (call.getThrowable() != null || !t.playerTrackSelector.isInstance(call.getReceiver())) return;
+                SelectionFrame frame = currentFrame();
+                if (frame == null || frame.selector != call.getReceiver()) return;
+                finalizeTrackSelection(t, call, frame);
+            }
+        }));
+
+        // 6. ExoMediaPlayer read-only lifecycle & format observers (zero modification, safe coexistence).
+        out.add(hooks.observe(t.exoOnAudioInputFormatChanged, new PluginObserver() {
+            @Override public void after(PluginObservation call) throws Exception {
+                rememberPlayer(call.getReceiver());
+                Object[] args = call.getArguments();
+                if (!(args[0] instanceof Long) || args[1] == null) return;
+                long queueId = (Long) args[0];
+                Object selector = t.exoTrackSelector.get(call.getReceiver());
+                PlaybackSession.FormatInfo info = toFormatInfo(t, selector, args[1]);
+                session.onAudioInputFormatChanged(queueId, info);
+            }
+        }));
+        out.add(hooks.observe(t.exoOnPositionDiscontinuity, new PluginObserver() {
+            @Override public void after(PluginObservation call) throws Exception {
+                Object player = call.getReceiver();
+                rememberPlayer(player);
+                int reason = (int) call.getArguments()[0];
+                syncPlayerPositionEvent(t, player, reason, false);
+            }
+        }));
+        out.add(hooks.observe(t.exoOnTimelineChanged, new PluginObserver() {
+            @Override public void after(PluginObservation call) throws Exception {
+                Object player = call.getReceiver();
+                rememberPlayer(player);
+                syncPlayerPositionEvent(t, player, -1, true);
+            }
+        }));
+        out.add(hooks.observe(t.exoOnPlayerStateChanged, new PluginObserver() {
+            @Override public void after(PluginObservation call) throws Exception {
+                Object player = call.getReceiver();
+                rememberPlayer(player);
+                Object[] args = call.getArguments();
+                session.onPlayerStateChanged((boolean) args[0], (int) args[1]);
+            }
+        }));
+        out.add(hooks.observe(t.exoPrepareQueue, new PluginObserver() {
+            @Override public void before(PluginObservation call) {
+                rememberPlayer(call.getReceiver());
+                int insertionType = (int) call.getArguments()[1];
+                if (insertionType != 7 && insertionType != 8 && insertionType != 9) {
+                    session.onExternalQueueReset();
+                }
+            }
+        }));
+        out.add(hooks.observe(t.exoOnPlaybackQueueChanged, new PluginObserver() {
+            @Override public void before(PluginObservation call) {
+                rememberPlayer(call.getReceiver());
+                session.onExternalQueueReset();
+            }
+        }));
+        out.add(hooks.observe(t.exoStop, new PluginObserver() {
+            @Override public void after(PluginObservation call) {
+                rememberPlayer(call.getReceiver());
+                session.onPlayerStopped(false);
+            }
+        }));
+        out.add(hooks.observe(t.exoRelease, new PluginObserver() {
+            @Override public void after(PluginObservation call) {
+                Object current = activePlayer();
+                if (current == call.getReceiver()) {
+                    activePlayerRef.set(null);
+                }
+                session.onPlayerStopped(true);
+            }
+        }));
+    }
+
+    private Object policyAudioQuality(HostTargets t, Object playerContext) throws Exception {
+        SelectionFrame frame = currentFrame();
+        if (frame != null) {
+            if (frame.effectiveDecision == PlaybackSession.ControlMode.NATIVE
+                    || frame.effectiveDecision == PlaybackSession.ControlMode.NATIVE_BYPASS) {
+                return null;
+            }
+            if (frame.effectiveDecision == PlaybackSession.ControlMode.MANUAL && frame.plannedMode != null) {
+                return t.qualities.get(stereoCeilingFor(frame.plannedMode));
+            }
+            if (frame.effectiveDecision == PlaybackSession.ControlMode.AUTOMATIC && frame.autoRoute != null) {
+                return t.qualities.get(frame.autoRoute.requestStereo());
+            }
+            return null;
+        }
+        if (!automaticEnabled) return null;
+        return t.qualities.get(streamingRoute(playerContext).requestStereo());
+    }
+
+    private Object policyAtmosState(HostTargets t, Object playerContext) throws Exception {
+        SelectionFrame frame = currentFrame();
+        if (frame != null) {
+            if (frame.effectiveDecision == PlaybackSession.ControlMode.NATIVE
+                    || frame.effectiveDecision == PlaybackSession.ControlMode.NATIVE_BYPASS) {
+                return null;
+            }
+            if (frame.effectiveDecision == PlaybackSession.ControlMode.MANUAL && frame.plannedMode != null) {
+                return frame.plannedMode == Mode.ATMOS ? t.dolbyAlwaysOn : t.dolbyOff;
+            }
+            if (frame.effectiveDecision == PlaybackSession.ControlMode.AUTOMATIC && frame.autoRoute != null) {
+                return frame.autoRoute.active().contains(Mode.ATMOS) ? t.dolbyAlwaysOn : t.dolbyOff;
+            }
+            return null;
+        }
+        if (!automaticEnabled) return null;
+        return streamingRoute(playerContext).active().contains(Mode.ATMOS) ? t.dolbyAlwaysOn : t.dolbyOff;
+    }
+
+    private Boolean policyLosslessEnabled(HostTargets t, Object playerContext) throws Exception {
+        SelectionFrame frame = currentFrame();
+        if (frame != null) {
+            if (frame.effectiveDecision == PlaybackSession.ControlMode.NATIVE
+                    || frame.effectiveDecision == PlaybackSession.ControlMode.NATIVE_BYPASS) {
+                return null;
+            }
+            if (frame.effectiveDecision == PlaybackSession.ControlMode.MANUAL && frame.plannedMode != null) {
+                boolean wantLossless = frame.plannedMode == Mode.LOSSLESS || frame.plannedMode == Mode.HI_RES;
+                return wantLossless && (boolean) t.isEnhancedAudioEnabled.invoke(playerContext);
+            }
+            if (frame.effectiveDecision == PlaybackSession.ControlMode.AUTOMATIC && frame.autoRoute != null) {
+                List<Mode> active = frame.autoRoute.active();
+                return (active.contains(Mode.LOSSLESS) || active.contains(Mode.HI_RES))
+                        && (boolean) t.isEnhancedAudioEnabled.invoke(playerContext);
+            }
+            return null;
+        }
+        if (!automaticEnabled) return null;
+        List<Mode> active = streamingRoute(playerContext).active();
+        return (active.contains(Mode.LOSSLESS) || active.contains(Mode.HI_RES))
+                && (boolean) t.isEnhancedAudioEnabled.invoke(playerContext);
+    }
+
+    private Integer policyVariant(HostTargets t, Object playerContext, boolean flag, boolean hls) throws Exception {
+        SelectionFrame frame = currentFrame();
+        if (frame != null) {
+            if (frame.effectiveDecision == PlaybackSession.ControlMode.NATIVE
+                    || frame.effectiveDecision == PlaybackSession.ControlMode.NATIVE_BYPASS) {
+                return null;
+            }
+            if (frame.effectiveDecision == PlaybackSession.ControlMode.MANUAL && frame.plannedMode != null) {
+                if (frame.plannedMode == Mode.ATMOS && (hls ? !flag : flag)
+                        && (boolean) t.isEnhancedAudioEnabled.invoke(playerContext)
+                        && (boolean) t.isDolbyAtmosAvailableNoArg.invoke(null)) {
+                    return 4;
+                }
+                return (int) t.audioQualityGetValue.invoke(t.qualities.get(stereoCeilingFor(frame.plannedMode)));
+            }
+            if (frame.effectiveDecision == PlaybackSession.ControlMode.AUTOMATIC && frame.autoRoute != null) {
+                if (frame.autoRoute.active().contains(Mode.ATMOS) && (hls ? !flag : flag)
+                        && (boolean) t.isEnhancedAudioEnabled.invoke(playerContext)
+                        && (boolean) t.isDolbyAtmosAvailableNoArg.invoke(null)) {
+                    return 4;
+                }
+                return (int) t.audioQualityGetValue.invoke(t.qualities.get(frame.autoRoute.requestStereo()));
+            }
+            return null;
+        }
+        if (!automaticEnabled) return null;
+        Settings.Route route = streamingRoute(playerContext);
+        if (route.active().contains(Mode.ATMOS) && (hls ? !flag : flag)
+                && (boolean) t.isEnhancedAudioEnabled.invoke(playerContext)
+                && (boolean) t.isDolbyAtmosAvailableNoArg.invoke(null)) {
+            return 4;
+        }
+        return (int) t.audioQualityGetValue.invoke(t.qualities.get(route.requestStereo()));
+    }
+
+    private static Mode stereoCeilingFor(Mode mode) {
+        return mode == Mode.ATMOS ? Mode.LOSSLESS : mode;
+    }
+
+    private SelectionFrame beginSelectionFrame(HostTargets t, Object selector, Object[] caps,
+                                               Object trackGroupArray, Object periodId) throws Exception {
+        Object pc = t.selectorPlayerContext.get(selector);
+        long queueId = extractPeriodUid(t, periodId);
+        long windowSeq = periodId == null ? PlaybackSession.UNSET_WINDOW_SEQ : t.periodWindowSeq.getLong(periodId);
+        Object songObj = periodId == null ? null : t.getCurrentItem.invoke(selector, periodId);
+        PlaybackSession.Item item = buildItem(t, queueId, songObj);
+
+        PlaybackSession.SelectionPlan plan = session.planSelection(item, queueId, windowSeq);
+        EnumMap<Mode, TrackCandidate> candidates = new EnumMap<>(Mode.class);
+        List<Mode> discoveredModes = Collections.emptyList();
+        EnumMap<Mode, PlaybackSession.FormatInfo> discoveredFormats = new EnumMap<>(Mode.class);
+
+        if (item != null && item.isSong() && caps != null && trackGroupArray != null) {
+            Object params = t.getParameters.invoke(selector);
+            Object audioCaps = t.selectorAudioCapabilities.get(selector);
+            Object[] renderers = (Object[]) t.selectorRenderers.get(selector);
+            boolean hostEnhanced = (boolean) t.isEnhancedAudioEnabled.invoke(pc);
+            boolean deviceAtmos = (boolean) t.isDolbyAtmosAvailableWithCaps.invoke(null, audioCaps);
+            boolean exceedConstraints = t.exceedAudioConstraints.getBoolean(params);
+
+            int groupsLen = t.trackGroupArrayLength.getInt(trackGroupArray);
+            for (int r = 0; r < caps.length; r++) {
+                if ((int) t.rendererCapTrackType.invoke(caps[r]) != 1) continue;
+                if ((boolean) t.getRendererDisabled.invoke(params, r)) continue;
+                boolean rendererIdle = renderers != null && r < renderers.length && renderers[r] != null
+                        && (int) t.rendererGetState.invoke(renderers[r]) == 0;
+                for (int g = 0; g < groupsLen; g++) {
+                    Object tg = t.trackGroupArrayGet.invoke(trackGroupArray, g);
+                    int tracksLen = t.trackGroupLength.getInt(tg);
+                    for (int ti = 0; ti < tracksLen; ti++) {
+                        Object f = t.trackGroupGetFormat.invoke(tg, ti);
+                        int support = (int) t.rendererCapSupportsFormat.invoke(caps[r], f);
+                        if ((support & 7) != 4) continue;
+                        if (!exceedConstraints) {
+                            Object score = t.audioTrackScoreCtor.newInstance(f, params, support);
+                            if (!t.scoreWithinConstraints.getBoolean(score)) continue;
+                        }
+                        Mode mode = classifyFormat(t, selector, f);
+                        if (mode == null) continue;
+                        if (mode == Mode.ATMOS && (!hostEnhanced || !deviceAtmos)) continue;
+                        if ((mode == Mode.LOSSLESS || mode == Mode.HI_RES) && !hostEnhanced) continue;
+
+                        int hz = t.formatSampleRate.getInt(f);
+                        int bits = t.formatBitDepth.getInt(f);
+                        int bps = t.formatBitrate.getInt(f);
+                        TrackCandidate existing = candidates.get(mode);
+                        if (existing == null || existing.shouldReplace(hz, bits, bps, rendererIdle)) {
+                            candidates.put(mode, new TrackCandidate(r, tg, ti, f, hz, bits, bps, rendererIdle));
+                        }
+                    }
+                }
+            }
+
+            List<Mode> ordered = new ArrayList<>();
+            for (Mode tier : Settings.TIERS) {
+                TrackCandidate c = candidates.get(tier);
+                if (c != null) {
+                    ordered.add(tier);
+                    discoveredFormats.put(tier, toFormatInfo(t, selector, c.format));
+                }
+            }
+            discoveredModes = ordered;
+        }
+
+        PlaybackSession.ControlMode effectiveDecision = plan.decision;
+        Settings.Route autoRoute = null;
+        Mode plannedMode = null;
+        TrackCandidate plannedCandidate = null;
+
+        if (item == null || !item.isSong()) {
+            effectiveDecision = PlaybackSession.ControlMode.NATIVE;
+        } else if (effectiveDecision == PlaybackSession.ControlMode.MANUAL) {
+            TrackCandidate manualCandidate = plan.manualTarget == null ? null : candidates.get(plan.manualTarget);
+            if (manualCandidate != null) {
+                plannedMode = plan.manualTarget;
+                plannedCandidate = manualCandidate;
+            } else if (automaticEnabled && item.isStreamingAutoEligible()) {
+                effectiveDecision = PlaybackSession.ControlMode.AUTOMATIC;
+            } else {
+                effectiveDecision = PlaybackSession.ControlMode.NATIVE;
+            }
+        }
+
+        if (effectiveDecision == PlaybackSession.ControlMode.AUTOMATIC) {
+            autoRoute = streamingRoute(pc);
+            for (Mode tier : autoRoute.active()) {
+                TrackCandidate c = candidates.get(tier);
+                if (c != null) {
+                    plannedMode = tier;
+                    plannedCandidate = c;
+                    break;
+                }
+            }
+        }
+
+        return new SelectionFrame(selector, pc, songObj, item, queueId, windowSeq, plan,
+                effectiveDecision, autoRoute, discoveredModes, discoveredFormats,
+                plannedMode, plannedCandidate);
+    }
+
+    private void applyTrackSelection(HostTargets t, PluginCall call, SelectionFrame frame) throws Exception {
+        Object[] args = call.getArguments();
+        Object mapped = args[0];
+        int[][][] support = (int[][][]) args[1];
+        Object params = args[3];
+        Object owner = call.getReceiver();
+        Object pc = frame.playerContext;
+
+        boolean hostEnhanced = (boolean) t.isEnhancedAudioEnabled.invoke(pc);
+        boolean lossless = hostEnhanced;
+        boolean spatial = hostEnhanced && (boolean) t.isDolbyAtmosAvailableWithCaps.invoke(null, t.selectorAudioCapabilities.get(owner));
+        boolean exceed = t.exceedAudioConstraints.getBoolean(params);
+
+        List<Mode> targetOrder;
+        if (frame.effectiveDecision == PlaybackSession.ControlMode.MANUAL) {
+            if (frame.plannedMode == null) {
+                frame.effectiveDecision = PlaybackSession.ControlMode.NATIVE;
+                return;
+            }
+            targetOrder = Collections.singletonList(frame.plannedMode);
+        } else {
+            targetOrder = frame.autoRoute == null ? Collections.emptyList() : frame.autoRoute.active();
+        }
+
+        Object[] definitions = ((Object[]) call.getResult()).clone();
+        EnumMap<Mode, TrackCandidate> mappedCandidates = new EnumMap<>(Mode.class);
+        for (int r = 0; r < definitions.length; r++) {
+            if ((int) t.mappedRendererType.invoke(mapped, r) != 1) continue;
+            definitions[r] = null;
+            if ((boolean) t.getRendererDisabled.invoke(params, r)) continue;
+            Object all = t.mappedTrackGroups.invoke(mapped, r);
+            int groupsLen = t.trackGroupArrayLength.getInt(all);
+            for (int g = 0; g < groupsLen; g++) {
+                Object tg = t.trackGroupArrayGet.invoke(all, g);
+                int tracksLen = t.trackGroupLength.getInt(tg);
+                for (int ti = 0; ti < tracksLen; ti++) {
+                    if ((support[r][g][ti] & 7) != 4) continue;
+                    Object f = t.trackGroupGetFormat.invoke(tg, ti);
+                    Mode matchedTier = null;
+                    for (Mode tier : targetOrder) {
+                        if (tier == Mode.ATMOS && !spatial) continue;
+                        if ((tier == Mode.LOSSLESS || tier == Mode.HI_RES) && !lossless) continue;
+                        if (matchesMode(t, tier, owner, f)) {
+                            matchedTier = tier;
+                            break;
+                        }
+                    }
+                    if (matchedTier == null) continue;
+                    if (!exceed) {
+                        Object score = t.audioTrackScoreCtor.newInstance(f, params, support[r][g][ti]);
+                        if (!t.scoreWithinConstraints.getBoolean(score)) continue;
+                    }
+                    int hz = t.formatSampleRate.getInt(f);
+                    int bits = t.formatBitDepth.getInt(f);
+                    int bps = t.formatBitrate.getInt(f);
+                    TrackCandidate existing = mappedCandidates.get(matchedTier);
+                    if (existing == null || existing.shouldReplace(hz, bits, bps, false)) {
+                        mappedCandidates.put(matchedTier, new TrackCandidate(r, tg, ti, f, hz, bits, bps, false));
+                    }
+                }
+            }
+        }
+
+        TrackCandidate winner = null;
+        Mode winningTier = null;
+        for (Mode tier : targetOrder) {
+            TrackCandidate candidate = mappedCandidates.get(tier);
+            if (candidate != null) {
+                winner = candidate;
+                winningTier = tier;
+                break;
+            }
+        }
+
+        if (winner == null) {
+            if (frame.effectiveDecision == PlaybackSession.ControlMode.AUTOMATIC) {
+                rejectNoTrack(t, call);
+            } else {
+                frame.effectiveDecision = PlaybackSession.ControlMode.NATIVE;
+            }
+            return;
+        }
+
+        definitions[winner.renderer] = t.definitionCtor.newInstance(winner.group, new int[]{winner.index});
+        frame.selectedTier = winningTier;
+        call.returnResult(definitions);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void finalizeTrackSelection(HostTargets t, PluginCall call, SelectionFrame frame) throws Exception {
+        Object[] args = call.getArguments();
+        Object mapped = args[0];
+        Object owner = call.getReceiver();
+        Object pair = call.getResult();
+        Object[] selected = pair == null ? null : (Object[]) t.pairSecond.get(pair);
+
+        Object effective = null;
+        boolean multipleOrAdaptive = false;
+        if (selected != null) {
+            for (int r = 0; r < selected.length; r++) {
+                Object track = selected[r];
+                if (track == null || (int) t.mappedRendererType.invoke(mapped, r) != 1) continue;
+                int len = (int) t.selectionLength.invoke(track);
+                if (effective != null || len != 1) {
+                    multipleOrAdaptive = true;
+                    if (effective == null && len > 0) {
+                        effective = t.selectionGetFormat.invoke(track, 0);
+                    }
+                } else {
+                    effective = t.selectionGetFormat.invoke(track, 0);
+                }
+            }
+        }
+
+        if (frame.effectiveDecision == PlaybackSession.ControlMode.AUTOMATIC) {
+            if (multipleOrAdaptive || effective == null || frame.selectedTier == null
+                    || !matchesMode(t, frame.selectedTier, owner, effective)) {
+                rejectNoTrack(t, call);
+                return;
+            }
+            updateTargetedFormat(t, owner, frame.songObj, effective);
+            PlaybackSession.FormatInfo fmtInfo = toFormatInfo(t, owner, effective);
+            String record = "最近一次选轨：" + formatDetail(frame.selectedTier, fmtInfo);
+            session.onSelectionCompleted(frame.plan, frame.item, frame.queueId, frame.windowSeq,
+                    frame.discoveredModes, frame.discoveredFormats,
+                    PlaybackSession.ControlMode.AUTOMATIC, true, frame.selectedTier, fmtInfo, record);
+            return;
+        }
+
+        if (frame.effectiveDecision == PlaybackSession.ControlMode.MANUAL) {
+            if (!multipleOrAdaptive && effective != null && frame.selectedTier != null
+                    && matchesMode(t, frame.selectedTier, owner, effective)) {
+                updateTargetedFormat(t, owner, frame.songObj, effective);
+                PlaybackSession.FormatInfo fmtInfo = toFormatInfo(t, owner, effective);
+                String record = "手动选轨：" + formatDetail(frame.selectedTier, fmtInfo);
+                session.onSelectionCompleted(frame.plan, frame.item, frame.queueId, frame.windowSeq,
+                        frame.discoveredModes, frame.discoveredFormats,
+                        PlaybackSession.ControlMode.MANUAL, false, null, fmtInfo, record);
+                return;
+            }
+            // Fall back to reporting actual host-chosen track without pretending manual succeeded.
+            PlaybackSession.FormatInfo observed = effective == null ? null : toFormatInfo(t, owner, effective);
+            session.onSelectionCompleted(frame.plan, frame.item, frame.queueId, frame.windowSeq,
+                    frame.discoveredModes, frame.discoveredFormats,
+                    PlaybackSession.ControlMode.NATIVE, false, null, observed, null);
+            return;
+        }
+
+        // NATIVE or NATIVE_BYPASS: never modify host result, just record real candidates & effective format.
+        PlaybackSession.FormatInfo observed = effective == null ? null : toFormatInfo(t, owner, effective);
+        String record = frame.effectiveDecision == PlaybackSession.ControlMode.NATIVE_BYPASS && observed != null
+                ? "本次已恢复原生：" + observed.summary() : null;
+        session.onSelectionCompleted(frame.plan, frame.item, frame.queueId, frame.windowSeq,
+                frame.discoveredModes, frame.discoveredFormats,
+                frame.effectiveDecision, false, null, observed, record);
+    }
+
+    private void rejectNoTrack(HostTargets t, PluginCall call) throws Exception {
+        session.setSelectionRecord(NO_TRACK_MESSAGE);
+        call.throwException((Throwable) t.makeSourceError.invoke(null, new NoTrackException(NO_TRACK_MESSAGE)));
+    }
+
+    @SuppressWarnings("unchecked")
+    private void updateTargetedFormat(HostTargets t, Object selector, Object songObj, Object formatObj) throws Exception {
+        if (songObj == null || formatObj == null) return;
+        Map<Long, Object> targetFormats = (Map<Long, Object>) t.selectorTargetedFormats.get(selector);
+        if (targetFormats == null) return;
+        String storeId = (String) t.itemGetSubscriptionStoreId.invoke(songObj);
+        long parsedId = (long) t.selectorParseLong.invoke(selector, storeId);
+        targetFormats.put(parsedId, formatObj);
+    }
+
+    private void syncPlayerPositionEvent(HostTargets t, Object player, int discontinuityReason,
+                                         boolean isTimelineRefresh) throws Exception {
+        long queueId = t.exoPlaybackQueueId.getLong(player);
+        Object queueItem = t.exoCurrentQueueItem.get(player);
+        Object mediaItem = queueItem == null ? null : t.queueItemGetItem.invoke(queueItem);
+        if (queueId < 0 && queueItem != null) {
+            queueId = (long) t.queueItemGetPlaybackQueueId.invoke(queueItem);
+        }
+        PlaybackSession.Item item = buildItem(t, queueId, mediaItem);
+        session.onPlaybackPositionEvent(queueId, item, discontinuityReason, isTimelineRefresh);
+    }
+
+    private long extractPeriodUid(HostTargets t, Object periodId) throws Exception {
+        if (periodId == null) return -1L;
+        Object uid = t.periodUid.get(periodId);
+        return uid instanceof Long ? (Long) uid : -1L;
+    }
+
+    private PlaybackSession.Item buildItem(HostTargets t, long queueId, Object mediaItem) throws Exception {
+        if (mediaItem == null) return null;
+        int mediaType = (int) t.itemGetType.invoke(mediaItem);
+        int dlType = (int) t.itemGetDownloadMediaAssetType.invoke(mediaItem);
+        boolean downloaded = (boolean) t.itemIsDownloadedAsset.invoke(mediaItem);
+        String subId = (String) t.itemGetSubscriptionStoreId.invoke(mediaItem);
+        if (subId == null || subId.isEmpty()) {
+            subId = (String) t.itemGetPlaybackStoreId.invoke(mediaItem);
+        }
+        String title = (String) t.itemGetTitle.invoke(mediaItem);
+        String artist = (String) t.itemGetArtistName.invoke(mediaItem);
+        return new PlaybackSession.Item(queueId, subId, title, artist, mediaType, dlType, downloaded);
+    }
+
+    private Mode classifyFormat(HostTargets t, Object selector, Object format) throws Exception {
+        boolean aac = (boolean) t.isAac.invoke(null, format);
+        boolean alac = (boolean) t.isAlac.invoke(null, format);
+        boolean atmos = selector != null
+                ? (boolean) t.isDolbyAtmosStream.invoke(selector, format)
+                : "audio/eac3-joc".equals(t.formatSampleMimeType.get(format));
+        int rate = t.formatSampleRate.getInt(format);
+        int bps = t.formatBitrate.getInt(format);
+        for (Mode tier : Settings.TIERS) {
+            if (tier.matches(aac, alac, atmos, rate, bps)) return tier;
+        }
+        return null;
+    }
+
+    private boolean matchesMode(HostTargets t, Mode mode, Object selector, Object format) throws Exception {
+        return mode.matches(
+                (boolean) t.isAac.invoke(null, format),
+                (boolean) t.isAlac.invoke(null, format),
+                (boolean) t.isDolbyAtmosStream.invoke(selector, format),
+                t.formatSampleRate.getInt(format),
+                t.formatBitrate.getInt(format));
+    }
+
+    private PlaybackSession.FormatInfo toFormatInfo(HostTargets t, Object selector, Object format) throws Exception {
+        if (format == null) return null;
+        Mode mode = classifyFormat(t, selector, format);
+        String mime = (String) t.formatSampleMimeType.get(format);
+        String codecs = (String) t.formatCodecs.get(format);
+        int hz = t.formatSampleRate.getInt(format);
+        int bits = t.formatBitDepth.getInt(format);
+        int bps = t.formatBitrate.getInt(format);
+        int ch = t.formatChannelCount.getInt(format);
+        return new PlaybackSession.FormatInfo(mode, mime, codecs, hz, bits, bps, ch);
+    }
+
+    private static String formatDetail(Mode mode, PlaybackSession.FormatInfo info) {
+        StringBuilder out = new StringBuilder(mode.label);
+        if (info.sampleRate > 0) out.append(" · ").append(info.sampleRate).append(" Hz");
+        if (info.bitDepth > 0) out.append(" · ").append(info.bitDepth).append(" bit");
+        if (info.bitrate > 0) out.append(" · ").append(info.bitrate / 1000).append(" kb/s");
+        return out.toString();
+    }
+
+    private static final class TrackCandidate {
+        final int renderer;
+        final Object group;
+        final int index;
+        final Object format;
+        final int rate;
+        final int depth;
+        final int bitrate;
+        final boolean idleRenderer;
+
+        TrackCandidate(int renderer, Object group, int index, Object format,
+                       int rate, int depth, int bitrate, boolean idleRenderer) {
+            this.renderer = renderer;
+            this.group = group;
+            this.index = index;
+            this.format = format;
+            this.rate = rate;
+            this.depth = depth;
+            this.bitrate = bitrate;
+            this.idleRenderer = idleRenderer;
+        }
+
+        boolean shouldReplace(int hz, int bits, int bps, boolean idle) {
+            if (hz != rate) return hz > rate;
+            if (bits != depth) return bits > depth;
+            if (bps != bitrate) return bps > bitrate;
+            return idle && !idleRenderer;
+        }
+    }
+
+    private static final class SelectionFrame {
+        final Object selector;
+        final Object playerContext;
+        final Object songObj;
+        final PlaybackSession.Item item;
+        final long queueId;
+        final long windowSeq;
+        final PlaybackSession.SelectionPlan plan;
+        PlaybackSession.ControlMode effectiveDecision;
+        final Settings.Route autoRoute;
+        final List<Mode> discoveredModes;
+        final Map<Mode, PlaybackSession.FormatInfo> discoveredFormats;
+        final Mode plannedMode;
+        final TrackCandidate plannedCandidate;
+        Mode selectedTier;
+
+        SelectionFrame(Object selector, Object playerContext, Object songObj,
+                       PlaybackSession.Item item, long queueId, long windowSeq,
+                       PlaybackSession.SelectionPlan plan,
+                       PlaybackSession.ControlMode effectiveDecision,
+                       Settings.Route autoRoute,
+                       List<Mode> discoveredModes,
+                       Map<Mode, PlaybackSession.FormatInfo> discoveredFormats,
+                       Mode plannedMode, TrackCandidate plannedCandidate) {
+            this.selector = selector;
+            this.playerContext = playerContext;
+            this.songObj = songObj;
+            this.item = item;
+            this.queueId = queueId;
+            this.windowSeq = windowSeq;
+            this.plan = plan;
+            this.effectiveDecision = effectiveDecision;
+            this.autoRoute = autoRoute;
+            this.discoveredModes = discoveredModes;
+            this.discoveredFormats = discoveredFormats;
+            this.plannedMode = plannedMode;
+            this.plannedCandidate = plannedCandidate;
+        }
+    }
+
+    /** Resolved & verified 1626 reflection targets. */
+    private static final class HostTargets {
+        final EnumMap<Mode, Object> qualities = new EnumMap<>(Mode.class);
+        final Object dolbyAlwaysOn;
+        final Object dolbyOff;
+
+        // BaseMediaPlayerContext & MediaPlayerContext
+        final Method isConnectedToWifi;
+        final Method isEnhancedAudioEnabled;
+        final Method getAudioQualitySetting;
+        final Method getDolbyAtmosState;
+        final Method isLosslessEnabledBase;
+        final Method shouldStreamHlsAlways;
+        final Method getHlsVariant;
+        final Method getPreferredVariant;
+        final Method audioQualityGetValue;
+        final Method isDolbyAtmosAvailableNoArg;
+        final Method isDolbyAtmosAvailableWithCaps;
+
+        // TrackSelector family
+        final Class<?> playerTrackSelector;
+        final Field selectorPlayerContext;
+        final Field selectorTargetedFormats;
+        final Field selectorPlayer;
+        final Field selectorAudioCapabilities;
+        final Field selectorRenderers;
+        final Method isAac;
+        final Method isAlac;
+        final Method isDolbyAtmosStream;
+        final Method getCurrentItem;
+        final Method selectorParseLong;
+        final Method findRenderer;
+        final Method mappingSelectTracks;
+        final Method getParameters;
+        final Method selectAllTracks;
+        final Method defaultSelectTracks;
+
+        // ExoPlayer data types
+        final Constructor<?> definitionCtor;
+        final Constructor<?> audioTrackScoreCtor;
+        final Field trackGroupArrayLength;
+        final Field trackGroupLength;
+        final Field formatSampleRate;
+        final Field formatBitDepth;
+        final Field formatBitrate;
+        final Field formatChannelCount;
+        final Field formatSampleMimeType;
+        final Field formatCodecs;
+        final Field scoreWithinConstraints;
+        final Field exceedAudioConstraints;
+        final Field periodUid;
+        final Field periodWindowSeq;
+        final Field pairSecond;
+        final Method trackGroupArrayGet;
+        final Method trackGroupGetFormat;
+        final Method mappedRendererType;
+        final Method mappedTrackGroups;
+        final Method getRendererDisabled;
+        final Method rendererCapTrackType;
+        final Method rendererCapSupportsFormat;
+        final Method rendererGetState;
+        final Method selectionLength;
+        final Method selectionGetFormat;
+        final Method makeSourceError;
+
+        // PlayerMediaItem & PlayerQueueItem
+        final Method itemGetType;
+        final Method itemGetDownloadMediaAssetType;
+        final Method itemIsDownloadedAsset;
+        final Method itemGetSubscriptionStoreId;
+        final Method itemGetPlaybackStoreId;
+        final Method itemGetTitle;
+        final Method itemGetArtistName;
+        final Method queueItemGetItem;
+        final Method queueItemGetPlaybackQueueId;
+
+        // ExoMediaPlayer observation targets
+        final Class<?> exoMediaPlayer;
+        final Field exoPlaybackQueueId;
+        final Field exoPlaybackWindowIndex;
+        final Field exoPlaybackWindowCount;
+        final Field exoPlaybackState;
+        final Field exoPlayWhenReady;
+        final Field exoCurrentQueueItem;
+        final Field exoCurrentWindowDynamic;
+        final Field exoInnerPlayer;
+        final Field exoMediaSource;
+        final Field exoEventHandler;
+        final Field exoTrackSelector;
+        final Method exoGetCurrentPosition;
+        final Method exoGetDuration;
+        final Method exoOnAudioInputFormatChanged;
+        final Method exoOnPositionDiscontinuity;
+        final Method exoOnTimelineChanged;
+        final Method exoOnPlayerStateChanged;
+        final Method exoOnPlaybackQueueChanged;
+        final Method exoPrepareQueue;
+        final Method exoStop;
+        final Method exoRelease;
+
+        // Optional/verified reload targets (nullable with concrete evidence if missing)
+        final ReloadTargets reload;
+        final String reloadUnavailableReason;
+
+        private HostTargets(ClassLoader loader) throws Exception {
+            Class<?> base = load(loader, PLAY + "player.BaseMediaPlayerContext");
+            Class<?> quality = load(loader, PLAY + "model.AudioQuality");
+            Class<?> dolby = load(loader, PLAY + "model.DolbyAtmosState");
+            Class<?> capabilities = load(loader, "com.apple.android.music.util.AudioDeviceCapabilities");
+            Class<?> audioCaps = load(loader, EXO + "audio.AudioCapabilities");
+
+            dolbyAlwaysOn = dolby.getField("ALWAYS_ON").get(null);
+            dolbyOff = dolby.getField("OFF").get(null);
+            for (Mode tier : Settings.TIERS) {
+                qualities.put(tier, quality.getField(tier.quality).get(null));
+            }
+            isConnectedToWifi = method(base, "isConnectedToWifi");
+            isEnhancedAudioEnabled = method(base, "isEnhancedAudioEnabled");
+            getAudioQualitySetting = method(base, "getAudioQualitySetting");
+            getDolbyAtmosState = method(base, "getDolbyAtmosState");
+            isLosslessEnabledBase = method(base, "isLosslessEnabled");
+            shouldStreamHlsAlways = method(base, "shouldStreamHlsAlways");
+            getHlsVariant = method(base, "getHlsVariant", boolean.class);
+            getPreferredVariant = method(base, "getPreferredVariant", boolean.class);
+            audioQualityGetValue = method(quality, "getValue");
+            isDolbyAtmosAvailableNoArg = method(capabilities, "isDolbyAtmosAvailable");
+            isDolbyAtmosAvailableWithCaps = method(capabilities, "isDolbyAtmosAvailable", audioCaps);
+
+            playerTrackSelector = load(loader, PLAY + "player.PlayerTrackSelector");
+            Class<?> mapping = load(loader, EXO + "trackselection.MappingTrackSelector");
+            Class<?> defaultSelector = load(loader, SELECT);
+            Class<?> mapped = load(loader, EXO + "trackselection.MappingTrackSelector$MappedTrackInfo");
+            Class<?> group = load(loader, EXO + "source.TrackGroup");
+            Class<?> groups = load(loader, EXO + "source.TrackGroupArray");
+            Class<?> format = load(loader, EXO + "Format");
+            Class<?> params = load(loader, SELECT + "$Parameters");
+            Class<?> period = load(loader, EXO + "source.MediaSource$MediaPeriodId");
+            Class<?> timeline = load(loader, EXO + "Timeline");
+            Class<?> rendererCap = load(loader, EXO + "RendererCapabilities");
+            Class<?> renderer = load(loader, EXO + "Renderer");
+            Class<?> rendererCapArray = Array.newInstance(rendererCap, 0).getClass();
+            Class<?> score = load(loader, SELECT + "$AudioTrackScore");
+            Class<?> selection = load(loader, EXO + "trackselection.TrackSelection");
+            Class<?> definition = load(loader, EXO + "trackselection.TrackSelection$Definition");
+            Class<?> exoError = load(loader, EXO + "ExoPlaybackException");
+            Class<?> item = load(loader, PLAY + "model.PlayerMediaItem");
+            Class<?> queueItem = load(loader, PLAY + "model.PlayerQueueItem");
+            Class<?> queueManager = load(loader, PLAY + "queue.PlaybackQueueManager");
+            Class<?> queueProvider = load(loader, PLAY + "queue.PlaybackQueueItemProvider");
+
+            selectorPlayerContext = field(playerTrackSelector, "playerContext");
+            selectorTargetedFormats = field(playerTrackSelector, "targetedTrackFormat");
+            selectorPlayer = field(playerTrackSelector, "player");
+            selectorAudioCapabilities = field(playerTrackSelector, "audioCapabilities");
+            selectorRenderers = field(playerTrackSelector, "renderers");
+            isAac = method(playerTrackSelector, "isAac", format);
+            isAlac = method(playerTrackSelector, "isAlac", format);
+            isDolbyAtmosStream = method(playerTrackSelector, "isDolbyAtmosStream", format);
+            getCurrentItem = method(playerTrackSelector, "getCurrentItem", period);
+            selectorParseLong = method(playerTrackSelector, "parseLong", String.class);
+            findRenderer = method(playerTrackSelector, "findRenderer", rendererCapArray, group, int[].class, boolean.class);
+            mappingSelectTracks = method(mapping, "selectTracks", rendererCapArray, groups, period, timeline);
+            getParameters = method(defaultSelector, "getParameters");
+            selectAllTracks = method(defaultSelector, "selectAllTracks", mapped, int[][][].class, int[].class, params, period);
+            defaultSelectTracks = method(defaultSelector, "selectTracks", mapped, int[][][].class, int[].class, period);
+
+            definitionCtor = definition.getConstructor(group, int[].class);
+            audioTrackScoreCtor = score.getConstructor(format, params, int.class);
+            trackGroupArrayLength = groups.getField("length");
+            trackGroupLength = group.getField("length");
+            formatSampleRate = format.getField("sampleRate");
+            formatBitDepth = format.getField("bitDepth");
+            formatBitrate = format.getField("bitrate");
+            formatChannelCount = format.getField("channelCount");
+            formatSampleMimeType = format.getField("sampleMimeType");
+            formatCodecs = format.getField("codecs");
+            scoreWithinConstraints = score.getField("isWithinConstraints");
+            exceedAudioConstraints = params.getField("exceedAudioConstraintsIfNecessary");
+            periodUid = period.getField("periodUid");
+            periodWindowSeq = period.getField("windowSequenceNumber");
+            pairSecond = load(loader, "android.util.Pair").getField("second");
+            trackGroupArrayGet = method(groups, "get", int.class);
+            trackGroupGetFormat = method(group, "getFormat", int.class);
+            mappedRendererType = method(mapped, "getRendererType", int.class);
+            mappedTrackGroups = method(mapped, "getTrackGroups", int.class);
+            getRendererDisabled = method(params, "getRendererDisabled", int.class);
+            rendererCapTrackType = method(rendererCap, "getTrackType");
+            rendererCapSupportsFormat = method(rendererCap, "supportsFormat", format);
+            rendererGetState = method(renderer, "getState");
+            selectionLength = method(selection, "length");
+            selectionGetFormat = method(selection, "getFormat", int.class);
+            makeSourceError = method(exoError, "createForSource", IOException.class);
+
+            itemGetType = method(item, "getType");
+            itemGetDownloadMediaAssetType = method(item, "getDownloadMediaAssetType");
+            itemIsDownloadedAsset = method(item, "isDownloadedAsset");
+            itemGetSubscriptionStoreId = method(item, "getSubscriptionStoreId");
+            itemGetPlaybackStoreId = method(item, "getPlaybackStoreId");
+            itemGetTitle = method(item, "getTitle");
+            itemGetArtistName = method(item, "getArtistName");
+            queueItemGetItem = method(queueItem, "getItem");
+            queueItemGetPlaybackQueueId = method(queueItem, "getPlaybackQueueId");
+
+            exoMediaPlayer = load(loader, PLAY + "player.ExoMediaPlayer");
+            exoPlaybackQueueId = field(exoMediaPlayer, "playbackQueueId");
+            exoPlaybackWindowIndex = field(exoMediaPlayer, "playbackWindowIndex");
+            exoPlaybackWindowCount = field(exoMediaPlayer, "playbackWindowCount");
+            exoPlaybackState = field(exoMediaPlayer, "playbackState");
+            exoPlayWhenReady = field(exoMediaPlayer, "playWhenReady");
+            exoCurrentQueueItem = field(exoMediaPlayer, "currentQueueItem");
+            exoCurrentWindowDynamic = field(exoMediaPlayer, "currentWindowDynamic");
+            exoInnerPlayer = field(exoMediaPlayer, "player");
+            exoMediaSource = field(exoMediaPlayer, "mediaSource");
+            exoEventHandler = field(exoMediaPlayer, "eventHandler");
+            exoTrackSelector = field(exoMediaPlayer, "trackSelector");
+            exoGetCurrentPosition = method(exoMediaPlayer, "getCurrentPosition");
+            exoGetDuration = method(exoMediaPlayer, "getDuration");
+            exoOnAudioInputFormatChanged = method(exoMediaPlayer, "onAudioInputFormatChanged", Object.class, format);
+            exoOnPositionDiscontinuity = method(exoMediaPlayer, "onPositionDiscontinuity", int.class);
+            exoOnTimelineChanged = method(exoMediaPlayer, "onTimelineChanged", timeline, int.class);
+            exoOnPlayerStateChanged = method(exoMediaPlayer, "onPlayerStateChanged", boolean.class, int.class);
+            exoOnPlaybackQueueChanged = method(exoMediaPlayer, "onPlaybackQueueChanged", queueManager, int.class);
+            exoPrepareQueue = method(exoMediaPlayer, "prepare", queueProvider, int.class, boolean.class, int.class);
+            exoStop = method(exoMediaPlayer, "stop");
+            exoRelease = method(exoMediaPlayer, "release");
+
+            ReloadTargets resolvedReload = null;
+            String missingReload = null;
+            try {
+                resolvedReload = new ReloadTargets(loader, exoMediaPlayer, queueManager);
+            } catch (Throwable error) {
+                missingReload = "宿主缺少安全重载接口：" + error.getMessage();
+            }
+            this.reload = resolvedReload;
+            this.reloadUnavailableReason = missingReload;
+        }
+
+        static HostTargets resolve(ClassLoader loader) throws Exception {
+            try {
+                return new HostTargets(loader);
+            } catch (ClassNotFoundException | NoSuchMethodException | NoSuchFieldException missing) {
+                throw new PluginUnsupportedException("当前宿主版本缺少选轨所需目标：" + missing.getMessage());
+            }
+        }
+    }
+
+    private static final class ReloadTargets {
+        final Field exoQueueManager;
+        final Field exoDataSourceFactory;
+        final Field exoAssetRequestManager;
+        final Field exoPlaybackEventControl;
+        final Field exoDrmManager;
+        final Method exoConvertPlayerState;
+        final Constructor<?> listenerDelegateCtor;
+        final boolean listenerDelegateTakesTwoArgs;
+        final Constructor<?> queueMediaSourceCtor;
+        final Method exoPrepare;
+        final Method playerSeekTo;
+        final Method handlerPost;
+
+        ReloadTargets(ClassLoader loader, Class<?> exoMediaPlayer, Class<?> queueManager) throws Exception {
+            exoQueueManager = field(exoMediaPlayer, "playbackQueueManager");
+            exoDataSourceFactory = field(exoMediaPlayer, "dataSourceFactory");
+            exoAssetRequestManager = field(exoMediaPlayer, "assetRequestManager");
+            exoPlaybackEventControl = field(exoMediaPlayer, "playbackEventControl");
+            exoDrmManager = field(exoMediaPlayer, "drmManager");
+            exoConvertPlayerState = method(exoMediaPlayer, "convertPlayerState", int.class, boolean.class);
+
+            Class<?> delegateImpl = load(loader, PLAY + "player.ExoMediaPlayer$ListenerDelegateImpl");
+            Constructor<?> ctor;
+            boolean twoArgs;
+            try {
+                ctor = delegateImpl.getDeclaredConstructor(exoMediaPlayer, exoMediaPlayer);
+                twoArgs = true;
+            } catch (NoSuchMethodException oneArgFallback) {
+                ctor = delegateImpl.getDeclaredConstructor(exoMediaPlayer);
+                twoArgs = false;
+            }
+            ctor.setAccessible(true);
+            listenerDelegateCtor = ctor;
+            listenerDelegateTakesTwoArgs = twoArgs;
+
+            Class<?> queueMediaSource = load(loader, PLAY + "player.mediasource.PlaybackQueueMediaSource");
+            Class<?> dataSourceFactory = load(loader, PLAY + "player.datasource.PlayerDataSourceFactory");
+            Class<?> assetRequestManager = load(loader, PLAY + "player.mediasource.PlaybackAssetRequestManager");
+            Class<?> positionProvider = load(loader, PLAY + "player.PlayerMediaItemPositionProvider");
+            Class<?> eventControl = load(loader, PLAY + "player.PlaybackEventControl");
+            Class<?> listenerDelegate = load(loader, PLAY + "player.MediaPlayer$ListenerDelegate");
+            Class<?> prepareListener = load(loader, PLAY + "player.mediasource.MediaSourcePrepareListener");
+            Class<?> drmManager = load(loader, EXO + "drm.appledrm.DrmManager");
+            queueMediaSourceCtor = queueMediaSource.getDeclaredConstructor(
+                    queueManager, dataSourceFactory, assetRequestManager, positionProvider,
+                    int.class, eventControl, listenerDelegate, prepareListener, drmManager);
+            queueMediaSourceCtor.setAccessible(true);
+
+            Class<?> exoPlayerType = load(loader, EXO + "ExoPlayer");
+            Class<?> mediaSourceType = load(loader, EXO + "source.MediaSource");
+            exoPrepare = method(exoPlayerType, "prepare", mediaSourceType, boolean.class, boolean.class);
+            playerSeekTo = findMethod(exoPlayerType, "seekTo", int.class, long.class);
+            Class<?> handlerType = load(loader, "android.os.Handler");
+            handlerPost = findMethod(handlerType, "post", Runnable.class);
+        }
+
+        Object createReplacementMediaSource(HostTargets t, Object exoPlayer) throws Exception {
+            int state = t.exoPlaybackState.getInt(exoPlayer);
+            boolean ready = t.exoPlayWhenReady.getBoolean(exoPlayer);
+            int convertedState = (int) exoConvertPlayerState.invoke(null, state, ready);
+            Object delegate = listenerDelegateTakesTwoArgs
+                    ? listenerDelegateCtor.newInstance(exoPlayer, exoPlayer)
+                    : listenerDelegateCtor.newInstance(exoPlayer);
+            return queueMediaSourceCtor.newInstance(
+                    exoQueueManager.get(exoPlayer),
+                    exoDataSourceFactory.get(exoPlayer),
+                    exoAssetRequestManager.get(exoPlayer),
+                    null, // Do not re-apply bookmark start position during an in-song quality switch.
+                    convertedState,
+                    exoPlaybackEventControl.get(exoPlayer),
+                    delegate,
+                    exoPlayer,
+                    exoDrmManager.get(exoPlayer));
+        }
+    }
+
+    private static Class<?> load(ClassLoader loader, String name) throws ClassNotFoundException {
+        return Class.forName(name, false, loader);
+    }
+
+    private static Method method(Class<?> owner, String name, Class<?>... args) throws NoSuchMethodException {
+        Method m = owner.getDeclaredMethod(name, args);
+        m.setAccessible(true);
+        return m;
+    }
+
+    private static Method findMethod(Class<?> owner, String name, Class<?>... args) throws NoSuchMethodException {
+        try {
+            Method m = owner.getMethod(name, args);
+            m.setAccessible(true);
+            return m;
+        } catch (NoSuchMethodException ignored) {
+            return method(owner, name, args);
+        }
+    }
+
+    private static Field field(Class<?> owner, String name) throws NoSuchFieldException {
+        Field f = owner.getDeclaredField(name);
+        f.setAccessible(true);
+        return f;
+    }
+}

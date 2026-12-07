@@ -6,6 +6,10 @@ parser.add_argument('--sdk',required=True,type=Path)
 parser.add_argument('--gradle-cache',type=Path,default=Path.home()/'.gradle/caches/modules-2/files-2.1')
 args=parser.parse_args()
 root=Path(__file__).resolve().parent
+manifest=json.loads((root/'plugin.json').read_text(encoding='utf8'))
+source=root/'src'/Path(*manifest['entryClass'].split('.')[:-1])
+java_sources=sorted(source.rglob('*.java'))
+kotlin_sources=sorted(source.rglob('*.kt'))
 cache=args.gradle_cache
 out=(root/'build').resolve();out.mkdir(exist_ok=True)
 refs=[]
@@ -38,12 +42,12 @@ cp=os.pathsep.join(map(str,refs))
 def run(args):
  argfile=out/'args.txt';argfile.write_text('\n'.join('"'+str(a).replace('\\','/').replace('"','\\"')+'"' for a in args),encoding='utf8')
  subprocess.run([str(jdk/'java.exe'),'@'+str(argfile)],check=True)
-run(['-Xmx2g','-cp',os.pathsep.join([str(compiler),cp]),'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler','-no-stdlib','-no-reflect','-jvm-target','17','-Xplugin='+str(compose),'-classpath',cp,'-d',str(classes),*map(str,(root/'src').rglob('*.kt')),*map(str,(root/'src').rglob('*.java'))])
-javac_args=out/'javac.txt';javac_args.write_text('\n'.join('"'+str(a).replace('\\','/')+'"' for a in ['--release','17','-encoding','UTF-8','-cp',str(classes)+os.pathsep+cp,'-d',str(classes),*map(str,(root/'src').rglob('*.java'))]),encoding='utf8')
+run(['-Xmx2g','-cp',os.pathsep.join([str(compiler),cp]),'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler','-no-stdlib','-no-reflect','-jvm-target','17','-Xplugin='+str(compose),'-classpath',cp,'-d',str(classes),*map(str,kotlin_sources),*map(str,java_sources)])
+javac_args=out/'javac.txt';javac_args.write_text('\n'.join('"'+str(a).replace('\\','/')+'"' for a in ['--release','17','-encoding','UTF-8','-cp',str(classes)+os.pathsep+cp,'-d',str(classes),*map(str,java_sources)]),encoding='utf8')
 subprocess.run([str(jdk/'javac.exe'),'@'+str(javac_args)],check=True)
 with zipfile.ZipFile(out/'plugin.jar','w') as z:
  for f in classes.rglob('*.class'):z.write(f,f.relative_to(classes).as_posix())
 run(['-cp',str(sdk/'build-tools/37.0.0/lib/d8.jar'),'com.android.tools.r8.D8','--release','--min-api','26','--lib',str(android),*[v for f in refs if f!=android for v in ('--classpath',str(f))],'--output',str(out/'code.jar'),str(out/'plugin.jar')])
-with zipfile.ZipFile(root/'AudioEnhancer-0.6.0.zip','w',zipfile.ZIP_DEFLATED) as z:
+with zipfile.ZipFile(root/('AudioEnhancer-'+manifest['versionName']+'.zip'),'w',zipfile.ZIP_DEFLATED) as z:
  z.write(root/'plugin.json','plugin.json');z.write(out/'code.jar','code.jar');z.write(root/'LICENSE','assets/licenses/LICENSE');z.write(root/'THIRD_PARTY_NOTICES.md','assets/licenses/THIRD_PARTY_NOTICES.md')
 print('BUILT')
