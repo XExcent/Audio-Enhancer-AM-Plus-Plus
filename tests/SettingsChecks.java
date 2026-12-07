@@ -54,6 +54,23 @@ public final class SettingsChecks {
                         "saved child values survive master off");
             }
         }
+
+        // Verify all three runtime-effect save toasts and feature timing classification.
+        check("已保存并启用设置".equals(QualityPlugin.SAVED_ON), "SAVED_ON wording");
+        check("已保存并停用设置".equals(QualityPlugin.SAVED_OFF), "SAVED_OFF wording");
+        check("已保存设置，重启 Apple Music 后启用或停用".equals(QualityPlugin.SAVED_RESTART), "SAVED_RESTART wording");
+        check(QualityPlugin.SAVED_RESTART.equals(QualityPlugin.saveToast(QualityPlugin.EffectTiming.RESTART_REQUIRED, true)),
+                "restart toast ON");
+        check(QualityPlugin.SAVED_RESTART.equals(QualityPlugin.saveToast(QualityPlugin.EffectTiming.RESTART_REQUIRED, false)),
+                "restart toast OFF");
+        for (Settings.Feature feature : Settings.Feature.values()) {
+            check(QualityPlugin.effectTiming(feature) == QualityPlugin.EffectTiming.IMMEDIATE,
+                    "effectTiming IMMEDIATE for " + feature);
+            check(QualityPlugin.SAVED_ON.equals(QualityPlugin.saveToast(feature, true)),
+                    "saveToast ON for " + feature);
+            check(QualityPlugin.SAVED_OFF.equals(QualityPlugin.saveToast(feature, false)),
+                    "saveToast OFF for " + feature);
+        }
         System.out.println(count + " configuration checks passed");
     }
 }

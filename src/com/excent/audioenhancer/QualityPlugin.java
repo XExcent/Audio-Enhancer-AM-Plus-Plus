@@ -8,8 +8,33 @@ import java.util.function.Consumer;
 import static com.excent.audioenhancer.Settings.Feature.*;
 
 public final class QualityPlugin extends AmppPlugin {
-    private static final String SAVED_ON = "已保存并启用设置";
-    private static final String SAVED_OFF = "已保存并停用设置";
+    static final String SAVED_ON = "已保存并启用设置";
+    static final String SAVED_OFF = "已保存并停用设置";
+    static final String SAVED_RESTART = "已保存设置，重启 Apple Music 后启用或停用";
+
+    enum EffectTiming {
+        IMMEDIATE,
+        RESTART_REQUIRED
+    }
+
+    /**
+     * All 10 switches dynamically install or close AM++ hooks at runtime via HookRegistrationScope
+     * without requiring a full Apple Music process restart. Mid-session scope boundaries (next track,
+     * next AudioTrack.play(), next DownloadService lifecycle, next q8.qb.l() bind, or re-entering an
+     * already-open 1st-level SettingsFragment) apply without restarting the app process.
+     */
+    static EffectTiming effectTiming(Settings.Feature feature) {
+        if (feature == null) throw new IllegalArgumentException("Expected a feature");
+        return EffectTiming.IMMEDIATE;
+    }
+
+    static String saveToast(Settings.Feature feature, boolean checked) {
+        return saveToast(effectTiming(feature), checked);
+    }
+
+    static String saveToast(EffectTiming timing, boolean checked) {
+        return timing == EffectTiming.RESTART_REQUIRED ? SAVED_RESTART : (checked ? SAVED_ON : SAVED_OFF);
+    }
     private PluginContext runtime;
     private SettingsStore store;
     private volatile Settings config = Settings.defaults();
@@ -77,7 +102,7 @@ public final class QualityPlugin extends AmppPlugin {
         try {
             apply(module, next);
             errors.remove(module);
-            return checked ? SAVED_ON : SAVED_OFF;
+            return saveToast(feature, checked);
         } catch (Exception | LinkageError failure) {
             config = previous;
             try {

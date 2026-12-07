@@ -260,6 +260,16 @@ final class PlaybackSession {
         }
     }
 
+    static final class PolicyOverride {
+        final ControlMode mode;
+        final Mode manualMode;
+
+        PolicyOverride(ControlMode mode, Mode manualMode) {
+            this.mode = mode;
+            this.manualMode = manualMode;
+        }
+    }
+
     private static final class PeriodKey {
         final long queueId;
         final long windowSeq;
@@ -415,6 +425,20 @@ final class PlaybackSession {
         synchronized (lock) { return buildSnapshotLocked(); }
     }
 
+    PolicyOverride activePolicyOverride() {
+        synchronized (lock) {
+            if (active && activeQueueId >= 0) {
+                if (overrideState == ControlMode.MANUAL && manualMode != null) {
+                    return new PolicyOverride(ControlMode.MANUAL, manualMode);
+                }
+                if (overrideState == ControlMode.NATIVE_BYPASS) {
+                    return new PolicyOverride(ControlMode.NATIVE_BYPASS, null);
+                }
+            }
+            return new PolicyOverride(ControlMode.NATIVE, null);
+        }
+    }
+
     Runnable addListener(Consumer<Snapshot> listener) {
         Objects.requireNonNull(listener, "listener");
         synchronized (lock) {
@@ -547,10 +571,14 @@ final class PlaybackSession {
                 // Ignore stale decoder callback from the previous period before our reload selected tracks.
                 return;
             }
-            putRecentFormatLocked(queueId, format);
+            FormatInfo effective = format;
             if (queueId == activeQueueId) {
-                boolean changed = !Objects.equals(this.actualFormat, format) || this.switching;
-                this.actualFormat = format;
+                effective = normalizeIncomingFormatLocked(format);
+            }
+            putRecentFormatLocked(queueId, effective);
+            if (queueId == activeQueueId) {
+                boolean changed = !Objects.equals(this.actualFormat, effective) || this.switching;
+                this.actualFormat = effective;
                 this.switching = false;
                 if (changed) {
                     revision++;
@@ -559,6 +587,44 @@ final class PlaybackSession {
             }
         }
         if (notify != null) dispatch(notify);
+    }
+
+    private FormatInfo normalizeIncomingFormatLocked(FormatInfo incoming) {
+        if (incoming.mode != null || selectedFormat == null || selectedFormat.mode == null) {
+            return incoming;
+        }
+        if (!sameCodecFamily(incoming, selectedFormat)) {
+            return incoming;
+        }
+        return new FormatInfo(
+                selectedFormat.mode,
+                incoming.mimeType != null ? incoming.mimeType : selectedFormat.mimeType,
+                incoming.codecs != null ? incoming.codecs : selectedFormat.codecs,
+                incoming.sampleRate > 0 ? incoming.sampleRate : selectedFormat.sampleRate,
+                incoming.bitDepth > 0 ? incoming.bitDepth : selectedFormat.bitDepth,
+                incoming.bitrate > 0 ? incoming.bitrate : selectedFormat.bitrate,
+                incoming.channelCount > 0 ? incoming.channelCount : selectedFormat.channelCount);
+    }
+
+    private static boolean sameCodecFamily(FormatInfo a, FormatInfo b) {
+        if (isAacFormat(a) && isAacFormat(b)) return true;
+        if (isAlacFormat(a) && isAlacFormat(b)) return true;
+        return isAtmosFormat(a) && isAtmosFormat(b);
+    }
+
+    private static boolean isAacFormat(FormatInfo f) {
+        return "audio/mp4a-latm".equals(f.mimeType)
+                || "audio/mp4a".equals(f.mimeType)
+                || "audio/aac".equals(f.mimeType)
+                || (f.codecs != null && f.codecs.startsWith("mp4a"));
+    }
+
+    private static boolean isAlacFormat(FormatInfo f) {
+        return "audio/alac".equals(f.mimeType) || "alac".equals(f.codecs);
+    }
+
+    private static boolean isAtmosFormat(FormatInfo f) {
+        return "audio/eac3-joc".equals(f.mimeType) || "ec-3".equals(f.codecs);
     }
 
     /**

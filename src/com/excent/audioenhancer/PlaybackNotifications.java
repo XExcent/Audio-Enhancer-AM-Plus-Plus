@@ -49,7 +49,7 @@ final class PlaybackNotifications implements AutoCloseable {
                     int hz = rate.getInt(f), bits = depth.getInt(f), bps = bitrate.getInt(f);
                     String label;
                     if ("audio/eac3-joc".equals(mime.get(f))) label = "空间音频 · Dolby Atmos";
-                    else if (alac.equals(codec.get(f))) label = hz > 48000 ? "高解析度无损" : "无损";
+                    else if ("audio/alac".equals(mime.get(f)) || alac.equals(codec.get(f))) label = hz > 48000 ? "高解析度无损" : "无损";
                     else if ("audio/mp4a-latm".equals(mime.get(f))) label = bps <= 0 ? "AAC" : bps >= 256000 ? "高质量 AAC" : "高效 AAC";
                     else label = String.valueOf(mime.get(f));
                     String detail = label + (hz > 0 ? " · " + hz + " Hz" : "")
@@ -63,15 +63,26 @@ final class PlaybackNotifications implements AutoCloseable {
         }
         Announce announce = new Announce();
         registrations.add(runtime.getHooks().observe(player.getDeclaredMethod("onAudioInputFormatChanged", Object.class, format), new PluginObserver() {
-            @Override public void after(PluginObservation call) throws Exception {
-                Object[] args = call.getArguments();
-                if (!(args[0] instanceof Long) || args[1] == null) return;
-                State state = state(call.getReceiver());
-                synchronized (state) {
-                    state.formats.put((Long)args[0], args[1]);
-                    while (state.formats.size() > 16) state.formats.remove(state.formats.keySet().iterator().next());
+            @Override public void after(PluginObservation call) {
+                try {
+                    Object owner = call.getReceiver();
+                    Object[] args = call.getArguments();
+                    if (owner == null || args.length < 2 || !(args[0] instanceof Long) || args[1] == null) return;
+                    long queueId = (Long) args[0];
+                    if (queueId <= 0L) {
+                        long live = queue.getLong(owner);
+                        if (live > 0L) queueId = live;
+                    }
+                    if (queueId < 0L) return;
+                    State state = state(owner);
+                    synchronized (state) {
+                        state.formats.put(queueId, args[1]);
+                        while (state.formats.size() > 16) state.formats.remove(state.formats.keySet().iterator().next());
+                    }
+                    announce.show(owner);
+                } catch (Throwable error) {
+                    runtime.log("音轨提示监听解码格式失败", error);
                 }
-                announce.show(call.getReceiver());
             }
         }));
         for (Method event : new Method[]{
@@ -80,12 +91,20 @@ final class PlaybackNotifications implements AutoCloseable {
                 player.getDeclaredMethod("onRenderedAudioFirstFrame"),
                 player.getDeclaredMethod("onPositionDiscontinuity", int.class)}) {
             registrations.add(runtime.getHooks().observe(event, new PluginObserver() {
-                @Override public void after(PluginObservation call) throws Exception {
-                    if (event.getName().equals("onPositionDiscontinuity") && (int)call.getArguments()[0] == 0) {
-                        State state = state(call.getReceiver());
-                        synchronized (state) { state.shown = ""; }
+                @Override public void after(PluginObservation call) {
+                    try {
+                        Object owner = call.getReceiver();
+                        if (owner == null) return;
+                        Object[] args = call.getArguments();
+                        if (event.getName().equals("onPositionDiscontinuity")
+                                && args.length > 0 && args[0] instanceof Integer && (Integer) args[0] == 0) {
+                            State state = state(owner);
+                            synchronized (state) { state.shown = ""; }
+                        }
+                        announce.show(owner);
+                    } catch (Throwable error) {
+                        runtime.log("音轨提示监听播放状态失败", error);
                     }
-                    announce.show(call.getReceiver());
                 }
             }));
         }
@@ -98,15 +117,21 @@ final class PlaybackNotifications implements AutoCloseable {
         Method stop = player.getDeclaredMethod("stop");
         Handler main = new Handler(Looper.getMainLooper());
         return runtime.getHooks().hook(player.getDeclaredMethod("onPlayerError", errorType), false, new PluginHook() {
-            @Override public void before(PluginCall call) throws Exception {
-                Throwable error = (Throwable)call.getArguments()[0];
-                for (int i = 0; error != null && i < 16; i++, error = error.getCause()) {
-                    if (error instanceof NoTrackException) {
-                        stop.invoke(call.getReceiver());
-                        call.returnResult(null);
-                        main.post(() -> Toast.makeText(runtime.getApplication(), "无可选择的音轨，已停止播放", Toast.LENGTH_LONG).show());
-                        return;
+            @Override public void before(PluginCall call) {
+                try {
+                    Object[] args = call.getArguments();
+                    if (args.length < 1 || !(args[0] instanceof Throwable)) return;
+                    Throwable error = (Throwable) args[0];
+                    for (int i = 0; error != null && i < 16; i++, error = error.getCause()) {
+                        if (error instanceof NoTrackException) {
+                            stop.invoke(call.getReceiver());
+                            call.returnResult(null);
+                            main.post(() -> Toast.makeText(runtime.getApplication(), "无可选择的音轨，已停止播放", Toast.LENGTH_LONG).show());
+                            return;
+                        }
                     }
+                } catch (Throwable failure) {
+                    runtime.log("处理无可选音轨停止失败", failure);
                 }
             }
         });

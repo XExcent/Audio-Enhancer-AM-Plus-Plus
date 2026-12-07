@@ -30,6 +30,9 @@ def verify_apk_contract(apk_path: Path, aapt2_path: Path):
         "string/ax_dolby_atmos",
         "string/settings_streaming_option_high_quality_title",
         "string/settings_streaming_option_high_efficiency_title",
+        "string/settings_dolby_atmos_preference_title",
+        "string/setting_dolby_atmos_download_title",
+        "string/settings_audio_quality_preference_title",
         "layout/player_progress_seek_bar",
         "layout/dialog_quality_disclosure",
     ]
@@ -69,24 +72,58 @@ def verify_apk_contract(apk_path: Path, aapt2_path: Path):
                 return s
             def get_type(i):
                 return get_str(struct.unpack_from("<I", d, t_off + i * 4)[0])
+            target_classes = {
+                "Lq8/qb;", "Lq8/pb;", "Lcom/apple/android/music/player/Y0;",
+                "Lcom/apple/android/music/player/e1;", "Lcom/apple/android/music/common/R0;",
+                "Lcom/apple/android/music/common/r;", "LM9/p;",
+                "Lcom/apple/android/music/settings2/model/SettingsViewModel;",
+                "Lcom/apple/android/music/settings2/model/AudioQualitySettingsViewModel;",
+                "Lcom/apple/android/music/settings2/model/b$a;",
+                "Lcom/apple/android/music/settings2/model/b$b$b;",
+                "Lcom/apple/android/music/settings2/model/b$b$e;",
+                "Lcom/apple/android/music/playback/player/datasource/PlayerHlsDataSourceFactory;",
+                "Lcom/apple/android/music/playback/util/HlsDownloadInfo;",
+                "Lcom/apple/android/music/playback/player/PlayerTrackSelector;",
+                "Lcom/apple/android/music/playback/player/BaseMediaPlayerContext;",
+            }
             for i in range(c_cnt):
                 ci = struct.unpack_from("<I", d, c_off + i * 32)[0]
                 cn = get_type(ci)
-                if cn in ("Lq8/qb;", "Lq8/pb;", "Lcom/apple/android/music/player/Y0;", "Lcom/apple/android/music/player/e1;", "Lcom/apple/android/music/common/R0;", "LM9/p;"):
+                if cn in target_classes:
                     found_classes.add(cn)
             for i in range(m_cnt):
                 ci, pi, ni = struct.unpack_from("<HHI", d, m_off + i * 8)
                 cn = get_type(ci)
-                if cn in ("Lq8/qb;", "Lcom/apple/android/music/player/e1;", "Lcom/apple/android/music/common/R0;", "Lcom/apple/android/music/common/r;", "LM9/p;"):
+                if cn in target_classes:
                     found_methods.add((cn, get_str(ni)))
             for i in range(f_cnt):
                 ci, ti, ni = struct.unpack_from("<HHI", d, f_off + i * 8)
                 cn = get_type(ci)
-                if cn in ("Lq8/qb;", "Lq8/pb;", "Lcom/apple/android/music/player/Y0;"):
+                if cn in target_classes:
                     found_fields.add((cn, get_str(ni)))
 
-    expected_classes = {"Lq8/qb;", "Lq8/pb;", "Lcom/apple/android/music/player/Y0;", "Lcom/apple/android/music/player/e1;", "LM9/p;"}
-    expected_methods = {("Lq8/qb;", "l"), ("LM9/p;", "a")}
+    expected_classes = {
+        "Lq8/qb;", "Lq8/pb;", "Lcom/apple/android/music/player/Y0;",
+        "Lcom/apple/android/music/player/e1;", "LM9/p;",
+        "Lcom/apple/android/music/settings2/model/SettingsViewModel;",
+        "Lcom/apple/android/music/settings2/model/AudioQualitySettingsViewModel;",
+        "Lcom/apple/android/music/settings2/model/b$a;",
+        "Lcom/apple/android/music/settings2/model/b$b$b;",
+        "Lcom/apple/android/music/settings2/model/b$b$e;",
+        "Lcom/apple/android/music/playback/player/datasource/PlayerHlsDataSourceFactory;",
+        "Lcom/apple/android/music/playback/util/HlsDownloadInfo;",
+        "Lcom/apple/android/music/playback/player/PlayerTrackSelector;",
+    }
+    expected_methods = {
+        ("Lq8/qb;", "l"), ("LM9/p;", "a"),
+        ("Lcom/apple/android/music/settings2/model/SettingsViewModel;", "getPreferenceItems"),
+        ("Lcom/apple/android/music/settings2/model/AudioQualitySettingsViewModel;", "getPreferenceItems"),
+        ("Lcom/apple/android/music/playback/player/datasource/PlayerHlsDataSourceFactory;", "getDedicateDownloadedPlaylist"),
+        ("Lcom/apple/android/music/playback/util/HlsDownloadInfo;", "isValid"),
+        ("Lcom/apple/android/music/playback/player/PlayerTrackSelector;", "findRenderer"),
+        ("Lcom/apple/android/music/playback/player/PlayerTrackSelector;", "shouldCrossFadeToNextItem"),
+        ("Lcom/apple/android/music/playback/player/BaseMediaPlayerContext;", "canMakeNetworkRequestWithCurrentConditions"),
+    }
     has_presenter_context_k = any(
         (owner, "K") in found_methods
         for owner in ("Lcom/apple/android/music/player/e1;", "Lcom/apple/android/music/common/r;", "Lcom/apple/android/music/common/R0;")
@@ -97,6 +134,26 @@ def verify_apk_contract(apk_path: Path, aapt2_path: Path):
         ("Lq8/pb;", "X"), ("Lq8/pb;", "Y"), ("Lq8/pb;", "Z"), ("Lq8/pb;", "b0"),
         ("Lq8/pb;", "g0"), ("Lq8/pb;", "h0"), ("Lq8/qb;", "n0"),
         ("Lcom/apple/android/music/player/Y0;", "W"),
+        ("Lcom/apple/android/music/playback/player/datasource/PlayerHlsDataSourceFactory;", "hlsDownloadInfo"),
+        ("Lcom/apple/android/music/playback/player/datasource/PlayerHlsDataSourceFactory;", "playerContext"),
+        ("Lcom/apple/android/music/playback/player/PlayerTrackSelector;", "fadeControl"),
+        ("Lcom/apple/android/music/settings2/model/b$a;", "a"),
+        ("Lcom/apple/android/music/settings2/model/b$a;", "c"),
+        ("Lcom/apple/android/music/settings2/model/b$a;", "d"),
+        ("Lcom/apple/android/music/settings2/model/b$b$e;", "b"),
+        ("Lcom/apple/android/music/settings2/model/b$b$e;", "c"),
+        ("Lcom/apple/android/music/settings2/model/b$b$e;", "d"),
+        ("Lcom/apple/android/music/settings2/model/b$b$e;", "e"),
+        ("Lcom/apple/android/music/settings2/model/b$b$e;", "f"),
+        ("Lcom/apple/android/music/settings2/model/b$b$b;", "b"),
+        ("Lcom/apple/android/music/settings2/model/b$b$b;", "c"),
+        ("Lcom/apple/android/music/settings2/model/b$b$b;", "d"),
+        ("Lcom/apple/android/music/settings2/model/b$b$b;", "e"),
+        ("Lcom/apple/android/music/settings2/model/b$b$b;", "f"),
+        ("Lcom/apple/android/music/settings2/model/b$b$b;", "g"),
+        ("Lcom/apple/android/music/settings2/model/b$b$b;", "h"),
+        ("Lcom/apple/android/music/settings2/model/b$b$b;", "i"),
+        ("Lcom/apple/android/music/settings2/model/b$b$b;", "j"),
     }
     if not expected_classes.issubset(found_classes):
         raise AssertionError(f"Missing 1626 classes: {expected_classes - found_classes}")
@@ -169,14 +226,14 @@ def main():
             argfile.write_text("\n".join('"' + str(a).replace("\\", "/").replace('"', '\\"') + '"' for a in jargs), encoding="utf8")
             subprocess.run([java_exe, "@" + str(argfile)], check=True)
 
-        print("==> Compiling full workspace (Kotlin 2.4.10 + Compose + Java 17) into isolated temp dir...")
+        print("==> Compiling full workspace (Kotlin 2.4.10 + Compose + Java 21) into isolated temp dir...")
         source_root = repo / "src/com/excent/audioenhancer"
         kt_files = sorted(source_root.rglob("*.kt"))
         java_files = sorted(source_root.rglob("*.java"))
         run_java(
             ["-Xmx2g", "-cp", os.pathsep.join([str(compiler), cp]),
              "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler",
-             "-no-stdlib", "-no-reflect", "-jvm-target", "17",
+             "-no-stdlib", "-no-reflect", "-jvm-target", "21",
              "-Xplugin=" + str(compose),
              "-classpath", cp, "-d", str(classes),
              *map(str, kt_files), *map(str, java_files)],
@@ -185,7 +242,7 @@ def main():
         javac_args = out / "javac.args"
         javac_args.write_text(
             "\n".join('"' + str(a).replace("\\", "/") + '"' for a in [
-                "--release", "17", "-encoding", "UTF-8",
+                "--release", "21", "-encoding", "UTF-8",
                 "-cp", str(classes) + os.pathsep + cp,
                 "-d", str(classes), *map(str, java_files)
             ]),
@@ -236,11 +293,12 @@ def main():
             str(repo / "tests/MenuAndPlayerBadgeTest.java"),
             str(repo / "tests/SettingsChecks.java"),
             str(repo / "tests/StreamSelectionChecks.java"),
+            str(repo / "tests/NativeQualityPageChecks.java"),
         ]
         tjavac = out / "test-javac.args"
         tjavac.write_text(
             "\n".join('"' + str(a).replace("\\", "/") + '"' for a in [
-                "--release", "17", "-encoding", "UTF-8",
+                "--release", "21", "-encoding", "UTF-8",
                 "-cp", test_cp, "-d", str(test_classes), *test_sources
             ]),
             encoding="utf8",
@@ -262,7 +320,7 @@ def main():
         shim_classes = out / "shim-classes"
         shim_classes.mkdir()
         subprocess.run([
-            javac_exe, "--release", "17", "-d", str(shim_classes),
+            javac_exe, "--release", "21", "-d", str(shim_classes),
             str(shim_dir / "android/os/Looper.java"),
             str(shim_dir / "android/os/Handler.java"),
         ], check=True)
@@ -272,7 +330,7 @@ def main():
         if args.backdrop_host_jar:
             test_cmd.append(str(args.backdrop_host_jar))
         run_java(test_cmd[1:], "menu-test")
-        for suite in ("SettingsChecks", "StreamSelectionChecks"):
+        for suite in ("SettingsChecks", "StreamSelectionChecks", "NativeQualityPageChecks"):
             run_java(["-cp", run_cp, "com.excent.audioenhancer." + suite], suite)
 
         if args.apk:

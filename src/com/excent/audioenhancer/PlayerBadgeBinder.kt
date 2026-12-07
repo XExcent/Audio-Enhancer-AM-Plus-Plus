@@ -108,7 +108,11 @@ internal class PlayerBadgeBinder(
             override fun after(call: PluginObservation) {
                 if (closed || call.throwable != null) return
                 val binding = call.receiver ?: return
-                onBindingExecuted(binding)
+                try {
+                    onBindingExecuted(binding)
+                } catch (error: Throwable) {
+                    runtime.log("播放器音质标识绑定失败", error)
+                }
             }
         })
     }

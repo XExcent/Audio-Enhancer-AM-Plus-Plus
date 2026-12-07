@@ -323,15 +323,26 @@ public final class MenuIntegration implements AutoCloseable {
         fallbackFormatRegs.add(runtime.getHooks().observe(
                 player.getDeclaredMethod("onAudioInputFormatChanged", Object.class, format),
                 new PluginObserver() {
-                    @Override public void after(PluginObservation call) throws Exception {
-                        Object[] args = call.getArguments();
-                        if (!(args[0] instanceof Long) || args[1] == null) return;
-                        FallbackPlayerState st = fallbackState(call.getReceiver());
-                        synchronized (st) {
-                            st.formats.put((Long) args[0], args[1]);
-                            while (st.formats.size() > 16) st.formats.remove(st.formats.keySet().iterator().next());
+                    @Override public void after(PluginObservation call) {
+                        try {
+                            Object owner = call.getReceiver();
+                            Object[] args = call.getArguments();
+                            if (owner == null || args.length < 2 || !(args[0] instanceof Long) || args[1] == null) return;
+                            long queueId = (Long) args[0];
+                            if (queueId <= 0L) {
+                                long live = queueField.getLong(owner);
+                                if (live > 0L) queueId = live;
+                            }
+                            if (queueId < 0L) return;
+                            FallbackPlayerState st = fallbackState(owner);
+                            synchronized (st) {
+                                st.formats.put(queueId, args[1]);
+                                while (st.formats.size() > 16) st.formats.remove(st.formats.keySet().iterator().next());
+                            }
+                            publisher.publish(owner);
+                        } catch (Throwable error) {
+                            runtime.log("菜单扩展标识监听解码格式失败", error);
                         }
-                        publisher.publish(call.getReceiver());
                     }
                 }));
         for (java.lang.reflect.Method event : new java.lang.reflect.Method[]{
@@ -339,8 +350,13 @@ public final class MenuIntegration implements AutoCloseable {
                 player.getDeclaredMethod("onRenderedAudioFirstFrame"),
                 player.getDeclaredMethod("onPositionDiscontinuity", int.class)}) {
             fallbackFormatRegs.add(runtime.getHooks().observe(event, new PluginObserver() {
-                @Override public void after(PluginObservation call) throws Exception {
-                    publisher.publish(call.getReceiver());
+                @Override public void after(PluginObservation call) {
+                    try {
+                        Object owner = call.getReceiver();
+                        if (owner != null) publisher.publish(owner);
+                    } catch (Throwable error) {
+                        runtime.log("菜单扩展标识监听播放状态失败", error);
+                    }
                 }
             }));
         }

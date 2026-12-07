@@ -42,8 +42,8 @@ cp=os.pathsep.join(map(str,refs))
 def run(args):
  argfile=out/'args.txt';argfile.write_text('\n'.join('"'+str(a).replace('\\','/').replace('"','\\"')+'"' for a in args),encoding='utf8')
  subprocess.run([str(jdk/'java.exe'),'@'+str(argfile)],check=True)
-run(['-Xmx2g','-cp',os.pathsep.join([str(compiler),cp]),'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler','-no-stdlib','-no-reflect','-jvm-target','17','-Xplugin='+str(compose),'-classpath',cp,'-d',str(classes),*map(str,kotlin_sources),*map(str,java_sources)])
-javac_args=out/'javac.txt';javac_args.write_text('\n'.join('"'+str(a).replace('\\','/')+'"' for a in ['--release','17','-encoding','UTF-8','-cp',str(classes)+os.pathsep+cp,'-d',str(classes),*map(str,java_sources)]),encoding='utf8')
+run(['-Xmx2g','-cp',os.pathsep.join([str(compiler),cp]),'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler','-no-stdlib','-no-reflect','-jvm-target','21','-Xplugin='+str(compose),'-classpath',cp,'-d',str(classes),*map(str,kotlin_sources),*map(str,java_sources)])
+javac_args=out/'javac.txt';javac_args.write_text('\n'.join('"'+str(a).replace('\\','/')+'"' for a in ['--release','21','-encoding','UTF-8','-cp',str(classes)+os.pathsep+cp,'-d',str(classes),*map(str,java_sources)]),encoding='utf8')
 subprocess.run([str(jdk/'javac.exe'),'@'+str(javac_args)],check=True)
 with zipfile.ZipFile(out/'plugin.jar','w') as z:
  for f in classes.rglob('*.class'):z.write(f,f.relative_to(classes).as_posix())

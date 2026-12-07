@@ -13,12 +13,9 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import androidx.activity.ComponentDialog
 import androidx.activity.OnBackPressedCallback
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.consumeWindowInsets
@@ -29,11 +26,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
@@ -58,7 +55,8 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import java.lang.ref.WeakReference
-import kotlin.math.roundToInt
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.delay
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
@@ -66,23 +64,35 @@ import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.ScrollBehavior
 import top.yukonga.miuix.kmp.basic.SmallTopAppBar
 import top.yukonga.miuix.kmp.basic.TopAppBar
-import top.yukonga.miuix.kmp.nav.runtime.NavProgrammaticEasing
+import top.yukonga.miuix.kmp.nav.core.NavDisplay
+import top.yukonga.miuix.kmp.nav.core.NavKey
+import top.yukonga.miuix.kmp.nav.core.navBackStackOf
+import top.yukonga.miuix.kmp.nav.transition.NavSwipeDirection
+import top.yukonga.miuix.kmp.nav.transition.NavTransitions
 import top.yukonga.miuix.kmp.theme.ColorSchemeMode
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.theme.ThemeController
 
 private const val SETTINGS_WIDE_WIDTH_DP = 600
 
+private object SettingsWindowRootKey : NavKey
+private data class SettingsWindowPageKey(val id: Long) : NavKey
+
+private val nextWindowPageId = AtomicLong(0L)
+
 /**
  * Standalone fullscreen settings window attached to the host Activity token.
- * Owns its own ComponentDialog AndroidX view-tree owners, theme synchronization,
- * back handling, and deterministic disposal.
+ * Owns its own ComponentDialog AndroidX view-tree owners, Miuix NavDisplay predictive back,
+ * theme synchronization, and deterministic disposal.
  */
 internal class SettingsPageWindow private constructor(
     private val dialog: ComponentDialog,
     private val composeView: ComposeView,
     private val backCallback: OnBackPressedCallback,
-    private val visible: androidx.compose.runtime.MutableState<Boolean>,
+    private val popRequested: androidx.compose.runtime.MutableState<Boolean>,
+    private val pageEntered: androidx.compose.runtime.MutableState<Boolean>,
+    private val hasPushedPage: () -> Boolean,
+    private val popPushedPage: () -> Unit,
     private val onClosed: () -> Unit,
 ) {
     private var released = false
@@ -97,13 +107,19 @@ internal class SettingsPageWindow private constructor(
             closeImmediately()
             return
         }
-        visible.value = false
+        if (popRequested.value) return
+        popRequested.value = true
+        if (hasPushedPage()) {
+            popPushedPage()
+        } else if (!pageEntered.value) {
+            runCatching { dialog.dismiss() }
+        }
     }
 
     /** Immediate teardown for session close / host detach without waiting for animation. */
     fun closeImmediately() {
         if (released) return
-        visible.value = false
+        popRequested.value = true
         runCatching {
             if (dialog.isShowing) dialog.dismiss()
         }
@@ -145,14 +161,21 @@ internal class SettingsPageWindow private constructor(
             dialog.setOwnerActivity(activity)
             dialog.setCanceledOnTouchOutside(false)
 
-            val visible = mutableStateOf(true)
+            val backStack = navBackStackOf().apply { add(SettingsWindowRootKey) }
+            val pageKey = SettingsWindowPageKey(nextWindowPageId.incrementAndGet())
+            val popRequested = mutableStateOf(false)
+            val pageEntered = mutableStateOf(false)
             val configuration = mutableStateOf(initialConfig)
             var windowHandle: SettingsPageWindow? = null
             val requestBack: () -> Unit = { windowHandle?.requestClose() }
 
+            // Fallback callback sits below NavDisplay's PredictiveBackHandlerWithSessions while backStack.size > 1,
+            // and absorbs stray back presses during exit settle so the pop transition cannot be cut off.
             val backCallback = object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
-                    if (visible.value) requestBack()
+                    if (!popRequested.value) {
+                        requestBack()
+                    }
                 }
             }.also { dialog.onBackPressedDispatcher.addCallback(it) }
 
@@ -172,45 +195,66 @@ internal class SettingsPageWindow private constructor(
                         },
                     ) {
                         MiuixTheme(controller = themeController) {
-                            val progress = remember { Animatable(0f) }
-                            val showing = visible.value
-                            val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
-                            LaunchedEffect(showing) {
-                                progress.animateTo(
-                                    targetValue = if (showing) 1f else 0f,
-                                    animationSpec = tween(500, easing = NavProgrammaticEasing),
-                                )
-                                if (!showing) {
-                                    runCatching { dialog.dismiss() }
+                            val swipeDirection = if (LocalLayoutDirection.current == LayoutDirection.Rtl) {
+                                NavSwipeDirection.RightToLeft
+                            } else {
+                                NavSwipeDirection.LeftToRight
+                            }
+                            LaunchedEffect(Unit) {
+                                if (!popRequested.value && backStack.size == 1) {
+                                    pageEntered.value = true
+                                    backStack.add(pageKey)
+                                } else if (popRequested.value) {
+                                    runCatching {
+                                        if (dialog.isShowing) dialog.dismiss()
+                                    }
                                 }
                             }
-                            Box(
-                                Modifier.fillMaxSize().drawBehind {
-                                    drawRect(Color.Black.copy(alpha = 0.16f * progress.value))
-                                },
-                            ) {
-                                Box(
-                                    Modifier.fillMaxSize().graphicsLayer {
-                                        val direction = if (rtl) -1f else 1f
-                                        translationX = (direction * (1f - progress.value) * size.width)
-                                            .roundToInt()
-                                            .toFloat()
-                                    },
-                                ) {
-                                    SettingsWindowScaffold(
-                                        title = title,
-                                        onBack = requestBack,
-                                        content = content,
-                                    )
+                            val closing = popRequested.value
+                            val stackCount = backStack.size
+                            LaunchedEffect(closing, stackCount) {
+                                if (closing && stackCount <= 1) {
+                                    delay(700L)
+                                    runCatching {
+                                        if (dialog.isShowing) dialog.dismiss()
+                                    }
                                 }
-                                if (!showing) {
-                                    Box(Modifier.matchParentSize().pointerInput(Unit) {
-                                        awaitPointerEventScope {
-                                            while (true) {
-                                                awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }
+                            }
+                            NavDisplay(
+                                backStack = backStack,
+                                modifier = Modifier.fillMaxSize(),
+                                onBack = requestBack,
+                                transition = NavTransitions.MiuixDefault,
+                            ) {
+                                entry<SettingsWindowRootKey> {
+                                    Box(Modifier.fillMaxSize())
+                                }
+                                entry<SettingsWindowPageKey>(swipeDismiss = swipeDirection) {
+                                    DisposableEffect(Unit) {
+                                        onDispose {
+                                            if (popRequested.value) {
+                                                runCatching {
+                                                    if (dialog.isShowing) dialog.dismiss()
+                                                }
                                             }
                                         }
-                                    })
+                                    }
+                                    Box(Modifier.fillMaxSize()) {
+                                        SettingsWindowScaffold(
+                                            title = title,
+                                            onBack = requestBack,
+                                            content = content,
+                                        )
+                                        if (popRequested.value) {
+                                            Box(Modifier.matchParentSize().pointerInput(Unit) {
+                                                awaitPointerEventScope {
+                                                    while (true) {
+                                                        awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }
+                                                    }
+                                                }
+                                            })
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -241,7 +285,14 @@ internal class SettingsPageWindow private constructor(
                 dialog = dialog,
                 composeView = composeView,
                 backCallback = backCallback,
-                visible = visible,
+                popRequested = popRequested,
+                pageEntered = pageEntered,
+                hasPushedPage = { backStack.size > 1 },
+                popPushedPage = {
+                    if (backStack.size > 1) {
+                        backStack.removeAt(backStack.lastIndex)
+                    }
+                },
                 onClosed = onClosed,
             )
             windowHandle = handle

@@ -158,6 +158,11 @@ public final class StreamSelectionChecks {
             r.testManualAndRestoreNativeAndPauseSeekRepeatAndPreload(loader);
             r.testDownloadedLocalTracks(loader);
             r.testUnavailablePlayerStateAndReloadFailureRollback(loader);
+            r.testHlsCacheDedicatedPlaylistUnblocking(loader);
+            r.testOffFramePolicyHonorsManualAndNativeBypass(loader);
+            r.testLibraryStaleDownloadLocationNotMisclassified(loader);
+            r.testRendererFamilyAndCrossFadeGating(loader);
+            r.testZeroPeriodIdAndMissingCodecMetadataFallback(loader);
             return r.count;
         }
 
@@ -380,15 +385,15 @@ public final class StreamSelectionChecks {
             ok(sAuto.automaticApplied && sAuto.automaticMode == Mode.HI_RES, "starts on AUTOMATIC HI_RES");
             long sid1 = sAuto.sessionId;
 
-            // 1. Manual ATMOS overrides automatic; ms-vs-us seek guard fires
+            // 1. Manual ATMOS overrides automatic; early-position ms-vs-us guard uses resetPosition=true (no seekTo)
             int preparesBefore = world.reloadPrepareCount();
             PlaybackSession.SwitchResult toAtmos = ss.selectMode(sid1, Mode.ATMOS);
             ok(toAtmos.status == PlaybackSession.SwitchResult.Status.APPLIED, "manual ATMOS accepted");
             world.drainEventHandler();
             ok(world.reloadPrepareCount() == preparesBefore + 1, "fresh PlaybackQueueMediaSource prepared");
-            ok(world.lastPrepareResetPosition() == false && world.lastPrepareResetState() == false,
-                    "prepare called with (false, false)");
-            ok(world.lastSeekToPosMs() == 100L, "1626 ms-vs-us seek guard called seekTo(window, 100)");
+            ok(world.lastPrepareResetPosition() == true && world.lastPrepareResetState() == false,
+                    "early-position guard passes prepare(src, resetPosition=true, resetState=false)");
+            ok(world.lastSeekToPosMs() == -1L, "no premature seekTo during pending prepare");
             PlaybackSession.Snapshot sAtmos = ss.snapshot();
             ok(sAtmos.sessionId == sid1, "sessionId stable after manual switch");
             ok(sAtmos.controlMode == PlaybackSession.ControlMode.MANUAL && sAtmos.manualMode == Mode.ATMOS,
@@ -404,12 +409,14 @@ public final class StreamSelectionChecks {
             ok(ss.snapshot().sessionId == sid1 && ss.snapshot().manualMode == Mode.ATMOS,
                     "pause/resume/seek/timeline-refresh preserve manual override");
 
-            // 3. Switch while PAUSED: switching clears on STATE_READY and actualFormat updates without waiting for resume
+            // 3. Switch while PAUSED: normal position preserves position (resetPosition=false) and clears switching on STATE_READY
             world.firePlayerStateChanged(false, 3); // pause
             world.deferAudioFormatCallback = true;
             PlaybackSession.SwitchResult pausedSwitch = ss.selectMode(sid1, Mode.LOSSLESS);
             ok(pausedSwitch.status == PlaybackSession.SwitchResult.Status.APPLIED, "paused manual switch accepted");
             world.drainEventHandler();
+            ok(world.lastPrepareResetPosition() == false && world.lastPrepareResetState() == false,
+                    "normal-position reload passes prepare(src, resetPosition=false, resetState=false)");
             // Simulate ExoPlayer reaching STATE_READY while still paused (no onAudioInputFormatChanged yet)
             world.firePlayerStateChanged(false, 3);
             PlaybackSession.Snapshot pausedSnap = ss.snapshot();
@@ -609,6 +616,209 @@ public final class StreamSelectionChecks {
                     "selectMode returns HOST_UNAVAILABLE without pretending success");
             ok(ss.snapshot().controlMode == PlaybackSession.ControlMode.NATIVE, "state unmutated");
 
+            ss.close();
+        }
+
+        private void testHlsCacheDedicatedPlaylistUnblocking(ClassLoader loader) throws Throwable {
+            FakeRuntime rt = new FakeRuntime(loader);
+            HostWorld world = new HostWorld(loader, rt);
+            world.setNetworkReachable(true);
+
+            // Inactive / unstarted: passes through unchanged
+            ok("cached_high.m3u8".equals(world.callGetDedicateDownloadedPlaylist("cached_high.m3u8", false)),
+                    "inactive plugin preserves dedicated cached playlist");
+
+            Settings cfg = Settings.defaults().withSwitch(Settings.Feature.QUALITY, true);
+            StreamSelection ss = new StreamSelection(rt.contextProxy(), () -> cfg);
+            ss.start();
+
+            // Online streaming with cached single-variant manifest -> unblocked (returns null)
+            ok(world.callGetDedicateDownloadedPlaylist("cached_high.m3u8", false) == null,
+                    "active plugin unblocks cached streaming single-variant playlist");
+
+            // Offline download (hlsDownloadInfo.isValid() == true) -> preserved
+            ok("offline_dl.m3u8".equals(world.callGetDedicateDownloadedPlaylist("offline_dl.m3u8", true)),
+                    "active plugin preserves real offline download manifest");
+
+            // Offline network conditions -> cached playlist preserved
+            world.setNetworkReachable(false);
+            ok("cached_high.m3u8".equals(world.callGetDedicateDownloadedPlaylist("cached_high.m3u8", false)),
+                    "offline mode preserves cached playlist");
+            world.setNetworkReachable(true);
+
+            // After close(): restored to host behavior
+            ss.close();
+            ok("cached_high.m3u8".equals(world.callGetDedicateDownloadedPlaylist("cached_high.m3u8", false)),
+                    "closing StreamSelection restores dedicated playlist behavior");
+        }
+
+        private void testOffFramePolicyHonorsManualAndNativeBypass(ClassLoader loader) throws Throwable {
+            FakeRuntime rt = new FakeRuntime(loader);
+            HostWorld world = new HostWorld(loader, rt);
+            world.setNativePrefs("HIGH_QUALITY", "OFF", false);
+            world.setDeviceCapabilities(true, true);
+            world.setWifi(true);
+
+            // 1. Menu-only mode (QUALITY OFF, QUICK_MENU ON)
+            Settings menuOnly = Settings.defaults()
+                    .withSwitch(Settings.Feature.MENU, true)
+                    .withSwitch(Settings.Feature.QUICK_MENU, true);
+            StreamSelection ss = new StreamSelection(rt.contextProxy(), () -> menuOnly);
+            ss.start();
+
+            Object song = world.newSongItem("7001", "OffFrame Song", "Artist", false);
+            world.playSong(701L, song, world.allFiveFormats());
+            PlaybackSession.Snapshot s1 = ss.snapshot();
+
+            // Select MANUAL(HI_RES) and check BaseMediaPlayerContext getters OUTSIDE SelectionFrame (frame == null)
+            ss.selectMode(s1.sessionId, Mode.HI_RES);
+            ok("HIGH_RES_LOSSLESS".equals(world.callGetAudioQualitySetting()),
+                    "off-frame menu-only manual HI_RES overrides audioQuality");
+            ok("OFF".equals(world.callGetDolbyAtmosState()),
+                    "off-frame menu-only manual HI_RES disables Atmos");
+            ok(world.callIsLosslessEnabled(),
+                    "off-frame menu-only manual HI_RES enables Lossless");
+            ok(world.callGetHlsVariant(false) == 5 && world.callGetPreferredVariant(false) == 5,
+                    "off-frame menu-only manual HI_RES returns variant 5");
+
+            // Switch to MANUAL(ATMOS) and check off-frame getters
+            world.drainEventHandler();
+            ss.selectMode(s1.sessionId, Mode.ATMOS);
+            ok("ALWAYS_ON".equals(world.callGetDolbyAtmosState()),
+                    "off-frame menu-only manual ATMOS sets ALWAYS_ON");
+            ok(world.callGetHlsVariant(false) == 4 && world.callGetPreferredVariant(true) == 4,
+                    "off-frame menu-only manual ATMOS returns variant 4");
+            world.drainEventHandler();
+            ss.close();
+
+            // 2. Auto + Menu mode: NATIVE_BYPASS must restore native prefs off-frame too!
+            Settings autoPlusMenu = Settings.defaults()
+                    .withSwitch(Settings.Feature.QUALITY, true)
+                    .withSwitch(Settings.Feature.MENU, true)
+                    .withSwitch(Settings.Feature.QUICK_MENU, true)
+                    .withRoute(Settings.Scene.WIFI, Settings.defaults().stored(Settings.Scene.WIFI).toggle(Mode.HI_RES, true));
+            StreamSelection ss2 = new StreamSelection(rt.contextProxy(), () -> autoPlusMenu);
+            ss2.start();
+            world.playSong(702L, song, world.allFiveFormats());
+            PlaybackSession.Snapshot s2 = ss2.snapshot();
+            ss2.restoreNative(s2.sessionId);
+            ok("HIGH_QUALITY".equals(world.callGetAudioQualitySetting()),
+                    "off-frame NATIVE_BYPASS returns native HIGH_QUALITY");
+            ok("OFF".equals(world.callGetDolbyAtmosState()),
+                    "off-frame NATIVE_BYPASS returns native OFF atmos");
+            ok(!world.callIsLosslessEnabled(),
+                    "off-frame NATIVE_BYPASS returns native lossless=false");
+            world.drainEventHandler();
+            ss2.close();
+        }
+
+        private void testLibraryStaleDownloadLocationNotMisclassified(ClassLoader loader) throws Exception {
+            FakeRuntime rt = new FakeRuntime(loader);
+            HostWorld world = new HostWorld(loader, rt);
+            world.setNativePrefs("HIGH_QUALITY", "OFF", false);
+            world.setDeviceCapabilities(true, true);
+            world.setWifi(true);
+
+            Settings cfg = Settings.defaults()
+                    .withSwitch(Settings.Feature.QUALITY, true)
+                    .withRoute(Settings.Scene.WIFI, Settings.defaults().stored(Settings.Scene.WIFI).toggle(Mode.LOSSLESS, true));
+            StreamSelection ss = new StreamSelection(rt.contextProxy(), () -> cfg);
+            ss.start();
+
+            // Simulated LibraryMediaItem where isDownloadedAsset() returns true (non-empty stale downloadLocation),
+            // but getDownloadMediaAssetType() == 0 (no actual downloaded file on disk).
+            Object staleLibraryItem = world.newItemWithFlags("8001", "Stale DL", "Artist", 0, true);
+            world.playSong(801L, staleLibraryItem, world.allFiveFormats());
+            PlaybackSession.Snapshot snap = ss.snapshot();
+            ok(!snap.item.downloaded, "dlType==0 item not misclassified as downloaded despite isDownloadedAsset()==true");
+            ok(snap.controlMode == PlaybackSession.ControlMode.AUTOMATIC && snap.automaticMode == Mode.LOSSLESS,
+                    "stale-download library song still receives automatic quality selection");
+
+            Object realDownloaded = world.newItemWithFlags("8002", "Real DL", "Artist", 2, true);
+            world.playSong(802L, realDownloaded, List.of(world.fmtHigh()));
+            ok(ss.snapshot().item.downloaded && ss.snapshot().controlMode == PlaybackSession.ControlMode.NATIVE,
+                    "dlType==2 item still treated as downloaded");
+
+            ss.close();
+        }
+
+        private void testRendererFamilyAndCrossFadeGating(ClassLoader loader) throws Exception {
+            FakeRuntime rt = new FakeRuntime(loader);
+            HostWorld world = new HostWorld(loader, rt);
+            world.setNativePrefs("HIGH_QUALITY", "OFF", false);
+            world.setDeviceCapabilities(true, true);
+            world.setWifi(true);
+
+            // Configure 3 renderers:
+            //   r=0: SVAudioRendererV2 (AAC+ALAC), active (state=1)
+            //   r=1: SVAudioRendererV2 (AAC+ALAC), idle (state=0)
+            //   r=2: SVMediaCodecAudioRenderer (AAC+ATMOS), idle (state=0)
+            world.configureThreeRenderers(1, 0, 0);
+
+            Settings cfg = Settings.defaults()
+                    .withSwitch(Settings.Feature.QUALITY, true)
+                    .withSwitch(Settings.Feature.MENU, true)
+                    .withSwitch(Settings.Feature.QUICK_MENU, true)
+                    .withRoute(Settings.Scene.WIFI, Settings.defaults().stored(Settings.Scene.WIFI).toggle(Mode.HIGH, true));
+            StreamSelection ss = new StreamSelection(rt.contextProxy(), () -> cfg);
+            ss.start();
+
+            Object song1 = world.newSongItem("9001", "Gapless AAC", "Artist", false);
+            // Crossfade OFF: must keep SVAudioRendererV2 r=0 (neither idle r=1 nor SVMediaCodecAudioRenderer r=2 steals AAC!)
+            world.setCrossFade(false, false);
+            world.playSong(901L, song1, List.of(world.fmtHigh()));
+            ok(world.lastSelectedRendererIndex() == 0,
+                    "crossfade OFF keeps active SVAudioRendererV2 (0), got " + world.lastSelectedRendererIndex());
+
+            // Crossfade ON: prefers idle same-family SVAudioRendererV2 r=1, NOT SVMediaCodecAudioRenderer r=2!
+            world.configureThreeRenderers(1, 0, 0);
+            world.setCrossFade(true, true);
+            world.playSong(902L, song1, List.of(world.fmtHigh()));
+            ok(world.lastSelectedRendererIndex() == 1,
+                    "crossfade ON prefers idle SVAudioRendererV2 (1), got " + world.lastSelectedRendererIndex());
+
+            // Crossfade ON when only SVMediaCodecAudioRenderer (r=2) is idle (r=0,1 both active): must NOT steal AAC!
+            world.configureThreeRenderers(1, 1, 0);
+            world.setCrossFade(true, true);
+            world.playSong(903L, song1, List.of(world.fmtHigh()));
+            ok(world.lastSelectedRendererIndex() == 0,
+                    "crossfade ON never lets SVMediaCodecAudioRenderer steal AAC from SVAudioRendererV2, got " + world.lastSelectedRendererIndex());
+
+            ss.close();
+        }
+
+        private void testZeroPeriodIdAndMissingCodecMetadataFallback(ClassLoader loader) throws Exception {
+            FakeRuntime rt = new FakeRuntime(loader);
+            HostWorld world = new HostWorld(loader, rt);
+            world.setNativePrefs("HIGH_QUALITY", "OFF", false);
+            world.setDeviceCapabilities(true, true);
+            world.setWifi(true);
+
+            Settings cfg = Settings.defaults()
+                    .withSwitch(Settings.Feature.QUALITY, true)
+                    .withSwitch(Settings.Feature.MENU, true)
+                    .withSwitch(Settings.Feature.QUICK_MENU, true)
+                    .withRoute(Settings.Scene.WIFI, Settings.defaults().stored(Settings.Scene.WIFI).toggle(Mode.HIGH, true));
+            StreamSelection ss = new StreamSelection(rt.contextProxy(), () -> cfg);
+            ss.start();
+
+            // 1. Play HIGH AAC; suppress auto format callback, then deliver periodId=0L with bitrate=0 decoder Format
+            world.deferAudioFormatCallback = true;
+            Object song = world.newSongItem("9501", "Decoder Metadata Test", "Artist", false);
+            world.playSong(951L, song, world.allFiveFormats());
+            Object aacDecoderFmt = world.newCustomFormat("audio/mp4a-latm", null, 44100, 0, 0, 2);
+            world.fireAudioInputFormatChanged(0L, aacDecoderFmt); // periodId == 0L!
+            PlaybackSession.Snapshot snapAac = ss.snapshot();
+            ok(snapAac.actualFormat != null && snapAac.actualFormat.mode == Mode.HIGH && snapAac.actualFormat.bitrate == 256000,
+                    "periodId=0L fell back to live queueId and preserved selected AAC HIGH mode/bitrate");
+
+            // 2. ALAC format with codecs == null (sampleMimeType == "audio/alac") classifies accurately
+            Object alacNoCodec = world.newCustomFormat("audio/alac", null, 96000, 24, 0, 2);
+            world.fireAudioInputFormatChanged(0L, alacNoCodec);
+            ok(ss.snapshot().actualFormat != null && ss.snapshot().actualFormat.mode == Mode.HI_RES,
+                    "audio/alac with null codecs classified as HI_RES");
+
+            world.deferAudioFormatCallback = false;
             ss.close();
         }
 
@@ -823,9 +1033,11 @@ public final class StreamSelectionChecks {
                 setField(innerPlayer, "seekHook", (Consumer<Object[]>) args -> lastSeekPosMs = (long) args[1]);
 
                 // Wire renderers: 0 = SVAudioRendererV2 (AAC+ALAC), 1 = SVMediaCodecAudioRenderer (Atmos+AAC)
-                Object r0 = cls(EXO + "Renderer").getDeclaredConstructor(int.class, boolean.class, boolean.class)
+                Object r0 = cls("com.apple.android.music.playback.renderer.SVAudioRendererV2")
+                        .getDeclaredConstructor(int.class, boolean.class, boolean.class)
                         .newInstance(1, true, false); // ALAC + AAC
-                Object r1 = cls(EXO + "Renderer").getDeclaredConstructor(int.class, boolean.class, boolean.class)
+                Object r1 = cls("com.apple.android.music.playback.renderer.SVMediaCodecAudioRenderer")
+                        .getDeclaredConstructor(int.class, boolean.class, boolean.class)
                         .newInstance(1, false, true); // Atmos + AAC
                 Object rendererArray = Array.newInstance(cls(EXO + "Renderer"), 2);
                 Array.set(rendererArray, 0, r0);
@@ -900,6 +1112,36 @@ public final class StreamSelectionChecks {
                 setField(playerContext, "wifi", wifi);
             }
 
+            void setNetworkReachable(boolean reachable) throws Exception {
+                setField(playerContext, "canMakeNetworkRequest", reachable);
+            }
+
+            void setCrossFade(boolean fadeEnabled, boolean crossFadeToNext) throws Exception {
+                Object fc = getField(selector, "fadeControl");
+                setField(fc, "crossFadeEnabled", fadeEnabled);
+                setField(selector, "crossFadeToNext", crossFadeToNext);
+            }
+
+            void configureThreeRenderers(int s0, int s1, int s2) throws Exception {
+                Object r0 = cls("com.apple.android.music.playback.renderer.SVAudioRendererV2")
+                        .getDeclaredConstructor(int.class, boolean.class, boolean.class)
+                        .newInstance(1, true, false);
+                Object r1 = cls("com.apple.android.music.playback.renderer.SVAudioRendererV2")
+                        .getDeclaredConstructor(int.class, boolean.class, boolean.class)
+                        .newInstance(1, true, false);
+                Object r2 = cls("com.apple.android.music.playback.renderer.SVMediaCodecAudioRenderer")
+                        .getDeclaredConstructor(int.class, boolean.class, boolean.class)
+                        .newInstance(1, false, true);
+                setField(r0, "state", s0);
+                setField(r1, "state", s1);
+                setField(r2, "state", s2);
+                Object arr = Array.newInstance(cls(EXO + "Renderer"), 3);
+                Array.set(arr, 0, r0);
+                Array.set(arr, 1, r1);
+                Array.set(arr, 2, r2);
+                setField(selector, "renderers", arr);
+            }
+
             void setLiveStream(boolean live) throws Exception {
                 setField(exoMediaPlayer, "currentWindowDynamic", live);
             }
@@ -953,10 +1195,39 @@ public final class StreamSelectionChecks {
                 return (boolean) rt.dispatch(m, playerContext, new Object[0], () -> m.invoke(playerContext));
             }
 
+            int callGetHlsVariant(boolean flag) throws Throwable {
+                Method m = cls(PLAY + "player.BaseMediaPlayerContext").getDeclaredMethod("getHlsVariant", boolean.class);
+                return (int) rt.dispatch(m, playerContext, new Object[]{flag}, () -> m.invoke(playerContext, flag));
+            }
+
+            int callGetPreferredVariant(boolean flag) throws Throwable {
+                Method m = cls(PLAY + "player.BaseMediaPlayerContext").getDeclaredMethod("getPreferredVariant", boolean.class);
+                return (int) rt.dispatch(m, playerContext, new Object[]{flag}, () -> m.invoke(playerContext, flag));
+            }
+
+            String callGetDedicateDownloadedPlaylist(String cachedManifest, boolean offlineDownload) throws Throwable {
+                Object dlInfo = cls(PLAY + "util.HlsDownloadInfo")
+                        .getDeclaredConstructor(String.class, boolean.class)
+                        .newInstance(offlineDownload ? cachedManifest : null, offlineDownload);
+                Object factory = cls(PLAY + "player.datasource.PlayerHlsDataSourceFactory")
+                        .getDeclaredConstructor(cls(PLAY + "player.MediaPlayerContext"), String.class, cls(PLAY + "util.HlsDownloadInfo"))
+                        .newInstance(playerContext, offlineDownload ? null : cachedManifest, dlInfo);
+                Method m = factory.getClass().getDeclaredMethod("getDedicateDownloadedPlaylist");
+                return (String) rt.dispatch(m, factory, new Object[0], () -> m.invoke(factory));
+            }
+
             Object newSongItem(String storeId, String title, String artist, boolean downloaded) throws Exception {
+                return newItemWithFlags(storeId, title, artist, downloaded ? 2 : 0, downloaded);
+            }
+
+            Object newItemWithFlags(String storeId, String title, String artist, int dlType, boolean downloadedFlag) throws Exception {
                 return cls(PLAY + "model.PlayerMediaItem")
                         .getDeclaredConstructor(String.class, String.class, String.class, int.class, int.class, boolean.class)
-                        .newInstance(storeId, title, artist, 1, downloaded ? 2 : 0, downloaded);
+                        .newInstance(storeId, title, artist, 1, dlType, downloadedFlag);
+            }
+
+            Object newCustomFormat(String mime, String codecs, int rate, int depth, int bitrate, int ch) throws Exception {
+                return newFormat(mime, codecs, rate, depth, bitrate, ch);
             }
 
             Object fmtAtmos() throws Exception { return newFormat("audio/eac3-joc", "ec-3", 48000, 0, 768000, 6); }
@@ -1153,24 +1424,28 @@ public final class StreamSelectionChecks {
                     // Step A: findRenderer maps the single HLS TrackGroup to ONE renderer
                     Method findRenderer = cls(PLAY + "player.PlayerTrackSelector")
                             .getDeclaredMethod("findRenderer", caps.getClass(), tg.getClass(), int[].class, boolean.class);
-                    int defaultRenderer = preferAtmosRendererByDefault ? 1 : 0;
+                    int defaultRenderer = preferAtmosRendererByDefault && renderers.length > 1 ? 1 : 0;
+                    int[] rendererFormatSupports = new int[renderers.length];
                     int chosenRenderer = (int) rt.dispatch(findRenderer, selector,
-                            new Object[]{caps, tg, new int[]{0, 0}, false},
+                            new Object[]{caps, tg, rendererFormatSupports, false},
                             () -> defaultRenderer);
 
                     // Build MappedTrackInfo & support[][][] ONLY for the chosen renderer (just like real ExoPlayer!)
                     Object emptyTga = cls(EXO + "source.TrackGroupArray")
                             .getDeclaredConstructor(tgArr.getClass())
                             .newInstance(Array.newInstance(cls(EXO + "source.TrackGroup"), 0));
-                    Object[] perRendererTga = new Object[]{emptyTga, emptyTga};
+                    Object[] perRendererTga = new Object[renderers.length];
+                    Arrays.fill(perRendererTga, emptyTga);
                     perRendererTga[chosenRenderer] = tga;
+                    int[] rendererTypes = new int[renderers.length];
+                    Arrays.fill(rendererTypes, 1);
                     Object mapped = cls(EXO + "trackselection.MappingTrackSelector$MappedTrackInfo")
                             .getDeclaredConstructor(int[].class, Array.newInstance(tga.getClass(), 0).getClass())
-                            .newInstance(new int[]{1, 1}, toTypedArray(tga.getClass(), perRendererTga));
+                            .newInstance(rendererTypes, toTypedArray(tga.getClass(), perRendererTga));
 
-                    int[][][] support = new int[2][][];
+                    int[][][] support = new int[renderers.length][][];
                     Method supportsFmt = cls(EXO + "RendererCapabilities").getDeclaredMethod("supportsFormat", fmtCls);
-                    for (int r = 0; r < 2; r++) {
+                    for (int r = 0; r < renderers.length; r++) {
                         if (r != chosenRenderer) {
                             support[r] = new int[0][];
                         } else {
@@ -1190,11 +1465,11 @@ public final class StreamSelectionChecks {
                             .getDeclaredMethod("selectAllTracks", mapped.getClass(), int[][][].class, int[].class, params.getClass(), periodId.getClass());
 
                     Object pair = rt.dispatch(defaultSelect, selector,
-                            new Object[]{mapped, support, new int[]{0, 0}, periodId},
+                            new Object[]{mapped, support, new int[renderers.length], periodId},
                             () -> {
                                 Object[] defs = (Object[]) rt.dispatch(selectAll, selector,
-                                        new Object[]{mapped, support, new int[]{0, 0}, params, periodId},
-                                        () -> nativeSelectAllTracks(chosenRenderer, tg, formats, support[chosenRenderer][0]));
+                                        new Object[]{mapped, support, new int[renderers.length], params, periodId},
+                                        () -> nativeSelectAllTracks(renderers.length, chosenRenderer, tg, formats, support[chosenRenderer][0]));
                                 Object selArr = Array.newInstance(cls(EXO + "trackselection.TrackSelection"), defs.length);
                                 for (int r = 0; r < defs.length; r++) {
                                     if (defs[r] != null) {
@@ -1225,7 +1500,7 @@ public final class StreamSelectionChecks {
             }
 
             /** Native Apple Music selection simulation driven by (potentially hooked) BaseMediaPlayerContext methods. */
-            private Object[] nativeSelectAllTracks(int rendererIdx, Object tg, List<Object> formats, int[] sup) throws Throwable {
+            private Object[] nativeSelectAllTracks(int rendererCount, int rendererIdx, Object tg, List<Object> formats, int[] sup) throws Throwable {
                 String quality = callGetAudioQualitySetting();
                 String atmosState = callGetDolbyAtmosState();
                 boolean lossless = callIsLosslessEnabled();
@@ -1246,7 +1521,7 @@ public final class StreamSelectionChecks {
                         bestIdx = i;
                     }
                 }
-                Object defArr = Array.newInstance(cls(EXO + "trackselection.TrackSelection$Definition"), 2);
+                Object defArr = Array.newInstance(cls(EXO + "trackselection.TrackSelection$Definition"), rendererCount);
                 if (bestIdx >= 0) {
                     Object def = cls(EXO + "trackselection.TrackSelection$Definition")
                             .getDeclaredConstructor(tg.getClass(), int[].class)
@@ -1445,11 +1720,12 @@ public final class StreamSelectionChecks {
                 "package com.apple.android.music.playback.player;\n"
               + "import com.apple.android.music.playback.model.*;\n"
               + "public class BaseMediaPlayerContext implements MediaPlayerContext {\n"
-              + "  public boolean wifi = true, enhancedAudio = true, nativeLossless = false;\n"
+              + "  public boolean wifi = true, enhancedAudio = true, nativeLossless = false, canMakeNetworkRequest = true;\n"
               + "  public AudioQuality nativeQuality = AudioQuality.HIGH_QUALITY;\n"
               + "  public DolbyAtmosState nativeAtmos = DolbyAtmosState.OFF;\n"
               + "  public int prefMutations = 0;\n"
               + "  public boolean isConnectedToWifi() { return wifi; }\n"
+              + "  public boolean canMakeNetworkRequestWithCurrentConditions() { return canMakeNetworkRequest; }\n"
               + "  public boolean isEnhancedAudioEnabled() { return enhancedAudio; }\n"
               + "  public AudioQuality getAudioQualitySetting() { return nativeQuality; }\n"
               + "  public DolbyAtmosState getDolbyAtmosState() { return nativeAtmos; }\n"
@@ -1458,6 +1734,29 @@ public final class StreamSelectionChecks {
               + "  public boolean shouldStreamHlsAlways() { return false; }\n"
               + "  public int getHlsVariant(boolean flag) { return nativeQuality.getValue(); }\n"
               + "  public int getPreferredVariant(boolean flag) { return nativeQuality.getValue(); }\n"
+              + "}");
+        s.put("com.apple.android.music.playback.util.HlsDownloadInfo",
+                "package com.apple.android.music.playback.util;\n"
+              + "public class HlsDownloadInfo {\n"
+              + "  private final String playlistManifest; private final boolean valid;\n"
+              + "  public HlsDownloadInfo(String manifest, boolean valid) { this.playlistManifest = manifest; this.valid = valid; }\n"
+              + "  public boolean isValid() { return valid; }\n"
+              + "  public String getPlaylistManifest() { return playlistManifest; }\n"
+              + "}");
+        s.put("com.apple.android.music.playback.player.datasource.PlayerHlsDataSourceFactory",
+                "package com.apple.android.music.playback.player.datasource;\n"
+              + "import com.apple.android.music.playback.player.MediaPlayerContext;\n"
+              + "import com.apple.android.music.playback.util.HlsDownloadInfo;\n"
+              + "public final class PlayerHlsDataSourceFactory {\n"
+              + "  private final MediaPlayerContext playerContext;\n"
+              + "  private final String assetDownloadedName;\n"
+              + "  private final HlsDownloadInfo hlsDownloadInfo;\n"
+              + "  public PlayerHlsDataSourceFactory(MediaPlayerContext pc, String name, HlsDownloadInfo dl) {\n"
+              + "    this.playerContext = pc; this.assetDownloadedName = name; this.hlsDownloadInfo = dl;\n"
+              + "  }\n"
+              + "  public String getDedicateDownloadedPlaylist() {\n"
+              + "    return hlsDownloadInfo.isValid() ? hlsDownloadInfo.getPlaylistManifest() : assetDownloadedName;\n"
+              + "  }\n"
               + "}");
 
         // ExoPlayer core & track selection types
@@ -1483,6 +1782,24 @@ public final class StreamSelectionChecks {
               + "    if (\"audio/eac3-joc\".equals(f.sampleMimeType)) return supportsAtmos ? 4 : 0;\n"
               + "    return 0;\n"
               + "  }\n"
+              + "}");
+        s.put("com.apple.android.music.playback.renderer.SVAudioRendererV2",
+                "package com.apple.android.music.playback.renderer;\n"
+              + "import com.google.android.exoplayer2.Renderer;\n"
+              + "public final class SVAudioRendererV2 extends Renderer {\n"
+              + "  public SVAudioRendererV2(int t, boolean alac, boolean atmos) { super(t, alac, atmos); }\n"
+              + "}");
+        s.put("com.apple.android.music.playback.renderer.SVMediaCodecAudioRenderer",
+                "package com.apple.android.music.playback.renderer;\n"
+              + "import com.google.android.exoplayer2.Renderer;\n"
+              + "public final class SVMediaCodecAudioRenderer extends Renderer {\n"
+              + "  public SVMediaCodecAudioRenderer(int t, boolean alac, boolean atmos) { super(t, alac, atmos); }\n"
+              + "}");
+        s.put("com.google.android.exoplayer2.AudioFadeControl",
+                "package com.google.android.exoplayer2;\n"
+              + "public class AudioFadeControl {\n"
+              + "  public boolean crossFadeEnabled = false;\n"
+              + "  public boolean isCrossFadeEnabled() { return crossFadeEnabled; }\n"
               + "}");
         s.put("com.google.android.exoplayer2.ExoPlaybackException",
                 "package com.google.android.exoplayer2;\n"
@@ -1567,7 +1884,10 @@ public final class StreamSelectionChecks {
               + "  public Object player;\n"
               + "  public AudioCapabilities audioCapabilities;\n"
               + "  public Renderer[] renderers;\n"
+              + "  public AudioFadeControl fadeControl = new AudioFadeControl();\n"
+              + "  public boolean crossFadeToNext = false;\n"
               + "  public Map<Long, Object> itemLookup = new HashMap<>();\n"
+              + "  public boolean shouldCrossFadeToNextItem() { return crossFadeToNext; }\n"
               + "  public static boolean isAac(Format f) { return \"audio/mp4a-latm\".equals(f.sampleMimeType); }\n"
               + "  public static boolean isAlac(Format f) { return \"audio/alac\".equals(f.sampleMimeType); }\n"
               + "  public boolean isDolbyAtmosStream(Format f) { return \"audio/eac3-joc\".equals(f.sampleMimeType); }\n"
