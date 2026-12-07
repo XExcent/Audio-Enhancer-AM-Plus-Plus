@@ -1,0 +1,987 @@
+package com.excent.audioenhancer;
+
+import java.util.*;
+import java.util.function.Consumer;
+
+/**
+ * Pure-Java playback session & stream-selection state machine.
+ *
+ * <p>Owns atomic snapshots, monotonic session tokens (to reject stale menus and
+ * in-flight race conditions), per-play override priority (manual -> native bypass ->
+ * automatic -> native), and a bounded cache for preloaded periods so gapless and
+ * repeat-one transitions never leak overrides or lose real candidate lists.
+ */
+final class PlaybackSession {
+    static final long NO_SESSION = 0L;
+    static final long UNSET_WINDOW_SEQ = Long.MIN_VALUE;
+    private static final int MAX_PREPARED_PERIODS = 16;
+    private static final int MAX_RECENT_FORMATS = 16;
+    static final String DEFAULT_RECORD = "等待下一首在线歌曲选轨";
+
+    enum ControlMode {
+        NATIVE,
+        AUTOMATIC,
+        MANUAL,
+        NATIVE_BYPASS
+    }
+
+    static final class FormatInfo {
+        final Mode mode;
+        final String mimeType;
+        final String codecs;
+        final int sampleRate;
+        final int bitDepth;
+        final int bitrate;
+        final int channelCount;
+
+        FormatInfo(Mode mode, String mimeType, String codecs,
+                   int sampleRate, int bitDepth, int bitrate, int channelCount) {
+            this.mode = mode;
+            this.mimeType = mimeType;
+            this.codecs = codecs;
+            this.sampleRate = sampleRate;
+            this.bitDepth = bitDepth;
+            this.bitrate = bitrate;
+            this.channelCount = channelCount;
+        }
+
+        String summary() {
+            String label;
+            if (mode != null) {
+                label = mode.label;
+            } else if ("audio/eac3-joc".equals(mimeType)) {
+                label = Mode.ATMOS.label;
+            } else if ("audio/alac".equals(mimeType) || "alac".equals(codecs)) {
+                label = sampleRate > 48000 ? Mode.HI_RES.label : Mode.LOSSLESS.label;
+            } else if ("audio/mp4a-latm".equals(mimeType)) {
+                label = bitrate <= 0 ? "AAC" : bitrate >= 256000 ? Mode.HIGH.label : Mode.EFFICIENT.label;
+            } else {
+                label = mimeType != null ? mimeType : "未知格式";
+            }
+            StringBuilder out = new StringBuilder(label);
+            if (sampleRate > 0) out.append(" · ").append(sampleRate).append(" Hz");
+            if (bitDepth > 0) out.append(" · ").append(bitDepth).append(" bit");
+            if (bitrate > 0) out.append(" · ").append(bitrate / 1000).append(" kb/s");
+            return out.toString();
+        }
+
+        @Override public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof FormatInfo)) return false;
+            FormatInfo other = (FormatInfo) o;
+            return mode == other.mode
+                    && sampleRate == other.sampleRate
+                    && bitDepth == other.bitDepth
+                    && bitrate == other.bitrate
+                    && channelCount == other.channelCount
+                    && Objects.equals(mimeType, other.mimeType)
+                    && Objects.equals(codecs, other.codecs);
+        }
+
+        @Override public int hashCode() {
+            return Objects.hash(mode, mimeType, codecs, sampleRate, bitDepth, bitrate, channelCount);
+        }
+
+        @Override public String toString() { return summary(); }
+    }
+
+    static final class Item {
+        final long queueId;
+        final String storeId;
+        final String title;
+        final String artist;
+        final int mediaType;
+        final int downloadAssetType;
+        final boolean downloaded;
+
+        Item(long queueId, String storeId, String title, String artist,
+             int mediaType, int downloadAssetType, boolean downloaded) {
+            this.queueId = queueId;
+            this.storeId = storeId == null ? "" : storeId;
+            this.title = title == null ? "" : title;
+            this.artist = artist == null ? "" : artist;
+            this.mediaType = mediaType;
+            this.downloadAssetType = downloadAssetType;
+            this.downloaded = downloaded || downloadAssetType == 1 || downloadAssetType == 2;
+        }
+
+        boolean isSong() { return mediaType == 1; }
+
+        boolean isStreamingAutoEligible() { return mediaType == 1 && !downloaded; }
+
+        @Override public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof Item)) return false;
+            Item other = (Item) o;
+            return queueId == other.queueId
+                    && mediaType == other.mediaType
+                    && downloadAssetType == other.downloadAssetType
+                    && downloaded == other.downloaded
+                    && storeId.equals(other.storeId)
+                    && title.equals(other.title)
+                    && artist.equals(other.artist);
+        }
+
+        @Override public int hashCode() {
+            return Objects.hash(queueId, storeId, title, artist, mediaType, downloadAssetType, downloaded);
+        }
+    }
+
+    static final class Snapshot {
+        final long sessionId;
+        final long revision;
+        final Item item;
+        final List<Mode> availableModes;
+        final Map<Mode, FormatInfo> candidateFormats;
+        final ControlMode controlMode;
+        final boolean automaticApplied;
+        final Mode automaticMode;
+        final Mode manualMode;
+        final boolean nativeBypassed;
+        final boolean switching;
+        final FormatInfo actualFormat;
+        final FormatInfo selectedFormat;
+        final boolean switchable;
+        final String switchUnavailableReason;
+        final String lastSelectionRecord;
+
+        Snapshot(long sessionId, long revision, Item item,
+                 List<Mode> availableModes, Map<Mode, FormatInfo> candidateFormats,
+                 ControlMode controlMode, boolean automaticApplied, Mode automaticMode,
+                 Mode manualMode, boolean nativeBypassed, boolean switching,
+                 FormatInfo actualFormat, FormatInfo selectedFormat,
+                 boolean switchable, String switchUnavailableReason, String lastSelectionRecord) {
+            this.sessionId = sessionId;
+            this.revision = revision;
+            this.item = item;
+            this.availableModes = availableModes;
+            this.candidateFormats = candidateFormats;
+            this.controlMode = controlMode;
+            this.automaticApplied = automaticApplied;
+            this.automaticMode = automaticMode;
+            this.manualMode = manualMode;
+            this.nativeBypassed = nativeBypassed;
+            this.switching = switching;
+            this.actualFormat = actualFormat;
+            this.selectedFormat = selectedFormat;
+            this.switchable = switchable;
+            this.switchUnavailableReason = switchUnavailableReason;
+            this.lastSelectionRecord = lastSelectionRecord;
+        }
+
+        boolean hasItem() { return item != null; }
+
+        boolean canRestoreNative() {
+            return switchable && (controlMode == ControlMode.MANUAL || controlMode == ControlMode.AUTOMATIC);
+        }
+    }
+
+    static final class SwitchResult {
+        enum Status {
+            APPLIED,
+            NO_OP,
+            STALE_SESSION,
+            MODE_UNAVAILABLE,
+            UNSUPPORTED_ITEM,
+            NOT_ACTIVE,
+            HOST_UNAVAILABLE
+        }
+
+        final Status status;
+        final long sessionId;
+        final Snapshot snapshot;
+        final String reason;
+
+        SwitchResult(Status status, long sessionId, Snapshot snapshot, String reason) {
+            this.status = status;
+            this.sessionId = sessionId;
+            this.snapshot = snapshot;
+            this.reason = reason;
+        }
+
+        boolean isAccepted() { return status == Status.APPLIED || status == Status.NO_OP; }
+    }
+
+    static final class SelectionPlan {
+        final boolean activeSession;
+        final long sessionId;
+        final long reloadToken;
+        final ControlMode decision;
+        final Mode manualTarget;
+
+        SelectionPlan(boolean activeSession, long sessionId, long reloadToken,
+                      ControlMode decision, Mode manualTarget) {
+            this.activeSession = activeSession;
+            this.sessionId = sessionId;
+            this.reloadToken = reloadToken;
+            this.decision = decision;
+            this.manualTarget = manualTarget;
+        }
+    }
+
+    static final class ReloadRequest {
+        final long sessionId;
+        final long reloadToken;
+        final long queueId;
+        final boolean needsHostReload;
+        final SwitchResult result;
+        final OverrideSnapshot rollbackState;
+
+        ReloadRequest(long sessionId, long reloadToken, long queueId,
+                      boolean needsHostReload, SwitchResult result, OverrideSnapshot rollbackState) {
+            this.sessionId = sessionId;
+            this.reloadToken = reloadToken;
+            this.queueId = queueId;
+            this.needsHostReload = needsHostReload;
+            this.result = result;
+            this.rollbackState = rollbackState;
+        }
+    }
+
+    static final class OverrideSnapshot {
+        final ControlMode override;
+        final Mode manualMode;
+        final ControlMode controlMode;
+        final boolean automaticApplied;
+        final Mode automaticMode;
+        final boolean switching;
+        final boolean awaitingReloadSelection;
+
+        OverrideSnapshot(ControlMode override, Mode manualMode, ControlMode controlMode,
+                         boolean automaticApplied, Mode automaticMode,
+                         boolean switching, boolean awaitingReloadSelection) {
+            this.override = override;
+            this.manualMode = manualMode;
+            this.controlMode = controlMode;
+            this.automaticApplied = automaticApplied;
+            this.automaticMode = automaticMode;
+            this.switching = switching;
+            this.awaitingReloadSelection = awaitingReloadSelection;
+        }
+    }
+
+    private static final class PeriodKey {
+        final long queueId;
+        final long windowSeq;
+
+        PeriodKey(long queueId, long windowSeq) {
+            this.queueId = queueId;
+            this.windowSeq = windowSeq;
+        }
+
+        @Override public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof PeriodKey)) return false;
+            PeriodKey other = (PeriodKey) o;
+            return queueId == other.queueId && windowSeq == other.windowSeq;
+        }
+
+        @Override public int hashCode() { return Objects.hash(queueId, windowSeq); }
+    }
+
+    private static final class PreparedPeriod {
+        final PeriodKey key;
+        final Item item;
+        final List<Mode> availableModes;
+        final Map<Mode, FormatInfo> candidateFormats;
+        final ControlMode controlMode;
+        final boolean automaticApplied;
+        final Mode automaticMode;
+        final FormatInfo selectedFormat;
+
+        PreparedPeriod(PeriodKey key, Item item, List<Mode> availableModes,
+                       Map<Mode, FormatInfo> candidateFormats, ControlMode controlMode,
+                       boolean automaticApplied, Mode automaticMode, FormatInfo selectedFormat) {
+            this.key = key;
+            this.item = item;
+            this.availableModes = availableModes;
+            this.candidateFormats = candidateFormats;
+            this.controlMode = controlMode;
+            this.automaticApplied = automaticApplied;
+            this.automaticMode = automaticMode;
+            this.selectedFormat = selectedFormat;
+        }
+    }
+
+    private final Object lock = new Object();
+    private final List<Consumer<Snapshot>> listeners = new ArrayList<>();
+    private final LinkedHashMap<PeriodKey, PreparedPeriod> preparedPeriods = new LinkedHashMap<>();
+    private final LinkedHashMap<Long, FormatInfo> recentFormats = new LinkedHashMap<>();
+
+    private boolean active;
+    private boolean automaticEnabled;
+    private boolean interactiveEnabled;
+    private boolean hostSwitchAvailable;
+    private String hostSwitchUnavailableReason = "播放器尚未就绪";
+
+    private long sessionSequence = 0L;
+    private long revision = 0L;
+    private long reloadTokenSequence = 0L;
+
+    private long sessionId = NO_SESSION;
+    private long activeQueueId = -1L;
+    private long activeWindowSeq = UNSET_WINDOW_SEQ;
+    private Item currentItem;
+    private List<Mode> availableModes = Collections.emptyList();
+    private Map<Mode, FormatInfo> candidateFormats = Collections.emptyMap();
+
+    // Explicit per-play override: NATIVE (none), MANUAL, or NATIVE_BYPASS.
+    private ControlMode overrideState = ControlMode.NATIVE;
+    private Mode manualMode;
+
+    // Effective observed selection state for the current play.
+    private ControlMode controlMode = ControlMode.NATIVE;
+    private boolean automaticApplied;
+    private Mode automaticMode;
+    private boolean switching;
+    private boolean awaitingReloadSelection;
+    private long activeReloadToken = 0L;
+    private FormatInfo selectedFormat;
+    private FormatInfo actualFormat;
+    private String lastSelectionRecord = DEFAULT_RECORD;
+
+    void setConfiguration(boolean active, boolean automatic, boolean interactive) {
+        Snapshot notify = null;
+        synchronized (lock) {
+            boolean changed = this.active != active
+                    || this.automaticEnabled != automatic
+                    || this.interactiveEnabled != interactive;
+            this.active = active;
+            this.automaticEnabled = automatic;
+            this.interactiveEnabled = interactive;
+            if (!active) {
+                resetSessionLocked(false);
+                preparedPeriods.clear();
+                recentFormats.clear();
+                hostSwitchAvailable = false;
+                hostSwitchUnavailableReason = "选轨入口未启用";
+                lastSelectionRecord = DEFAULT_RECORD;
+                changed = true;
+            } else if ((!interactive && overrideState != ControlMode.NATIVE)
+                    || (!automatic && overrideState == ControlMode.NATIVE_BYPASS)) {
+                overrideState = ControlMode.NATIVE;
+                controlMode = ControlMode.NATIVE;
+                manualMode = null;
+                switching = false;
+                awaitingReloadSelection = false;
+                activeReloadToken++;
+                changed = true;
+            }
+            if (!automatic && controlMode == ControlMode.AUTOMATIC) {
+                controlMode = ControlMode.NATIVE;
+                automaticApplied = false;
+                automaticMode = null;
+            }
+            if (changed) {
+                revision++;
+                notify = buildSnapshotLocked();
+            }
+        }
+        if (notify != null) dispatch(notify);
+    }
+
+    void setHostSwitchAvailability(boolean available, String reason) {
+        Snapshot notify = null;
+        synchronized (lock) {
+            String normalized = available ? null : (reason == null || reason.isEmpty() ? "当前无可用宿主切换接口" : reason);
+            if (this.hostSwitchAvailable != available || !Objects.equals(this.hostSwitchUnavailableReason, normalized)) {
+                this.hostSwitchAvailable = available;
+                this.hostSwitchUnavailableReason = normalized;
+                revision++;
+                notify = buildSnapshotLocked();
+            }
+        }
+        if (notify != null) dispatch(notify);
+    }
+
+    void setSelectionRecord(String record) {
+        Snapshot notify = null;
+        synchronized (lock) {
+            String value = record == null || record.isEmpty() ? DEFAULT_RECORD : record;
+            if (!value.equals(this.lastSelectionRecord)) {
+                this.lastSelectionRecord = value;
+                revision++;
+                notify = buildSnapshotLocked();
+            }
+        }
+        if (notify != null) dispatch(notify);
+    }
+
+    String selectionRecord() {
+        synchronized (lock) { return lastSelectionRecord; }
+    }
+
+    Snapshot snapshot() {
+        synchronized (lock) { return buildSnapshotLocked(); }
+    }
+
+    Runnable addListener(Consumer<Snapshot> listener) {
+        Objects.requireNonNull(listener, "listener");
+        synchronized (lock) {
+            listeners.add(listener);
+        }
+        return () -> {
+            synchronized (lock) {
+                listeners.remove(listener);
+            }
+        };
+    }
+
+    /**
+     * Decide how a given MediaPeriodId should be selected when MappingTrackSelector.selectTracks starts.
+     */
+    SelectionPlan planSelection(Item item, long queueId, long windowSeq) {
+        synchronized (lock) {
+            boolean isActive;
+            if (queueId < 0) {
+                isActive = false;
+            } else if (activeQueueId == -1L) {
+                // First period prepared before ExoMediaPlayer updated playbackQueueId: adopt it.
+                startNewSessionLocked(queueId, item, windowSeq);
+                isActive = true;
+            } else if (queueId == activeQueueId) {
+                if (awaitingReloadSelection) {
+                    // This is the reload we explicitly requested for the current session: keep sessionId & override!
+                    isActive = true;
+                } else if (activeWindowSeq == UNSET_WINDOW_SEQ || activeWindowSeq == windowSeq) {
+                    activeWindowSeq = windowSeq;
+                    if (item != null) currentItem = item;
+                    isActive = true;
+                } else {
+                    // Same queueId, different windowSequenceNumber, and NOT our reload:
+                    // ExoPlayer is preloading the next repeat-one iteration! Never leak override.
+                    isActive = false;
+                }
+            } else {
+                // Different queueId: preloading another song in the queue. Never leak override.
+                isActive = false;
+            }
+
+            if (isActive) {
+                if (overrideState == ControlMode.MANUAL && manualMode != null) {
+                    return new SelectionPlan(true, sessionId, activeReloadToken, ControlMode.MANUAL, manualMode);
+                }
+                if (overrideState == ControlMode.NATIVE_BYPASS) {
+                    return new SelectionPlan(true, sessionId, activeReloadToken, ControlMode.NATIVE_BYPASS, null);
+                }
+            }
+            if (automaticEnabled && item != null && item.isStreamingAutoEligible()) {
+                return new SelectionPlan(isActive, isActive ? sessionId : NO_SESSION,
+                        isActive ? activeReloadToken : 0L, ControlMode.AUTOMATIC, null);
+            }
+            return new SelectionPlan(isActive, isActive ? sessionId : NO_SESSION,
+                    isActive ? activeReloadToken : 0L, ControlMode.NATIVE, null);
+        }
+    }
+
+    /**
+     * Record the discovered real candidates and final selected track for a period.
+     */
+    void onSelectionCompleted(SelectionPlan plan, Item item, long queueId, long windowSeq,
+                              List<Mode> discoveredModes, Map<Mode, FormatInfo> discoveredFormats,
+                              ControlMode effectiveControl, boolean effectiveAutomatic,
+                              Mode effectiveAutomaticMode, FormatInfo chosenFormat,
+                              String selectionRecordUpdate) {
+        Snapshot notify = null;
+        synchronized (lock) {
+            List<Mode> cleanModes = Collections.unmodifiableList(new ArrayList<>(discoveredModes));
+            Map<Mode, FormatInfo> cleanFormats = discoveredFormats.isEmpty()
+                    ? Collections.emptyMap()
+                    : Collections.unmodifiableMap(new EnumMap<>(discoveredFormats));
+            PeriodKey key = new PeriodKey(queueId, windowSeq);
+            PreparedPeriod prepared = new PreparedPeriod(key, item, cleanModes, cleanFormats,
+                    effectiveControl, effectiveAutomatic, effectiveAutomaticMode, chosenFormat);
+            putPreparedLocked(prepared);
+
+            // Reject stale callbacks from superseded sessions or superseded reloads.
+            boolean matchesActive = plan != null && plan.activeSession
+                    && plan.sessionId == this.sessionId
+                    && queueId == this.activeQueueId
+                    && (!awaitingReloadSelection || plan.reloadToken == this.activeReloadToken);
+
+            if (matchesActive) {
+                this.activeWindowSeq = windowSeq;
+                if (item != null) this.currentItem = item;
+                this.availableModes = cleanModes;
+                this.candidateFormats = cleanFormats;
+                this.controlMode = effectiveControl;
+                this.automaticApplied = effectiveAutomatic;
+                this.automaticMode = effectiveAutomatic ? effectiveAutomaticMode : null;
+                this.selectedFormat = chosenFormat;
+                if (effectiveControl != ControlMode.MANUAL) {
+                    if (overrideState == ControlMode.MANUAL) {
+                        // Manual target could not be satisfied on reload (never pretend success).
+                        overrideState = ControlMode.NATIVE;
+                        manualMode = null;
+                    }
+                }
+                if (awaitingReloadSelection && plan.reloadToken == this.activeReloadToken) {
+                    if (this.actualFormat != null && !Objects.equals(this.actualFormat, chosenFormat)) {
+                        this.actualFormat = null;
+                    }
+                    awaitingReloadSelection = false;
+                }
+                if (selectionRecordUpdate != null && !selectionRecordUpdate.isEmpty()) {
+                    lastSelectionRecord = selectionRecordUpdate;
+                }
+                revision++;
+                notify = buildSnapshotLocked();
+            } else if (selectionRecordUpdate != null && !selectionRecordUpdate.isEmpty()
+                    && (activeQueueId == -1L || queueId == activeQueueId)) {
+                lastSelectionRecord = selectionRecordUpdate;
+                revision++;
+                notify = buildSnapshotLocked();
+            }
+        }
+        if (notify != null) dispatch(notify);
+    }
+
+    /**
+     * Called when ExoMediaPlayer reports onAudioInputFormatChanged(periodUid, format).
+     */
+    void onAudioInputFormatChanged(long queueId, FormatInfo format) {
+        if (queueId < 0 || format == null) return;
+        Snapshot notify = null;
+        synchronized (lock) {
+            if (queueId == activeQueueId && awaitingReloadSelection) {
+                // Ignore stale decoder callback from the previous period before our reload selected tracks.
+                return;
+            }
+            putRecentFormatLocked(queueId, format);
+            if (queueId == activeQueueId) {
+                boolean changed = !Objects.equals(this.actualFormat, format) || this.switching;
+                this.actualFormat = format;
+                this.switching = false;
+                if (changed) {
+                    revision++;
+                    notify = buildSnapshotLocked();
+                }
+            }
+        }
+        if (notify != null) dispatch(notify);
+    }
+
+    /**
+     * Called on ExoMediaPlayer.onPositionDiscontinuity(reason) and onTimelineChanged.
+     * reason == 0 is DISCONTINUITY_REASON_PERIOD_TRANSITION (next track or repeat-one loop).
+     */
+    void onPlaybackPositionEvent(long queueId, Item item, int discontinuityReason, boolean isTimelineRefresh) {
+        Snapshot notify = null;
+        synchronized (lock) {
+            if (queueId < 0) {
+                if (activeQueueId != -1L && !isTimelineRefresh) {
+                    resetSessionLocked(true);
+                    revision++;
+                    notify = buildSnapshotLocked();
+                }
+                if (notify != null) dispatch(notify);
+                return;
+            }
+
+            boolean periodTransition = discontinuityReason == 0;
+            boolean queueChanged = activeQueueId != queueId;
+
+            if (queueChanged) {
+                long prevQueue = activeQueueId;
+                PreparedPeriod prepared = findPreparedLocked(queueId, UNSET_WINDOW_SEQ);
+                startNewSessionLocked(queueId, item != null ? item : (prepared != null ? prepared.item : null),
+                        prepared != null ? prepared.key.windowSeq : UNSET_WINDOW_SEQ);
+                if (prepared != null) {
+                    hydrateFromPreparedLocked(prepared);
+                }
+                FormatInfo cachedFmt = recentFormats.get(queueId);
+                if (cachedFmt != null && prevQueue != queueId) {
+                    actualFormat = cachedFmt;
+                }
+                revision++;
+                notify = buildSnapshotLocked();
+            } else if (periodTransition) {
+                // Same queueId with DISCONTINUITY_REASON_PERIOD_TRANSITION: repeat-one next play!
+                // Clear per-play override, bump sessionId, and promote the preloaded next iteration if available.
+                long previousWindowSeq = activeWindowSeq;
+                PreparedPeriod nextIteration = findPreparedExcludingLocked(queueId, previousWindowSeq);
+                if (nextIteration == null) {
+                    nextIteration = findPreparedLocked(queueId, UNSET_WINDOW_SEQ);
+                }
+                Item effectiveItem = item != null ? item : (nextIteration != null ? nextIteration.item : currentItem);
+                startNewSessionLocked(queueId, effectiveItem,
+                        nextIteration != null ? nextIteration.key.windowSeq : UNSET_WINDOW_SEQ);
+                if (nextIteration != null) {
+                    hydrateFromPreparedLocked(nextIteration);
+                }
+                revision++;
+                notify = buildSnapshotLocked();
+            } else {
+                // Seek (reason 1/2), internal reselect (4), or same-item timeline refresh (-1):
+                // Preserve sessionId and per-play override!
+                if (item != null && !Objects.equals(currentItem, item)) {
+                    currentItem = item;
+                    revision++;
+                    notify = buildSnapshotLocked();
+                }
+            }
+        }
+        if (notify != null) dispatch(notify);
+    }
+
+    /**
+     * Called on external queue reset / manual re-tap of even the same song
+     * (ExoMediaPlayer.prepare(PlaybackQueueItemProvider, ...) or onPlaybackQueueChanged).
+     */
+    void onExternalQueueReset() {
+        Snapshot notify = null;
+        synchronized (lock) {
+            // Bump sessionId and clear override & active binding so re-tapping the same song starts fresh.
+            resetSessionLocked(true);
+            preparedPeriods.clear();
+            recentFormats.clear();
+            revision++;
+            notify = buildSnapshotLocked();
+        }
+        if (notify != null) dispatch(notify);
+    }
+
+    /**
+     * Called on ExoMediaPlayer.stop() or release().
+     */
+    void onPlayerStopped(boolean released) {
+        Snapshot notify = null;
+        synchronized (lock) {
+            if (activeQueueId != -1L || currentItem != null || overrideState != ControlMode.NATIVE || switching) {
+                resetSessionLocked(true);
+                if (released) {
+                    preparedPeriods.clear();
+                    recentFormats.clear();
+                    hostSwitchAvailable = false;
+                    hostSwitchUnavailableReason = "播放器已释放";
+                }
+                revision++;
+                notify = buildSnapshotLocked();
+            }
+        }
+        if (notify != null) dispatch(notify);
+    }
+
+    /**
+     * Called on ExoMediaPlayer.onPlayerStateChanged(playWhenReady, playbackState).
+     * Pause/resume/buffering preserve the current session and override; STATE_IDLE (1)
+     * and STATE_READY (3) clear switching once reload track selection has finished.
+     */
+    void onPlayerStateChanged(boolean playWhenReady, int playbackState) {
+        Snapshot notify = null;
+        synchronized (lock) {
+            if ((playbackState == 1 || playbackState == 3) && switching && !awaitingReloadSelection) {
+                switching = false;
+                revision++;
+                notify = buildSnapshotLocked();
+            }
+        }
+        if (notify != null) dispatch(notify);
+    }
+
+    ReloadRequest requestManualMode(long expectedSessionId, Mode mode) {
+        Snapshot notify = null;
+        ReloadRequest req;
+        synchronized (lock) {
+            if (!active) {
+                return rejected(SwitchResult.Status.NOT_ACTIVE, "选轨入口未启用");
+            }
+            if (expectedSessionId <= NO_SESSION || expectedSessionId != this.sessionId) {
+                return rejected(SwitchResult.Status.STALE_SESSION, "当前播放条目已变更，菜单已过期");
+            }
+            if (currentItem == null || !currentItem.isSong() || activeQueueId < 0) {
+                return rejected(SwitchResult.Status.UNSUPPORTED_ITEM, "当前没有可切换音质的歌曲");
+            }
+            if (mode == null || !availableModes.contains(mode)) {
+                return rejected(SwitchResult.Status.MODE_UNAVAILABLE, "当前歌曲没有可用的目标音质轨道");
+            }
+            if (!hostSwitchAvailable) {
+                return rejected(SwitchResult.Status.HOST_UNAVAILABLE, hostSwitchUnavailableReason);
+            }
+            if (overrideState == ControlMode.MANUAL && manualMode == mode && !switching) {
+                Snapshot snap = buildSnapshotLocked();
+                return new ReloadRequest(sessionId, activeReloadToken, activeQueueId, false,
+                        new SwitchResult(SwitchResult.Status.NO_OP, sessionId, snap, "当前已处于该手动音质"), null);
+            }
+
+            OverrideSnapshot rollback = captureOverrideLocked();
+            boolean alreadyPlayingExactMode = !switching
+                    && ((actualFormat != null && actualFormat.mode == mode)
+                        || (actualFormat == null && selectedFormat != null && selectedFormat.mode == mode));
+
+            if (alreadyPlayingExactMode) {
+                // Already playing the exact candidate: pin manual override atomically without audio glitch.
+                overrideState = ControlMode.MANUAL;
+                manualMode = mode;
+                controlMode = ControlMode.MANUAL;
+                automaticApplied = false;
+                automaticMode = null;
+                switching = false;
+                awaitingReloadSelection = false;
+                revision++;
+                Snapshot snap = buildSnapshotLocked();
+                notify = snap;
+                req = new ReloadRequest(sessionId, activeReloadToken, activeQueueId, false,
+                        new SwitchResult(SwitchResult.Status.APPLIED, sessionId, snap, "已锁定本次手动音质：" + mode.label),
+                        rollback);
+            } else {
+                long token = ++reloadTokenSequence;
+                overrideState = ControlMode.MANUAL;
+                manualMode = mode;
+                controlMode = ControlMode.MANUAL;
+                automaticApplied = false;
+                automaticMode = null;
+                switching = true;
+                awaitingReloadSelection = true;
+                activeReloadToken = token;
+                revision++;
+                Snapshot snap = buildSnapshotLocked();
+                notify = snap;
+                req = new ReloadRequest(sessionId, token, activeQueueId, true,
+                        new SwitchResult(SwitchResult.Status.APPLIED, sessionId, snap, "正在切换到：" + mode.label),
+                        rollback);
+            }
+        }
+        if (notify != null) dispatch(notify);
+        return req;
+    }
+
+    ReloadRequest requestRestoreNative(long expectedSessionId) {
+        Snapshot notify = null;
+        ReloadRequest req;
+        synchronized (lock) {
+            if (!active) {
+                return rejected(SwitchResult.Status.NOT_ACTIVE, "选轨入口未启用");
+            }
+            if (expectedSessionId <= NO_SESSION || expectedSessionId != this.sessionId) {
+                return rejected(SwitchResult.Status.STALE_SESSION, "当前播放条目已变更，菜单已过期");
+            }
+            if (currentItem == null || !currentItem.isSong() || activeQueueId < 0) {
+                return rejected(SwitchResult.Status.UNSUPPORTED_ITEM, "当前没有正在播放的歌曲");
+            }
+            if (!hostSwitchAvailable) {
+                return rejected(SwitchResult.Status.HOST_UNAVAILABLE, hostSwitchUnavailableReason);
+            }
+            if ((overrideState == ControlMode.NATIVE_BYPASS
+                    || (overrideState == ControlMode.NATIVE && !automaticApplied && controlMode == ControlMode.NATIVE))
+                    && !switching) {
+                Snapshot snap = buildSnapshotLocked();
+                return new ReloadRequest(sessionId, activeReloadToken, activeQueueId, false,
+                        new SwitchResult(SwitchResult.Status.NO_OP, sessionId, snap, "当前已处于原生选轨"), null);
+            }
+
+            OverrideSnapshot rollback = captureOverrideLocked();
+            long token = ++reloadTokenSequence;
+            overrideState = ControlMode.NATIVE_BYPASS;
+            manualMode = null;
+            controlMode = ControlMode.NATIVE_BYPASS;
+            automaticApplied = false;
+            automaticMode = null;
+            switching = true;
+            awaitingReloadSelection = true;
+            activeReloadToken = token;
+            revision++;
+            Snapshot snap = buildSnapshotLocked();
+            notify = snap;
+            req = new ReloadRequest(sessionId, token, activeQueueId, true,
+                    new SwitchResult(SwitchResult.Status.APPLIED, sessionId, snap, "已停止本次接管，正在恢复原生音质"),
+                    rollback);
+        }
+        if (notify != null) dispatch(notify);
+        return req;
+    }
+
+    /**
+     * Checks whether a posted host reload is still the latest valid reload for this session.
+     */
+    boolean isReloadCurrent(long expectedSessionId, long expectedReloadToken, long expectedQueueId) {
+        synchronized (lock) {
+            return active
+                    && this.sessionId == expectedSessionId
+                    && this.activeReloadToken == expectedReloadToken
+                    && this.activeQueueId == expectedQueueId
+                    && this.awaitingReloadSelection;
+        }
+    }
+
+    /**
+     * Rolls back an accepted reload request if dispatching or executing on the host player failed.
+     */
+    SwitchResult failReload(ReloadRequest req, String reason) {
+        Snapshot notify = null;
+        SwitchResult failed;
+        synchronized (lock) {
+            if (req != null && req.rollbackState != null
+                    && this.sessionId == req.sessionId
+                    && this.activeReloadToken == req.reloadToken) {
+                OverrideSnapshot prev = req.rollbackState;
+                this.overrideState = prev.override;
+                this.manualMode = prev.manualMode;
+                this.controlMode = prev.controlMode;
+                this.automaticApplied = prev.automaticApplied;
+                this.automaticMode = prev.automaticMode;
+                this.switching = prev.switching;
+                this.awaitingReloadSelection = prev.awaitingReloadSelection;
+                revision++;
+                notify = buildSnapshotLocked();
+            }
+            Snapshot snap = notify != null ? notify : buildSnapshotLocked();
+            failed = new SwitchResult(SwitchResult.Status.HOST_UNAVAILABLE, snap.sessionId, snap,
+                    reason == null || reason.isEmpty() ? "宿主重载失败，未能切换音轨" : reason);
+        }
+        if (notify != null) dispatch(notify);
+        return failed;
+    }
+
+    private ReloadRequest rejected(SwitchResult.Status status, String reason) {
+        Snapshot snap = buildSnapshotLocked();
+        return new ReloadRequest(snap.sessionId, activeReloadToken, activeQueueId, false,
+                new SwitchResult(status, snap.sessionId, snap, reason), null);
+    }
+
+    private OverrideSnapshot captureOverrideLocked() {
+        return new OverrideSnapshot(overrideState, manualMode, controlMode,
+                automaticApplied, automaticMode, switching, awaitingReloadSelection);
+    }
+
+    private void startNewSessionLocked(long queueId, Item item, long windowSeq) {
+        this.sessionId = ++sessionSequence;
+        this.activeQueueId = queueId;
+        this.activeWindowSeq = windowSeq;
+        this.currentItem = item;
+        this.availableModes = Collections.emptyList();
+        this.candidateFormats = Collections.emptyMap();
+        this.overrideState = ControlMode.NATIVE;
+        this.manualMode = null;
+        this.controlMode = ControlMode.NATIVE;
+        this.automaticApplied = false;
+        this.automaticMode = null;
+        this.switching = false;
+        this.awaitingReloadSelection = false;
+        this.selectedFormat = null;
+        this.actualFormat = null;
+    }
+
+    private void resetSessionLocked(boolean bumpSessionId) {
+        if (bumpSessionId) {
+            this.sessionId = ++sessionSequence;
+        } else {
+            this.sessionId = NO_SESSION;
+        }
+        this.activeQueueId = -1L;
+        this.activeWindowSeq = UNSET_WINDOW_SEQ;
+        this.currentItem = null;
+        this.availableModes = Collections.emptyList();
+        this.candidateFormats = Collections.emptyMap();
+        this.overrideState = ControlMode.NATIVE;
+        this.manualMode = null;
+        this.controlMode = ControlMode.NATIVE;
+        this.automaticApplied = false;
+        this.automaticMode = null;
+        this.switching = false;
+        this.awaitingReloadSelection = false;
+        this.selectedFormat = null;
+        this.actualFormat = null;
+    }
+
+    private void hydrateFromPreparedLocked(PreparedPeriod prepared) {
+        this.activeWindowSeq = prepared.key.windowSeq;
+        if (prepared.item != null) this.currentItem = prepared.item;
+        this.availableModes = prepared.availableModes;
+        this.candidateFormats = prepared.candidateFormats;
+        this.controlMode = prepared.controlMode;
+        this.automaticApplied = prepared.automaticApplied;
+        this.automaticMode = prepared.automaticApplied ? prepared.automaticMode : null;
+        this.selectedFormat = prepared.selectedFormat;
+    }
+
+    private void putPreparedLocked(PreparedPeriod prepared) {
+        preparedPeriods.remove(prepared.key);
+        preparedPeriods.put(prepared.key, prepared);
+        while (preparedPeriods.size() > MAX_PREPARED_PERIODS) {
+            preparedPeriods.remove(preparedPeriods.keySet().iterator().next());
+        }
+    }
+
+    private void putRecentFormatLocked(long queueId, FormatInfo format) {
+        recentFormats.remove(queueId);
+        recentFormats.put(queueId, format);
+        while (recentFormats.size() > MAX_RECENT_FORMATS) {
+            recentFormats.remove(recentFormats.keySet().iterator().next());
+        }
+    }
+
+    private PreparedPeriod findPreparedLocked(long queueId, long preferredWindowSeq) {
+        PreparedPeriod latest = null;
+        for (PreparedPeriod entry : preparedPeriods.values()) {
+            if (entry.key.queueId != queueId) continue;
+            if (preferredWindowSeq != UNSET_WINDOW_SEQ && entry.key.windowSeq == preferredWindowSeq) {
+                return entry;
+            }
+            latest = entry;
+        }
+        return latest;
+    }
+
+    private PreparedPeriod findPreparedExcludingLocked(long queueId, long excludedWindowSeq) {
+        if (excludedWindowSeq == UNSET_WINDOW_SEQ) return null;
+        PreparedPeriod latest = null;
+        for (PreparedPeriod entry : preparedPeriods.values()) {
+            if (entry.key.queueId == queueId && entry.key.windowSeq != excludedWindowSeq) {
+                latest = entry;
+            }
+        }
+        return latest;
+    }
+
+    private Snapshot buildSnapshotLocked() {
+        boolean canSwitch = false;
+        String reason = null;
+        if (!active) {
+            reason = "选轨入口未启用";
+        } else if (currentItem == null || activeQueueId < 0) {
+            reason = "当前没有正在播放的歌曲";
+        } else if (!currentItem.isSong()) {
+            reason = "当前条目不是音频歌曲，不支持音质切换";
+        } else if (availableModes.isEmpty()) {
+            reason = "当前歌曲尚未捕获实际可选音轨，请切歌或重新点播后再试";
+        } else if (!hostSwitchAvailable) {
+            reason = hostSwitchUnavailableReason != null ? hostSwitchUnavailableReason : "当前无可用宿主切换接口";
+        } else {
+            canSwitch = true;
+        }
+        return new Snapshot(
+                sessionId,
+                revision,
+                currentItem,
+                availableModes,
+                candidateFormats,
+                controlMode,
+                automaticEnabled && automaticApplied,
+                automaticMode,
+                overrideState == ControlMode.MANUAL ? manualMode : null,
+                overrideState == ControlMode.NATIVE_BYPASS,
+                switching,
+                actualFormat,
+                selectedFormat,
+                canSwitch,
+                reason,
+                lastSelectionRecord
+        );
+    }
+
+    private void dispatch(Snapshot snapshot) {
+        List<Consumer<Snapshot>> copy;
+        synchronized (lock) {
+            if (listeners.isEmpty()) return;
+            copy = new ArrayList<>(listeners);
+        }
+        for (Consumer<Snapshot> listener : copy) {
+            try {
+                listener.accept(snapshot);
+            } catch (Throwable ignored) {
+                // Listeners must not break playback callbacks.
+            }
+        }
+    }
+}

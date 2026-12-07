@@ -5,7 +5,8 @@ import java.lang.reflect.*;
 import java.util.*;
 import java.util.function.Supplier;
 
-final class DownloadPolicy {
+final class DownloadPolicy implements AutoCloseable {
+    private final HookGroup registrations = new HookGroup();
     private final PluginContext runtime;
     private final Supplier<Settings.Route> route;
     DownloadPolicy(PluginContext runtime, Supplier<Settings.Route> route) {
@@ -30,7 +31,7 @@ final class DownloadPolicy {
         String joc = (String) codecs.getField("AUDIO_CODEC_EAC3_JOC").get(null);
         Constructor<?> pair = type("kotlin.Pair").getConstructor(Object.class, Object.class);
         Method choose = selector.getDeclaredMethod("g", int.class, Map.class);
-        runtime.getHooks().hook(choose, true, new PluginHook() {
+        registrations.add(runtime.getHooks().hook(choose, true, new PluginHook() {
             @Override public void before(PluginCall call) throws Exception {
                 Map<?,?> offered = (Map<?,?>)call.getArguments()[1];
                 Settings.Route snapshot = route.get();
@@ -60,23 +61,24 @@ final class DownloadPolicy {
                 // The verified caller handles null as STORE_ERROR and finishes this download.
                 call.returnResult(null);
             }
-        });
+        }));
         // Make the native downloader request the HLS master playlist even for efficient AAC.
         Class<?> flavor = type("z8.b");
         Field requested = flavor.getDeclaredField("e");
         requested.setAccessible(true);
         Field hls = type("z8.c").getDeclaredField("a");
         hls.setAccessible(true);
-        runtime.getHooks().hook(flavor.getDeclaredConstructor(), true, new PluginHook() {
+        registrations.add(runtime.getHooks().hook(flavor.getDeclaredConstructor(), true, new PluginHook() {
             @Override public void after(PluginCall call) throws Exception {
                 if (call.getThrowable() == null) requested.set(call.getReceiver(), ((String[])hls.get(null)).clone());
             }
-        });
-        runtime.getHooks().hook(selector.getDeclaredMethod("f"), true, new PluginHook() {
+        }));
+        registrations.add(runtime.getHooks().hook(selector.getDeclaredMethod("f"), true, new PluginHook() {
             @Override public void before(PluginCall call) {
                 // The exact candidate and its metadata code are selected by g().
                 call.returnResult(3);
             }
-        });
+        }));
     }
+    @Override public void close() { registrations.close(); }
 }

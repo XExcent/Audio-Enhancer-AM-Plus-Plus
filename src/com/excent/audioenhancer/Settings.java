@@ -4,6 +4,14 @@ import java.io.*;
 import java.util.*;
 
 final class Settings {
+    enum Feature {
+        QUALITY(null), USB(null), MENU(null), TOAST(null),
+        BIT_PERFECT(USB), EXTENDED_BADGE(MENU), QUICK_MENU(MENU), FAST_MENU(MENU),
+        QUICK_ANIMATION(QUICK_MENU), FAST_ANIMATION(FAST_MENU);
+
+        final Feature parent;
+        Feature(Feature parent) { this.parent = parent; }
+    }
     enum Scene {
         CELLULAR("蜂窝网络流播放"), WIFI("Wi-Fi 流播放"), DOWNLOAD("下载");
         final String label;
@@ -59,17 +67,29 @@ final class Settings {
     }
 
     private final EnumMap<Scene, Route> routes;
-    final boolean cellularSame, downloadSame, usbEnabled;
-    Settings(Map<Scene, Route> routes, boolean cellularSame, boolean downloadSame) {
-        this(routes, cellularSame, downloadSame, false);
-    }
-    Settings(Map<Scene, Route> routes, boolean cellularSame, boolean downloadSame, boolean usbEnabled) {
-        this.usbEnabled = usbEnabled;
+    private final EnumSet<Feature> switches;
+    final boolean cellularSame, downloadSame;
+    private Settings(Map<Scene, Route> routes, boolean cellularSame, boolean downloadSame,
+                     EnumSet<Feature> switches) {
+        this.switches = switches.clone();
         this.routes = new EnumMap<>(Scene.class);
         this.routes.putAll(routes);
         for (Scene scene : Scene.values()) Objects.requireNonNull(this.routes.get(scene));
         this.cellularSame = cellularSame;
         this.downloadSame = downloadSame;
+    }
+    boolean checked(Feature feature) { return switches.contains(feature); }
+    boolean enabled(Feature feature) {
+        return checked(feature) && (feature.parent == null || enabled(feature.parent));
+    }
+    Settings withSwitch(Feature feature, boolean checked) {
+        EnumSet<Feature> changed = switches.clone();
+        if (checked) changed.add(feature);
+        else changed.remove(feature);
+        return new Settings(routes, cellularSame, downloadSame, changed);
+    }
+    Settings withRoutesFrom(Settings draft) {
+        return new Settings(draft.routes, draft.cellularSame, draft.downloadSame, switches);
     }
     boolean same(Scene scene) {
         return scene == Scene.CELLULAR && cellularSame || scene == Scene.DOWNLOAD && downloadSame;
@@ -79,24 +99,21 @@ final class Settings {
     Settings withRoute(Scene scene, Route route) {
         EnumMap<Scene, Route> changed = new EnumMap<>(routes);
         changed.put(scene, route);
-        return new Settings(changed, cellularSame, downloadSame, usbEnabled);
+        return new Settings(changed, cellularSame, downloadSame, switches);
     }
     Settings withSame(Scene scene, boolean same) {
         return new Settings(routes, scene == Scene.CELLULAR ? same : cellularSame,
-                scene == Scene.DOWNLOAD ? same : downloadSame, usbEnabled);
-    }
-    Settings withUsb(boolean enabled) {
-        return new Settings(routes, cellularSame, downloadSame, enabled);
+                scene == Scene.DOWNLOAD ? same : downloadSame, switches);
     }
     static Settings defaults() {
         EnumMap<Scene, Route> routes = new EnumMap<>(Scene.class);
-        for (Scene scene : Scene.values()) routes.put(scene, new Route(TIERS, TIERS.size()));
-        return new Settings(routes, false, false);
+        for (Scene scene : Scene.values()) routes.put(scene, new Route(TIERS, 0));
+        return new Settings(routes, false, false, EnumSet.noneOf(Feature.class));
     }
     byte[] encode() throws IOException {
         Properties properties = new Properties();
-        properties.setProperty("version", "1");
-        properties.setProperty("usbEnabled", Boolean.toString(usbEnabled));
+        properties.setProperty("version", "2");
+        for (Feature feature : Feature.values()) properties.setProperty(feature.name(), Boolean.toString(checked(feature)));
         for (Scene scene : Scene.values()) properties.setProperty(scene.name(), stored(scene).encode());
         properties.setProperty("cellularSame", Boolean.toString(cellularSame));
         properties.setProperty("downloadSame", Boolean.toString(downloadSame));
@@ -107,11 +124,18 @@ final class Settings {
     static Settings decode(byte[] bytes) throws IOException {
         Properties properties = new Properties();
         properties.load(new ByteArrayInputStream(bytes));
-        if (!"1".equals(properties.getProperty("version"))) throw new IOException("Unsupported settings version");
+        if (!"2".equals(properties.getProperty("version"))) throw new IOException("Unsupported settings version");
         EnumMap<Scene, Route> routes = new EnumMap<>(Scene.class);
-        for (Scene scene : Scene.values()) routes.put(scene, Route.decode(properties.getProperty(scene.name(), "")));
+        try {
+            for (Scene scene : Scene.values()) routes.put(scene, Route.decode(properties.getProperty(scene.name(), "")));
+        } catch (IllegalArgumentException badRoute) {
+            throw new IOException("Invalid audio quality route", badRoute);
+        }
+        EnumSet<Feature> switches = EnumSet.noneOf(Feature.class);
+        for (Feature feature : Feature.values()) {
+            if (Boolean.parseBoolean(properties.getProperty(feature.name()))) switches.add(feature);
+        }
         return new Settings(routes, Boolean.parseBoolean(properties.getProperty("cellularSame")),
-                Boolean.parseBoolean(properties.getProperty("downloadSame")),
-                Boolean.parseBoolean(properties.getProperty("usbEnabled", "false")));
+                Boolean.parseBoolean(properties.getProperty("downloadSame")), switches);
     }
 }
