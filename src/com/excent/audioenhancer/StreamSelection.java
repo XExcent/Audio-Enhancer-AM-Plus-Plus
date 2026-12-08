@@ -39,6 +39,17 @@ final class StreamSelection implements AutoCloseable {
 
     private final AtomicReference<WeakReference<Object>> activePlayerRef = new AtomicReference<>();
     private final ThreadLocal<ArrayDeque<SelectionFrame>> passes = new ThreadLocal<>();
+    private final WeakHashMap<Object, CapturedSourceCtor> capturedSourceCtors = new WeakHashMap<>();
+
+    private static final class CapturedSourceCtor {
+        final Constructor<?> ctor;
+        final Object[] args;
+
+        CapturedSourceCtor(Constructor<?> ctor, Object[] args) {
+            this.ctor = ctor;
+            this.args = args;
+        }
+    }
 
     StreamSelection(PluginContext runtime, Supplier<Settings> settings) {
         this.runtime = Objects.requireNonNull(runtime, "runtime");
@@ -185,7 +196,17 @@ final class StreamSelection implements AutoCloseable {
         closeGroupQuietly(sharedRegistrations);
         activePlayerRef.set(null);
         passes.remove();
+        synchronized (capturedSourceCtors) {
+            capturedSourceCtors.clear();
+        }
         session.setConfiguration(false, false, false);
+    }
+
+    private CapturedSourceCtor lookupCapturedSourceCtor(Object source) {
+        if (source == null) return null;
+        synchronized (capturedSourceCtors) {
+            return capturedSourceCtors.get(source);
+        }
     }
 
     private static void closeGroupQuietly(HookGroup group) {
@@ -310,7 +331,9 @@ final class StreamSelection implements AutoCloseable {
             }
             long posMs = (long) t.exoGetCurrentPosition.invoke(exoPlayer);
             long durationMs = (long) t.exoGetDuration.invoke(exoPlayer);
-            Object replacement = t.reload.createReplacementMediaSource(t, exoPlayer);
+            Object currentSource = t.exoMediaSource.get(exoPlayer);
+            CapturedSourceCtor captured = lookupCapturedSourceCtor(currentSource);
+            Object replacement = t.reload.createReplacementMediaSource(t, exoPlayer, currentSource, captured);
             t.exoMediaSource.set(exoPlayer, replacement);
             // Verified 1626 ExoPlayerImpl.prepare(source, resetPosition, resetState=false):
             // cleanly tears down renderers & MediaPeriods (avoiding ProtectedSampleStream NPE) while
@@ -319,15 +342,21 @@ final class StreamSelection implements AutoCloseable {
             // when posMs * 1000 < durationMs (early in the track), resetPosition=true restarts at 0
             // instead of feeding posMs * 1000 into PlaybackAssetMediaPeriod.startPosition.
             boolean earlyMsUsBugWindow = posMs > 0L && durationMs > 0L && posMs * 1000L < durationMs;
-            if (t.reload.useSetMediaSource) {
+            if (t.reload.prepareMode == ReloadTargets.PrepareMode.SET_SOURCE_RESET_BOOL) {
                 t.reload.exoSetMediaSource.invoke(innerPlayer, replacement, Boolean.valueOf(earlyMsUsBugWindow));
+                t.reload.exoPrepare.invoke(innerPlayer);
+            } else if (t.reload.prepareMode == ReloadTargets.PrepareMode.SET_SOURCE_START_MS) {
+                long startMs = earlyMsUsBugWindow ? 0L : Math.max(0L, posMs);
+                t.reload.exoSetMediaSource.invoke(innerPlayer, replacement, Long.valueOf(startMs));
                 t.reload.exoPrepare.invoke(innerPlayer);
             } else {
                 t.reload.exoPrepare.invoke(innerPlayer, replacement, Boolean.valueOf(earlyMsUsBugWindow), Boolean.FALSE);
             }
         } catch (Throwable error) {
-            runtime.log("执行音质切换重载失败", error);
-            session.failReload(req, "宿主重载执行失败：" + error.getClass().getSimpleName());
+            Throwable root = error instanceof InvocationTargetException && error.getCause() != null
+                    ? error.getCause() : error;
+            runtime.log("执行音质切换重载失败", root);
+            session.failReload(req, "宿主重载执行失败：" + root.getClass().getSimpleName());
         }
     }
 
@@ -646,6 +675,25 @@ final class StreamSelection implements AutoCloseable {
                 }
             }
         }));
+        if (t.reload != null) {
+            for (Constructor<?> ctor : t.reload.queueMediaSourceCtors) {
+                out.add(hooks.observe(ctor, new PluginObserver() {
+                    @Override public void after(PluginObservation call) {
+                        try {
+                            if (call.getThrowable() != null) return;
+                            Object instance = call.getReceiver();
+                            Object[] rawArgs = call.getArguments();
+                            if (instance == null || rawArgs == null) return;
+                            synchronized (capturedSourceCtors) {
+                                capturedSourceCtors.put(instance, new CapturedSourceCtor(ctor, rawArgs.clone()));
+                            }
+                        } catch (Throwable error) {
+                            runtime.log("记录 PlaybackQueueMediaSource 构造参数失败", error);
+                        }
+                    }
+                }));
+            }
+        }
     }
 
     private static final class EffectivePolicy {
@@ -1479,7 +1527,7 @@ final class StreamSelection implements AutoCloseable {
             ReloadTargets resolvedReload = null;
             String missingReload = null;
             try {
-                resolvedReload = new ReloadTargets(loader, exoMediaPlayer, queueManager);
+                resolvedReload = new ReloadTargets(loader, exoMediaPlayer, exoMediaSource, queueManager);
             } catch (Throwable error) {
                 missingReload = "宿主缺少安全重载接口：" + error.getMessage();
             }
@@ -1497,6 +1545,13 @@ final class StreamSelection implements AutoCloseable {
     }
 
     private static final class ReloadTargets {
+        enum PrepareMode {
+            PREPARE_3ARG,
+            SET_SOURCE_RESET_BOOL,
+            SET_SOURCE_START_MS
+        }
+
+        final Class<?> exoMediaPlayerType;
         final Field exoQueueManager;
         final Field exoDataSourceFactory;
         final Field exoAssetRequestManager;
@@ -1505,80 +1560,400 @@ final class StreamSelection implements AutoCloseable {
         final Method exoConvertPlayerState;
         final Constructor<?> listenerDelegateCtor;
         final boolean listenerDelegateTakesTwoArgs;
-        final Constructor<?> queueMediaSourceCtor;
+
+        final Class<?> mediaSourceType;
+        final Class<?> queueMediaSourceClass;
+        final List<Constructor<?>> queueMediaSourceCtors;
+        final Constructor<?> fallbackCtor;
+        final Field queueSourcePlaybackStateField;
+
+        final Class<?> queueManagerType;
+        final Class<?> dataSourceFactoryType;
+        final Class<?> assetRequestManagerType;
+        final Class<?> positionProviderType;
+        final Class<?> eventControlType;
+        final Class<?> listenerDelegateType;
+        final Class<?> prepareListenerType;
+        final Class<?> drmManagerType;
+
         final Method exoSetMediaSource;
         final Method exoPrepare;
-        final boolean useSetMediaSource;
+        final PrepareMode prepareMode;
         final Method handlerPost;
 
-        ReloadTargets(ClassLoader loader, Class<?> exoMediaPlayer, Class<?> queueManager) throws Exception {
-            exoQueueManager = field(exoMediaPlayer, "playbackQueueManager");
-            exoDataSourceFactory = field(exoMediaPlayer, "dataSourceFactory");
-            exoAssetRequestManager = field(exoMediaPlayer, "assetRequestManager");
-            exoPlaybackEventControl = field(exoMediaPlayer, "playbackEventControl");
-            exoDrmManager = field(exoMediaPlayer, "drmManager");
-            exoConvertPlayerState = method(exoMediaPlayer, "convertPlayerState", int.class, boolean.class);
+        ReloadTargets(ClassLoader loader, Class<?> exoMediaPlayer, Field exoMediaSourceField,
+                      Class<?> queueManager) throws Exception {
+            exoMediaPlayerType = exoMediaPlayer;
+            exoQueueManager = optionalField(exoMediaPlayer, "playbackQueueManager");
+            exoDataSourceFactory = optionalField(exoMediaPlayer, "dataSourceFactory");
+            exoAssetRequestManager = optionalField(exoMediaPlayer, "assetRequestManager");
+            exoPlaybackEventControl = optionalField(exoMediaPlayer, "playbackEventControl");
+            exoDrmManager = optionalField(exoMediaPlayer, "drmManager");
+            exoConvertPlayerState = optionalMethod(exoMediaPlayer, "convertPlayerState", int.class, boolean.class);
 
-            Class<?> delegateImpl = load(loader, PLAY + "player.ExoMediaPlayer$ListenerDelegateImpl");
-            Constructor<?> ctor;
-            boolean twoArgs;
-            try {
-                ctor = delegateImpl.getDeclaredConstructor(exoMediaPlayer, exoMediaPlayer);
-                twoArgs = true;
-            } catch (NoSuchMethodException oneArgFallback) {
-                ctor = delegateImpl.getDeclaredConstructor(exoMediaPlayer);
-                twoArgs = false;
+            queueManagerType = queueManager;
+            dataSourceFactoryType = optionalLoad(loader, PLAY + "player.datasource.PlayerDataSourceFactory");
+            assetRequestManagerType = optionalLoad(loader, PLAY + "player.mediasource.PlaybackAssetRequestManager");
+            positionProviderType = optionalLoad(loader, PLAY + "player.PlayerMediaItemPositionProvider");
+            eventControlType = optionalLoad(loader, PLAY + "player.PlaybackEventControl");
+            listenerDelegateType = optionalLoad(loader, PLAY + "player.MediaPlayer$ListenerDelegate");
+            prepareListenerType = optionalLoad(loader, PLAY + "player.mediasource.MediaSourcePrepareListener");
+            drmManagerType = optionalLoad(loader, EXO + "drm.appledrm.DrmManager");
+
+            Class<?> delegateImpl = optionalLoad(loader, PLAY + "player.ExoMediaPlayer$ListenerDelegateImpl");
+            if (delegateImpl == null && listenerDelegateType != null) {
+                for (Class<?> nested : exoMediaPlayer.getDeclaredClasses()) {
+                    if (!nested.isInterface() && listenerDelegateType.isAssignableFrom(nested)) {
+                        delegateImpl = nested;
+                        break;
+                    }
+                }
             }
-            ctor.setAccessible(true);
-            listenerDelegateCtor = ctor;
+            Constructor<?> delegateCtor = null;
+            boolean twoArgs = false;
+            if (delegateImpl != null) {
+                Constructor<?> c2 = optionalConstructor(delegateImpl, exoMediaPlayer, exoMediaPlayer);
+                if (c2 != null) {
+                    delegateCtor = c2;
+                    twoArgs = true;
+                } else {
+                    Constructor<?> c1 = optionalConstructor(delegateImpl, exoMediaPlayer);
+                    if (c1 != null) {
+                        delegateCtor = c1;
+                    }
+                }
+            }
+            listenerDelegateCtor = delegateCtor;
             listenerDelegateTakesTwoArgs = twoArgs;
 
-            Class<?> queueMediaSource = load(loader, PLAY + "player.mediasource.PlaybackQueueMediaSource");
-            Class<?> dataSourceFactory = load(loader, PLAY + "player.datasource.PlayerDataSourceFactory");
-            Class<?> assetRequestManager = load(loader, PLAY + "player.mediasource.PlaybackAssetRequestManager");
-            Class<?> positionProvider = load(loader, PLAY + "player.PlayerMediaItemPositionProvider");
-            Class<?> eventControl = load(loader, PLAY + "player.PlaybackEventControl");
-            Class<?> listenerDelegate = load(loader, PLAY + "player.MediaPlayer$ListenerDelegate");
-            Class<?> prepareListener = load(loader, PLAY + "player.mediasource.MediaSourcePrepareListener");
-            Class<?> drmManager = load(loader, EXO + "drm.appledrm.DrmManager");
-            queueMediaSourceCtor = queueMediaSource.getDeclaredConstructor(
-                    queueManager, dataSourceFactory, assetRequestManager, positionProvider,
-                    int.class, eventControl, listenerDelegate, prepareListener, drmManager);
-            queueMediaSourceCtor.setAccessible(true);
-
             Class<?> exoPlayerType = load(loader, EXO + "ExoPlayer");
-            Class<?> mediaSourceType = load(loader, EXO + "source.MediaSource");
+            mediaSourceType = load(loader, EXO + "source.MediaSource");
             Method prepareLegacy = optionalMethod(exoPlayerType, "prepare", mediaSourceType, boolean.class, boolean.class);
             if (prepareLegacy != null) {
                 exoSetMediaSource = null;
                 exoPrepare = prepareLegacy;
-                useSetMediaSource = false;
+                prepareMode = PrepareMode.PREPARE_3ARG;
             } else {
-                exoSetMediaSource = method(exoPlayerType, "setMediaSource", mediaSourceType, boolean.class);
-                exoPrepare = method(exoPlayerType, "prepare");
-                useSetMediaSource = true;
+                Method setBool = optionalMethod(exoPlayerType, "setMediaSource", mediaSourceType, boolean.class);
+                if (setBool != null) {
+                    exoSetMediaSource = setBool;
+                    exoPrepare = method(exoPlayerType, "prepare");
+                    prepareMode = PrepareMode.SET_SOURCE_RESET_BOOL;
+                } else {
+                    exoSetMediaSource = method(exoPlayerType, "setMediaSource", mediaSourceType, long.class);
+                    exoPrepare = method(exoPlayerType, "prepare");
+                    prepareMode = PrepareMode.SET_SOURCE_START_MS;
+                }
             }
             Class<?> handlerType = load(loader, "android.os.Handler");
             handlerPost = findMethod(handlerType, "post", Runnable.class);
+
+            Class<?> sourceClass = optionalLoad(loader, PLAY + "player.mediasource.PlaybackQueueMediaSource");
+            if (sourceClass == null && exoMediaSourceField != null) {
+                Class<?> fieldType = exoMediaSourceField.getType();
+                if (mediaSourceType.isAssignableFrom(fieldType)
+                        && !fieldType.isInterface()
+                        && !Modifier.isAbstract(fieldType.getModifiers())) {
+                    sourceClass = fieldType;
+                }
+            }
+            if (sourceClass == null) {
+                throw new ClassNotFoundException(PLAY + "player.mediasource.PlaybackQueueMediaSource");
+            }
+            queueMediaSourceClass = sourceClass;
+            List<Constructor<?>> ctors = collectUsableConstructors(sourceClass);
+            if (ctors.isEmpty()) {
+                throw new NoSuchMethodException(sourceClass.getName() + ".<init>");
+            }
+            queueMediaSourceCtors = Collections.unmodifiableList(ctors);
+            fallbackCtor = pickBestConstructor(sourceClass, ctors, exoMediaPlayer);
+            queueSourcePlaybackStateField = optionalField(sourceClass, "playbackState");
         }
 
-        Object createReplacementMediaSource(HostTargets t, Object exoPlayer) throws Exception {
-            int state = t.exoPlaybackState.getInt(exoPlayer);
-            boolean ready = t.exoPlayWhenReady.getBoolean(exoPlayer);
-            int convertedState = (int) exoConvertPlayerState.invoke(null, state, ready);
-            Object delegate = listenerDelegateTakesTwoArgs
+        private static Constructor<?> optionalConstructor(Class<?> owner, Class<?>... params) {
+            try {
+                Constructor<?> c = owner.getDeclaredConstructor(params);
+                c.setAccessible(true);
+                return c;
+            } catch (NoSuchMethodException ignored) {
+                return null;
+            }
+        }
+
+        private static List<Constructor<?>> collectUsableConstructors(Class<?> cls) {
+            List<Constructor<?>> list = new ArrayList<>();
+            for (Constructor<?> ctor : cls.getDeclaredConstructors()) {
+                if (ctor.isSynthetic()) continue;
+                Class<?>[] pts = ctor.getParameterTypes();
+                if (pts.length > 0 && "kotlin.jvm.internal.DefaultConstructorMarker".equals(pts[pts.length - 1].getName())) {
+                    continue;
+                }
+                ctor.setAccessible(true);
+                list.add(ctor);
+            }
+            return list;
+        }
+
+        private Constructor<?> pickBestConstructor(Class<?> sourceClass, List<Constructor<?>> ctors,
+                                                   Class<?> exoPlayerClass) {
+            if (dataSourceFactoryType != null && assetRequestManagerType != null
+                    && positionProviderType != null && eventControlType != null
+                    && listenerDelegateType != null && prepareListenerType != null
+                    && drmManagerType != null) {
+                for (Constructor<?> ctor : ctors) {
+                    Class<?>[] pts = ctor.getParameterTypes();
+                    if (pts.length == 9
+                            && pts[0] == queueManagerType
+                            && pts[1] == dataSourceFactoryType
+                            && pts[2] == assetRequestManagerType
+                            && pts[3] == positionProviderType
+                            && pts[4] == int.class
+                            && pts[5] == eventControlType
+                            && pts[6] == listenerDelegateType
+                            && pts[7] == prepareListenerType
+                            && pts[8] == drmManagerType) {
+                        return ctor;
+                    }
+                }
+            }
+
+            Constructor<?> best = ctors.get(0);
+            int bestScore = Integer.MIN_VALUE;
+            int bestLen = Integer.MAX_VALUE;
+            for (Constructor<?> ctor : ctors) {
+                Class<?>[] pts = ctor.getParameterTypes();
+                int score = 0;
+                boolean hasQueueManager = false;
+                for (Class<?> pt : pts) {
+                    if (matchesRole(queueManagerType, pt)) {
+                        hasQueueManager = true;
+                    } else if (matchesRole(dataSourceFactoryType, pt)
+                            || matchesRole(assetRequestManagerType, pt)
+                            || matchesRole(positionProviderType, pt)
+                            || matchesRole(eventControlType, pt)
+                            || matchesRole(listenerDelegateType, pt)
+                            || matchesRole(prepareListenerType, pt)
+                            || matchesRole(drmManagerType, pt)) {
+                        score += 10;
+                    } else if (pt == int.class || pt == boolean.class
+                            || hasFieldOfType(sourceClass, pt)
+                            || hasFieldOfType(exoPlayerClass, pt)
+                            || (pt != Object.class && pt.isAssignableFrom(exoPlayerClass))) {
+                        score += 5;
+                    } else {
+                        score -= 20;
+                    }
+                }
+                if (hasQueueManager) score += 100;
+                if (score > bestScore || (score == bestScore && pts.length < bestLen)) {
+                    best = ctor;
+                    bestScore = score;
+                    bestLen = pts.length;
+                }
+            }
+            return best;
+        }
+
+        private static boolean matchesRole(Class<?> roleType, Class<?> paramType) {
+            return roleType != null && paramType != Object.class && roleType.isAssignableFrom(paramType);
+        }
+
+        private static boolean hasFieldOfType(Class<?> owner, Class<?> targetType) {
+            if (owner == null || targetType == null || targetType == Object.class) return false;
+            Class<?> c = owner;
+            while (c != null && c != Object.class) {
+                for (Field f : c.getDeclaredFields()) {
+                    if (Modifier.isStatic(f.getModifiers())) continue;
+                    Class<?> ft = f.getType();
+                    if (ft == targetType || (ft != Object.class && targetType.isAssignableFrom(ft))) {
+                        return true;
+                    }
+                }
+                c = c.getSuperclass();
+            }
+            return false;
+        }
+
+        private Object newListenerDelegate(Object exoPlayer) throws Exception {
+            if (listenerDelegateCtor == null) return null;
+            return listenerDelegateTakesTwoArgs
                     ? listenerDelegateCtor.newInstance(exoPlayer, exoPlayer)
                     : listenerDelegateCtor.newInstance(exoPlayer);
-            return queueMediaSourceCtor.newInstance(
-                    exoQueueManager.get(exoPlayer),
-                    exoDataSourceFactory.get(exoPlayer),
-                    exoAssetRequestManager.get(exoPlayer),
-                    null, // Do not re-apply bookmark start position during an in-song quality switch.
-                    convertedState,
-                    exoPlaybackEventControl.get(exoPlayer),
-                    delegate,
-                    exoPlayer,
-                    exoDrmManager.get(exoPlayer));
+        }
+
+        Object createReplacementMediaSource(HostTargets t, Object exoPlayer, Object currentSource,
+                                            CapturedSourceCtor captured) throws Exception {
+            int state = t.exoPlaybackState.getInt(exoPlayer);
+            boolean ready = t.exoPlayWhenReady.getBoolean(exoPlayer);
+            Integer convertedState;
+            if (exoConvertPlayerState != null) {
+                convertedState = (Integer) exoConvertPlayerState.invoke(null, state, ready);
+            } else if (queueSourcePlaybackStateField != null && currentSource != null
+                    && queueSourcePlaybackStateField.getDeclaringClass().isInstance(currentSource)) {
+                convertedState = queueSourcePlaybackStateField.getInt(currentSource);
+            } else {
+                convertedState = state;
+            }
+
+            if (captured != null) {
+                Object[] args = captured.args.clone();
+                Class<?>[] types = captured.ctor.getParameterTypes();
+                int intCount = 0;
+                int singleIntIdx = -1;
+                for (int i = 0; i < types.length; i++) {
+                    if (types[i] == int.class) {
+                        intCount++;
+                        singleIntIdx = i;
+                    }
+                }
+                for (int i = 0; i < types.length; i++) {
+                    Class<?> pt = types[i];
+                    if (matchesRole(positionProviderType, pt)) {
+                        // Do not re-apply bookmark start position during an in-song quality switch.
+                        args[i] = null;
+                    } else if (matchesRole(listenerDelegateType, pt) && listenerDelegateCtor != null) {
+                        args[i] = newListenerDelegate(exoPlayer);
+                    } else if (intCount == 1 && i == singleIntIdx && convertedState != null) {
+                        args[i] = convertedState;
+                    }
+                }
+                return captured.ctor.newInstance(args);
+            }
+
+            Constructor<?> ctor = fallbackCtor;
+            if (currentSource != null && currentSource.getClass() != queueMediaSourceClass
+                    && mediaSourceType.isAssignableFrom(currentSource.getClass())
+                    && !Modifier.isAbstract(currentSource.getClass().getModifiers())) {
+                List<Constructor<?>> subCtors = collectUsableConstructors(currentSource.getClass());
+                if (!subCtors.isEmpty()) {
+                    ctor = pickBestConstructor(currentSource.getClass(), subCtors, exoMediaPlayerType);
+                }
+            }
+            Class<?>[] types = ctor.getParameterTypes();
+            Object[] args = new Object[types.length];
+            boolean usedConvertedState = false;
+            for (int i = 0; i < types.length; i++) {
+                Class<?> pt = types[i];
+                if (matchesRole(queueManagerType, pt)) {
+                    args[i] = readFieldOrByType(exoQueueManager, exoPlayer, currentSource, pt);
+                } else if (matchesRole(dataSourceFactoryType, pt)) {
+                    args[i] = readFieldOrByType(exoDataSourceFactory, exoPlayer, currentSource, pt);
+                } else if (matchesRole(assetRequestManagerType, pt)) {
+                    args[i] = readFieldOrByType(exoAssetRequestManager, exoPlayer, currentSource, pt);
+                } else if (matchesRole(positionProviderType, pt)) {
+                    args[i] = null;
+                } else if (matchesRole(eventControlType, pt)) {
+                    args[i] = readFieldOrByType(exoPlaybackEventControl, exoPlayer, currentSource, pt);
+                } else if (matchesRole(listenerDelegateType, pt)) {
+                    args[i] = listenerDelegateCtor != null
+                            ? newListenerDelegate(exoPlayer)
+                            : findFieldValueByType(currentSource, pt);
+                } else if (matchesRole(prepareListenerType, pt)) {
+                    args[i] = pt.isInstance(exoPlayer) ? exoPlayer : findFieldValueByType(currentSource, pt);
+                } else if (matchesRole(drmManagerType, pt)) {
+                    args[i] = readFieldOrByType(exoDrmManager, exoPlayer, currentSource, pt);
+                } else if (pt == int.class) {
+                    if (!usedConvertedState && convertedState != null) {
+                        usedConvertedState = true;
+                        args[i] = convertedState;
+                    } else {
+                        args[i] = 0;
+                    }
+                } else if (pt == boolean.class) {
+                    args[i] = findUniqueBooleanField(currentSource);
+                } else if (pt.isPrimitive()) {
+                    args[i] = defaultPrimitiveValue(pt);
+                } else {
+                    Object val = findFieldValueByType(currentSource, pt);
+                    if (val == null) val = findFieldValueByType(exoPlayer, pt);
+                    if (val == null && pt != Object.class && pt.isInstance(exoPlayer)) val = exoPlayer;
+                    args[i] = val;
+                }
+            }
+            return ctor.newInstance(args);
+        }
+
+        private static Object readFieldOrByType(Field field, Object exoPlayer, Object currentSource,
+                                                Class<?> paramType) throws Exception {
+            if (field != null && exoPlayer != null) {
+                Object val = field.get(exoPlayer);
+                if (val != null && (paramType == Object.class || paramType.isInstance(val))) {
+                    return val;
+                }
+            }
+            Object fromSource = findFieldValueByType(currentSource, paramType);
+            if (fromSource != null) return fromSource;
+            return findFieldValueByType(exoPlayer, paramType);
+        }
+
+        private static Object findFieldValueByType(Object owner, Class<?> targetType) throws Exception {
+            if (owner == null || targetType == null || targetType == Object.class) return null;
+            List<Field> exact = new ArrayList<>();
+            List<Field> assignable = new ArrayList<>();
+            Class<?> c = owner.getClass();
+            while (c != null && c != Object.class) {
+                for (Field f : c.getDeclaredFields()) {
+                    if (Modifier.isStatic(f.getModifiers())) continue;
+                    Class<?> ft = f.getType();
+                    if (ft == targetType) {
+                        exact.add(f);
+                    } else if (ft != Object.class && targetType.isAssignableFrom(ft)) {
+                        assignable.add(f);
+                    }
+                }
+                c = c.getSuperclass();
+            }
+            Object chosen = pickFromFields(owner, exact);
+            return chosen != null ? chosen : pickFromFields(owner, assignable);
+        }
+
+        private static Object pickFromFields(Object owner, List<Field> fields) throws Exception {
+            if (fields.isEmpty()) return null;
+            if (fields.size() == 1) {
+                Field f = fields.get(0);
+                f.setAccessible(true);
+                return f.get(owner);
+            }
+            Object nonNull = null;
+            int nonNullCount = 0;
+            for (Field f : fields) {
+                f.setAccessible(true);
+                Object v = f.get(owner);
+                if (v != null) {
+                    nonNull = v;
+                    nonNullCount++;
+                }
+            }
+            return nonNullCount == 1 ? nonNull : null;
+        }
+
+        private static Boolean findUniqueBooleanField(Object owner) throws Exception {
+            if (owner == null) return Boolean.FALSE;
+            List<Field> boolFields = new ArrayList<>();
+            Class<?> c = owner.getClass();
+            while (c != null && c != Object.class) {
+                for (Field f : c.getDeclaredFields()) {
+                    if (Modifier.isStatic(f.getModifiers())) continue;
+                    if (f.getType() == boolean.class) boolFields.add(f);
+                }
+                c = c.getSuperclass();
+            }
+            if (boolFields.size() == 1) {
+                Field f = boolFields.get(0);
+                f.setAccessible(true);
+                return (Boolean) f.get(owner);
+            }
+            return Boolean.FALSE;
+        }
+
+        private static Object defaultPrimitiveValue(Class<?> pt) {
+            if (pt == long.class) return 0L;
+            if (pt == float.class) return 0.0f;
+            if (pt == double.class) return 0.0d;
+            if (pt == short.class) return (short) 0;
+            if (pt == byte.class) return (byte) 0;
+            if (pt == char.class) return '\0';
+            return 0;
         }
     }
 

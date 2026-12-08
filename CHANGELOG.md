@@ -1,5 +1,21 @@
 # 更新日志
 
+## 1.1.1
+
+基于 1.1.0 修复跨版本 Apple Music 上手动切音质时的「宿主缺少安全重载接口（`PlaybackQueueMediaSource.<init>`）」问题，兼容构造函数参数签名变化及中间状态切换场景。
+
+### 修复跨版本切音质重载失败（`PlaybackQueueMediaSource.<init>` 签名变化）
+
+- 移除 `StreamSelection.ReloadTargets` 对 Apple Music 1626 固定 9 参 `PlaybackQueueMediaSource.<init>` 签名以及 `ExoMediaPlayer$ListenerDelegateImpl` / `convertPlayerState` / 命名字段的强绑定。
+- 新增两级跨版本重载方案：优先通过观测 `PlaybackQueueMediaSource` 构造函数捕获宿主原始入参并在切音质重载时原样复原（仅置空 `PlayerMediaItemPositionProvider` 并按需刷新 `ListenerDelegate` 与播放状态），兼容新增、删减或重排参数的新旧版本 Apple Music；若在歌曲播放中途才启用插件导致尚未捕获构造，则按构造函数评分与当前 `mediaSource` / `ExoMediaPlayer` 实例字段类型自动合成参数并回退。
+- 同步补齐 `ExoPlayer.prepare(MediaSource, boolean, boolean)`、`setMediaSource(MediaSource, boolean) + prepare()` 与 `setMediaSource(MediaSource, long) + prepare()` 三种重载路径，并在重载异常时解包 `InvocationTargetException` 输出真实根因。
+
+### 验证说明
+
+- **568 项本地自动化与跨版本检查全部通过**：`MenuAndPlayerBadgeTest`（124 项）、`SettingsChecks`（95 项）、`StreamSelectionChecks`（217 项）、`NativeQualityPageChecks`（57 项）与 `HostCompatibilityChecks`（75 项，新增动态 `PlaybackQueueMediaSource.<init>` 11 参乱序捕获与 10 参缺失 `ListenerDelegateImpl` 字段合成回归测试）。
+- **产物体积与宿主校验**：`AudioEnhancer-1.1.1.zip` 实测 `195,500 B`（`code.jar` `183,006 B`，`classes.dex` `366,940 B` / `384` 类 / `2,206` 方法 / `2,815` 字符串）；通过 Apple Music 1626 APK 静态契约（`37` 项资源、`14` 个类、`12` 个方法、`34` 个字段）、AM++ `PluginStore` 规则及 `ampp-1.6.9.apk`、`ampp-1.7.1.apk`、`ampp-1.7.2.apk`、`ampp-1.7.3.apk` DEX ABI 校验（全部 `0 missing types, 0 missing methods, 0 missing fields`）。
+- 目标版本实机菜单手动切音质与重载播放表现待上机确认，详见 [README](README.md)。
+
 ## 1.1.0
 
 基于 1.0.3 全面增强对新版/旧版 **Apple Music（7.0.x–7.1.0-beta，含 `-repackageclasses ""` 等结构变化版本）** 与 **AM++（1.6.9–1.7.3+）** 的跨版本兼容能力，并启用 R8 混淆压缩构建以显著减小插件包与 DEX 体积。

@@ -5,6 +5,7 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Executable;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -51,6 +52,7 @@ public final class HostCompatibilityChecks {
         testRenamedSettings2NativeQualityPage();
         testPlaybackObserverDegradation();
         testStreamSelectionDegradation();
+        testDynamicPlaybackQueueMediaSourceReload();
         testQualityTakeoverDegradation();
 
         System.out.println(checks + " host-compatibility checks passed");
@@ -416,7 +418,7 @@ public final class HostCompatibilityChecks {
     // -------------------------------------------------------------------------
     // 6. StreamSelection graceful degradation
     // -------------------------------------------------------------------------
-    private static void testStreamSelectionDegradation() throws Exception {
+    private static Map<String, String> baseStreamSelectionStubs(boolean includeDelegateImpl, boolean startMsExo) {
         Map<String, String> src = new LinkedHashMap<>();
         src.put("android.util.Pair",
                 "package android.util; public class Pair<F, S> { public final F first; public final S second; public Pair(F f, S s) { first=f; second=s; } }");
@@ -505,11 +507,12 @@ public final class HostCompatibilityChecks {
               + "  public long parseLong(String s) { return Long.parseLong(s); }\n"
               + "  public int findRenderer(RendererCapabilities[] c, TrackGroup g, int[] f, boolean b) { return 0; }\n"
               + "}");
-        // Newer ExoPlayer style: setMediaSource(MediaSource, boolean) + prepare()
         src.put("com.google.android.exoplayer2.ExoPlayer",
                 "package com.google.android.exoplayer2; import com.google.android.exoplayer2.source.MediaSource;\n"
-              + "public class ExoPlayer { public MediaSource lastSource; public boolean lastReset; public boolean prepared;\n"
-              + "  public void setMediaSource(MediaSource src, boolean resetPos) { lastSource = src; lastReset = resetPos; }\n"
+              + "public class ExoPlayer { public MediaSource lastSource; public boolean lastReset; public long lastStartMs = -1L; public boolean prepared;\n"
+              + (startMsExo
+                    ? "  public void setMediaSource(MediaSource src, long startMs) { lastSource = src; lastStartMs = startMs; }\n"
+                    : "  public void setMediaSource(MediaSource src, boolean resetPos) { lastSource = src; lastReset = resetPos; }\n")
               + "  public void prepare() { prepared = true; } }");
         src.put("com.apple.android.music.playback.player.datasource.PlayerDataSourceFactory",
                 "package com.apple.android.music.playback.player.datasource; public class PlayerDataSourceFactory {}");
@@ -525,22 +528,13 @@ public final class HostCompatibilityChecks {
                 "package com.apple.android.music.playback.player.mediasource; public interface MediaSourcePrepareListener {}");
         src.put("com.google.android.exoplayer2.drm.appledrm.DrmManager",
                 "package com.google.android.exoplayer2.drm.appledrm; public class DrmManager {}");
-        src.put("com.apple.android.music.playback.player.mediasource.PlaybackQueueMediaSource",
-                "package com.apple.android.music.playback.player.mediasource;\n"
-              + "import com.apple.android.music.playback.player.*; import com.apple.android.music.playback.player.datasource.PlayerDataSourceFactory;\n"
-              + "import com.apple.android.music.playback.queue.PlaybackQueueManager; import com.google.android.exoplayer2.drm.appledrm.DrmManager;\n"
-              + "import com.google.android.exoplayer2.source.MediaSource;\n"
-              + "public class PlaybackQueueMediaSource implements MediaSource {\n"
-              + "  public PlaybackQueueMediaSource(PlaybackQueueManager qm, PlayerDataSourceFactory dsf, PlaybackAssetRequestManager arm,\n"
-              + "      PlayerMediaItemPositionProvider pp, int state, PlaybackEventControl ec, MediaPlayer.ListenerDelegate ld, MediaSourcePrepareListener pl, DrmManager dm) {}\n"
-              + "}");
         src.put("com.apple.android.music.playback.player.ExoMediaPlayer",
                 "package com.apple.android.music.playback.player; import android.os.Handler;\n"
               + "import com.apple.android.music.playback.model.PlayerQueueItem; import com.apple.android.music.playback.player.datasource.PlayerDataSourceFactory;\n"
               + "import com.apple.android.music.playback.player.mediasource.*; import com.apple.android.music.playback.queue.*;\n"
               + "import com.google.android.exoplayer2.*; import com.google.android.exoplayer2.drm.appledrm.DrmManager;\n"
               + "public class ExoMediaPlayer implements MediaSourcePrepareListener {\n"
-              + "  public static class ListenerDelegateImpl implements MediaPlayer.ListenerDelegate { public ListenerDelegateImpl(ExoMediaPlayer a) {} }\n"
+              + (includeDelegateImpl ? "  public static class ListenerDelegateImpl implements MediaPlayer.ListenerDelegate { public ListenerDelegateImpl(ExoMediaPlayer a) {} }\n" : "")
               + "  public long playbackQueueId = 11L; public int playbackWindowCount = 1, playbackState = 3;\n"
               + "  public boolean playWhenReady = true, currentWindowDynamic = false;\n"
               + "  public PlayerQueueItem currentQueueItem = new PlayerQueueItem();\n"
@@ -560,6 +554,85 @@ public final class HostCompatibilityChecks {
               + "  public void onPlayerError(ExoPlaybackException e) {}\n"
               + "  public void stop() {} public void release() {}\n"
               + "}");
+        return src;
+    }
+
+    private static void driveSelectionToReady(FakeHookRuntime rt, ClassLoader loader, Object emp) throws Throwable {
+        Class<?> empCls = loader.loadClass("com.apple.android.music.playback.player.ExoMediaPlayer");
+        Class<?> fmtCls = loader.loadClass("com.google.android.exoplayer2.Format");
+        Class<?> periodCls = loader.loadClass("com.google.android.exoplayer2.source.MediaSource$MediaPeriodId");
+        Class<?> mtiCls = loader.loadClass("com.google.android.exoplayer2.trackselection.MappingTrackSelector$MappedTrackInfo");
+        Class<?> capsCls = loader.loadClass("com.google.android.exoplayer2.RendererCapabilities");
+        Class<?> tgaCls = loader.loadClass("com.google.android.exoplayer2.source.TrackGroupArray");
+        Class<?> tgCls = loader.loadClass("com.google.android.exoplayer2.source.TrackGroup");
+        Class<?> tlCls = loader.loadClass("com.google.android.exoplayer2.Timeline");
+
+        Object selector = empCls.getField("trackSelector").get(emp);
+        selector.getClass().getField("player").set(selector, emp);
+        Object renderer = loader.loadClass("com.google.android.exoplayer2.Renderer").getConstructor().newInstance();
+        Object capsArr = java.lang.reflect.Array.newInstance(capsCls, 1);
+        java.lang.reflect.Array.set(capsArr, 0, renderer);
+        Object fHires = fmtCls.getConstructor(String.class, String.class, int.class, int.class, int.class)
+                .newInstance("audio/alac", "alac", 192000, 0, 2);
+        Object fLossless = fmtCls.getConstructor(String.class, String.class, int.class, int.class, int.class)
+                .newInstance("audio/alac", "alac", 48000, 0, 2);
+        Object fArr = java.lang.reflect.Array.newInstance(fmtCls, 2);
+        java.lang.reflect.Array.set(fArr, 0, fHires);
+        java.lang.reflect.Array.set(fArr, 1, fLossless);
+        Object tg = tgCls.getConstructor(fArr.getClass()).newInstance(fArr);
+        Object tgArr = java.lang.reflect.Array.newInstance(tgCls, 1);
+        java.lang.reflect.Array.set(tgArr, 0, tg);
+        Object tga = tgaCls.getConstructor(tgArr.getClass()).newInstance(tgArr);
+        Object period = periodCls.getConstructor().newInstance();
+        Object tl = tlCls.getConstructor().newInstance();
+        Object mti = mtiCls.getConstructor(tgaCls).newInstance(tga);
+
+        Method fmtObs = empCls.getDeclaredMethod("onAudioInputFormatChanged", fmtCls);
+        rt.dispatchAfterObservation(fmtObs, emp, new Object[]{fHires});
+
+        Method selBefore = loader.loadClass("com.google.android.exoplayer2.trackselection.MappingTrackSelector")
+                .getDeclaredMethod("selectTracks", capsArr.getClass(), tgaCls, periodCls, tlCls);
+        rt.dispatchBefore(selBefore, selector, new Object[]{capsArr, tga, period, tl});
+        int[][][] support = new int[][][]{ { { 4, 4 } } };
+        Method selAll = loader.loadClass("com.google.android.exoplayer2.trackselection.DefaultTrackSelector")
+                .getDeclaredMethod("selectAllTracks", mtiCls, int[][][].class, int[].class,
+                        loader.loadClass("com.google.android.exoplayer2.trackselection.DefaultTrackSelector$Parameters"), periodCls);
+        Class<?> defCls = loader.loadClass("com.google.android.exoplayer2.trackselection.TrackSelection$Definition");
+        Object initialDefs = java.lang.reflect.Array.newInstance(defCls, 1);
+        Object defRes = rt.dispatchAfterHook(selAll, selector, new Object[]{mti, support, new int[]{0},
+                selector.getClass().getMethod("getParameters").invoke(selector), period}, initialDefs);
+        Object chosenFmt = fHires;
+        if (defRes != null && java.lang.reflect.Array.getLength(defRes) > 0) {
+            Object def0 = java.lang.reflect.Array.get(defRes, 0);
+            if (def0 != null) {
+                Object defGroup = def0.getClass().getField("group").get(def0);
+                int[] defTracks = (int[]) def0.getClass().getField("tracks").get(def0);
+                chosenFmt = tgCls.getMethod("getFormat", int.class).invoke(defGroup, defTracks[0]);
+            }
+        }
+        Class<?> tsCls = loader.loadClass("com.google.android.exoplayer2.trackselection.TrackSelection");
+        Object tsArr = java.lang.reflect.Array.newInstance(tsCls, 1);
+        java.lang.reflect.Array.set(tsArr, 0, tsCls.getConstructor(fmtCls).newInstance(chosenFmt));
+        Object pair = loader.loadClass("android.util.Pair")
+                .getConstructor(Object.class, Object.class)
+                .newInstance(new Object[1], tsArr);
+        Method defSel = loader.loadClass("com.google.android.exoplayer2.trackselection.DefaultTrackSelector")
+                .getDeclaredMethod("selectTracks", mtiCls, int[][][].class, int[].class, periodCls);
+        rt.dispatchAfterHook(defSel, selector, new Object[]{mti, support, new int[]{0}, period}, pair);
+        rt.dispatchAfterObservation(selBefore, selector, new Object[]{capsArr, tga, period, tl});
+    }
+
+    private static void testStreamSelectionDegradation() throws Exception {
+        Map<String, String> src = baseStreamSelectionStubs(true, false);
+        src.put("com.apple.android.music.playback.player.mediasource.PlaybackQueueMediaSource",
+                "package com.apple.android.music.playback.player.mediasource;\n"
+              + "import com.apple.android.music.playback.player.*; import com.apple.android.music.playback.player.datasource.PlayerDataSourceFactory;\n"
+              + "import com.apple.android.music.playback.queue.PlaybackQueueManager; import com.google.android.exoplayer2.drm.appledrm.DrmManager;\n"
+              + "import com.google.android.exoplayer2.source.MediaSource;\n"
+              + "public class PlaybackQueueMediaSource implements MediaSource {\n"
+              + "  public PlaybackQueueMediaSource(PlaybackQueueManager qm, PlayerDataSourceFactory dsf, PlaybackAssetRequestManager arm,\n"
+              + "      PlayerMediaItemPositionProvider pp, int state, PlaybackEventControl ec, MediaPlayer.ListenerDelegate ld, MediaSourcePrepareListener pl, DrmManager dm) {}\n"
+              + "}");
 
         ChildFirstLoader loader = new ChildFirstLoader(compileInMemory(src), HostCompatibilityChecks.class.getClassLoader());
         Class<?> runner = loader.loadClass(StreamDegradeRunner.class.getName());
@@ -576,68 +649,8 @@ public final class HostCompatibilityChecks {
             ss.start();
 
             Class<?> empCls = loader.loadClass("com.apple.android.music.playback.player.ExoMediaPlayer");
-            Class<?> fmtCls = loader.loadClass("com.google.android.exoplayer2.Format");
-            Class<?> periodCls = loader.loadClass("com.google.android.exoplayer2.source.MediaSource$MediaPeriodId");
-            Class<?> mtiCls = loader.loadClass("com.google.android.exoplayer2.trackselection.MappingTrackSelector$MappedTrackInfo");
-            Class<?> capsCls = loader.loadClass("com.google.android.exoplayer2.RendererCapabilities");
-            Class<?> tgaCls = loader.loadClass("com.google.android.exoplayer2.source.TrackGroupArray");
-            Class<?> tgCls = loader.loadClass("com.google.android.exoplayer2.source.TrackGroup");
-            Class<?> tlCls = loader.loadClass("com.google.android.exoplayer2.Timeline");
-
             Object emp = empCls.getConstructor().newInstance();
-            Object selector = empCls.getField("trackSelector").get(emp);
-            selector.getClass().getField("player").set(selector, emp);
-            Object renderer = loader.loadClass("com.google.android.exoplayer2.Renderer").getConstructor().newInstance();
-            Object capsArr = java.lang.reflect.Array.newInstance(capsCls, 1);
-            java.lang.reflect.Array.set(capsArr, 0, renderer);
-            Object fHires = fmtCls.getConstructor(String.class, String.class, int.class, int.class, int.class)
-                    .newInstance("audio/alac", "alac", 192000, 0, 2);
-            Object fLossless = fmtCls.getConstructor(String.class, String.class, int.class, int.class, int.class)
-                    .newInstance("audio/alac", "alac", 48000, 0, 2);
-            Object fArr = java.lang.reflect.Array.newInstance(fmtCls, 2);
-            java.lang.reflect.Array.set(fArr, 0, fHires);
-            java.lang.reflect.Array.set(fArr, 1, fLossless);
-            Object tg = tgCls.getConstructor(fArr.getClass()).newInstance(fArr);
-            Object tgArr = java.lang.reflect.Array.newInstance(tgCls, 1);
-            java.lang.reflect.Array.set(tgArr, 0, tg);
-            Object tga = tgaCls.getConstructor(tgArr.getClass()).newInstance(tgArr);
-            Object period = periodCls.getConstructor().newInstance();
-            Object tl = tlCls.getConstructor().newInstance();
-            Object mti = mtiCls.getConstructor(tgaCls).newInstance(tga);
-
-            Method fmtObs = empCls.getDeclaredMethod("onAudioInputFormatChanged", fmtCls);
-            rt.dispatchAfterObservation(fmtObs, emp, new Object[]{fHires});
-
-            Method selBefore = loader.loadClass("com.google.android.exoplayer2.trackselection.MappingTrackSelector")
-                    .getDeclaredMethod("selectTracks", capsArr.getClass(), tgaCls, periodCls, tlCls);
-            rt.dispatchBefore(selBefore, selector, new Object[]{capsArr, tga, period, tl});
-            int[][][] support = new int[][][]{ { { 4, 4 } } };
-            Method selAll = loader.loadClass("com.google.android.exoplayer2.trackselection.DefaultTrackSelector")
-                    .getDeclaredMethod("selectAllTracks", mtiCls, int[][][].class, int[].class,
-                            loader.loadClass("com.google.android.exoplayer2.trackselection.DefaultTrackSelector$Parameters"), periodCls);
-            Class<?> defCls = loader.loadClass("com.google.android.exoplayer2.trackselection.TrackSelection$Definition");
-            Object initialDefs = java.lang.reflect.Array.newInstance(defCls, 1);
-            Object defRes = rt.dispatchAfterHook(selAll, selector, new Object[]{mti, support, new int[]{0},
-                    selector.getClass().getMethod("getParameters").invoke(selector), period}, initialDefs);
-            Object chosenFmt = fHires;
-            if (defRes != null && java.lang.reflect.Array.getLength(defRes) > 0) {
-                Object def0 = java.lang.reflect.Array.get(defRes, 0);
-                if (def0 != null) {
-                    Object defGroup = def0.getClass().getField("group").get(def0);
-                    int[] defTracks = (int[]) def0.getClass().getField("tracks").get(def0);
-                    chosenFmt = tgCls.getMethod("getFormat", int.class).invoke(defGroup, defTracks[0]);
-                }
-            }
-            Class<?> tsCls = loader.loadClass("com.google.android.exoplayer2.trackselection.TrackSelection");
-            Object tsArr = java.lang.reflect.Array.newInstance(tsCls, 1);
-            java.lang.reflect.Array.set(tsArr, 0, tsCls.getConstructor(fmtCls).newInstance(chosenFmt));
-            Object pair = loader.loadClass("android.util.Pair")
-                    .getConstructor(Object.class, Object.class)
-                    .newInstance(new Object[1], tsArr);
-            Method defSel = loader.loadClass("com.google.android.exoplayer2.trackselection.DefaultTrackSelector")
-                    .getDeclaredMethod("selectTracks", mtiCls, int[][][].class, int[].class, periodCls);
-            rt.dispatchAfterHook(defSel, selector, new Object[]{mti, support, new int[]{0}, period}, pair);
-            rt.dispatchAfterObservation(selBefore, selector, new Object[]{capsArr, tga, period, tl});
+            driveSelectionToReady(rt, loader, emp);
 
             PlaybackSession.Snapshot snap = ss.snapshot();
             if (!snap.switchable || !snap.availableModes.contains(Mode.LOSSLESS)) {
@@ -652,6 +665,168 @@ public final class HostCompatibilityChecks {
             }
             ss.close();
             return 3;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 6b. Dynamic PlaybackQueueMediaSource.<init> capture & field synthesis
+    // -------------------------------------------------------------------------
+    private static void testDynamicPlaybackQueueMediaSourceReload() throws Exception {
+        // Case A: Observed 11-arg reordered ctor with unknown config + boolean flag
+        Map<String, String> src1 = baseStreamSelectionStubs(true, false);
+        src1.put("com.apple.android.music.playback.player.mediasource.PlaybackExtraConfig",
+                "package com.apple.android.music.playback.player.mediasource; public class PlaybackExtraConfig {}");
+        src1.put("com.apple.android.music.playback.player.mediasource.PlaybackQueueMediaSource",
+                "package com.apple.android.music.playback.player.mediasource;\n"
+              + "import com.apple.android.music.playback.player.*; import com.apple.android.music.playback.player.datasource.PlayerDataSourceFactory;\n"
+              + "import com.apple.android.music.playback.queue.PlaybackQueueManager; import com.google.android.exoplayer2.drm.appledrm.DrmManager;\n"
+              + "import com.google.android.exoplayer2.source.MediaSource;\n"
+              + "public class PlaybackQueueMediaSource implements MediaSource {\n"
+              + "  public final PlaybackExtraConfig extraConfig; public final boolean extraFlag;\n"
+              + "  public final PlayerMediaItemPositionProvider positionProvider; public final int playbackState;\n"
+              + "  public final MediaPlayer.ListenerDelegate listenerDelegate;\n"
+              + "  public PlaybackQueueMediaSource(PlaybackExtraConfig cfg, boolean flag, DrmManager dm,\n"
+              + "      PlaybackQueueManager qm, PlaybackEventControl ec, PlayerMediaItemPositionProvider pp,\n"
+              + "      MediaPlayer.ListenerDelegate ld, PlayerDataSourceFactory dsf,\n"
+              + "      MediaSourcePrepareListener pl, int playbackState, PlaybackAssetRequestManager arm) {\n"
+              + "    this.extraConfig = cfg; this.extraFlag = flag; this.positionProvider = pp;\n"
+              + "    this.playbackState = playbackState; this.listenerDelegate = ld;\n"
+              + "  }\n"
+              + "}");
+        ChildFirstLoader loader1 = new ChildFirstLoader(compileInMemory(src1), HostCompatibilityChecks.class.getClassLoader());
+        Class<?> runner1 = loader1.loadClass(DynamicObservedReloadRunner.class.getName());
+        checks += (int) runner1.getDeclaredMethod("run", ClassLoader.class).invoke(null, loader1);
+
+        // Case B: Unobserved mid-playback 10-arg ctor + absent ListenerDelegateImpl + setMediaSource(src, long)
+        Map<String, String> src2 = baseStreamSelectionStubs(false, true);
+        src2.put("com.apple.android.music.playback.player.mediasource.PlaybackExtraConfig",
+                "package com.apple.android.music.playback.player.mediasource; public class PlaybackExtraConfig {}");
+        src2.put("com.apple.android.music.playback.player.mediasource.PlaybackQueueMediaSource",
+                "package com.apple.android.music.playback.player.mediasource;\n"
+              + "import com.apple.android.music.playback.player.*; import com.apple.android.music.playback.player.datasource.PlayerDataSourceFactory;\n"
+              + "import com.apple.android.music.playback.queue.PlaybackQueueManager;\n"
+              + "import com.google.android.exoplayer2.source.MediaSource;\n"
+              + "public class PlaybackQueueMediaSource implements MediaSource {\n"
+              + "  public final PlaybackExtraConfig extraConfig; public final boolean extraFlag;\n"
+              + "  public final PlayerMediaItemPositionProvider positionProvider; public final int playbackState;\n"
+              + "  public final MediaPlayer.ListenerDelegate listenerDelegate;\n"
+              + "  public PlaybackQueueMediaSource(PlaybackQueueManager qm, PlayerDataSourceFactory dsf,\n"
+              + "      PlaybackExtraConfig cfg, boolean flag, PlaybackAssetRequestManager arm,\n"
+              + "      PlayerMediaItemPositionProvider pp, MediaPlayer.ListenerDelegate ld,\n"
+              + "      int playbackState, PlaybackEventControl ec, MediaSourcePrepareListener pl) {\n"
+              + "    this.extraConfig = cfg; this.extraFlag = flag; this.positionProvider = pp;\n"
+              + "    this.listenerDelegate = ld; this.playbackState = playbackState;\n"
+              + "  }\n"
+              + "}");
+        ChildFirstLoader loader2 = new ChildFirstLoader(compileInMemory(src2), HostCompatibilityChecks.class.getClassLoader());
+        Class<?> runner2 = loader2.loadClass(DynamicUnobservedReloadRunner.class.getName());
+        checks += (int) runner2.getDeclaredMethod("run", ClassLoader.class).invoke(null, loader2);
+    }
+
+    public static final class DynamicObservedReloadRunner {
+        public static int run(ClassLoader loader) throws Throwable {
+            FakeHookRuntime rt = new FakeHookRuntime(loader);
+            Settings settings = Settings.defaults()
+                    .withSwitch(Settings.Feature.QUALITY, true)
+                    .withRoute(Settings.Scene.WIFI, new Settings.Route(Settings.TIERS, 2));
+            StreamSelection ss = new StreamSelection(rt.contextProxy(), () -> settings);
+            ss.start();
+
+            Class<?> empCls = loader.loadClass("com.apple.android.music.playback.player.ExoMediaPlayer");
+            Class<?> pqmsCls = loader.loadClass("com.apple.android.music.playback.player.mediasource.PlaybackQueueMediaSource");
+            Class<?> cfgCls = loader.loadClass("com.apple.android.music.playback.player.mediasource.PlaybackExtraConfig");
+            Class<?> posProvCls = loader.loadClass("com.apple.android.music.playback.player.PlayerMediaItemPositionProvider");
+            Class<?> delImplCls = loader.loadClass("com.apple.android.music.playback.player.ExoMediaPlayer$ListenerDelegateImpl");
+
+            Object emp = empCls.getConstructor().newInstance();
+            Object origCfg = cfgCls.getConstructor().newInstance();
+            Object origPosProv = Proxy.newProxyInstance(loader, new Class<?>[]{posProvCls}, (p, m, a) -> null);
+            Object oldDelegate = delImplCls.getConstructor(empCls).newInstance(emp);
+            Constructor<?> pqmsCtor = pqmsCls.getDeclaredConstructors()[0];
+            Object[] origArgs = new Object[]{
+                    origCfg, Boolean.TRUE, empCls.getField("drmManager").get(emp),
+                    empCls.getField("playbackQueueManager").get(emp), empCls.getField("playbackEventControl").get(emp),
+                    origPosProv, oldDelegate, empCls.getField("dataSourceFactory").get(emp),
+                    emp, Integer.valueOf(1), empCls.getField("assetRequestManager").get(emp)
+            };
+            Object oldSource = pqmsCtor.newInstance(origArgs);
+            empCls.getField("mediaSource").set(emp, oldSource);
+            rt.dispatchAfterObservation(pqmsCtor, oldSource, origArgs);
+
+            driveSelectionToReady(rt, loader, emp);
+            PlaybackSession.Snapshot snap = ss.snapshot();
+            if (!snap.switchable || !snap.availableModes.contains(Mode.LOSSLESS)) {
+                throw new AssertionError("Observed dynamic PlaybackQueueMediaSource host should be switchable");
+            }
+            PlaybackSession.SwitchResult sw = ss.selectMode(snap.sessionId, Mode.LOSSLESS);
+            Object replacement = empCls.getField("mediaSource").get(emp);
+            Object exo = empCls.getField("player").get(emp);
+            if (sw.status != PlaybackSession.SwitchResult.Status.APPLIED
+                    || replacement == null || replacement == oldSource
+                    || pqmsCls.getField("positionProvider").get(replacement) != null
+                    || pqmsCls.getField("extraConfig").get(replacement) != origCfg
+                    || !pqmsCls.getField("extraFlag").getBoolean(replacement)
+                    || pqmsCls.getField("playbackState").getInt(replacement) != 3
+                    || pqmsCls.getField("listenerDelegate").get(replacement) == null
+                    || pqmsCls.getField("listenerDelegate").get(replacement) == oldDelegate
+                    || !exo.getClass().getField("prepared").getBoolean(exo)
+                    || exo.getClass().getField("lastSource").get(exo) != replacement) {
+                throw new AssertionError("Observed 11-arg PlaybackQueueMediaSource reload failed");
+            }
+            ss.close();
+            return 6;
+        }
+    }
+
+    public static final class DynamicUnobservedReloadRunner {
+        public static int run(ClassLoader loader) throws Throwable {
+            FakeHookRuntime rt = new FakeHookRuntime(loader);
+            Settings settings = Settings.defaults()
+                    .withSwitch(Settings.Feature.QUALITY, true)
+                    .withRoute(Settings.Scene.WIFI, new Settings.Route(Settings.TIERS, 2));
+            StreamSelection ss = new StreamSelection(rt.contextProxy(), () -> settings);
+            ss.start();
+
+            Class<?> empCls = loader.loadClass("com.apple.android.music.playback.player.ExoMediaPlayer");
+            Class<?> pqmsCls = loader.loadClass("com.apple.android.music.playback.player.mediasource.PlaybackQueueMediaSource");
+            Class<?> cfgCls = loader.loadClass("com.apple.android.music.playback.player.mediasource.PlaybackExtraConfig");
+            Class<?> posProvCls = loader.loadClass("com.apple.android.music.playback.player.PlayerMediaItemPositionProvider");
+            Class<?> delCls = loader.loadClass("com.apple.android.music.playback.player.MediaPlayer$ListenerDelegate");
+
+            Object emp = empCls.getConstructor().newInstance();
+            Object origCfg = cfgCls.getConstructor().newInstance();
+            Object origPosProv = Proxy.newProxyInstance(loader, new Class<?>[]{posProvCls}, (p, m, a) -> null);
+            Object oldDelegate = Proxy.newProxyInstance(loader, new Class<?>[]{delCls}, (p, m, a) -> null);
+            Constructor<?> pqmsCtor = pqmsCls.getDeclaredConstructors()[0];
+            Object oldSource = pqmsCtor.newInstance(
+                    empCls.getField("playbackQueueManager").get(emp), empCls.getField("dataSourceFactory").get(emp),
+                    origCfg, Boolean.TRUE, empCls.getField("assetRequestManager").get(emp),
+                    origPosProv, oldDelegate, Integer.valueOf(2),
+                    empCls.getField("playbackEventControl").get(emp), emp);
+            empCls.getField("mediaSource").set(emp, oldSource);
+
+            driveSelectionToReady(rt, loader, emp);
+            PlaybackSession.Snapshot snap = ss.snapshot();
+            if (!snap.switchable || !snap.availableModes.contains(Mode.LOSSLESS)) {
+                throw new AssertionError("Unobserved dynamic PlaybackQueueMediaSource host should be switchable");
+            }
+            PlaybackSession.SwitchResult sw = ss.selectMode(snap.sessionId, Mode.LOSSLESS);
+            Object replacement = empCls.getField("mediaSource").get(emp);
+            Object exo = empCls.getField("player").get(emp);
+            if (sw.status != PlaybackSession.SwitchResult.Status.APPLIED
+                    || replacement == null || replacement == oldSource
+                    || pqmsCls.getField("positionProvider").get(replacement) != null
+                    || pqmsCls.getField("extraConfig").get(replacement) != origCfg
+                    || !pqmsCls.getField("extraFlag").getBoolean(replacement)
+                    || pqmsCls.getField("playbackState").getInt(replacement) != 3
+                    || pqmsCls.getField("listenerDelegate").get(replacement) != oldDelegate
+                    || !exo.getClass().getField("prepared").getBoolean(exo)
+                    || exo.getClass().getField("lastStartMs").getLong(exo) != 1000L
+                    || exo.getClass().getField("lastSource").get(exo) != replacement) {
+                throw new AssertionError("Unobserved 10-arg PlaybackQueueMediaSource field synthesis failed");
+            }
+            ss.close();
+            return 6;
         }
     }
 

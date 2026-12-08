@@ -1,8 +1,8 @@
-# AM++ 音质增强 1.1.0
+# AM++ 音质增强 1.1.1
 
 音质增强为 Android 版 Apple Music 提供按网络排序选轨、播放器内临时切换音质、实验性 USB 输出和音轨提示。适配 **Apple Music 7.0.x–7.1.0-beta（含 `-repackageclasses ""` 等包名结构变化版本，通过结构化 DEX 解析与单模块平滑降级兼容）** 与 **AM++ 1.6.9–1.7.3+**（同时支持 Glasmio 新液态玻璃与旧版 Backdrop 玻璃回退）。本版已完成 R8 优化构建与自动化检查，真机验收待完成。
 
-[下载 1.1.0 插件包](AudioEnhancer-1.1.0.zip?raw=true) · [查看更新日志](CHANGELOG.md)
+[下载 1.1.1 插件包](AudioEnhancer-1.1.1.zip?raw=true) · [查看更新日志](CHANGELOG.md)
 
 ## 安装
 
@@ -40,17 +40,17 @@
 
 ```powershell
 python build.py --sdk <SDK目录> --gradle-cache <files-2.1目录>
-python tests/run.py --sdk <SDK目录> --gradle-cache <files-2.1目录> --apk <Apple-Music-1626-base.apk> --plugin-zip AudioEnhancer-1.1.0.zip --ampp-apk <ampp-1.6.9.apk> --ampp-apk <ampp-1.7.1.apk> --ampp-apk <ampp-1.7.2.apk> --ampp-apk <ampp-1.7.3.apk>
+python tests/run.py --sdk <SDK目录> --gradle-cache <files-2.1目录> --apk <Apple-Music-1626-base.apk> --plugin-zip AudioEnhancer-1.1.1.zip --ampp-apk <ampp-1.6.9.apk> --ampp-apk <ampp-1.7.1.apk> --ampp-apk <ampp-1.7.2.apk> --ampp-apk <ampp-1.7.3.apk>
 ```
 
-`build.py` 在 Kotlin/Compose 与 Java 编译后执行 R8（`--release --min-api 26`，配置见 `proguard-rules.pro`）生成优化后的 `classes.dex` 与压缩插件包 `AudioEnhancer-1.1.0.zip`（192,685 B，`code.jar` 180,105 B，`classes.dex` 361,788 B / 382 类），并包含 `plugin.json`、`assets/licenses/LICENSE` 与 `assets/licenses/THIRD_PARTY_NOTICES.md`。SettingsHostView 的来源及许可见 [第三方说明](THIRD_PARTY_NOTICES.md)。
+`build.py` 在 Kotlin/Compose 与 Java 编译后执行 R8（`--release --min-api 26`，配置见 `proguard-rules.pro`）生成优化后的 `classes.dex` 与压缩插件包 `AudioEnhancer-1.1.1.zip`（195,500 B，`code.jar` 183,006 B，`classes.dex` 366,940 B / 384 类），并包含 `plugin.json`、`assets/licenses/LICENSE` 与 `assets/licenses/THIRD_PARTY_NOTICES.md`。SettingsHostView 的来源及许可见 [第三方说明](THIRD_PARTY_NOTICES.md)。
 
-本轮完成以下本地编译、体积校验与自动化检查（共 553 项 JVM/跨版本检查）：
+本轮完成以下本地编译、体积校验与自动化检查（共 568 项 JVM/跨版本检查）：
 - `MenuAndPlayerBadgeTest`：124 项（菜单交互、扩展标识与播放器徽标绑定）。
 - `SettingsChecks`：95 项（配置持久化、默认值与保存提示）。
-- `StreamSelectionChecks`：214 项（选轨优先级、手动切换、重载与格式识别）。
+- `StreamSelectionChecks`：217 项（选轨优先级、手动切换、重载与格式识别及生命周期回滚）。
 - `NativeQualityPageChecks`：57 项（原生一/二级设置页接管与跳过边界）。
-- `HostCompatibilityChecks`：63 项（真实 Apple Music 1626 APK 零线索结构化 DEX 解析、合成 `-repackageclasses ""` 1629 APK 解析、`settings2` 重命名原生页兼容、Glasmio/Backdrop 材质策略及各模块单点缺失降级回归）。
+- `HostCompatibilityChecks`：75 项（真实 Apple Music 1626 APK 零线索结构化 DEX 解析、合成 `-repackageclasses ""` 1629 APK 解析、`settings2` 重命名原生页兼容、Glasmio/Backdrop 材质策略、动态 `PlaybackQueueMediaSource.<init>` 捕获与字段合成重载及各模块单点缺失降级回归）。
 - 目标 1626 APK 静态契约核验：37 项资源、14 个类、12 个方法、34 个字段。
 - AM++ `PluginStore` 包规则及跨版本 DEX ABI 检查：对 `ampp-1.6.9.apk`、`ampp-1.7.1.apk`、`ampp-1.7.2.apk`、`ampp-1.7.3.apk` 全部为 `0 missing types, 0 missing methods, 0 missing fields`。
 
