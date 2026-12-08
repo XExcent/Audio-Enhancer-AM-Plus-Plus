@@ -1,5 +1,31 @@
 # 更新日志
 
+## 1.1.0
+
+基于 1.0.3 全面增强对新版/旧版 **Apple Music（7.0.x–7.1.0-beta，含 `-repackageclasses ""` 等结构变化版本）** 与 **AM++（1.6.9–1.7.3+）** 的跨版本兼容能力，并启用 R8 混淆压缩构建以显著减小插件包与 DEX 体积。
+
+### 跨版本 Apple Music 结构化兼容与降级
+
+- 引入 `HostResolver` 零线索结构化 DEX 解析，移除对硬编码 R8 类名/字段假设的依赖，兼容 Apple Music 7.0.x 至 7.1.0-beta（包含 `-repackageclasses ""` 导致的包路径扁平化以及 `settings2` 等类名重命名场景），并由运行时反射缓存兜底识别上下文访问方法与点击监听字段。
+- 补齐 `StreamSelection` 对旧版/新版播放与选轨可选接口的兼容，并支持 `ExoPlayer.setMediaSource` + `prepare()` 作为切音质重载的回退路径；继续仅 Hook `SettingsViewModel.getAudioCategory` / `getDownloadsCategory` 避开 AM++ 自身 Hook 的 `SettingsViewModel.getPreferenceItems`，防止宿主冲突。
+- 按模块拆分依赖检查并实现单模块平滑降级（涵盖 `NativeQualityPage`、`DownloadPolicy`、`QualityTakeover`、`MenuIntegration`、`PlayerBadgeBinder`、`NativeDisclosure`、`UsbOutput34`），缺少特定可选项时仅记录跳过日志，不影响插件其余模块运行。
+
+### 跨版本 AM++（1.6.9–1.7.3+）兼容与 UI 去重优化
+
+- 兼容 AM++ 1.7.2+ Glasmio 新液态玻璃接口（`com.kyant.backdrop.regular.RegularGlassKt.regularGlass-*$default`）与旧版 Backdrop 玻璃回退逻辑，按运行时探测结果自动选取并缓存材质句柄。
+- 将 `MenuOverlayHost` 中重复的浮层宿主视图统一收敛到 `SettingsHostView`，同步精简 `SettingsPageView`、`SettingsModulePage`、`QualitySettings` 与 `MenuPopupContent` 的外部 UI 组件与图标依赖，并将 `MiuixTheme` 作用域收窄至仅 Miuix 菜单档位使用。
+
+### R8 压缩构建与代码整理
+
+- 移除历史冗余的 `src/local/` 目录，抽取 `AudioFormatUtil` 与 `PlaybackObserver` 共享辅助类复用音轨解析及播放监听逻辑，并精简 `build-dependencies.json` 编译依赖。
+- 在 `build.py` 中接入 R8（`--release --min-api 26`，配置见 `proguard-rules.pro`）与最高压缩等级打包：`AudioEnhancer-1.1.0.zip` 体积由 1.0.3 的 `241,938 B` 降至 **`192,685 B`**（`-20.4%`），`code.jar` 由 `229,003 B` 降至 **`180,105 B`**（`-21.4%`），`classes.dex` 由 `551,860 B`（387 类 / 2,970 方法 / 4,799 字符串）降至 **`361,788 B`**（382 类 / 2,183 方法 / 2,797 字符串，DEX 体积 `-34.4%`）。
+
+### 验证说明
+
+- **553 项本地自动化与跨版本检查全部通过**：`MenuAndPlayerBadgeTest`（124 项）、`SettingsChecks`（95 项）、`StreamSelectionChecks`（214 项）、`NativeQualityPageChecks`（57 项）及新增的 `HostCompatibilityChecks`（63 项，覆盖真实 1626 APK 零线索结构化 DEX 扫描、合成 `-repackageclasses ""` 1629 APK 解析、`settings2` 重命名原生页、Glasmio/Backdrop 材质策略及各模块单点缺失降级）。
+- **宿主契约与 AM++ ABI 校验**：真实 Apple Music 1626 APK 静态契约核验通过（`37` 项资源、`14` 个类、`12` 个方法、`34` 个字段）；R8 构建产物 `AudioEnhancer-1.1.0.zip` 通过 AM++ `PluginStore` 包/DEX 规则校验，且对 `ampp-1.6.9.apk`、`ampp-1.7.1.apk`、`ampp-1.7.2.apk`、`ampp-1.7.3.apk` 的 DEX ABI 校验均为 **`0 missing types, 0 missing methods, 0 missing fields`**。
+- 真机环境运行、实际播放曲目切换、Glasmio 实时玻璃渲染与手势动画表现仍待真机验收，详见 [README](README.md)。
+
 ## 1.0.3
 
 基于 1.0.2 统一扩展音质标识文案并优化播放器标识与快捷选单图标显示，继续适配 Apple Music Android 7.0.3（1626）与 AM++ 1.7.1。

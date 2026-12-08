@@ -1,23 +1,17 @@
 package com.excent.audioenhancer;
 
 import dev.amenhancer.plugin.api.PluginContext;
-import dev.amenhancer.plugin.api.PluginObservation;
-import dev.amenhancer.plugin.api.PluginObserver;
 import dev.amenhancer.plugin.api.PluginRegistration;
-import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
 import java.util.Objects;
-import java.util.WeakHashMap;
 
 /**
- * Coordinator-facing entry point for Apple Music 7.0.3 (1626) player quality badge binding,
- * extended badges (Standard / High Quality / Dolby), short-press full menu, and iOS Quick Actions
- * long-press anchored menu.
+ * Coordinator-facing entry point for Apple Music player quality badge binding, extended badges
+ * (Standard / High Quality / Dolby), short-press full menu, and iOS Quick Actions long-press
+ * anchored menu.
  *
  * <p>Supports two wiring modes:
  * <ul>
@@ -29,6 +23,7 @@ import java.util.WeakHashMap;
  */
 public final class MenuIntegration implements AutoCloseable {
     private final PluginContext runtime;
+    private final HostResolver resolver;
     private final PlayerBadgeResources resources;
     private final Object lock = new Object();
 
@@ -48,16 +43,23 @@ public final class MenuIntegration implements AutoCloseable {
 
     // Lightweight read-only ExoMediaPlayer format observer used when EXTENDED_BADGE is enabled
     // without an active StreamSelection instance.
-    private final List<PluginRegistration> fallbackFormatRegs = new ArrayList<>();
-    private final Map<Object, FallbackPlayerState> fallbackPlayers = Collections.synchronizedMap(new WeakHashMap<>());
+    private volatile PlaybackObserver fallbackObserver;
 
     /**
      * Creates a lazy integration handle for {@code QualityPlugin}; hooks are installed on first
      * {@link #configure(Settings, StreamSelection)} call.
      */
     public MenuIntegration(PluginContext runtime) {
+        this(runtime, new HostResolver(runtime));
+    }
+
+    MenuIntegration(PluginContext runtime, HostResolver resolver) {
         this.runtime = Objects.requireNonNull(runtime, "runtime");
-        this.resources = new PlayerBadgeResources(runtime.getHostPackageName(), runtime.getHostClassLoader());
+        this.resolver = resolver != null ? resolver : new HostResolver(runtime);
+        this.resources = new PlayerBadgeResources(
+                runtime.getHostPackageName(),
+                runtime.getHostClassLoader(),
+                this.resolver);
         this.dataProvider = () -> this.snapshot;
         this.actionDelegate = new StreamSelectionDelegate();
         initComponents();
@@ -69,7 +71,11 @@ public final class MenuIntegration implements AutoCloseable {
             MenuDataProvider dataProvider,
             MenuActionDelegate actionDelegate) {
         this.runtime = Objects.requireNonNull(runtime, "runtime");
-        this.resources = new PlayerBadgeResources(runtime.getHostPackageName(), runtime.getHostClassLoader());
+        this.resolver = new HostResolver(runtime);
+        this.resources = new PlayerBadgeResources(
+                runtime.getHostPackageName(),
+                runtime.getHostClassLoader(),
+                this.resolver);
         this.config = initialConfig != null ? initialConfig : MenuConfig.defaults();
         this.dataProvider = Objects.requireNonNull(dataProvider, "dataProvider");
         this.actionDelegate = Objects.requireNonNull(actionDelegate, "actionDelegate");
@@ -92,6 +98,7 @@ public final class MenuIntegration implements AutoCloseable {
                 });
         this.badgeBinder = new PlayerBadgeBinder(
                 runtime,
+                resolver,
                 resources,
                 overlayHost,
                 () -> this.config,
@@ -257,11 +264,10 @@ public final class MenuIntegration implements AutoCloseable {
     }
 
     private void closeFallbackFormatObserversLocked() {
-        for (int i = fallbackFormatRegs.size() - 1; i >= 0; i--) {
-            try { fallbackFormatRegs.get(i).close(); } catch (Throwable ignored) {}
+        if (fallbackObserver != null) {
+            try { fallbackObserver.close(); } catch (Throwable ignored) {}
+            fallbackObserver = null;
         }
-        fallbackFormatRegs.clear();
-        fallbackPlayers.clear();
     }
 
     /**
@@ -270,128 +276,30 @@ public final class MenuIntegration implements AutoCloseable {
      * rendered format without fabricating state.
      */
     private void ensureFallbackFormatObserversLocked() throws Exception {
-        if (!fallbackFormatRegs.isEmpty()) return;
-        ClassLoader loader = runtime.getHostClassLoader();
-        Class<?> player = Class.forName("com.apple.android.music.playback.player.ExoMediaPlayer", false, loader);
-        Class<?> format = Class.forName("com.google.android.exoplayer2.Format", false, loader);
-        Field queueField = declaredField(player, "playbackQueueId");
-        Field readyField = declaredField(player, "playWhenReady");
-        Field stateField = declaredField(player, "playbackState");
-        Field currentFormatField = optionalDeclaredField(player, "currentTrackFormat");
-        Field rateField = format.getField("sampleRate");
-        Field depthField = format.getField("bitDepth");
-        Field bitrateField = format.getField("bitrate");
-        Field mimeField = format.getField("sampleMimeType");
-        Field codecField = format.getField("codecs");
-        String alac = (String) Class.forName("com.apple.android.music.playback.player.AudioCodec", false, loader)
-                .getField("AUDIO_CODEC_ALAC").get(null);
-
-        Runnable[] noop = new Runnable[0];
-        class Publisher {
-            void publish(Object owner) throws Exception {
-                if (closed || boundSelection != null) return;
-                int pbState = stateField.getInt(owner);
-                boolean playingOrReady = pbState == 3 || (pbState == 2 && readyField.getBoolean(owner));
-                FallbackPlayerState st = fallbackState(owner);
-                MenuRenderedFormat rendered = null;
-                synchronized (st) {
-                    long qid = queueField.getLong(owner);
-                    Object f = st.formats.get(qid);
-                    if (f == null && currentFormatField != null) {
-                        f = currentFormatField.get(owner);
-                    }
-                    if (f != null && playingOrReady) {
-                        int hz = rateField.getInt(f);
-                        int bits = depthField.getInt(f);
-                        int bps = bitrateField.getInt(f);
-                        String mime = (String) mimeField.get(f);
-                        String codecs = (String) codecField.get(f);
-                        MenuQualityTier tier = classifyRawFormat(mime, codecs, alac, hz, bps);
-                        String codecLabel = displayCodec(mime, codecs, alac);
-                        rendered = new MenuRenderedFormat(tier, codecLabel, hz, bits, bps, null, null, null, qid, true);
-                    }
-                }
-                if (rendered != null) {
-                    MenuPlaybackSnapshot next = new MenuPlaybackSnapshot(
-                            rendered,
-                            Collections.emptyList(),
-                            MenuTakeoverState.inactive(),
-                            false,
-                            "快捷选轨未开启");
-                    snapshot = next;
-                    overlayHost.updateSnapshot(next);
-                    refreshBinderIfReady();
-                }
-            }
-        }
-        Publisher publisher = new Publisher();
-        fallbackFormatRegs.add(runtime.getHooks().observe(
-                player.getDeclaredMethod("onAudioInputFormatChanged", Object.class, format),
-                new PluginObserver() {
-                    @Override public void after(PluginObservation call) {
-                        try {
-                            Object owner = call.getReceiver();
-                            Object[] args = call.getArguments();
-                            if (owner == null || args.length < 2 || args[1] == null) return;
-                            long queueId = args[0] instanceof Long ? (Long) args[0] : 0L;
-                            if (queueId <= 0L) {
-                                long live = queueField.getLong(owner);
-                                if (live > 0L) queueId = live;
-                            }
-                            if (queueId < 0L) return;
-                            FallbackPlayerState st = fallbackState(owner);
-                            synchronized (st) {
-                                st.formats.put(queueId, args[1]);
-                                while (st.formats.size() > 16) st.formats.remove(st.formats.keySet().iterator().next());
-                            }
-                            publisher.publish(owner);
-                        } catch (Throwable error) {
-                            runtime.log("菜单扩展标识监听解码格式失败", error);
-                        }
-                    }
-                }));
-        for (java.lang.reflect.Method event : new java.lang.reflect.Method[]{
-                player.getDeclaredMethod("onPlayerStateChanged", boolean.class, int.class),
-                player.getDeclaredMethod("onIsPlayingChanged", boolean.class),
-                player.getDeclaredMethod("onRenderedAudioFirstFrame"),
-                player.getDeclaredMethod("onPositionDiscontinuity", int.class)}) {
-            fallbackFormatRegs.add(runtime.getHooks().observe(event, new PluginObserver() {
-                @Override public void after(PluginObservation call) {
-                    try {
-                        Object owner = call.getReceiver();
-                        if (owner != null) publisher.publish(owner);
-                    } catch (Throwable error) {
-                        runtime.log("菜单扩展标识监听播放状态失败", error);
-                    }
-                }
-            }));
-        }
-    }
-
-    private FallbackPlayerState fallbackState(Object player) {
-        synchronized (fallbackPlayers) {
-            return fallbackPlayers.computeIfAbsent(player, k -> new FallbackPlayerState());
-        }
-    }
-
-    private static final class FallbackPlayerState {
-        final LinkedHashMap<Long, Object> formats = new LinkedHashMap<>();
-    }
-
-    private static Field declaredField(Class<?> owner, String name) throws ReflectiveOperationException {
-        Field f = owner.getDeclaredField(name);
-        f.setAccessible(true);
-        return f;
-    }
-
-    private static Field optionalDeclaredField(Class<?> owner, String name) {
-        try {
-            Field f = owner.getDeclaredField(name);
-            f.setAccessible(true);
-            return f;
-        } catch (NoSuchFieldException ignored) {
-            return null;
-        }
+        if (fallbackObserver != null) return;
+        PlaybackObserver observer = new PlaybackObserver(runtime, "菜单扩展标识", (player, qid, pbState, ready, fmt, periodReset) -> {
+            if (closed || boundSelection != null || fmt == null) return;
+            boolean playingOrReady = pbState == 3 || (pbState == 2 && ready);
+            if (!playingOrReady) return;
+            PlaybackObserver active = fallbackObserver;
+            String alac = active != null ? active.codecs.alac : "alac";
+            MenuQualityTier tier = AudioFormatUtil.classifyTier(fmt.mime, fmt.codecs, alac, fmt.sampleRate, fmt.bitrate);
+            String codecLabel = AudioFormatUtil.displayCodec(fmt.mime, fmt.codecs, alac);
+            MenuRenderedFormat rendered = new MenuRenderedFormat(
+                    tier, codecLabel, fmt.sampleRate, fmt.bitDepth, fmt.bitrate,
+                    null, null, null, qid, true);
+            MenuPlaybackSnapshot next = new MenuPlaybackSnapshot(
+                    rendered,
+                    Collections.emptyList(),
+                    MenuTakeoverState.inactive(),
+                    false,
+                    "快捷选轨未开启");
+            snapshot = next;
+            overlayHost.updateSnapshot(next);
+            refreshBinderIfReady();
+        });
+        observer.install();
+        fallbackObserver = observer;
     }
 
     static MenuPlaybackSnapshot adaptSessionSnapshot(PlaybackSession.Snapshot s) {
@@ -400,8 +308,8 @@ public final class MenuIntegration implements AutoCloseable {
         long queueId = s.item != null ? s.item.queueId : -1L;
         MenuRenderedFormat rendered;
         if (fmt != null && s.hasItem()) {
-            MenuQualityTier tier = adaptMode(fmt.mode, fmt.mimeType, fmt.codecs, fmt.sampleRate, fmt.bitrate);
-            String codecLabel = displayCodec(fmt.mimeType, fmt.codecs, "alac");
+            MenuQualityTier tier = AudioFormatUtil.adaptMode(fmt.mode, fmt.mimeType, fmt.codecs, fmt.sampleRate, fmt.bitrate);
+            String codecLabel = AudioFormatUtil.displayCodec(fmt.mimeType, fmt.codecs, "alac");
             rendered = new MenuRenderedFormat(
                     tier, codecLabel, fmt.sampleRate, fmt.bitDepth, fmt.bitrate,
                     null, null, null, queueId, true);
@@ -425,14 +333,14 @@ public final class MenuIntegration implements AutoCloseable {
                 }
                 candidates.add(new MenuTrackCandidate(
                         mode.name(),
-                        adaptMode(mode, cf != null ? cf.mimeType : null, cf != null ? cf.codecs : null,
+                        AudioFormatUtil.adaptMode(mode, cf != null ? cf.mimeType : null, cf != null ? cf.codecs : null,
                                 cf != null ? cf.sampleRate : 0, cf != null ? cf.bitrate : 0),
                         mode.label,
                         subtitle,
                         cf != null ? cf.sampleRate : 0,
                         cf != null ? cf.bitDepth : 0,
                         cf != null ? cf.bitrate : 0,
-                        cf != null ? displayCodec(cf.mimeType, cf.codecs, "alac") : null,
+                        cf != null ? AudioFormatUtil.displayCodec(cf.mimeType, cf.codecs, "alac") : null,
                         isSelected,
                         true,
                         tag));
@@ -468,7 +376,7 @@ public final class MenuIntegration implements AutoCloseable {
             parts.add((khz % 1f == 0f ? Integer.toString((int) khz) : String.format(Locale.US, "%.1f", khz)) + " kHz");
         }
         if (cf.bitrate > 0) parts.add((cf.bitrate / 1000) + " kb/s");
-        String codec = displayCodec(cf.mimeType, cf.codecs, "alac");
+        String codec = AudioFormatUtil.displayCodec(cf.mimeType, cf.codecs, "alac");
         if (codec != null && !codec.isEmpty()) parts.add(codec);
         return String.join(" · ", parts);
     }
@@ -482,43 +390,6 @@ public final class MenuIntegration implements AutoCloseable {
             case EFFICIENT: return "AAC · 低于 256 kb/s";
             default: return "";
         }
-    }
-
-    private static MenuQualityTier adaptMode(Mode mode, String mime, String codecs, int hz, int bps) {
-        if (mode != null) {
-            switch (mode) {
-                case EFFICIENT: return MenuQualityTier.EFFICIENT;
-                case HIGH: return MenuQualityTier.HIGH;
-                case LOSSLESS: return MenuQualityTier.LOSSLESS;
-                case HI_RES: return MenuQualityTier.HI_RES;
-                case ATMOS: return MenuQualityTier.ATMOS;
-                default: break;
-            }
-        }
-        return classifyRawFormat(mime, codecs, "alac", hz, bps);
-    }
-
-    private static MenuQualityTier classifyRawFormat(String mime, String codecs, String alac, int hz, int bps) {
-        if ("audio/eac3-joc".equals(mime) || "audio/eac3".equals(mime) || "audio/ac3".equals(mime)
-                || "ec-3".equals(codecs) || "ac-3".equals(codecs)) {
-            return MenuQualityTier.ATMOS;
-        }
-        if ("audio/alac".equals(mime) || (alac != null && alac.equals(codecs))) {
-            return hz > 48000 ? MenuQualityTier.HI_RES : MenuQualityTier.LOSSLESS;
-        }
-        if ("audio/mp4a-latm".equals(mime) || "audio/mp4a".equals(mime)) {
-            if (bps > 0 && bps < 256000) return MenuQualityTier.EFFICIENT;
-            return MenuQualityTier.HIGH;
-        }
-        return MenuQualityTier.OTHER;
-    }
-
-    private static String displayCodec(String mime, String codecs, String alac) {
-        if ("audio/eac3-joc".equals(mime) || "ec-3".equals(codecs)) return "Dolby Atmos";
-        if ("audio/eac3".equals(mime) || "audio/ac3".equals(mime) || "ac-3".equals(codecs)) return "Dolby Audio";
-        if ("audio/alac".equals(mime) || (alac != null && alac.equals(codecs))) return "ALAC";
-        if ("audio/mp4a-latm".equals(mime) || "audio/mp4a".equals(mime)) return "AAC";
-        return codecs != null && !codecs.isEmpty() ? codecs : mime;
     }
 
     private MenuPlaybackSnapshot pullAndStoreSnapshot() {

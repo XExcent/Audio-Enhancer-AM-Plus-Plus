@@ -14,7 +14,7 @@ cache=args.gradle_cache
 out=(root/'build').resolve();out.mkdir(exist_ok=True)
 refs=[]
 pinned=json.loads((root/'build-dependencies.json').read_text(encoding='utf8'))
-groups=['org.jetbrains.compose','androidx.compose','androidx.lifecycle','androidx.savedstate','androidx.annotation','androidx.collection','androidx.core','androidx.activity','androidx.navigationevent','top.yukonga.miuix.kmp','org.jetbrains.kotlinx','org.jetbrains.kotlin','org.jetbrains','io.github.kyant0']
+groups=['org.jetbrains.compose','androidx.compose','androidx.lifecycle','androidx.savedstate','androidx.annotation','androidx.collection','androidx.core','androidx.activity','androidx.navigationevent','top.yukonga.miuix.kmp','org.jetbrains.kotlinx','org.jetbrains.kotlin','org.jetbrains']
 for group in cache.iterdir():
  if not any(group.name==g or group.name.startswith(g+'.') for g in groups):continue
  for artifact in group.iterdir():
@@ -42,12 +42,17 @@ cp=os.pathsep.join(map(str,refs))
 def run(args):
  argfile=out/'args.txt';argfile.write_text('\n'.join('"'+str(a).replace('\\','/').replace('"','\\"')+'"' for a in args),encoding='utf8')
  subprocess.run([str(jdk/'java.exe'),'@'+str(argfile)],check=True)
-run(['-Xmx2g','-cp',os.pathsep.join([str(compiler),cp]),'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler','-no-stdlib','-no-reflect','-jvm-target','21','-Xplugin='+str(compose),'-classpath',cp,'-d',str(classes),*map(str,kotlin_sources),*map(str,java_sources)])
+run(['-Xmx2g','-cp',os.pathsep.join([str(compiler),cp]),'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler','-no-stdlib','-no-reflect','-jvm-target','21','-Xno-param-assertions','-Xno-call-assertions','-Xno-receiver-assertions','-Xplugin='+str(compose),'-P','plugin:androidx.compose.compiler.plugins.kotlin:sourceInformation=false','-classpath',cp,'-d',str(classes),*map(str,kotlin_sources),*map(str,java_sources)])
 javac_args=out/'javac.txt';javac_args.write_text('\n'.join('"'+str(a).replace('\\','/')+'"' for a in ['--release','21','-encoding','UTF-8','-cp',str(classes)+os.pathsep+cp,'-d',str(classes),*map(str,java_sources)]),encoding='utf8')
 subprocess.run([str(jdk/'javac.exe'),'@'+str(javac_args)],check=True)
 with zipfile.ZipFile(out/'plugin.jar','w') as z:
- for f in classes.rglob('*.class'):z.write(f,f.relative_to(classes).as_posix())
-run(['-cp',str(sdk/'build-tools/37.0.0/lib/d8.jar'),'com.android.tools.r8.D8','--release','--min-api','26','--lib',str(android),*[v for f in refs if f!=android for v in ('--classpath',str(f))],'--output',str(out/'code.jar'),str(out/'plugin.jar')])
-with zipfile.ZipFile(root/('AudioEnhancer-'+manifest['versionName']+'.zip'),'w',zipfile.ZIP_DEFLATED) as z:
+ for f in sorted(classes.rglob('*.class')):z.write(f,f.relative_to(classes).as_posix())
+r8_jar=out/'code-raw.jar'
+run(['-Xmx2g','-cp',str(sdk/'build-tools/37.0.0/lib/d8.jar'),'com.android.tools.r8.R8','--release','--min-api','26','--pg-conf',str(root/'proguard-rules.pro'),*[v for f in refs for v in ('--lib',str(f))],'--output',str(r8_jar),str(out/'plugin.jar')])
+with zipfile.ZipFile(r8_jar) as src, zipfile.ZipFile(out/'code.jar','w',zipfile.ZIP_DEFLATED,compresslevel=9) as dst:
+ for entry in sorted(src.infolist(), key=lambda e: e.filename):
+  if re.fullmatch(r'classes(?:[2-9]|[1-9][0-9]+)?\.dex', entry.filename):
+   dst.writestr(entry.filename, src.read(entry.filename), compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+with zipfile.ZipFile(root/('AudioEnhancer-'+manifest['versionName']+'.zip'),'w',zipfile.ZIP_DEFLATED,compresslevel=9) as z:
  z.write(root/'plugin.json','plugin.json');z.write(out/'code.jar','code.jar');z.write(root/'LICENSE','assets/licenses/LICENSE');z.write(root/'THIRD_PARTY_NOTICES.md','assets/licenses/THIRD_PARTY_NOTICES.md')
 print('BUILT')

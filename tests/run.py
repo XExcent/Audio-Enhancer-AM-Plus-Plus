@@ -2,7 +2,8 @@
 Build the plugin in a temporary directory and run its JVM and optional host-contract checks.
 """
 from pathlib import Path
-import argparse, json, os, shutil, struct, subprocess, sys, tempfile, zipfile
+import argparse, hashlib, json, os, re, shutil, struct, subprocess, sys, tempfile, zipfile, zlib
+from collections import defaultdict
 
 
 def verify_apk_contract(apk_path: Path, aapt2_path: Path):
@@ -185,6 +186,411 @@ def verify_apk_contract(apk_path: Path, aapt2_path: Path):
     print(f"    1626 APK contract verified: {len(required_resources)} resources, {len(expected_classes)} classes, {len(expected_methods)} methods, {len(expected_fields)} fields.")
 
 
+def build_synthetic_1629_apk(out: Path, javac_exe: str, java_exe: str, d8_jar: Path, android_jar: Path, kotlin_jars: list[Path]):
+    src_dir = out / "synth1629-src"
+    cls_dir = out / "synth1629-classes"
+    src_dir.mkdir()
+    cls_dir.mkdir()
+    files = {
+        "androidx/databinding/ViewDataBinding.java": """
+package androidx.databinding;
+import android.view.View;
+public abstract class ViewDataBinding {
+    public View root;
+    protected abstract void exec();
+}
+""",
+        "androidx/databinding/BaseObservable.java": """
+package androidx.databinding;
+public class BaseObservable {}
+""",
+        "androidx/navigation/fragment/NavHostFragment.java": """
+package androidx.navigation.fragment;
+public class NavHostFragment {}
+""",
+        "com/apple/android/music/common/MinimalSeekBar.java": """
+package com.apple.android.music.common;
+public class MinimalSeekBar {}
+""",
+        "com/apple/android/music/common/views/FullWidthAlphaGradientFlexboxLayout.java": """
+package com.apple.android.music.common.views;
+public class FullWidthAlphaGradientFlexboxLayout {}
+""",
+        "com/apple/android/music/playback/player/HlsPlaylistData.java": """
+package com.apple.android.music.playback.player;
+public class HlsPlaylistData {}
+""",
+        "d0.java": """
+import java.util.Map;
+import kotlin.Pair;
+import com.apple.android.music.playback.player.HlsPlaylistData;
+public final class d0 {
+    public static Pair<?, ?> a(int variant, Map<?, ?> map) { return null; }
+    public static int b() { return 0; }
+    public HlsPlaylistData c() { return null; }
+}
+""",
+        "f0.java": """
+public final class f0 {
+    public String[] a;
+    public String[] b;
+    public f0() {
+        this.a = new String[]{"720p", "HIGH_QUALITY"};
+        this.b = new String[]{"LOSSLESS", "HLS"};
+    }
+}
+""",
+        "y0.java": """
+import androidx.databinding.BaseObservable;
+public final class y0 extends BaseObservable {
+    public int v;
+    public int sr;
+    public int bd;
+    public int dur;
+    public boolean live;
+    public String codec;
+    public static int sink;
+}
+""",
+        "e0.java": """
+import android.content.Context;
+public class e0 {
+    public Context c() { return null; }
+}
+""",
+        "u0.java": """
+import android.view.View;
+public final class u0 implements View.OnClickListener {
+    @Override public void onClick(View v) {}
+}
+""",
+        "p0.java": """
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+import androidx.databinding.ViewDataBinding;
+import com.apple.android.music.common.MinimalSeekBar;
+import com.apple.android.music.common.views.FullWidthAlphaGradientFlexboxLayout;
+public abstract class p0 extends ViewDataBinding {
+    public MinimalSeekBar sb;
+    public ImageView x1;
+    public TextView y1;
+    public LinearLayout z1;
+    public FullWidthAlphaGradientFlexboxLayout k1;
+    public y0 m1;
+    public e0 r1;
+}
+""",
+        "p1.java": """
+public final class p1 extends p0 {
+    public u0 clk;
+    @Override public void exec() {
+        y0 m = this.m1;
+        if (m == null) return;
+        int acc = (m.live ? 1 : 0) + m.v + m.dur;
+        y0.sink = acc;
+    }
+    public int disclose() {
+        y0 m = this.m1;
+        String tag = "AudioQualityDisclosure";
+        if (m == null) return tag.length();
+        y0.sink = tag.length();
+        return m.v + m.sr + m.bd;
+    }
+}
+""",
+        "p2.java": """
+import android.view.View;
+public final class p2 extends p0 {
+    public View.OnClickListener clk2;
+    @Override public void exec() {
+        y0 m = this.m1;
+        if (m == null) return;
+        y0.sink = (m.live ? 1 : 0) + m.v + m.dur;
+    }
+}
+""",
+        "n0.java": """
+import android.content.Context;
+import androidx.navigation.fragment.NavHostFragment;
+public final class n0 {
+    public static void go(Context ctx, int destId) {}
+    public static NavHostFragment host() { return null; }
+}
+""",
+        "x0.java": """
+import android.app.Dialog;
+import android.content.Context;
+import android.content.DialogInterface;
+public final class x0 {
+    public static final class a {
+        public a(Context ctx) {}
+        public a setPositiveButton(int id, DialogInterface.OnClickListener l) { return this; }
+        public a b(CharSequence text, DialogInterface.OnClickListener l) { return this; }
+        public Dialog create() { return null; }
+    }
+}
+""",
+    }
+    java_paths = []
+    for rel, code in files.items():
+        p = src_dir / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(code.lstrip(), encoding="utf8")
+        java_paths.append(str(p))
+
+    synth_cp = os.pathsep.join([str(android_jar), *map(str, kotlin_jars)])
+    subprocess.run(
+        [javac_exe, "--release", "21", "-encoding", "UTF-8", "-cp", synth_cp, "-d", str(cls_dir), *java_paths],
+        check=True,
+    )
+    synth_zip = out / "synth1629.zip"
+    synth_apk = out / "synth1629.apk"
+    d8_libs = [v for f in [android_jar, *kotlin_jars] for v in ("--lib", str(f))]
+    subprocess.run(
+        [
+            java_exe, "-cp", str(d8_jar), "com.android.tools.r8.D8",
+            "--min-api", "26", *d8_libs, "--output", str(synth_zip),
+            *[str(f) for f in sorted(cls_dir.rglob("*.class"))],
+        ],
+        check=True,
+    )
+    synth_zip.replace(synth_apk)
+    return synth_apk, cls_dir
+
+
+def parse_dex(data: bytes):
+    s_cnt, s_off, t_cnt, t_off, p_cnt, p_off, f_cnt, f_off, m_cnt, m_off, c_cnt, c_off = struct.unpack_from("<12I", data, 56)
+    def uleb(o):
+        r, sh = 0, 0
+        while True:
+            b = data[o]; o += 1; r |= (b & 0x7f) << sh
+            if not (b & 0x80): return r, o
+            sh += 7
+    strs = []
+    for i in range(s_cnt):
+        off = struct.unpack_from("<I", data, s_off + i * 4)[0]
+        _, p = uleb(off)
+        e = data.index(0, p)
+        strs.append(data[p:e].decode("utf-8", "replace"))
+    types = [strs[struct.unpack_from("<I", data, t_off + i * 4)[0]] for i in range(t_cnt)]
+    protos = []
+    for i in range(p_cnt):
+        _, ret, po = struct.unpack_from("<3I", data, p_off + i * 12)
+        ps = []
+        if po:
+            cnt = struct.unpack_from("<I", data, po)[0]
+            for j in range(cnt):
+                ps.append(types[struct.unpack_from("<H", data, po + 4 + j * 2)[0]])
+        protos.append("(" + "".join(ps) + ")" + types[ret])
+    defined, supers, ifaces = set(), {}, defaultdict(list)
+    def_methods, def_fields = defaultdict(set), defaultdict(set)
+    for i in range(c_cnt):
+        ci, _, sc, ioff, _, _, cdoff, _ = struct.unpack_from("<8I", data, c_off + i * 32)
+        cn = types[ci]
+        defined.add(cn)
+        if sc != 0xFFFFFFFF:
+            supers[cn] = types[sc]
+        if ioff:
+            icnt = struct.unpack_from("<I", data, ioff)[0]
+            for j in range(icnt):
+                ifaces[cn].append(types[struct.unpack_from("<H", data, ioff + 4 + j * 2)[0]])
+        if cdoff:
+            p = cdoff
+            sf, p = uleb(p); inf, p = uleb(p); dm, p = uleb(p); vm, p = uleb(p)
+            idx = 0
+            for _ in range(sf):
+                d, p = uleb(p); _, p = uleb(p); idx += d
+                _, ti, ni = struct.unpack_from("<HHI", data, f_off + idx * 8)
+                def_fields[cn].add((strs[ni], types[ti]))
+            idx = 0
+            for _ in range(inf):
+                d, p = uleb(p); _, p = uleb(p); idx += d
+                _, ti, ni = struct.unpack_from("<HHI", data, f_off + idx * 8)
+                def_fields[cn].add((strs[ni], types[ti]))
+            idx = 0
+            for _ in range(dm):
+                d, p = uleb(p); _, p = uleb(p); _, p = uleb(p); idx += d
+                _, pi, ni = struct.unpack_from("<HHI", data, m_off + idx * 8)
+                def_methods[cn].add((strs[ni], protos[pi]))
+            idx = 0
+            for _ in range(vm):
+                d, p = uleb(p); _, p = uleb(p); _, p = uleb(p); idx += d
+                _, pi, ni = struct.unpack_from("<HHI", data, m_off + idx * 8)
+                def_methods[cn].add((strs[ni], protos[pi]))
+    ref_types = set(types)
+    ref_methods = {(types[ci], strs[ni], protos[pi]) for ci, pi, ni in (struct.unpack_from("<HHI", data, m_off + i * 8) for i in range(m_cnt))}
+    ref_fields = {(types[ci], strs[ni], types[ti]) for ci, ti, ni in (struct.unpack_from("<HHI", data, f_off + i * 8) for i in range(f_cnt))}
+    return defined, supers, ifaces, def_methods, def_fields, ref_types, ref_methods, ref_fields
+
+
+def parse_jar_classes(path: Path):
+    defined, supers, ifaces = set(), {}, defaultdict(list)
+    dm, df = defaultdict(set), defaultdict(set)
+    with zipfile.ZipFile(path) as z:
+        for name in z.namelist():
+            if not name.endswith(".class"):
+                continue
+            b = z.read(name)
+            if b[:4] != b"\xca\xfe\xba\xbe":
+                continue
+            o = 8
+            cp_cnt = struct.unpack_from(">H", b, o)[0]; o += 2
+            cp = [None] * cp_cnt
+            i = 1
+            while i < cp_cnt:
+                tag = b[o]; o += 1
+                if tag == 1:
+                    ln = struct.unpack_from(">H", b, o)[0]; o += 2
+                    cp[i] = b[o:o + ln].decode("utf-8", "replace"); o += ln
+                elif tag in (3, 4, 9, 10, 11, 12, 17, 18):
+                    o += 4
+                elif tag in (5, 6):
+                    o += 8; i += 1
+                elif tag in (7, 8, 16, 19, 20):
+                    cp[i] = struct.unpack_from(">H", b, o)[0]; o += 2
+                elif tag == 15:
+                    o += 3
+                else:
+                    raise ValueError(f"Unknown cp tag {tag}")
+                i += 1
+            _, this_c, super_c = struct.unpack_from(">HHH", b, o); o += 6
+            cn = "L" + cp[cp[this_c]] + ";"
+            defined.add(cn)
+            if super_c:
+                supers[cn] = "L" + cp[cp[super_c]] + ";"
+            icnt = struct.unpack_from(">H", b, o)[0]; o += 2
+            for _ in range(icnt):
+                ii = struct.unpack_from(">H", b, o)[0]; o += 2
+                ifaces[cn].append("L" + cp[cp[ii]] + ";")
+            for is_method in (False, True):
+                mcnt = struct.unpack_from(">H", b, o)[0]; o += 2
+                target = dm if is_method else df
+                for _ in range(mcnt):
+                    _, ni, di, acnt = struct.unpack_from(">HHHH", b, o); o += 8
+                    target[cn].add((cp[ni], cp[di]))
+                    for _ in range(acnt):
+                        _, aln = struct.unpack_from(">HI", b, o); o += 6 + aln
+    return defined, supers, ifaces, dm, df
+
+
+def verify_plugin_zip(zip_path: Path):
+    print(f"==> Verifying plugin package (PluginStore.validateCode/validateDex rules): {zip_path.name}...")
+    with zipfile.ZipFile(zip_path) as z:
+        names = [e.filename for e in z.infolist()]
+        for n in names:
+            if not (n == "plugin.json" or n == "code.jar" or n.startswith("assets/")):
+                raise AssertionError(f"Unsupported plugin ZIP entry: {n}")
+        manifest = json.loads(z.read("plugin.json").decode("utf8"))
+        if manifest.get("formatVersion") != 1 or manifest.get("apiVersion") != 1 or manifest.get("minAndroidApi", 0) < 26:
+            raise AssertionError(f"Invalid plugin.json manifest: {manifest}")
+        entry_desc = "L" + manifest["entryClass"].replace(".", "/") + ";"
+        code_bytes = z.read("code.jar")
+
+    import io
+    with zipfile.ZipFile(io.BytesIO(code_bytes)) as cz:
+        cnames = [e.filename for e in cz.infolist()]
+        if "classes.dex" not in cnames:
+            raise AssertionError("code.jar missing classes.dex")
+        entry_found = False
+        dex_blobs = []
+        for cn in cnames:
+            if not (re.fullmatch(r"classes(?:[2-9]|[1-9][0-9]+)?\.dex", cn) or cn.startswith("META-INF/")):
+                raise AssertionError(f"Illegal code.jar entry: {cn}")
+            if cn.endswith(".dex"):
+                raw = cz.read(cn)
+                if len(raw) < 112 or not re.match(r"dex\n0(?:35|37|38|39|40)\x00", raw[:8].decode("latin1")):
+                    raise AssertionError(f"Invalid DEX magic in {cn}")
+                file_sz, hdr_sz, endian = struct.unpack_from("<III", raw, 32)
+                if file_sz != len(raw) or hdr_sz != 112 or endian != 0x12345678:
+                    raise AssertionError(f"Invalid DEX header in {cn}")
+                if hashlib.sha1(raw[32:]).digest() != raw[12:32]:
+                    raise AssertionError(f"Invalid DEX SHA-1 signature in {cn}")
+                if (zlib.adler32(raw[12:]) & 0xFFFFFFFF) != struct.unpack_from("<I", raw, 8)[0]:
+                    raise AssertionError(f"Invalid DEX Adler-32 checksum in {cn}")
+                defined, _, _, def_methods, _, _, _, _ = parse_dex(raw)
+                bundled_sdk = [d for d in defined if d.startswith("Ldev/amenhancer/plugin/api/")]
+                if bundled_sdk:
+                    raise AssertionError(f"Plugin must not bundle SDK types: {bundled_sdk[:5]}")
+                if ("<init>", "()V") in def_methods.get(entry_desc, ()):
+                    entry_found = True
+                dex_blobs.append((cn, len(raw), len(defined)))
+        if not entry_found:
+            raise AssertionError(f"Missing entryClass {entry_desc}.<init>()V in code.jar")
+    print(f"    Plugin ZIP verified: {zip_path.stat().st_size} B, code.jar {len(code_bytes)} B, dex={dex_blobs}")
+
+
+def verify_ampp_apk_abi(code_jar_bytes: bytes, ampp_apk: Path, android_jar: Path):
+    import io
+    a_def, a_sup, a_if, a_dm, a_df = parse_jar_classes(android_jar)
+    h_def, h_sup = set(a_def), dict(a_sup)
+    h_if = defaultdict(list, {k: list(v) for k, v in a_if.items()})
+    h_dm = defaultdict(set, {k: set(v) for k, v in a_dm.items()})
+    h_df = defaultdict(set, {k: set(v) for k, v in a_df.items()})
+
+    with zipfile.ZipFile(ampp_apk) as az:
+        for nm in az.namelist():
+            if not nm.endswith(".dex"):
+                continue
+            d, s, ii, dm, df, _, _, _ = parse_dex(az.read(nm))
+            h_def |= d; h_sup.update(s)
+            for k, v in ii.items(): h_if[k].extend(v)
+            for k, v in dm.items(): h_dm[k].update(v)
+            for k, v in df.items(): h_df[k].update(v)
+
+    p_rt, p_rm, p_rf = set(), set(), set()
+    with zipfile.ZipFile(io.BytesIO(code_jar_bytes)) as cz:
+        for nm in cz.namelist():
+            if not nm.endswith(".dex"):
+                continue
+            d, s, ii, dm, df, rt, rm, rf = parse_dex(cz.read(nm))
+            h_def |= d; h_sup.update(s)
+            for k, v in ii.items(): h_if[k].extend(v)
+            for k, v in dm.items(): h_dm[k].update(v)
+            for k, v in df.items(): h_df[k].update(v)
+            p_rt |= rt; p_rm |= rm; p_rf |= rf
+
+    def has_m(c, m, p):
+        if c.startswith("["):
+            return has_m("Ljava/lang/Object;", m, p)
+        seen, q = set(), [c]
+        while q:
+            cur = q.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            if (m, p) in h_dm.get(cur, ()):
+                return True
+            if cur in h_sup:
+                q.append(h_sup[cur])
+            q.extend(h_if.get(cur, ()))
+        return False
+
+    def has_f(c, f, t):
+        seen, q = set(), [c]
+        while q:
+            cur = q.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            if (f, t) in h_df.get(cur, ()):
+                return True
+            if cur in h_sup:
+                q.append(h_sup[cur])
+            q.extend(h_if.get(cur, ()))
+        return False
+
+    miss_t = [t for t in sorted(p_rt) if t.startswith("L") and t not in h_def]
+    miss_m = [(c, m, p) for (c, m, p) in sorted(p_rm) if not has_m(c, m, p)]
+    miss_f = [(c, f, t) for (c, f, t) in sorted(p_rf) if not has_f(c, f, t)]
+    if miss_t or miss_m or miss_f:
+        raise AssertionError(
+            f"AM++ ABI mismatch on {ampp_apk.name}: "
+            f"missing_types={miss_t[:5]}, missing_methods={miss_m[:5]}, missing_fields={miss_f[:5]}"
+        )
+    print(f"    AM++ ABI verified against {ampp_apk.name}: 0 missing types, 0 missing methods, 0 missing fields.")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--sdk", required=True, type=Path)
@@ -192,6 +598,8 @@ def main():
     parser.add_argument("--jdk-bin", type=Path, default=None)
     parser.add_argument("--apk", type=Path, default=None)
     parser.add_argument("--backdrop-host-jar", type=Path, default=None)
+    parser.add_argument("--plugin-zip", type=Path, default=None)
+    parser.add_argument("--ampp-apk", action="append", type=Path, default=[])
     args = parser.parse_args()
 
     repo = Path(__file__).resolve().parent.parent
@@ -206,7 +614,7 @@ def main():
             "org.jetbrains.compose", "androidx.compose", "androidx.lifecycle", "androidx.savedstate",
             "androidx.annotation", "androidx.collection", "androidx.core", "androidx.activity",
             "androidx.navigationevent", "top.yukonga.miuix.kmp", "org.jetbrains.kotlinx",
-            "org.jetbrains.kotlin", "org.jetbrains", "io.github.kyant0",
+            "org.jetbrains.kotlin", "org.jetbrains",
         ]
         refs = []
         for group in args.gradle_cache.iterdir():
@@ -317,6 +725,7 @@ def main():
             str(repo / "tests/SettingsChecks.java"),
             str(repo / "tests/StreamSelectionChecks.java"),
             str(repo / "tests/NativeQualityPageChecks.java"),
+            str(repo / "tests/HostCompatibilityChecks.java"),
         ]
         tjavac = out / "test-javac.args"
         tjavac.write_text(
@@ -356,9 +765,34 @@ def main():
         for suite in ("SettingsChecks", "StreamSelectionChecks", "NativeQualityPageChecks"):
             run_java(["-cp", run_cp, "com.excent.audioenhancer." + suite], suite)
 
+        d8_jar = args.sdk / "build-tools/37.0.0/lib/d8.jar"
+        kotlin_jars = [f for f in refs if "kotlin-stdlib" in f.name]
+        synth_apk, synth_classes = build_synthetic_1629_apk(out, javac_exe, java_exe, d8_jar, android, kotlin_jars)
+        print("==> Running HostCompatibilityChecks (1626 zero-hint + synthetic 1629 + settings2 + Glasmio + degradation)...")
+        run_java(
+            ["-cp", run_cp, "com.excent.audioenhancer.HostCompatibilityChecks",
+             str(args.apk) if args.apk else "-", str(synth_apk), str(synth_classes)],
+            "HostCompatibilityChecks",
+        )
+
         if args.apk:
             aapt2 = args.sdk / "build-tools/37.0.0" / ("aapt2.exe" if os.name == "nt" else "aapt2")
             verify_apk_contract(args.apk, aapt2)
+
+        manifest_ver = json.loads((repo / "plugin.json").read_text(encoding="utf8"))["versionName"]
+        cand_zip = repo / f"AudioEnhancer-{manifest_ver}.zip"
+        default_zip = args.plugin_zip or (cand_zip if cand_zip.is_file() else None)
+        if default_zip:
+            verify_plugin_zip(default_zip)
+            if args.ampp_apk:
+                with zipfile.ZipFile(default_zip) as pz:
+                    code_jar_bytes = pz.read("code.jar")
+                for ampp_apk in args.ampp_apk:
+                    verify_ampp_apk_abi(code_jar_bytes, ampp_apk, android)
+        elif args.ampp_apk:
+            code_jar_bytes = (out / "code.jar").read_bytes()
+            for ampp_apk in args.ampp_apk:
+                verify_ampp_apk_abi(code_jar_bytes, ampp_apk, android)
 
         print("ALL VERIFICATION CHECKS PASSED (isolated temp build clean).")
 

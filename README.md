@@ -1,8 +1,8 @@
-# AM++ 音质增强 1.0.3
+# AM++ 音质增强 1.1.0
 
-音质增强为 Android 版 Apple Music 提供按网络排序选轨、播放器内临时切换音质、实验性 USB 输出和音轨提示。适配组合为 **Apple Music 7.0.3（1626）与 AM++ 1.7.1**。本版已完成本地构建与自动化检查，真机验收待完成。
+音质增强为 Android 版 Apple Music 提供按网络排序选轨、播放器内临时切换音质、实验性 USB 输出和音轨提示。适配 **Apple Music 7.0.x–7.1.0-beta（含 `-repackageclasses ""` 等包名结构变化版本，通过结构化 DEX 解析与单模块平滑降级兼容）** 与 **AM++ 1.6.9–1.7.3+**（同时支持 Glasmio 新液态玻璃与旧版 Backdrop 玻璃回退）。本版已完成 R8 优化构建与自动化检查，真机验收待完成。
 
-[下载 1.0.3 插件包](AudioEnhancer-1.0.3.zip?raw=true) · [查看更新日志](CHANGELOG.md)
+[下载 1.1.0 插件包](AudioEnhancer-1.1.0.zip?raw=true) · [查看更新日志](CHANGELOG.md)
 
 ## 安装
 
@@ -29,9 +29,9 @@
 
 - 播放器共用一个选轨入口，按本次手动选择、已生效的自动路线、宿主原生策略的顺序选轨。菜单候选来自当前歌曲暴露的音轨。渲染器确认的格式用于显示实际音质。
 - 「本次停止接管」在当前播放已执行自动选轨时出现。暂停、拖动和为切换音质而重载时保留本次策略。切歌、播完后单曲循环、队列内重新点播同一首时清除。
-- 扩展标识包括高效与高质量（空间音频保持原生显示样式，无背景块）。短按菜单提供「设置」与「好」。长按菜单支持拖到选项松手、滑出取消、原处松手后点选。「液态玻璃菜单」默认关闭，采用 Apple Music 1626 原生菜单样式与颜色/圆角规范；开启后按 1.0.1 逻辑优先使用可用的 AM++ 液态玻璃，其次回退 Miuix 菜单与 Apple Music 底栏材质。组件比较见 [长按音质菜单选型](docs/长按音质菜单选型.md)。
-- 音质接管同时在 Apple Music 的一级设置页（Hook 私有分类构造器 `SettingsViewModel.getAudioCategory` 与 `getDownloadsCategory`，避免与 AM++ 自身 Hook 的 `SettingsViewModel.getPreferenceItems` 产生冲突）替换「空间音频」「下载空间音频」「音频质量」对应行，并在二级「音频质量」设置页（`AudioQualitySettingsViewModel.getPreferenceItems`）置灰「无损音频」开关及各场景音质入口并禁用点击，同时在列表卡片下方标注「该选项已被音质增强插件接管」（保留各行原始标题与当前音质说明）。二级页每次返回前台时宿主会刷新显示；如果一级设置页在切换接管时已经打开在后台，需退出并重新进入一级页以触发宿主重建行数据。
-- 插件内「音质选择增强」「USB 音频输出」「音质选择菜单」「音轨提示」设置页窗口使用 Miuix `NavDisplay` + `NavTransitions.MiuixDefault` 与横向 `swipeDismiss`，与 AM++ 1.7.1 本身的预见式返回手感一致。
+- 扩展标识包括高效与高质量（空间音频保持原生显示样式，无背景块）。短按菜单提供「设置」与「好」。长按菜单支持拖到选项松手、滑出取消、原处松手后点选。「液态玻璃菜单」默认关闭，采用 Apple Music 原生菜单样式与颜色/圆角规范；开启后优先使用 AM++ 1.7.2+ Glasmio 新液态玻璃与旧版 AM++ Backdrop 玻璃，缺失时自动回退到 Miuix 菜单或 Apple Music 底栏材质。组件比较见 [长按音质菜单选型](docs/长按音质菜单选型.md)。
+- 音质接管同时通过结构化 DEX 解析在 Apple Music 的一级设置页（Hook 私有分类构造器 `getAudioCategory` 与 `getDownloadsCategory`，避免与 AM++ 自身 Hook 的 `SettingsViewModel.getPreferenceItems` 产生冲突）替换「空间音频」「下载空间音频」「音频质量」对应行，并在二级「音频质量」设置页（`AudioQualitySettingsViewModel.getPreferenceItems`）置灰「无损音频」开关及各场景音质入口并禁用点击，同时在列表卡片下方标注「该选项已被音质增强插件接管」（保留各行原始标题与当前音质说明）。若宿主缺少部分可选项或结构变化，单模块平滑跳过接管而不影响插件其余功能。二级页每次返回前台时宿主会刷新显示；如果一级设置页在切换接管时已经打开在后台，需退出并重新进入一级页以触发宿主重建行数据。
+- 插件内「音质选择增强」「USB 音频输出」「音质选择菜单」「音轨提示」设置页窗口使用 Miuix `NavDisplay` + `NavTransitions.MiuixDefault` 与横向 `swipeDismiss`，与 AM++ 本身的预见式返回手感一致。
 - 模块开关与保存反馈按实际生效机制区分：当前各开关通过 AM++ 运行时动态挂载或撤销 Hook 即时生效，保存时分别提示「已保存并启用设置」与「已保存并停用设置」（播放新路线或音轨变化时在下一曲/下次播放生效），同时保留需要重启时的统一提示「已保存设置，重启 Apple Music 后启用或停用」。
 
 ## 构建与本地检查
@@ -40,16 +40,23 @@
 
 ```powershell
 python build.py --sdk <SDK目录> --gradle-cache <files-2.1目录>
-python tests/run.py --sdk <SDK目录> --gradle-cache <files-2.1目录> --apk <Apple-Music-1626-base.apk> --backdrop-host-jar <ampp-backdrop-host.jar>
+python tests/run.py --sdk <SDK目录> --gradle-cache <files-2.1目录> --apk <Apple-Music-1626-base.apk> --plugin-zip AudioEnhancer-1.1.0.zip --ampp-apk <ampp-1.6.9.apk> --ampp-apk <ampp-1.7.1.apk> --ampp-apk <ampp-1.7.2.apk> --ampp-apk <ampp-1.7.3.apk>
 ```
 
-后两个测试参数用于核验目标 APK 和玻璃接口。插件 ZIP 包含 plugin.json、装有 classes.dex 的 code.jar 和许可文件。构建仅打包当前插件包名下的源码。SettingsHostView 的来源及许可见 [第三方说明](THIRD_PARTY_NOTICES.md)。
+`build.py` 在 Kotlin/Compose 与 Java 编译后执行 R8（`--release --min-api 26`，配置见 `proguard-rules.pro`）生成优化后的 `classes.dex` 与压缩插件包 `AudioEnhancer-1.1.0.zip`（192,685 B，`code.jar` 180,105 B，`classes.dex` 361,788 B / 382 类），并包含 `plugin.json`、`assets/licenses/LICENSE` 与 `assets/licenses/THIRD_PARTY_NOTICES.md`。SettingsHostView 的来源及许可见 [第三方说明](THIRD_PARTY_NOTICES.md)。
 
-本轮完成 Kotlin/Compose 与 Java（JVM target 21，D8 `--min-api 26`）编译与打包、95 项配置与保存提示检查、214 项选轨检查、124 项菜单与徽标检查，以及 57 项原生一/二级设置页接管检查（共 490 项）。对目标 1626 APK 另核验了 37 项资源、14 个类、12 个方法、34 个字段及继承的上下文访问方法。JVM 检查使用模拟的播放器及 Android 对象。
+本轮完成以下本地编译、体积校验与自动化检查（共 553 项 JVM/跨版本检查）：
+- `MenuAndPlayerBadgeTest`：124 项（菜单交互、扩展标识与播放器徽标绑定）。
+- `SettingsChecks`：95 项（配置持久化、默认值与保存提示）。
+- `StreamSelectionChecks`：214 项（选轨优先级、手动切换、重载与格式识别）。
+- `NativeQualityPageChecks`：57 项（原生一/二级设置页接管与跳过边界）。
+- `HostCompatibilityChecks`：63 项（真实 Apple Music 1626 APK 零线索结构化 DEX 解析、合成 `-repackageclasses ""` 1629 APK 解析、`settings2` 重命名原生页兼容、Glasmio/Backdrop 材质策略及各模块单点缺失降级回归）。
+- 目标 1626 APK 静态契约核验：37 项资源、14 个类、12 个方法、34 个字段。
+- AM++ `PluginStore` 包规则及跨版本 DEX ABI 检查：对 `ampp-1.6.9.apk`、`ampp-1.7.1.apk`、`ampp-1.7.2.apk`、`ampp-1.7.3.apk` 全部为 `0 missing types, 0 missing methods, 0 missing fields`。
 
 ## 已知限制与待验收项
 
 - 在一首歌的播放过程中首次打开菜单功能，如果宿主还未上报候选或实际格式，需等下一次播放事件或重新点播。菜单不会补造候选。
 - 在播放中首次开启 USB 请求，当前 AudioTrack 可能要到下次播放或暂停后恢复才被观察到。系统接受请求仅说明首选混音器和格式匹配，整条输出链路是否逐比特一致需要仪器验证。
-- 构建锁定 Miuix 0.9.4-rc01 与 Compose 1.12.0-rc01，目标宿主声明对应正式版。静态签名与编译检查尚未覆盖宿主加载、视觉和手势差异。
-- 尚无真机结果。待验收项包括安装导入、原生一/二级设置页即时置灰与恢复、菜单及设置页预见式返回动画、四种点击及长按组合、真实曲目与缓存/离线下载切换、暂停和重播边界、USB 插拔、其他菜单插件共存、深色模式、大字号、TalkBack、玻璃与动画帧时间，以及反复进出播放器后的内存占用。
+- 构建依赖按最小闭集配置（`build-dependencies.json`），静态 ABI 与签名检查尚未覆盖真机加载、视觉和手势差异。
+- 尚无真机结果。待验收项包括在 Apple Music 7.0.x–7.1.0-beta 与 AM++ 1.6.9–1.7.3+ 组合上的安装导入、原生一/二级设置页即时置灰与恢复、Glasmio 液态玻璃效果、菜单及设置页预见式返回动画、四种点击及长按组合、真实曲目与缓存/离线下载切换、暂停和重播边界、USB 插拔、其他菜单插件共存、深色模式、大字号、TalkBack、玻璃与动画帧时间，以及反复进出播放器后的内存占用。

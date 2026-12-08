@@ -17,12 +17,6 @@ public final class QualityPlugin extends AmppPlugin {
         RESTART_REQUIRED
     }
 
-    /**
-     * All 10 switches dynamically install or close AM++ hooks at runtime via HookRegistrationScope
-     * without requiring a full Apple Music process restart. Mid-session scope boundaries (next track,
-     * next AudioTrack.play(), next DownloadService lifecycle, next q8.qb.l() bind, or re-entering an
-     * already-open 1st-level SettingsFragment) apply without restarting the app process.
-     */
     static EffectTiming effectTiming(Settings.Feature feature) {
         if (feature == null) throw new IllegalArgumentException("Expected a feature");
         return EffectTiming.IMMEDIATE;
@@ -35,7 +29,9 @@ public final class QualityPlugin extends AmppPlugin {
     static String saveToast(EffectTiming timing, boolean checked) {
         return timing == EffectTiming.RESTART_REQUIRED ? SAVED_RESTART : (checked ? SAVED_ON : SAVED_OFF);
     }
+
     private PluginContext runtime;
+    private HostResolver hostResolver;
     private SettingsStore store;
     private volatile Settings config = Settings.defaults();
     private final EnumMap<Settings.Feature, String> errors = new EnumMap<>(Settings.Feature.class);
@@ -47,10 +43,11 @@ public final class QualityPlugin extends AmppPlugin {
     private boolean closed;
 
     @Override public synchronized void onLoad(PluginContext context) throws Exception {
-        if (!"com.apple.android.music".equals(context.getHostPackageName())
-                || !"7.0.3".equals(context.getHostVersionName()) || context.getHostVersionCode() != 1626)
-            throw new PluginUnsupportedException("需要 Apple Music 7.0.3（1626）");
+        if (!"com.apple.android.music".equals(context.getHostPackageName())) {
+            throw new PluginUnsupportedException("仅支持 Apple Music");
+        }
         runtime = context;
+        hostResolver = new HostResolver(context);
         store = new SettingsStore(runtime.getDataDirectory());
         try {
             config = store.read();
@@ -76,9 +73,11 @@ public final class QualityPlugin extends AmppPlugin {
 
     Settings currentSettings() { return config; }
     synchronized String moduleStatus(Settings.Feature module) { return errors.getOrDefault(module, ""); }
+
     synchronized UsbOutput.Status usbStatus() {
         return usb == null ? new UsbOutput.Status(false, "USB 音频输出已关闭") : usb.status();
     }
+
     synchronized AutoCloseable observeUsbStatus(Consumer<UsbOutput.Status> observer) {
         if (usb != null) return usb.observe(observer);
         observer.accept(usbStatus());
@@ -141,7 +140,7 @@ public final class QualityPlugin extends AmppPlugin {
                 }
                 configureSelection(next.checked(QUALITY), menu != null && interactive(next));
                 if (next.checked(QUALITY) && quality == null) {
-                    QualityTakeover candidate = new QualityTakeover(runtime, this::currentSettings);
+                    QualityTakeover candidate = new QualityTakeover(runtime, hostResolver, this::currentSettings);
                     candidate.install();
                     quality = candidate;
                 }
@@ -200,7 +199,9 @@ public final class QualityPlugin extends AmppPlugin {
                 candidate.close();
                 throw failure;
             }
-        } else selection.configure(automatic, interactive);
+        } else {
+            selection.configure(automatic, interactive);
+        }
     }
 
     private void configureMenu(Settings next) throws Exception {
@@ -211,7 +212,7 @@ public final class QualityPlugin extends AmppPlugin {
         }
         configureSelection(quality != null, interactive(next));
         if (active) {
-            if (menu == null) menu = new MenuIntegration(runtime);
+            if (menu == null) menu = new MenuIntegration(runtime, hostResolver);
             menu.configure(next, selection);
         }
     }

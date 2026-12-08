@@ -1,6 +1,5 @@
 package com.excent.audioenhancer
 
-import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.res.Configuration
@@ -13,24 +12,35 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import androidx.activity.ComponentDialog
 import androidx.activity.OnBackPressedCallback
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
@@ -38,6 +48,8 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.addPathNodes
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.ComposeView
@@ -49,21 +61,21 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.delay
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.IconButton
-import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
 import top.yukonga.miuix.kmp.basic.Scaffold
-import top.yukonga.miuix.kmp.basic.ScrollBehavior
-import top.yukonga.miuix.kmp.basic.SmallTopAppBar
-import top.yukonga.miuix.kmp.basic.TopAppBar
 import top.yukonga.miuix.kmp.nav.core.NavDisplay
 import top.yukonga.miuix.kmp.nav.core.NavKey
 import top.yukonga.miuix.kmp.nav.core.navBackStackOf
@@ -139,9 +151,9 @@ internal class SettingsPageWindow private constructor(
             context: Context,
             title: String,
             onClosed: () -> Unit,
-            content: @Composable (bottomPadding: Dp, scrollBehavior: ScrollBehavior, wide: Boolean) -> Unit,
+            content: @Composable (bottomPadding: Dp, nestedScroll: NestedScrollConnection, wide: Boolean) -> Unit,
         ): SettingsPageWindow? {
-            val activity = findHostActivity(context) ?: return null
+            val activity = PlayerBadgeResources.findActivity(context) ?: return null
             if (activity.isFinishing || activity.isDestroyed) return null
 
             val activityReference = WeakReference(activity)
@@ -325,53 +337,111 @@ internal class SettingsPageWindow private constructor(
     }
 }
 
+@Stable
+private class SettingsTopBarState {
+    var scrollOffset by mutableFloatStateOf(0f)
+    val nestedScrollConnection = object : NestedScrollConnection {
+        override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset = Offset.Zero
+        override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+            scrollOffset = (scrollOffset - consumed.y).coerceIn(0f, 160f)
+            return Offset.Zero
+        }
+    }
+    val collapseFraction: Float get() = (scrollOffset / 120f).coerceIn(0f, 1f)
+}
+
+@Composable
+private fun SettingsTopBar(
+    title: String,
+    wide: Boolean,
+    state: SettingsTopBarState,
+    onBack: () -> Unit,
+) {
+    val fraction = if (wide) 1f else state.collapseFraction
+    val onSurface = MiuixTheme.colorScheme.onSurface
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(MiuixTheme.colorScheme.surface)
+            .statusBarsPadding(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 52.dp)
+                .padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            SettingsBackButton(onClick = onBack)
+            if (wide || fraction > 0.35f) {
+                val titleAlpha = if (wide) 1f else ((fraction - 0.35f) / 0.65f).coerceIn(0f, 1f)
+                BasicText(
+                    text = title,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(start = 6.dp, end = 12.dp)
+                        .graphicsLayer { alpha = titleAlpha },
+                    style = TextStyle(
+                        color = onSurface,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    ),
+                )
+            }
+        }
+        if (!wide && fraction < 1f) {
+            val expandFraction = 1f - fraction
+            BasicText(
+                text = title,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(
+                        start = 24.dp,
+                        end = 24.dp,
+                        top = (4f * expandFraction).dp,
+                        bottom = (14f * expandFraction).dp,
+                    )
+                    .graphicsLayer { alpha = expandFraction },
+                style = TextStyle(
+                    color = onSurface,
+                    fontSize = (28f - 4f * fraction).sp,
+                    fontWeight = FontWeight.Bold,
+                ),
+            )
+        }
+    }
+}
+
 @Composable
 private fun SettingsWindowScaffold(
     title: String,
     onBack: () -> Unit,
-    content: @Composable (bottomPadding: Dp, scrollBehavior: ScrollBehavior, wide: Boolean) -> Unit,
+    content: @Composable (bottomPadding: Dp, nestedScroll: NestedScrollConnection, wide: Boolean) -> Unit,
 ) {
-    BoxWithConstraints(Modifier.fillMaxSize()) {
-        val wide = maxWidth >= SETTINGS_WIDE_WIDTH_DP.dp
-        val scrollBehavior = MiuixScrollBehavior()
-        val navigation: @Composable () -> Unit = {
-            SettingsBackButton(onClick = onBack)
-        }
-        Scaffold(
-            modifier = Modifier.fillMaxSize(),
-            containerColor = MiuixTheme.colorScheme.surface,
-            topBar = {
-                if (wide) {
-                    SmallTopAppBar(
-                        title = title,
-                        modifier = Modifier.fillMaxWidth(),
-                        navigationIcon = navigation,
-                        scrollBehavior = scrollBehavior,
-                    )
-                } else {
-                    TopAppBar(
-                        title = title,
-                        largeTitle = title,
-                        navigationIcon = navigation,
-                        scrollBehavior = scrollBehavior,
-                    )
-                }
-            },
-        ) { padding ->
-            val direction = LocalLayoutDirection.current
-            val viewportPadding = PaddingValues(
-                start = padding.calculateStartPadding(direction),
-                top = padding.calculateTopPadding(),
-                end = padding.calculateEndPadding(direction),
-            )
-            Box(
-                Modifier.fillMaxSize()
-                    .padding(viewportPadding)
-                    .consumeWindowInsets(padding)
-                    .imePadding(),
-            ) {
-                content(padding.calculateBottomPadding(), scrollBehavior, wide)
-            }
+    val wide = LocalConfiguration.current.screenWidthDp >= SETTINGS_WIDE_WIDTH_DP
+    val topBarState = remember { SettingsTopBarState() }
+    Scaffold(
+        modifier = Modifier.fillMaxSize(),
+        containerColor = MiuixTheme.colorScheme.surface,
+        topBar = { SettingsTopBar(title = title, wide = wide, state = topBarState, onBack = onBack) },
+    ) { padding ->
+        val direction = LocalLayoutDirection.current
+        val viewportPadding = PaddingValues(
+            start = padding.calculateStartPadding(direction),
+            top = padding.calculateTopPadding(),
+            end = padding.calculateEndPadding(direction),
+        )
+        Box(
+            Modifier.fillMaxSize()
+                .padding(viewportPadding)
+                .consumeWindowInsets(padding)
+                .imePadding(),
+        ) {
+            content(padding.calculateBottomPadding(), topBarState.nestedScrollConnection, wide)
         }
     }
 }
@@ -411,18 +481,6 @@ private val SettingsBackIconVector: ImageVector by lazy(LazyThreadSafetyMode.NON
         strokeLineCap = StrokeCap.Round,
         strokeLineJoin = StrokeJoin.Round,
     ).build()
-}
-
-internal fun findHostActivity(context: Context): Activity? {
-    var current: Context? = context
-    var hops = 0
-    while (current != null && hops++ < 16) {
-        if (current is Activity) return current
-        val next = (current as? ContextWrapper)?.baseContext
-        if (next === current) break
-        current = next
-    }
-    return null
 }
 
 private fun isDarkConfiguration(configuration: Configuration): Boolean =

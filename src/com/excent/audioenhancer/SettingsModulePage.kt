@@ -6,6 +6,7 @@ import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -19,6 +20,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
@@ -37,6 +39,7 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInRoot
@@ -53,13 +56,13 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import java.util.function.Consumer
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.HorizontalDivider
-import top.yukonga.miuix.kmp.basic.ScrollBehavior
 import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
@@ -74,7 +77,7 @@ internal fun QualityModulePage(
     plugin: QualityPlugin,
     toast: SettingsToastPresenter,
     bottomPadding: Dp,
-    scrollBehavior: ScrollBehavior,
+    nestedScroll: NestedScrollConnection,
     wide: Boolean,
     onSettingsChanged: () -> Unit,
 ) {
@@ -132,7 +135,7 @@ internal fun QualityModulePage(
             state = list,
             modifier = Modifier.weight(1f)
                 .fillMaxWidth()
-                .nestedScroll(scrollBehavior.nestedScrollConnection)
+                .nestedScroll(nestedScroll)
                 .onGloballyPositioned { drag.viewport = it.boundsInRoot() },
             userScrollEnabled = drag.tier == null,
             contentPadding = PaddingValues(
@@ -404,21 +407,16 @@ internal fun UsbModulePage(
     plugin: QualityPlugin,
     toast: SettingsToastPresenter,
     bottomPadding: Dp,
-    scrollBehavior: ScrollBehavior,
+    nestedScroll: NestedScrollConnection,
     wide: Boolean,
     onSettingsChanged: () -> Unit,
 ) {
-    var saved by remember { mutableStateOf(plugin.currentSettings()) }
-    var status by remember { mutableStateOf(safeModuleStatus(plugin, Settings.Feature.USB)) }
+    val runner = rememberSwitchRunner(plugin, Settings.Feature.USB, toast, onSettingsChanged)
     var usbStatus by remember { mutableStateOf(safeUsbStatus(plugin)) }
-    var busy by remember { mutableStateOf(false) }
 
-    val scope = rememberCoroutineScope()
-    val scrollState = rememberScrollState()
-    val usbEnabled = saved.checked(Settings.Feature.USB)
-    val bitPerfectChecked = saved.checked(Settings.Feature.BIT_PERFECT)
-    val bitPerfectEnabled = usbEnabled && !busy && (usbStatus.supported || bitPerfectChecked)
-    val horizontalPadding = if (wide) 16.dp else 12.dp
+    val usbEnabled = runner.saved.checked(Settings.Feature.USB)
+    val bitPerfectChecked = runner.saved.checked(Settings.Feature.BIT_PERFECT)
+    val bitPerfectEnabled = usbEnabled && !runner.busy && (usbStatus.supported || bitPerfectChecked)
 
     DisposableEffect(plugin, usbEnabled) {
         var active = true
@@ -435,39 +433,13 @@ internal fun UsbModulePage(
         }
     }
 
-    fun toggleFeature(feature: Settings.Feature, nextValue: Boolean) {
-        if (busy) return
-        busy = true
-        scope.launch {
-            val outcome = withContext(Dispatchers.IO) {
-                runCatching { plugin.setSwitch(feature, nextValue) }
-            }
-            saved = plugin.currentSettings()
-            status = safeModuleStatus(plugin, Settings.Feature.USB)
-            busy = false
-            onSettingsChanged()
-            toast.showOutcome(outcome)
-        }
-    }
-
-    Column(
-        modifier = Modifier.fillMaxSize()
-            .nestedScroll(scrollBehavior.nestedScrollConnection)
-            .verticalScroll(scrollState)
-            .padding(
-                start = horizontalPadding,
-                top = 12.dp,
-                end = horizontalPadding,
-                bottom = 12.dp + bottomPadding,
-            ),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
+    ModulePageContainer(nestedScroll = nestedScroll, bottomPadding = bottomPadding, wide = wide) {
         ModuleMasterSection(
             summary = "管理外接 USB 音频设备检测与逐比特输出选项",
             checked = usbEnabled,
-            enabled = !busy,
-            status = status,
-            onCheckedChange = { toggleFeature(Settings.Feature.USB, it) },
+            enabled = !runner.busy,
+            status = runner.status,
+            onCheckedChange = { runner.toggle(Settings.Feature.USB, it) },
         )
         SmallTitle(text = "USB 音频输出（实验性）")
         Card(Modifier.fillMaxWidth()) {
@@ -485,9 +457,9 @@ internal fun UsbModulePage(
                 checked = bitPerfectChecked,
                 enabled = bitPerfectEnabled,
                 onCheckedChange = { next ->
-                    if (!usbEnabled || busy) return@SwitchPreference
+                    if (!usbEnabled || runner.busy) return@SwitchPreference
                     if (next && !usbStatus.supported) return@SwitchPreference
-                    toggleFeature(Settings.Feature.BIT_PERFECT, next)
+                    runner.toggle(Settings.Feature.BIT_PERFECT, next)
                 },
             )
         }
@@ -499,113 +471,81 @@ internal fun MenuModulePage(
     plugin: QualityPlugin,
     toast: SettingsToastPresenter,
     bottomPadding: Dp,
-    scrollBehavior: ScrollBehavior,
+    nestedScroll: NestedScrollConnection,
     wide: Boolean,
     onSettingsChanged: () -> Unit,
 ) {
-    var saved by remember { mutableStateOf(plugin.currentSettings()) }
-    var status by remember { mutableStateOf(safeModuleStatus(plugin, Settings.Feature.MENU)) }
-    var busy by remember { mutableStateOf(false) }
+    val runner = rememberSwitchRunner(plugin, Settings.Feature.MENU, toast, onSettingsChanged)
+    val menuEnabled = runner.saved.checked(Settings.Feature.MENU)
 
-    val scope = rememberCoroutineScope()
-    val scrollState = rememberScrollState()
-    val menuEnabled = saved.checked(Settings.Feature.MENU)
-    val horizontalPadding = if (wide) 16.dp else 12.dp
-
-    fun toggleFeature(feature: Settings.Feature, nextValue: Boolean) {
-        if (busy) return
-        busy = true
-        scope.launch {
-            val outcome = withContext(Dispatchers.IO) {
-                runCatching { plugin.setSwitch(feature, nextValue) }
-            }
-            saved = plugin.currentSettings()
-            status = safeModuleStatus(plugin, Settings.Feature.MENU)
-            busy = false
-            onSettingsChanged()
-            toast.showOutcome(outcome)
-        }
-    }
-
-    Column(
-        modifier = Modifier.fillMaxSize()
-            .nestedScroll(scrollBehavior.nestedScrollConnection)
-            .verticalScroll(scrollState)
-            .padding(
-                start = horizontalPadding,
-                top = 12.dp,
-                end = horizontalPadding,
-                bottom = 12.dp + bottomPadding,
-            ),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
+    ModulePageContainer(nestedScroll = nestedScroll, bottomPadding = bottomPadding, wide = wide) {
         ModuleMasterSection(
             summary = "管理播放器音质标识与快捷音质菜单入口",
             checked = menuEnabled,
-            enabled = !busy,
-            status = status,
-            onCheckedChange = { toggleFeature(Settings.Feature.MENU, it) },
+            enabled = !runner.busy,
+            status = runner.status,
+            onCheckedChange = { runner.toggle(Settings.Feature.MENU, it) },
         )
         SmallTitle(text = "音质标识")
         Card(Modifier.fillMaxWidth()) {
             SwitchPreference(
                 title = "扩展音质标识",
                 summary = "在播放器中扩展显示当前音轨的音质标识信息",
-                checked = saved.checked(Settings.Feature.EXTENDED_BADGE),
-                enabled = menuEnabled && !busy,
+                checked = runner.saved.checked(Settings.Feature.EXTENDED_BADGE),
+                enabled = menuEnabled && !runner.busy,
                 onCheckedChange = {
-                    if (!menuEnabled || busy) return@SwitchPreference
-                    toggleFeature(Settings.Feature.EXTENDED_BADGE, it)
+                    if (!menuEnabled || runner.busy) return@SwitchPreference
+                    runner.toggle(Settings.Feature.EXTENDED_BADGE, it)
                 },
             )
         }
         SmallTitle(text = "快捷音质选择")
         Card(Modifier.fillMaxWidth()) {
-            val quickEnabled = saved.enabled(Settings.Feature.QUICK_MENU)
+            val quickEnabled = runner.saved.enabled(Settings.Feature.QUICK_MENU)
             SwitchPreference(
                 title = "快捷音质选择",
                 summary = "点击播放器中的音质标识时打开快捷音质选择菜单",
-                checked = saved.checked(Settings.Feature.QUICK_MENU),
-                enabled = menuEnabled && !busy,
+                checked = runner.saved.checked(Settings.Feature.QUICK_MENU),
+                enabled = menuEnabled && !runner.busy,
                 onCheckedChange = {
-                    if (!menuEnabled || busy) return@SwitchPreference
-                    toggleFeature(Settings.Feature.QUICK_MENU, it)
+                    if (!menuEnabled || runner.busy) return@SwitchPreference
+                    runner.toggle(Settings.Feature.QUICK_MENU, it)
                 },
             )
             HorizontalDivider(Modifier.padding(horizontal = 16.dp))
             SwitchPreference(
                 title = "共享元素过渡动画",
                 summary = "打开与关闭快捷音质选择菜单时启用共享元素过渡",
-                checked = saved.checked(Settings.Feature.QUICK_ANIMATION),
-                enabled = quickEnabled && !busy,
+                checked = runner.saved.checked(Settings.Feature.QUICK_ANIMATION),
+                enabled = quickEnabled && !runner.busy,
                 onCheckedChange = {
-                    if (!quickEnabled || busy) return@SwitchPreference
-                    toggleFeature(Settings.Feature.QUICK_ANIMATION, it)
+                    if (!quickEnabled || runner.busy) return@SwitchPreference
+                    runner.toggle(Settings.Feature.QUICK_ANIMATION, it)
                 },
             )
         }
         SmallTitle(text = "更快的音质选择")
         Card(Modifier.fillMaxWidth()) {
-            val fastEnabled = saved.enabled(Settings.Feature.FAST_MENU)
+            val fastEnabled = runner.saved.enabled(Settings.Feature.FAST_MENU)
             SwitchPreference(
                 title = "更快的音质选择",
                 summary = FAST_MENU_SUMMARY,
-                checked = saved.checked(Settings.Feature.FAST_MENU),
-                enabled = menuEnabled && !busy,
+                checked = runner.saved.checked(Settings.Feature.FAST_MENU),
+                enabled = menuEnabled && !runner.busy,
                 onCheckedChange = {
-                    if (!menuEnabled || busy) return@SwitchPreference
-                    toggleFeature(Settings.Feature.FAST_MENU, it)
+                    if (!menuEnabled || runner.busy) return@SwitchPreference
+                    runner.toggle(Settings.Feature.FAST_MENU, it)
                 },
             )
             HorizontalDivider(Modifier.padding(horizontal = 16.dp))
             SwitchPreference(
                 title = "共享元素过渡动画",
                 summary = "打开与关闭更快的音质选择菜单时启用共享元素过渡",
-                checked = saved.checked(Settings.Feature.FAST_ANIMATION),
-                enabled = fastEnabled && !busy,
+                checked = runner.saved.checked(Settings.Feature.FAST_ANIMATION),
+                enabled = fastEnabled && !runner.busy,
                 onCheckedChange = {
-                    if (!fastEnabled || busy) return@SwitchPreference
-                    toggleFeature(Settings.Feature.FAST_ANIMATION, it)
+                    if (!fastEnabled || runner.busy) return@SwitchPreference
+                    runner.toggle(Settings.Feature.FAST_ANIMATION, it)
                 },
             )
         }
@@ -614,11 +554,11 @@ internal fun MenuModulePage(
             SwitchPreference(
                 title = "液态玻璃菜单",
                 summary = "开启后使用液态玻璃及 Miuix 菜单样式，关闭后使用 Apple Music 原生样式",
-                checked = saved.checked(Settings.Feature.LIQUID_GLASS_MENU),
-                enabled = menuEnabled && !busy,
+                checked = runner.saved.checked(Settings.Feature.LIQUID_GLASS_MENU),
+                enabled = menuEnabled && !runner.busy,
                 onCheckedChange = {
-                    if (!menuEnabled || busy) return@SwitchPreference
-                    toggleFeature(Settings.Feature.LIQUID_GLASS_MENU, it)
+                    if (!menuEnabled || runner.busy) return@SwitchPreference
+                    runner.toggle(Settings.Feature.LIQUID_GLASS_MENU, it)
                 },
             )
         }
@@ -630,22 +570,80 @@ internal fun ToastModulePage(
     plugin: QualityPlugin,
     toast: SettingsToastPresenter,
     bottomPadding: Dp,
-    scrollBehavior: ScrollBehavior,
+    nestedScroll: NestedScrollConnection,
     wide: Boolean,
     onSettingsChanged: () -> Unit,
 ) {
-    var saved by remember { mutableStateOf(plugin.currentSettings()) }
-    var status by remember { mutableStateOf(safeModuleStatus(plugin, Settings.Feature.TOAST)) }
-    var busy by remember { mutableStateOf(false) }
+    val runner = rememberSwitchRunner(plugin, Settings.Feature.TOAST, toast, onSettingsChanged)
+    val toastEnabled = runner.saved.checked(Settings.Feature.TOAST)
 
+    ModulePageContainer(nestedScroll = nestedScroll, bottomPadding = bottomPadding, wide = wide) {
+        ModuleMasterSection(
+            summary = "切歌或音轨切换时显示当前音质与音频规格提示",
+            checked = toastEnabled,
+            enabled = !runner.busy,
+            status = runner.status,
+            onCheckedChange = { runner.toggle(Settings.Feature.TOAST, it) },
+        )
+        SettingsNoticeText(
+            text = "仅控制播放音轨提示开关，不影响音质选择增强、USB 音频输出或音质选择菜单。",
+        )
+    }
+}
+
+@Stable
+private class ModuleSwitchRunner(
+    private val plugin: QualityPlugin,
+    private val mainFeature: Settings.Feature,
+    private val toast: SettingsToastPresenter,
+    private val scope: CoroutineScope,
+    private val onSettingsChanged: () -> Unit,
+) {
+    var saved by mutableStateOf(plugin.currentSettings())
+    var status by mutableStateOf(safeModuleStatus(plugin, mainFeature))
+    var busy by mutableStateOf(false)
+
+    fun toggle(feature: Settings.Feature, nextValue: Boolean) {
+        if (busy) return
+        busy = true
+        scope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                runCatching { plugin.setSwitch(feature, nextValue) }
+            }
+            saved = plugin.currentSettings()
+            status = safeModuleStatus(plugin, mainFeature)
+            busy = false
+            onSettingsChanged()
+            toast.showOutcome(outcome)
+        }
+    }
+}
+
+@Composable
+private fun rememberSwitchRunner(
+    plugin: QualityPlugin,
+    mainFeature: Settings.Feature,
+    toast: SettingsToastPresenter,
+    onSettingsChanged: () -> Unit,
+): ModuleSwitchRunner {
     val scope = rememberCoroutineScope()
-    val scrollState = rememberScrollState()
-    val toastEnabled = saved.checked(Settings.Feature.TOAST)
-    val horizontalPadding = if (wide) 16.dp else 12.dp
+    return remember(plugin, mainFeature, toast, scope, onSettingsChanged) {
+        ModuleSwitchRunner(plugin, mainFeature, toast, scope, onSettingsChanged)
+    }
+}
 
+@Composable
+private fun ModulePageContainer(
+    nestedScroll: NestedScrollConnection,
+    bottomPadding: Dp,
+    wide: Boolean,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val scrollState = rememberScrollState()
+    val horizontalPadding = if (wide) 16.dp else 12.dp
     Column(
         modifier = Modifier.fillMaxSize()
-            .nestedScroll(scrollBehavior.nestedScrollConnection)
+            .nestedScroll(nestedScroll)
             .verticalScroll(scrollState)
             .padding(
                 start = horizontalPadding,
@@ -654,31 +652,8 @@ internal fun ToastModulePage(
                 bottom = 12.dp + bottomPadding,
             ),
         verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        ModuleMasterSection(
-            summary = "切歌或音轨切换时显示当前音质与音频规格提示",
-            checked = toastEnabled,
-            enabled = !busy,
-            status = status,
-            onCheckedChange = { nextEnabled ->
-                if (busy) return@ModuleMasterSection
-                busy = true
-                scope.launch {
-                    val outcome = withContext(Dispatchers.IO) {
-                        runCatching { plugin.setSwitch(Settings.Feature.TOAST, nextEnabled) }
-                    }
-                    saved = plugin.currentSettings()
-                    status = safeModuleStatus(plugin, Settings.Feature.TOAST)
-                    busy = false
-                    onSettingsChanged()
-                    toast.showOutcome(outcome)
-                }
-            },
-        )
-        SettingsNoticeText(
-            text = "仅控制播放音轨提示开关，不影响音质选择增强、USB 音频输出或音质选择菜单。",
-        )
-    }
+        content = content,
+    )
 }
 
 @Composable
@@ -699,27 +674,21 @@ private fun ModuleMasterSection(
         )
     }
     if (status.isNotBlank()) {
-        SettingsStatusNotice(text = status)
+        SettingsNoticeText(text = status, isError = true)
     }
 }
 
 @Composable
-internal fun SettingsNoticeText(text: String, modifier: Modifier = Modifier) {
+internal fun SettingsNoticeText(
+    text: String,
+    modifier: Modifier = Modifier,
+    isError: Boolean = false,
+) {
     Text(
         text = text,
         modifier = modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
         style = MiuixTheme.textStyles.body2,
-        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-    )
-}
-
-@Composable
-internal fun SettingsStatusNotice(text: String, modifier: Modifier = Modifier) {
-    Text(
-        text = text,
-        modifier = modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
-        style = MiuixTheme.textStyles.body2,
-        color = MiuixTheme.colorScheme.error,
+        color = if (isError) MiuixTheme.colorScheme.error else MiuixTheme.colorScheme.onSurfaceVariantSummary,
     )
 }
 

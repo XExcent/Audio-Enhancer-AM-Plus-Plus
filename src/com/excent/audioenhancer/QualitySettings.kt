@@ -66,7 +66,7 @@ internal class QualitySettings(
     private val context: Context,
     private val plugin: QualityPlugin,
 ) : PluginSettingsSession {
-    private val root = SettingsHostView(context, bleedDp = 0)
+    private val root = SettingsHostView(context)
     private val toast = SettingsToastPresenter(context)
     private var revision by mutableIntStateOf(0)
     private var activeWindow: SettingsPageWindow? = null
@@ -80,7 +80,7 @@ internal class QualitySettings(
     }
 
     init {
-        bridge("updateSupportsScroll", Boolean::class.javaPrimitiveType!!, true)
+        ScrollBridge.updateSupportsScroll(true)
         root.addOnAttachStateChangeListener(detachListener)
         root.content {
             SettingsHomePage(
@@ -103,13 +103,13 @@ internal class QualitySettings(
                 activeWindow = null
                 if (!closed) revision++
             },
-        ) { bottomPadding, scrollBehavior, wide ->
+        ) { bottomPadding, nestedScroll, wide ->
             when (destination) {
                 SettingsModuleDestination.QUALITY -> QualityModulePage(
                     plugin = plugin,
                     toast = toast,
                     bottomPadding = bottomPadding,
-                    scrollBehavior = scrollBehavior,
+                    nestedScroll = nestedScroll,
                     wide = wide,
                     onSettingsChanged = onSettingsChanged,
                 )
@@ -117,7 +117,7 @@ internal class QualitySettings(
                     plugin = plugin,
                     toast = toast,
                     bottomPadding = bottomPadding,
-                    scrollBehavior = scrollBehavior,
+                    nestedScroll = nestedScroll,
                     wide = wide,
                     onSettingsChanged = onSettingsChanged,
                 )
@@ -125,7 +125,7 @@ internal class QualitySettings(
                     plugin = plugin,
                     toast = toast,
                     bottomPadding = bottomPadding,
-                    scrollBehavior = scrollBehavior,
+                    nestedScroll = nestedScroll,
                     wide = wide,
                     onSettingsChanged = onSettingsChanged,
                 )
@@ -133,7 +133,7 @@ internal class QualitySettings(
                     plugin = plugin,
                     toast = toast,
                     bottomPadding = bottomPadding,
-                    scrollBehavior = scrollBehavior,
+                    nestedScroll = nestedScroll,
                     wide = wide,
                     onSettingsChanged = onSettingsChanged,
                 )
@@ -164,10 +164,25 @@ internal class QualitySettings(
     }
 }
 
-private fun bridge(name: String, type: Class<*>, value: Any) {
-    runCatching {
-        Class.forName("dev.amenhancer.module.ui.PluginSettingsScrollBridge")
-            .getMethod(name, type).invoke(null, value)
+private val ALL_DESTINATIONS = SettingsModuleDestination.values().toList()
+
+private object ScrollBridge {
+    private val bridgeClass by lazy(LazyThreadSafetyMode.NONE) {
+        runCatching { Class.forName("dev.amenhancer.module.ui.PluginSettingsScrollBridge") }.getOrNull()
+    }
+    private val updateMethod by lazy(LazyThreadSafetyMode.NONE) {
+        runCatching { bridgeClass?.getMethod("updateSupportsScroll", Boolean::class.javaPrimitiveType) }.getOrNull()
+    }
+    private val reportMethod by lazy(LazyThreadSafetyMode.NONE) {
+        runCatching { bridgeClass?.getMethod("report", Float::class.javaPrimitiveType) }.getOrNull()
+    }
+
+    fun updateSupportsScroll(supported: Boolean) {
+        runCatching { updateMethod?.invoke(null, supported) }
+    }
+
+    fun report(fraction: Float) {
+        runCatching { reportMethod?.invoke(null, fraction) }
     }
 }
 
@@ -183,7 +198,7 @@ private fun SettingsHomePage(
 
     LaunchedEffect(scrollState) {
         snapshotFlow { (scrollState.value / 220f).coerceIn(0f, 1f) }
-            .collect { bridge("report", Float::class.javaPrimitiveType!!, it) }
+            .collect { ScrollBridge.report(it) }
     }
 
     MiuixTheme(controller = themeController) {
@@ -200,7 +215,7 @@ private fun SettingsHomePage(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Card(Modifier.fillMaxWidth()) {
-                    SettingsModuleDestination.values().forEach { destination ->
+                    ALL_DESTINATIONS.forEach { destination ->
                         val enabled = saved.checked(destination.feature)
                         val status = remember(plugin, revision, destination) {
                             safeModuleStatus(plugin, destination.feature)

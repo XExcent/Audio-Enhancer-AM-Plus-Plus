@@ -6,46 +6,58 @@ import java.util.*;
 import java.util.function.Supplier;
 
 final class DownloadPolicy implements AutoCloseable {
+    private static final String[] HLS_FLAVOR = {"HLS"};
     private final HookGroup registrations = new HookGroup();
     private final PluginContext runtime;
+    private final HostResolver resolver;
     private final Supplier<Settings.Route> route;
+
     DownloadPolicy(PluginContext runtime, Supplier<Settings.Route> route) {
+        this(runtime, new HostResolver(runtime), route);
+    }
+
+    DownloadPolicy(PluginContext runtime, HostResolver resolver, Supplier<Settings.Route> route) {
         this.runtime = runtime;
+        this.resolver = resolver;
         this.route = route;
     }
+
     private Class<?> type(String name) throws ClassNotFoundException {
         return Class.forName(name, false, runtime.getHostClassLoader());
     }
+
     void install() throws Exception {
-        Class<?> selector = type("F8.k");
+        HostResolver.DownloadSelectorTarget selector = resolver.resolveDownloadSelector();
+        if (selector == null) {
+            throw new IllegalStateException("未找到下载音质选择器目标");
+        }
         Class<?> format = type("com.apple.android.music.playback.player.HlsFormat");
         Method codec = format.getDeclaredMethod("getCodecs");
         Method rate = format.getDeclaredMethod("getSampleRate");
         Method bitrate = format.getDeclaredMethod("getBitrate");
         Method group = format.getDeclaredMethod("getAudioGroupId");
-        Class<?> codecs = type("com.apple.android.music.playback.player.AudioCodec");
-        // Codec names are supplied by the host, including ALAC and E-AC-3 JOC identifiers.
-        String alac = (String) codecs.getField("AUDIO_CODEC_ALAC").get(null);
-        String aac = (String) codecs.getField("AUDIO_CODEC_AAC_LC").get(null);
-        String he = (String) codecs.getField("AUDIO_CODEC_HE_AAC").get(null);
-        String joc = (String) codecs.getField("AUDIO_CODEC_EAC3_JOC").get(null);
+        AudioFormatUtil.AudioCodecs codecs = AudioFormatUtil.AudioCodecs.load(runtime.getHostClassLoader());
         Constructor<?> pair = type("kotlin.Pair").getConstructor(Object.class, Object.class);
-        Method choose = selector.getDeclaredMethod("g", int.class, Map.class);
-        registrations.add(runtime.getHooks().hook(choose, true, new PluginHook() {
+
+        registrations.add(runtime.getHooks().hook(selector.chooseMethod, true, new PluginHook() {
             @Override public void before(PluginCall call) throws Exception {
-                Map<?,?> offered = (Map<?,?>)call.getArguments()[1];
+                Map<?, ?> offered = (Map<?, ?>) call.getArguments()[1];
                 Settings.Route snapshot = route.get();
                 for (Mode tier : snapshot.active()) {
                     Object uri = null;
                     int bestRate = -1, bestBitrate = -1;
-                    for (Map.Entry<?,?> entry : offered.entrySet()) {
+                    for (Map.Entry<?, ?> entry : offered.entrySet()) {
                         Object f = entry.getValue();
-                        String c = (String)codec.invoke(f);
-                        String audioGroup = (String)group.invoke(f);
-                        boolean downmix = audioGroup != null && (audioGroup.contains("downmix") || audioGroup.contains("binaural"));
-                        int hz = (int)rate.invoke(f), bps = (int)bitrate.invoke(f);
-                        if (!tier.matches(!downmix && (aac.equals(c) || he.equals(c)), alac.equals(c), joc.equals(c), hz, bps)) continue;
-                        if (uri == null || hz > bestRate || hz == bestRate && bps > bestBitrate) {
+                        String c = (String) codec.invoke(f);
+                        String audioGroup = (String) group.invoke(f);
+                        boolean downmix = audioGroup != null
+                                && (audioGroup.contains("downmix") || audioGroup.contains("binaural"));
+                        int hz = (int) rate.invoke(f), bps = (int) bitrate.invoke(f);
+                        boolean isAac = !downmix && (codecs.aacLc.equals(c) || codecs.heAac.equals(c));
+                        boolean isAlac = codecs.alac.equals(c) || "alac".equals(c);
+                        boolean isJoc = codecs.eac3Joc.equals(c) || "ec-3".equals(c);
+                        if (!tier.matches(isAac, isAlac, isJoc, hz, bps)) continue;
+                        if (uri == null || hz > bestRate || (hz == bestRate && bps > bestBitrate)) {
                             uri = entry.getKey();
                             bestRate = hz;
                             bestBitrate = bps;
@@ -58,27 +70,34 @@ final class DownloadPolicy implements AutoCloseable {
                         return;
                     }
                 }
-                // The verified caller handles null as STORE_ERROR and finishes this download.
                 call.returnResult(null);
             }
         }));
+
+        if (selector.qualityMethod != null) {
+            registrations.add(runtime.getHooks().hook(selector.qualityMethod, true, new PluginHook() {
+                @Override public void before(PluginCall call) {
+                    call.returnResult(3);
+                }
+            }));
+        }
+
         // Make the native downloader request the HLS master playlist even for efficient AAC.
-        Class<?> flavor = type("z8.b");
-        Field requested = flavor.getDeclaredField("e");
-        requested.setAccessible(true);
-        Field hls = type("z8.c").getDeclaredField("a");
-        hls.setAccessible(true);
-        registrations.add(runtime.getHooks().hook(flavor.getDeclaredConstructor(), true, new PluginHook() {
-            @Override public void after(PluginCall call) throws Exception {
-                if (call.getThrowable() == null) requested.set(call.getReceiver(), ((String[])hls.get(null)).clone());
-            }
-        }));
-        registrations.add(runtime.getHooks().hook(selector.getDeclaredMethod("f"), true, new PluginHook() {
-            @Override public void before(PluginCall call) {
-                // The exact candidate and its metadata code are selected by g().
-                call.returnResult(3);
-            }
-        }));
+        HostResolver.DownloadFlavorTarget flavor = resolver.resolveDownloadFlavor();
+        if (flavor != null) {
+            registrations.add(runtime.getHooks().hook(flavor.ctor, true, new PluginHook() {
+                @Override public void after(PluginCall call) throws Exception {
+                    if (call.getThrowable() != null) return;
+                    Field target = flavor.resolveAudioField(call.getReceiver());
+                    if (target != null) {
+                        target.set(call.getReceiver(), HLS_FLAVOR.clone());
+                    }
+                }
+            }));
+        } else {
+            runtime.log("未匹配到下载口味配置类，高效 AAC 下载可能沿用原生配置", null);
+        }
     }
+
     @Override public void close() { registrations.close(); }
 }

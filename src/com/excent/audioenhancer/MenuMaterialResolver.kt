@@ -17,6 +17,7 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import dev.amenhancer.plugin.api.AmppPlugin
 import java.lang.reflect.Constructor
+import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.util.WeakHashMap
 
@@ -33,20 +34,24 @@ internal data class MenuMaterialProbe @JvmOverloads constructor(
     val miuixAvailable: Boolean,
     val appleMusicBottomBarColor: Int?,
     val liquidGlassMenuEnabled: Boolean = true,
+    val amppDiffusionPercent: Int = 50,
+    val amppClearMaterial: Boolean = false,
 )
 
-internal data class MenuMaterialDecision(
+internal data class MenuMaterialDecision @JvmOverloads constructor(
     val tier: MenuMaterialTier,
     val panelBlurDp: Int,
     val appleMusicSurfaceColor: Int?,
     val reason: String,
+    val diffusionPercent: Int = 50,
+    val clearMaterial: Boolean = false,
 )
 
 /**
  * Resolves menu surface material strictly in the required order:
  * 1. Verified AM++ enabled & usable liquid-glass bottom bar
- * 2. Miuix 0.9.4-rc01 menu material
- * 3. Apple Music 1626 / AM++ native bottom bar
+ * 2. Miuix menu material
+ * 3. Apple Music native bottom bar
  * 4. UNAVAILABLE (reports to coordinator for approval; never simulates glass with fake gradients/CSS)
  */
 internal object MenuMaterialPolicy {
@@ -78,6 +83,8 @@ internal object MenuMaterialPolicy {
                 panelBlurDp = probe.amppPanelBlurDp.coerceIn(0, 24),
                 appleMusicSurfaceColor = probe.appleMusicBottomBarColor,
                 reason = "AM++ bottom-bar liquid glass enabled and usable",
+                diffusionPercent = probe.amppDiffusionPercent.coerceIn(0, 100),
+                clearMaterial = probe.amppClearMaterial,
             )
         }
         if (probe.miuixAvailable) {
@@ -85,7 +92,7 @@ internal object MenuMaterialPolicy {
                 tier = MenuMaterialTier.MIUIX_MENU,
                 panelBlurDp = 0,
                 appleMusicSurfaceColor = probe.appleMusicBottomBarColor,
-                reason = "Miuix 0.9.4-rc01 menu surfaceContainer material",
+                reason = "Miuix menu surfaceContainer material",
             )
         }
         if (probe.appleMusicBottomBarColor != null) {
@@ -93,7 +100,7 @@ internal object MenuMaterialPolicy {
                 tier = MenuMaterialTier.APPLE_MUSIC_BOTTOM_BAR,
                 panelBlurDp = 0,
                 appleMusicSurfaceColor = probe.appleMusicBottomBarColor,
-                reason = "Apple Music 1626 native bottom bar surface (background_color_layer1)",
+                reason = "Apple Music native bottom bar surface",
             )
         }
         return MenuMaterialDecision(
@@ -102,6 +109,15 @@ internal object MenuMaterialPolicy {
             appleMusicSurfaceColor = null,
             reason = "AM++ glass unavailable/disabled, Miuix unavailable, and Apple Music bottom bar color unresolved",
         )
+    }
+
+    /**
+     * Computes Kotlin `$default` bitmask for `com.kyant.backdrop.regular.RegularGlassKt.regularGlass-*$default`.
+     * Explicit parameters are backdrop(1), shape(2), isDark(3), diffusion(4), clear(5).
+     */
+    fun regularGlassDefaultMask(totalParams: Int): Int {
+        val declaredParams = totalParams - 3 // exclude receiver, mask, marker
+        return ((1 shl declaredParams) - 1) and 0b11111.inv()
     }
 
     /**
@@ -136,14 +152,8 @@ internal object MenuMaterialPolicy {
 internal class AmppBackdropSession(
     val backdropObject: Any,
     private val closeMethod: Method,
-    private val setCaptureMethod: Method?,
 ) : AutoCloseable {
     @Volatile private var closed = false
-
-    fun setCaptureEnabled(enabled: Boolean) {
-        if (closed) return
-        runCatching { setCaptureMethod?.invoke(backdropObject, enabled) }
-    }
 
     override fun close() {
         if (closed) return
@@ -153,31 +163,48 @@ internal class AmppBackdropSession(
 }
 
 /**
- * Runtime inspector and reflection bridge for AM++ 1.7.1 bottom-bar liquid glass, Miuix 0.9.4-rc01,
- * and Apple Music 1626 native bottom bar material.
+ * Runtime inspector and reflection bridge for AM++ bottom-bar liquid glass (1.7.2+ RegularGlass
+ * and 1.6.9-1.7.1 DrawBackdropModifier), Miuix, and Apple Music native bottom bar material.
  */
 internal object MenuMaterialResolver {
     private const val AMPP_PREFS_NAME = "ampp-embedded-settings"
     private const val KEY_PHONE_LIQUID_GLASS = "phone_liquid_glass_enabled"
     private const val KEY_PANEL_BLUR_DP = "phone_liquid_glass_panel_blur_dp"
     private const val DEFAULT_PANEL_BLUR_DP = 4
+    private const val KEY_DIFFUSION_PERCENT = "phone_liquid_glass_diffusion_percent"
+    private const val DEFAULT_DIFFUSION_PERCENT = 50
+    private const val KEY_MATERIAL_STYLE = "phone_liquid_glass_material_style"
 
-    private data class AmppBackdropBridge(
+    private data class LegacyDrawBridge(
         val drawBackdropDefault: Method,
         val surfaceParamIndex: Int,
-        val viewBackdropCtor2: Constructor<*>?,
-        val viewBackdropCtor3: Constructor<*>?,
-        val viewBackdropStart: Method,
-        val viewBackdropClose: Method,
-        val viewBackdropSetCapture: Method?,
         val vibrancyMethod: Method,
         val blurDefaultMethod: Method,
         val lensDefaultMethod: Method,
         val scopeSizeMethod: Method,
     )
 
+    private data class AmppBackdropBridge(
+        val viewBackdropCtor2: Constructor<*>?,
+        val viewBackdropCtor3: Constructor<*>?,
+        val viewBackdropStart: Method,
+        val viewBackdropClose: Method,
+        val regularGlassDefault: Method?,
+        val legacyDraw: LegacyDrawBridge?,
+    )
+
+    private data class GlassRuntimeHandles(
+        val fragmentLoaded: Boolean,
+        val fragmentFailedField: Field?,
+        val fragmentSessionsField: Field?,
+        val phoneFailedField: Field?,
+        val phoneSessionsField: Field?,
+    )
+
     @Volatile private var bridgeResolved = false
     @Volatile private var bridge: AmppBackdropBridge? = null
+    @Volatile private var runtimeHandlesResolved = false
+    @Volatile private var runtimeHandles: GlassRuntimeHandles? = null
     @Volatile private var miuixChecked = false
     @Volatile private var miuixAvailableCache = false
 
@@ -211,6 +238,12 @@ internal object MenuMaterialResolver {
         val panelBlurDp = runCatching {
             prefs?.getInt(KEY_PANEL_BLUR_DP, DEFAULT_PANEL_BLUR_DP) ?: DEFAULT_PANEL_BLUR_DP
         }.getOrDefault(DEFAULT_PANEL_BLUR_DP)
+        val diffusionPercent = runCatching {
+            prefs?.getInt(KEY_DIFFUSION_PERCENT, DEFAULT_DIFFUSION_PERCENT) ?: DEFAULT_DIFFUSION_PERCENT
+        }.getOrDefault(DEFAULT_DIFFUSION_PERCENT)
+        val clearMaterial = runCatching {
+            prefs?.getString(KEY_MATERIAL_STYLE, "regular").equals("clear", ignoreCase = true)
+        }.getOrDefault(false)
 
         val runtimeHealthy = isAmppGlassRuntimeHealthy(activity)
         val backdropAvailable = if (Build.VERSION.SDK_INT >= 33 && glassEnabled && runtimeHealthy) {
@@ -229,6 +262,8 @@ internal object MenuMaterialResolver {
             miuixAvailable = isMiuixAvailable(),
             appleMusicBottomBarColor = resources.nativeBottomBarSurfaceColor(activity),
             liquidGlassMenuEnabled = true,
+            amppDiffusionPercent = diffusionPercent,
+            amppClearMaterial = clearMaterial,
         )
         return MenuMaterialPolicy.resolve(probe)
     }
@@ -246,14 +281,14 @@ internal object MenuMaterialResolver {
                 else -> return null
             }
             resolved.viewBackdropStart.invoke(instance)
-            AmppBackdropSession(instance, resolved.viewBackdropClose, resolved.viewBackdropSetCapture)
+            AmppBackdropSession(instance, resolved.viewBackdropClose)
         }.getOrNull()
     }
 
     /**
-     * Applies AM++ 1.7.1 bottom-bar liquid glass material (`vibrancy + blur + lens + translucent container`)
-     * via the host's verified `com.kyant.backdrop.DrawBackdropModifierKt.drawBackdrop-*$default`.
-     * Returns null if invocation fails so caller can fall back immediately to Tier 2.
+     * Applies AM++ bottom-bar liquid glass material: prefers Glasmio RegularGlass (AM++ 1.7.2+) and
+     * falls back to legacy DrawBackdropModifier (AM++ 1.6.9-1.7.1). Returns null only if every glass
+     * path fails so caller can fall back immediately to Tier 2/3.
      */
     fun applyAmppBottomBarGlassModifier(
         modifier: Modifier,
@@ -262,57 +297,86 @@ internal object MenuMaterialResolver {
         density: Density,
         panelBlurDp: Int,
         isDark: Boolean,
+        diffusionPercent: Int = DEFAULT_DIFFUSION_PERCENT,
+        clearMaterial: Boolean = false,
         onFailure: (Throwable) -> Unit,
     ): Modifier? {
         val resolved = resolveAmppBackdropBridge() ?: return null
-        return runCatching {
-            val blurPx = with(density) { panelBlurDp.coerceIn(0, 24).dp.toPx() }
-            val maxLensPx = with(density) { 24.dp.toPx() }
-            // Matches AM++ GlassNavigation.kt (0xFF121212 / 0xFFFAFAFA @ 0.20f) with crisp dark-player legibility.
-            val surfaceTint = if (isDark) {
-                Color(0xFF121212).copy(alpha = 0.24f)
-            } else {
-                Color(0xFFFAFAFA).copy(alpha = 0.24f)
-            }
-            val shapeProvider: () -> Shape = { shape }
-            val effects: (Any) -> Unit = { scope ->
-                resolved.vibrancyMethod.invoke(null, scope)
-                if (blurPx > 0f) {
-                    invokeBlur(resolved.blurDefaultMethod, scope, blurPx)
-                }
-                val packedSize = (resolved.scopeSizeMethod.invoke(scope) as? Long) ?: 0L
-                val widthPx = Float.fromBits((packedSize ushr 32).toInt())
-                val heightPx = Float.fromBits((packedSize and 0xFFFFFFFFL).toInt())
-                val minDim = minOf(widthPx, heightPx)
-                val edge = if (minDim > 0f) minOf(maxLensPx, minDim * 0.375f) else maxLensPx
-                if (edge > 0f) {
-                    resolved.lensDefaultMethod.invoke(null, scope, edge, edge, false, false, 12, null)
-                }
-            }
-            val onDrawSurface: DrawScope.() -> Unit = { drawRect(surfaceTint) }
+        var lastError: Throwable? = null
+        val shapeProvider: () -> Shape = { shape }
 
-            val types = resolved.drawBackdropDefault.parameterTypes
-            val count = types.size
-            val args = arrayOfNulls<Any>(count)
-            for (i in 0 until count) {
-                when (types[i]) {
-                    Int::class.javaPrimitiveType -> args[i] = 0
-                    Long::class.javaPrimitiveType -> args[i] = 0L
-                    Boolean::class.javaPrimitiveType -> args[i] = false
-                    Float::class.javaPrimitiveType -> args[i] = 0f
+        resolved.regularGlassDefault?.let { regular ->
+            val applied = runCatching {
+                val types = regular.parameterTypes
+                val count = types.size
+                val args = arrayOfNulls<Any>(count)
+                fillDefaultPrimitives(args, types)
+                args[0] = modifier
+                args[1] = session.backdropObject
+                args[2] = shapeProvider
+                args[3] = isDark
+                args[4] = diffusionPercent.coerceIn(0, 100) / 100f
+                args[5] = clearMaterial
+                args[count - 2] = MenuMaterialPolicy.regularGlassDefaultMask(count)
+                args[count - 1] = null
+                (regular.invoke(null, *args) as Modifier).clip(shape)
+            }.onFailure { lastError = it }.getOrNull()
+            if (applied != null) return applied
+        }
+
+        resolved.legacyDraw?.let { legacy ->
+            val applied = runCatching {
+                val blurPx = with(density) { panelBlurDp.coerceIn(0, 24).dp.toPx() }
+                val maxLensPx = with(density) { 24.dp.toPx() }
+                val surfaceTint = if (isDark) {
+                    Color(0xFF121212).copy(alpha = 0.24f)
+                } else {
+                    Color(0xFFFAFAFA).copy(alpha = 0.24f)
                 }
+                val effects: (Any) -> Unit = { scope ->
+                    legacy.vibrancyMethod.invoke(null, scope)
+                    if (blurPx > 0f) {
+                        invokeBlur(legacy.blurDefaultMethod, scope, blurPx)
+                    }
+                    val packedSize = (legacy.scopeSizeMethod.invoke(scope) as? Long) ?: 0L
+                    val widthPx = Float.fromBits((packedSize ushr 32).toInt())
+                    val heightPx = Float.fromBits((packedSize and 0xFFFFFFFFL).toInt())
+                    val minDim = minOf(widthPx, heightPx)
+                    val edge = if (minDim > 0f) minOf(maxLensPx, minDim * 0.375f) else maxLensPx
+                    if (edge > 0f) {
+                        legacy.lensDefaultMethod.invoke(null, scope, edge, edge, false, false, 12, null)
+                    }
+                }
+                val onDrawSurface: DrawScope.() -> Unit = { drawRect(surfaceTint) }
+                val types = legacy.drawBackdropDefault.parameterTypes
+                val count = types.size
+                val args = arrayOfNulls<Any>(count)
+                fillDefaultPrimitives(args, types)
+                args[0] = modifier
+                args[1] = session.backdropObject
+                args[2] = shapeProvider
+                args[3] = effects
+                args[legacy.surfaceParamIndex] = onDrawSurface
+                args[count - 2] = MenuMaterialPolicy.drawBackdropDefaultMask(count, legacy.surfaceParamIndex)
+                args[count - 1] = null
+                (legacy.drawBackdropDefault.invoke(null, *args) as Modifier).clip(shape)
+            }.onFailure { lastError = it }.getOrNull()
+            if (applied != null) return applied
+        }
+
+        lastError?.let(onFailure)
+        return null
+    }
+
+    private fun fillDefaultPrimitives(args: Array<Any?>, types: Array<Class<*>>) {
+        for (i in types.indices) {
+            when (types[i]) {
+                Int::class.javaPrimitiveType -> args[i] = 0
+                Long::class.javaPrimitiveType -> args[i] = 0L
+                Boolean::class.javaPrimitiveType -> args[i] = false
+                Float::class.javaPrimitiveType -> args[i] = 0f
             }
-            args[0] = modifier
-            args[1] = session.backdropObject
-            args[2] = shapeProvider
-            args[3] = effects
-            args[resolved.surfaceParamIndex] = onDrawSurface
-            args[count - 2] = MenuMaterialPolicy.drawBackdropDefaultMask(count, resolved.surfaceParamIndex)
-            args[count - 1] = null
-            (resolved.drawBackdropDefault.invoke(null, *args) as Modifier).clip(shape)
-        }.onFailure { error ->
-            onFailure(error)
-        }.getOrNull()
+        }
     }
 
     /**
@@ -350,55 +414,73 @@ internal object MenuMaterialResolver {
         blurDefault.invoke(null, *args)
     }
 
+    private fun resolveGlassRuntimeHandles(): GlassRuntimeHandles? {
+        if (runtimeHandlesResolved) return runtimeHandles
+        synchronized(this) {
+            if (runtimeHandlesResolved) return runtimeHandles
+            runtimeHandles = runCatching {
+                val loader = AmppPlugin::class.java.classLoader ?: return@runCatching null
+                val fragmentCls = runCatching {
+                    Class.forName("dev.amenhancer.module.hook.FragmentGlassRuntime", false, loader)
+                }.getOrNull()
+                val phoneCls = runCatching {
+                    Class.forName("dev.amenhancer.module.hook.PhoneGlassRuntime", false, loader)
+                }.getOrNull()
+                GlassRuntimeHandles(
+                    fragmentLoaded = fragmentCls != null,
+                    fragmentFailedField = fragmentCls?.let {
+                        runCatching { it.getDeclaredField("failedInstall").apply { isAccessible = true } }.getOrNull()
+                    },
+                    fragmentSessionsField = fragmentCls?.let {
+                        runCatching { it.getDeclaredField("sessions").apply { isAccessible = true } }.getOrNull()
+                    },
+                    phoneFailedField = phoneCls?.let {
+                        runCatching { it.getDeclaredField("failed").apply { isAccessible = true } }.getOrNull()
+                    },
+                    phoneSessionsField = phoneCls?.let {
+                        runCatching { it.getDeclaredField("sessions").apply { isAccessible = true } }.getOrNull()
+                    },
+                )
+            }.getOrNull()
+            runtimeHandlesResolved = true
+            return runtimeHandles
+        }
+    }
+
     private fun isAmppGlassRuntimeHealthy(activity: Activity): Boolean {
-        val loader = AmppPlugin::class.java.classLoader ?: return false
-        // Check FragmentGlassRuntime (primary AM++ 1.7.1 glass runtime)
+        val h = resolveGlassRuntimeHandles() ?: return false
         val fragmentRuntimeFailed = runCatching {
-            val cls = Class.forName("dev.amenhancer.module.hook.FragmentGlassRuntime", false, loader)
-            val failedField = cls.getDeclaredField("failedInstall").apply { isAccessible = true }
-            failedField.getBoolean(null)
+            h.fragmentFailedField?.getBoolean(null) == true
         }.getOrDefault(false)
         if (fragmentRuntimeFailed) return false
 
-        // Check legacy PhoneGlassRuntime per-activity failure set
         val phoneRuntimeFailed = runCatching {
-            val cls = Class.forName("dev.amenhancer.module.hook.PhoneGlassRuntime", false, loader)
-            val failedField = cls.getDeclaredField("failed").apply { isAccessible = true }
-            val failedSet = failedField.get(null) as? Set<*>
+            val failedSet = h.phoneFailedField?.get(null) as? Set<*>
             failedSet?.contains(activity) == true
         }.getOrDefault(false)
         if (phoneRuntimeFailed) return false
 
-        // Also check whether either runtime has an active session, or if neither has failed while enabled.
-        val hasFragmentSessions: Boolean = runCatching {
-            val cls = Class.forName("dev.amenhancer.module.hook.FragmentGlassRuntime", false, loader)
-            val sessionsField = cls.getDeclaredField("sessions").apply { isAccessible = true }
-            val sessions = sessionsField.get(null) as? Map<*, *>
+        val hasFragmentSessions = runCatching {
+            val sessions = h.fragmentSessionsField?.get(null) as? Map<*, *>
             sessions != null && sessions.isNotEmpty()
         }.getOrDefault(false)
 
         val hasPhoneSessions = runCatching {
-            val cls = Class.forName("dev.amenhancer.module.hook.PhoneGlassRuntime", false, loader)
-            val sessionsField = cls.getDeclaredField("sessions").apply { isAccessible = true }
-            val sessions = sessionsField.get(null) as? WeakHashMap<*, *>
+            val sessions = h.phoneSessionsField?.get(null) as? WeakHashMap<*, *>
             sessions?.containsKey(activity) == true
         }.getOrDefault(false)
 
-        // True if an active session exists or if AM++ glass runtime classes loaded without reporting failure.
-        return hasFragmentSessions || hasPhoneSessions || runCatching {
-            Class.forName("dev.amenhancer.module.hook.FragmentGlassRuntime", false, loader)
-            true
-        }.getOrDefault(false)
+        return hasFragmentSessions || hasPhoneSessions || h.fragmentLoaded
     }
 
-    private fun isMiuixAvailable(): Boolean {
+    internal fun isMiuixAvailable(): Boolean {
         if (miuixChecked) return miuixAvailableCache
         synchronized(this) {
             if (miuixChecked) return miuixAvailableCache
             miuixAvailableCache = runCatching {
                 Class.forName("top.yukonga.miuix.kmp.theme.MiuixTheme")
-                Class.forName("top.yukonga.miuix.kmp.basic.ListPopupDefaults")
-                Class.forName("top.yukonga.miuix.kmp.basic.DropdownDefaults")
+                Class.forName("top.yukonga.miuix.kmp.theme.ThemeController")
+                Class.forName("top.yukonga.miuix.kmp.basic.Scaffold")
                 true
             }.getOrDefault(false)
             miuixChecked = true
@@ -412,22 +494,6 @@ internal object MenuMaterialResolver {
             if (bridgeResolved) return bridge
             bridge = runCatching {
                 val loader = AmppPlugin::class.java.classLoader ?: return@runCatching null
-                val drawOwner = Class.forName("com.kyant.backdrop.DrawBackdropModifierKt", false, loader)
-                val drawMethod = drawOwner.declaredMethods.firstOrNull { m ->
-                    val p = m.parameterTypes
-                    java.lang.reflect.Modifier.isStatic(m.modifiers) &&
-                        m.name.startsWith("drawBackdrop-") &&
-                        m.name.endsWith("\$default") &&
-                        p.size in 15..20 &&
-                        p[0].name == "androidx.compose.ui.Modifier" &&
-                        p[1].name == "com.kyant.backdrop.Backdrop" &&
-                        p[p.size - 2] == Int::class.javaPrimitiveType &&
-                        p[p.size - 1] == Any::class.java
-                } ?: return@runCatching null
-                val surfaceIndex = MenuMaterialPolicy.findOnDrawSurfaceParamIndex(
-                    drawMethod.parameterTypes.map { it.name },
-                )
-                if (surfaceIndex < 0) return@runCatching null
 
                 val viewBackdropClass = Class.forName("com.kyant.backdrop.backdrops.ViewBackdrop", false, loader)
                 val ctor2 = viewBackdropClass.declaredConstructors.firstOrNull { c ->
@@ -445,54 +511,93 @@ internal object MenuMaterialResolver {
 
                 val startMethod = viewBackdropClass.getDeclaredMethod("start").apply { isAccessible = true }
                 val closeMethod = viewBackdropClass.getDeclaredMethod("close").apply { isAccessible = true }
-                val setCaptureMethod = runCatching {
-                    viewBackdropClass.getDeclaredMethod("setCaptureEnabled", Boolean::class.javaPrimitiveType)
-                        .apply { isAccessible = true }
+
+                val regularGlassDefault = runCatching {
+                    val regOwner = Class.forName("com.kyant.backdrop.regular.RegularGlassKt", false, loader)
+                    regOwner.declaredMethods.firstOrNull { m ->
+                        val p = m.parameterTypes
+                        java.lang.reflect.Modifier.isStatic(m.modifiers) &&
+                            m.name.startsWith("regularGlass-") &&
+                            m.name.endsWith("\$default") &&
+                            p.size >= 8 &&
+                            p[0].name == "androidx.compose.ui.Modifier" &&
+                            p[1].name == "com.kyant.backdrop.Backdrop" &&
+                            p[2].name == "kotlin.jvm.functions.Function0" &&
+                            p[3] == Boolean::class.javaPrimitiveType &&
+                            p[4] == Float::class.javaPrimitiveType &&
+                            p[5] == Boolean::class.javaPrimitiveType &&
+                            p[p.size - 2] == Int::class.javaPrimitiveType &&
+                            p[p.size - 1] == Any::class.java
+                    }?.apply { isAccessible = true }
                 }.getOrNull()
 
-                val effectScopeClass = Class.forName("com.kyant.backdrop.BackdropEffectScope", false, loader)
-                val scopeSizeMethod = effectScopeClass.declaredMethods.firstOrNull { m ->
-                    m.name.startsWith("getSize-") && m.parameterTypes.isEmpty() && m.returnType == Long::class.javaPrimitiveType
-                }?.apply { isAccessible = true } ?: return@runCatching null
+                val legacyDraw = runCatching {
+                    val drawOwner = Class.forName("com.kyant.backdrop.DrawBackdropModifierKt", false, loader)
+                    val drawMethod = drawOwner.declaredMethods.firstOrNull { m ->
+                        val p = m.parameterTypes
+                        java.lang.reflect.Modifier.isStatic(m.modifiers) &&
+                            m.name.startsWith("drawBackdrop-") &&
+                            m.name.endsWith("\$default") &&
+                            p.size in 15..20 &&
+                            p[0].name == "androidx.compose.ui.Modifier" &&
+                            p[1].name == "com.kyant.backdrop.Backdrop" &&
+                            p[p.size - 2] == Int::class.javaPrimitiveType &&
+                            p[p.size - 1] == Any::class.java
+                    }?.apply { isAccessible = true } ?: return@runCatching null
+                    val surfaceIndex = MenuMaterialPolicy.findOnDrawSurfaceParamIndex(
+                        drawMethod.parameterTypes.map { it.name },
+                    )
+                    if (surfaceIndex < 0) return@runCatching null
 
-                val colorFilterKt = Class.forName("com.kyant.backdrop.effects.ColorFilterKt", false, loader)
-                val vibrancyMethod = colorFilterKt.getDeclaredMethod("vibrancy", effectScopeClass)
-                    .apply { isAccessible = true }
+                    val effectScopeClass = Class.forName("com.kyant.backdrop.BackdropEffectScope", false, loader)
+                    val scopeSizeMethod = effectScopeClass.declaredMethods.firstOrNull { m ->
+                        m.name.startsWith("getSize-") && m.parameterTypes.isEmpty() && m.returnType == Long::class.javaPrimitiveType
+                    }?.apply { isAccessible = true } ?: return@runCatching null
 
-                val blurKt = Class.forName("com.kyant.backdrop.effects.BlurKt", false, loader)
-                val blurDefaultMethod = blurKt.declaredMethods.firstOrNull { m ->
-                    val p = m.parameterTypes
-                    java.lang.reflect.Modifier.isStatic(m.modifiers) &&
-                        m.name.startsWith("blur-") &&
-                        m.name.endsWith("\$default") &&
-                        p.size >= 4 &&
-                        p[0] == effectScopeClass &&
-                        p[1] == Float::class.javaPrimitiveType
-                }?.apply { isAccessible = true } ?: return@runCatching null
+                    val colorFilterKt = Class.forName("com.kyant.backdrop.effects.ColorFilterKt", false, loader)
+                    val vibrancyMethod = colorFilterKt.getDeclaredMethod("vibrancy", effectScopeClass)
+                        .apply { isAccessible = true }
 
-                val lensKt = Class.forName("com.kyant.backdrop.effects.LensKt", false, loader)
-                val lensDefaultMethod = lensKt.declaredMethods.firstOrNull { m ->
-                    val p = m.parameterTypes
-                    java.lang.reflect.Modifier.isStatic(m.modifiers) &&
-                        m.name == "lens\$default" &&
-                        p.size == 7 &&
-                        p[0] == effectScopeClass &&
-                        p[1] == Float::class.javaPrimitiveType &&
-                        p[2] == Float::class.javaPrimitiveType
-                }?.apply { isAccessible = true } ?: return@runCatching null
+                    val blurKt = Class.forName("com.kyant.backdrop.effects.BlurKt", false, loader)
+                    val blurDefaultMethod = blurKt.declaredMethods.firstOrNull { m ->
+                        val p = m.parameterTypes
+                        java.lang.reflect.Modifier.isStatic(m.modifiers) &&
+                            m.name.startsWith("blur-") &&
+                            m.name.endsWith("\$default") &&
+                            p.size >= 4 &&
+                            p[0] == effectScopeClass &&
+                            p[1] == Float::class.javaPrimitiveType
+                    }?.apply { isAccessible = true } ?: return@runCatching null
 
+                    val lensKt = Class.forName("com.kyant.backdrop.effects.LensKt", false, loader)
+                    val lensDefaultMethod = lensKt.declaredMethods.firstOrNull { m ->
+                        val p = m.parameterTypes
+                        java.lang.reflect.Modifier.isStatic(m.modifiers) &&
+                            m.name == "lens\$default" &&
+                            p.size == 7 &&
+                            p[0] == effectScopeClass &&
+                            p[1] == Float::class.javaPrimitiveType &&
+                            p[2] == Float::class.javaPrimitiveType
+                    }?.apply { isAccessible = true } ?: return@runCatching null
+
+                    LegacyDrawBridge(
+                        drawBackdropDefault = drawMethod,
+                        surfaceParamIndex = surfaceIndex,
+                        vibrancyMethod = vibrancyMethod,
+                        blurDefaultMethod = blurDefaultMethod,
+                        lensDefaultMethod = lensDefaultMethod,
+                        scopeSizeMethod = scopeSizeMethod,
+                    )
+                }.getOrNull()
+
+                if (regularGlassDefault == null && legacyDraw == null) return@runCatching null
                 AmppBackdropBridge(
-                    drawBackdropDefault = drawMethod.apply { isAccessible = true },
-                    surfaceParamIndex = surfaceIndex,
                     viewBackdropCtor2 = ctor2,
                     viewBackdropCtor3 = ctor3,
                     viewBackdropStart = startMethod,
                     viewBackdropClose = closeMethod,
-                    viewBackdropSetCapture = setCaptureMethod,
-                    vibrancyMethod = vibrancyMethod,
-                    blurDefaultMethod = blurDefaultMethod,
-                    lensDefaultMethod = lensDefaultMethod,
-                    scopeSizeMethod = scopeSizeMethod,
+                    regularGlassDefault = regularGlassDefault,
+                    legacyDraw = legacyDraw,
                 )
             }.getOrNull()
             bridgeResolved = true

@@ -7,32 +7,13 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
-import android.widget.FrameLayout
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.Recomposer
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.ui.platform.AndroidUiDispatcher
-import androidx.compose.ui.platform.ComposeView
-import androidx.compose.ui.platform.ViewCompositionStrategy
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleOwner
-import androidx.lifecycle.LifecycleRegistry
-import androidx.lifecycle.setViewTreeLifecycleOwner
-import androidx.savedstate.SavedStateRegistry
-import androidx.savedstate.SavedStateRegistryController
-import androidx.savedstate.SavedStateRegistryOwner
-import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import dev.amenhancer.plugin.api.PluginContext
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -61,6 +42,10 @@ internal class MenuOverlayHost(
 
     fun currentHitTargets(): List<MenuHitTarget> = hitTargets.values.toList()
 
+    private fun runOnMain(action: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) action() else main.post(action)
+    }
+
     fun show(
         anchorView: View,
         hostContext: Context,
@@ -70,17 +55,17 @@ internal class MenuOverlayHost(
         startInDragSession: Boolean,
         onDismissComplete: () -> Unit,
     ) {
-        val runShow = Runnable {
+        runOnMain {
             val activity = PlayerBadgeResources.findActivity(hostContext)
                 ?: PlayerBadgeResources.findActivity(anchorView.context)
             if (activity == null || activity.isFinishing || activity.isDestroyed) {
                 onDismissComplete()
-                return@Runnable
+                return@runOnMain
             }
             val decor = activity.window?.decorView as? ViewGroup
             if (decor == null || decor.width <= 0 || decor.height <= 0) {
                 onDismissComplete()
-                return@Runnable
+                return@runOnMain
             }
 
             // Close any previous overlay cleanly before mounting a fresh one.
@@ -93,7 +78,7 @@ internal class MenuOverlayHost(
                 runtime.log("音质菜单三级材质全部不可用：${materialDecision.reason}", null)
                 runCatching { actionDelegate.onMaterialFallbackExhausted(materialDecision.reason) }
                 onDismissComplete()
-                return@Runnable
+                return@runOnMain
             }
 
             val anchorBounds = PlayerBadgeResources.viewWindowBounds(anchorView)
@@ -117,37 +102,30 @@ internal class MenuOverlayHost(
             ensureLifecycleRegistered(activity.application)
             session.mount()
         }
-        if (Looper.myLooper() == Looper.getMainLooper()) runShow.run() else main.post(runShow)
     }
 
     fun updateSnapshot(snapshot: MenuPlaybackSnapshot) {
-        val task = Runnable { activeSession?.updateSnapshot(snapshot) }
-        if (Looper.myLooper() == Looper.getMainLooper()) task.run() else main.post(task)
+        runOnMain { activeSession?.updateSnapshot(snapshot) }
     }
 
     fun updateConfig(config: MenuConfig) {
-        val task = Runnable { activeSession?.updateConfig(config) }
-        if (Looper.myLooper() == Looper.getMainLooper()) task.run() else main.post(task)
+        runOnMain { activeSession?.updateConfig(config) }
     }
 
     fun updateDragHighlight(hoveredItemId: String?, inCancelZone: Boolean) {
-        val task = Runnable { activeSession?.updateDrag(hoveredItemId, inCancelZone) }
-        if (Looper.myLooper() == Looper.getMainLooper()) task.run() else main.post(task)
+        runOnMain { activeSession?.updateDrag(hoveredItemId, inCancelZone) }
     }
 
     fun transitionDragToPersistentTap() {
-        val task = Runnable { activeSession?.transitionToPersistent() }
-        if (Looper.myLooper() == Looper.getMainLooper()) task.run() else main.post(task)
+        runOnMain { activeSession?.transitionToPersistent() }
     }
 
     fun commitDraggedItem(itemId: String) {
-        val task = Runnable { activeSession?.commitItemById(itemId) }
-        if (Looper.myLooper() == Looper.getMainLooper()) task.run() else main.post(task)
+        runOnMain { activeSession?.commitItemById(itemId) }
     }
 
     fun dismiss(immediate: Boolean = false) {
-        val task = Runnable { dismissInternal(immediate) }
-        if (Looper.myLooper() == Looper.getMainLooper()) task.run() else main.post(task)
+        runOnMain { dismissInternal(immediate) }
     }
 
     fun close() {
@@ -226,6 +204,7 @@ internal class MenuOverlayHost(
         private var backdropSession: AmppBackdropSession? = null
         private var backCallback: Any? = null
         private var destroyed = false
+        private var exitAnimationDurationMs: Long = 200L
 
         private val uiState = mutableStateOf(
             MenuOverlayUiState(
@@ -253,7 +232,7 @@ internal class MenuOverlayHost(
             }
         }
 
-        private val island = MenuIslandView(activity) {
+        private val island = SettingsHostView(activity) {
             requestDismiss()
         }
 
@@ -271,7 +250,7 @@ internal class MenuOverlayHost(
                 }
             }
 
-            island.setContent {
+            island.content {
                 MenuAnchoredOverlayContent(
                     state = uiState.value,
                     hostContext = hostContext,
@@ -285,6 +264,7 @@ internal class MenuOverlayHost(
                     onOpenSettings = { handleOpenSettings() },
                     onDismissRequest = { requestDismiss() },
                     onDismissAnimationFinished = { finishDismiss() },
+                    onExitDurationKnown = { durationMs -> exitAnimationDurationMs = durationMs.toLong() },
                     onAmppBackdropRuntimeFailed = { error -> main.post { downgradeFromAmppGlass(error) } },
                 )
             }
@@ -393,7 +373,7 @@ internal class MenuOverlayHost(
             if (destroyed || !uiState.value.visible) return
             uiState.value = uiState.value.copy(visible = false, dragging = false, hoveredItemId = null, inCancelZone = false)
             // Safety timeout in case animation cannot tick (e.g., animator duration scale = 0 or detached).
-            main.postDelayed({ finishDismiss() }, 260L)
+            main.postDelayed({ finishDismiss() }, maxOf(260L, exitAnimationDurationMs + 80L))
         }
 
         private fun finishDismiss() {
@@ -468,7 +448,7 @@ internal class MenuOverlayHost(
                     amppGlassRuntimeHealthy = false,
                     amppBackdropAvailable = false,
                     amppPanelBlurDp = 0,
-                    miuixAvailable = liquidGlassEnabled,
+                    miuixAvailable = MenuMaterialResolver.isMiuixAvailable(),
                     appleMusicBottomBarColor = resources.nativeBottomBarSurfaceColor(activity),
                     liquidGlassMenuEnabled = liquidGlassEnabled,
                 ),
@@ -498,97 +478,6 @@ internal class MenuOverlayHost(
             val cb = backCallback as? OnBackInvokedCallback ?: return
             backCallback = null
             runCatching { activity.onBackInvokedDispatcher.unregisterOnBackInvokedCallback(cb) }
-        }
-    }
-
-    /**
-     * Self-contained Compose/AndroidX island owned exclusively by the plugin module.
-     * Mirrors SettingsHostView isolation so host obfuscated AndroidX owners are never read.
-     */
-    private class MenuIslandView(
-        context: Context,
-        private val onBackPressed: () -> Unit,
-    ) : FrameLayout(context) {
-        private var owner = Owner()
-        private var compositionScope: CoroutineScope? = null
-        private var recomposer: Recomposer? = null
-        private val compose = ComposeView(context).apply {
-            clipChildren = false
-            clipToPadding = false
-            id = View.generateViewId()
-            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindowOrReleasedFromPool)
-        }
-
-        init {
-            clipChildren = false
-            clipToPadding = false
-            isFocusable = true
-            isFocusableInTouchMode = true
-            bindOwners()
-            addView(compose, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-        }
-
-        fun setContent(block: @Composable () -> Unit) {
-            compose.setContent(block)
-        }
-
-        override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-            if (event.keyCode == KeyEvent.KEYCODE_BACK) {
-                if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) {
-                    onBackPressed()
-                }
-                return true
-            }
-            return super.dispatchKeyEvent(event)
-        }
-
-        private fun bindOwners() {
-            setViewTreeLifecycleOwner(owner)
-            setViewTreeSavedStateRegistryOwner(owner)
-        }
-
-        override fun onAttachedToWindow() {
-            if (owner.lifecycle.currentState == Lifecycle.State.DESTROYED) {
-                owner = Owner()
-                bindOwners()
-            }
-            owner.registry.currentState = Lifecycle.State.RESUMED
-            val dispatcher = AndroidUiDispatcher.CurrentThread
-            val ownRecomposer = Recomposer(dispatcher).also { recomposer = it }
-            compositionScope = CoroutineScope(dispatcher + SupervisorJob()).also { scope ->
-                scope.launch { ownRecomposer.runRecomposeAndApplyChanges() }
-            }
-            compose.setParentCompositionContext(ownRecomposer)
-            super.onAttachedToWindow()
-        }
-
-        fun close() {
-            compose.disposeComposition()
-            recomposer?.cancel()
-            compositionScope?.cancel()
-            recomposer = null
-            compositionScope = null
-            if (owner.lifecycle.currentState != Lifecycle.State.DESTROYED) {
-                owner.registry.currentState = Lifecycle.State.DESTROYED
-            }
-        }
-
-        override fun onDetachedFromWindow() {
-            close()
-            super.onDetachedFromWindow()
-        }
-
-        private class Owner : LifecycleOwner, SavedStateRegistryOwner {
-            val registry = LifecycleRegistry(this)
-            private val controller = SavedStateRegistryController.create(this)
-            override val lifecycle: Lifecycle get() = registry
-            override val savedStateRegistry: SavedStateRegistry get() = controller.savedStateRegistry
-
-            init {
-                controller.performAttach()
-                controller.performRestore(null)
-                registry.currentState = Lifecycle.State.CREATED
-            }
         }
     }
 }

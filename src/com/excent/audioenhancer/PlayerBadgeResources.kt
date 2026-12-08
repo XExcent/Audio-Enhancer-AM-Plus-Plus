@@ -3,7 +3,6 @@ package com.excent.audioenhancer
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
-import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.drawable.Drawable
@@ -11,33 +10,38 @@ import android.util.TypedValue
 import android.view.View
 import java.lang.reflect.Method
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Verified Apple Music 7.0.3 (1626) resource and navigation lookups.
- * All resource names and class/method signatures are verified against apple-music-1626-base.apk.
+ * Apple Music host resource and navigation lookups with structural HostResolver support and ID caching.
  */
 internal class PlayerBadgeResources(
     private val hostPackageName: String,
     private val hostClassLoader: ClassLoader,
+    internal val resolver: HostResolver? = null,
 ) {
     private val navHelperLock = Any()
+    private val idCache = ConcurrentHashMap<String, Int>()
     @Volatile private var navHelperResolved = false
     @Volatile private var navMethod: Method? = null
 
-    fun resolveId(context: Context, name: String): Int =
-        runCatching { context.resources.getIdentifier(name, "id", hostPackageName) }.getOrDefault(0)
+    private fun cachedIdentifier(context: Context, type: String, name: String): Int {
+        val key = "$type:$name"
+        idCache[key]?.let { return it }
+        val resolved = runCatching { context.resources.getIdentifier(name, type, hostPackageName) }.getOrDefault(0)
+        if (resolved != 0) idCache[key] = resolved
+        return resolved
+    }
 
-    fun resolveDrawableId(context: Context, name: String): Int =
-        runCatching { context.resources.getIdentifier(name, "drawable", hostPackageName) }.getOrDefault(0)
+    fun resolveId(context: Context, name: String): Int = cachedIdentifier(context, "id", name)
 
-    fun resolveStringId(context: Context, name: String): Int =
-        runCatching { context.resources.getIdentifier(name, "string", hostPackageName) }.getOrDefault(0)
+    fun resolveDrawableId(context: Context, name: String): Int = cachedIdentifier(context, "drawable", name)
 
-    fun resolveColorId(context: Context, name: String): Int =
-        runCatching { context.resources.getIdentifier(name, "color", hostPackageName) }.getOrDefault(0)
+    fun resolveStringId(context: Context, name: String): Int = cachedIdentifier(context, "string", name)
 
-    fun resolveDimenId(context: Context, name: String): Int =
-        runCatching { context.resources.getIdentifier(name, "dimen", hostPackageName) }.getOrDefault(0)
+    fun resolveColorId(context: Context, name: String): Int = cachedIdentifier(context, "color", name)
+
+    fun resolveDimenId(context: Context, name: String): Int = cachedIdentifier(context, "dimen", name)
 
     fun loadDrawable(context: Context, name: String): Drawable? {
         val id = resolveDrawableId(context, name)
@@ -55,18 +59,6 @@ internal class PlayerBadgeResources(
         val id = resolveColorId(context, name)
         if (id == 0) return fallback
         return runCatching { context.getColor(id) }.getOrDefault(fallback)
-    }
-
-    fun loadColorStateList(context: Context, name: String): ColorStateList? {
-        val id = resolveColorId(context, name)
-        if (id == 0) return null
-        return runCatching { context.getColorStateList(id) }.getOrNull()
-    }
-
-    fun loadDimenPx(context: Context, name: String, fallbackPx: Int): Int {
-        val id = resolveDimenId(context, name)
-        if (id == 0) return fallbackPx
-        return runCatching { context.resources.getDimensionPixelSize(id) }.getOrDefault(fallbackPx)
     }
 
     fun audioBadgeIconId(context: Context): Int = resolveId(context, ID_AUDIO_BADGE_ICON)
@@ -157,12 +149,12 @@ internal class PlayerBadgeResources(
         return parts.joinToString(" · ")
     }
 
-    private fun isNightMode(context: Context): Boolean =
+    internal fun isNightMode(context: Context): Boolean =
         (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
             Configuration.UI_MODE_NIGHT_YES
 
     /**
-     * Resolves Apple Music 1626 native bottom bar / sheet surface color.
+     * Resolves Apple Music native bottom bar / sheet surface color with theme attribute & night-mode fallbacks.
      */
     fun nativeBottomBarSurfaceColor(context: Context): Int? {
         for (name in arrayOf(COLOR_BACKGROUND_LAYER1, COLOR_APPLE_MATERIAL_BG)) {
@@ -171,7 +163,16 @@ internal class PlayerBadgeResources(
                 runCatching { return context.getColor(id) }
             }
         }
-        return null
+        val typed = TypedValue()
+        if (context.theme.resolveAttribute(android.R.attr.colorBackground, typed, true)) {
+            if (typed.resourceId != 0) {
+                runCatching { return context.getColor(typed.resourceId) }
+            }
+            if (typed.type >= TypedValue.TYPE_FIRST_COLOR_INT && typed.type <= TypedValue.TYPE_LAST_COLOR_INT) {
+                return typed.data
+            }
+        }
+        return if (isNightMode(context)) 0xFF1C1C1E.toInt() else 0xFFF2F2F7.toInt()
     }
 
     fun nativeSurfaceStrokeColor(context: Context): Int {
@@ -233,6 +234,7 @@ internal class PlayerBadgeResources(
     }
 
     private fun resolveNavMethod(): Method? {
+        if (resolver != null) return resolver.resolveNavHelper()?.openMethod
         if (navHelperResolved) return navMethod
         synchronized(navHelperLock) {
             if (navHelperResolved) return navMethod
@@ -247,10 +249,6 @@ internal class PlayerBadgeResources(
     }
 
     companion object {
-        const val HOST_PACKAGE = "com.apple.android.music"
-        const val BINDING_CLASS = "q8.qb"
-        const val BINDING_BASE_CLASS = "q8.pb"
-        const val BINDING_EXECUTE_METHOD = "l"
         const val NAV_HELPER_CLASS = "M9.p"
         const val NAV_HELPER_METHOD = "a"
 
@@ -261,13 +259,11 @@ internal class PlayerBadgeResources(
         const val DRAWABLE_NOWPLAYING_DOLBY = "ic_nowplaying_dolby_atmos"
         const val DRAWABLE_DISCLOSURE_LOSSLESS = "ic_disclosure_lossless"
         const val DRAWABLE_DISCLOSURE_DOLBY = "ic_disclosure_dolby"
-        const val DRAWABLE_BG_LOSSLESS_BADGE = "bg_lossless_audio_badge"
 
         const val STRING_LOSSLESS_INDICATOR = "player_lossless_indicator"
         const val STRING_HI_RES_INDICATOR = "player_hi_res_lossless_indicator"
         const val STRING_SETTINGS = "settings"
         const val STRING_OK = "OK"
-        const val STRING_LOSSLESS_SOURCE_MESSAGE = "lossless_source_message"
         const val STRING_ENCODING_INT_PATTERN = "quality_disclosure_audio_encoding_integer_pattern"
         const val STRING_ENCODING_FLOAT_PATTERN = "quality_disclosure_audio_encoding_pattern"
         const val STRING_AX_DOLBY_ATMOS = "ax_dolby_atmos"
@@ -282,11 +278,8 @@ internal class PlayerBadgeResources(
         const val COLOR_SEPARATOR = "separator_color"
         const val COLOR_TRANSLUCENT_SEPARATOR = "translucent_separator_color"
         const val COLOR_TRACK_HIGHLIGHT = "track_highlight_color"
-        const val COLOR_SELECTOR_AUDIO_BADGE = "selector_audio_badge"
 
         const val DIMEN_CORNER_RADIUS_XL = "corner_radius_xl"
-        const val DIMEN_LOSSLESS_BADGE_HORIZ_MARGIN = "lossless_badge_horiz_margin"
-        const val DIMEN_LOSSLESS_BADGE_VERT_MARGIN = "lossless_badge_vert_margin"
 
         fun defaultBadgeLabel(tier: MenuQualityTier): String = when (tier) {
             MenuQualityTier.HI_RES -> "高解析度无损"

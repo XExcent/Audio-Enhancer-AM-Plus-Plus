@@ -18,9 +18,6 @@ import android.widget.TextView
 import dev.amenhancer.plugin.api.PluginContext
 import dev.amenhancer.plugin.api.PluginObservation
 import dev.amenhancer.plugin.api.PluginObserver
-import dev.amenhancer.plugin.api.PluginRegistration
-import java.lang.reflect.Field
-import java.lang.reflect.Method
 import java.lang.ref.WeakReference
 import java.util.Collections
 import java.util.WeakHashMap
@@ -101,11 +98,12 @@ internal object PlayerBadgePolicy {
 }
 
 /**
- * Binds to Apple Music 7.0.3 (1626)'s actual player quality badge views via q8.qb (player_progress_seek_bar.xml).
- * Uses PluginHooks.observe on q8.qb.l() so it never creates an exclusive hook conflict with AM++ or other plugins.
+ * Binds to Apple Music's player quality badge views resolved structurally via HostResolver.
+ * Uses PluginHooks.observe on executeBindings so it never creates an exclusive hook conflict with AM++ or other plugins.
  */
 internal class PlayerBadgeBinder(
     private val runtime: PluginContext,
+    private val resolver: HostResolver,
     private val resources: PlayerBadgeResources,
     private val overlayHost: MenuOverlayHost,
     private val configSupplier: () -> MenuConfig,
@@ -114,63 +112,30 @@ internal class PlayerBadgeBinder(
 ) {
     private val main = Handler(Looper.getMainLooper())
     private val bindings = Collections.synchronizedMap(WeakHashMap<Any, WeakReference<BoundBadge>>())
-    private var registration: PluginRegistration? = null
+    private val hooks = HookGroup()
+    @Volatile private var hostTarget: HostResolver.PlayerBadgeTarget? = null
     @Volatile private var closed = false
-
-    private lateinit var fieldNoTextBadge: Field      // q8.pb.X (ImageView, audio_badge_no_text)
-    private lateinit var fieldBadgeText: Field        // q8.pb.Y (CustomTextView, audio_badge_text)
-    private lateinit var fieldWithTextBadge: Field    // q8.pb.Z (LinearLayout, audio_badge_with_text)
-    private lateinit var fieldKaraokeBadge: Field     // q8.pb.b0 (FullWidthAlphaGradientFlexboxLayout)
-    private lateinit var fieldStateModel: Field       // q8.pb.g0 (com.apple.android.music.player.Y0)
-    private lateinit var fieldPresenter: Field        // q8.pb.h0 (com.apple.android.music.player.e1)
-    private lateinit var fieldNativeClick: Field      // q8.qb.n0 (U8.b, View.OnClickListener)
-    private lateinit var fieldNativeVariant: Field    // Y0.W (int audio variant)
-    private var fieldY0BitDepth: Field? = null        // Y0.T (int bitDepth)
-    private var fieldY0SampleRate: Field? = null      // Y0.U (int sampleRate)
-    private var fieldY0Codec: Field? = null           // Y0.V (String codecMimeType)
-    private var fieldY0Duration: Field? = null        // Y0.c (int duration)
-    private var fieldY0Live: Field? = null            // Y0.a (boolean live)
-    private var methodPresenterContext: Method? = null // e1.K() -> Context
 
     @Throws(ReflectiveOperationException::class)
     fun install() {
-        val loader = runtime.hostClassLoader
-        val qbClass = Class.forName(PlayerBadgeResources.BINDING_CLASS, false, loader)
-        val pbClass = Class.forName(PlayerBadgeResources.BINDING_BASE_CLASS, false, loader)
-        val executeBindings = qbClass.getDeclaredMethod(PlayerBadgeResources.BINDING_EXECUTE_METHOD)
-            .apply { isAccessible = true }
-
-        fieldNoTextBadge = pbClass.getDeclaredField("X").apply { isAccessible = true }
-        fieldBadgeText = pbClass.getDeclaredField("Y").apply { isAccessible = true }
-        fieldWithTextBadge = pbClass.getDeclaredField("Z").apply { isAccessible = true }
-        fieldKaraokeBadge = pbClass.getDeclaredField("b0").apply { isAccessible = true }
-        fieldStateModel = pbClass.getDeclaredField("g0").apply { isAccessible = true }
-        fieldPresenter = pbClass.getDeclaredField("h0").apply { isAccessible = true }
-        fieldNativeClick = qbClass.getDeclaredField("n0").apply { isAccessible = true }
-
-        val y0Class = Class.forName("com.apple.android.music.player.Y0", false, loader)
-        fieldNativeVariant = y0Class.getDeclaredField("W").apply { isAccessible = true }
-        fieldY0BitDepth = runCatching { y0Class.getDeclaredField("T").apply { isAccessible = true } }.getOrNull()
-        fieldY0SampleRate = runCatching { y0Class.getDeclaredField("U").apply { isAccessible = true } }.getOrNull()
-        fieldY0Codec = runCatching { y0Class.getDeclaredField("V").apply { isAccessible = true } }.getOrNull()
-        fieldY0Duration = runCatching { y0Class.getDeclaredField("c").apply { isAccessible = true } }.getOrNull()
-        fieldY0Live = runCatching { y0Class.getDeclaredField("a").apply { isAccessible = true } }.getOrNull()
-        methodPresenterContext = runCatching {
-            Class.forName("com.apple.android.music.player.e1", false, loader)
-                .getMethod("K").apply { isAccessible = true }
-        }.getOrNull()
-
-        registration = runtime.hooks.observe(executeBindings, object : PluginObserver {
-            override fun after(call: PluginObservation) {
-                if (closed || call.throwable != null) return
-                val binding = call.receiver ?: return
-                try {
-                    onBindingExecuted(binding)
-                } catch (error: Throwable) {
-                    runtime.log("播放器音质标识绑定失败", error)
-                }
-            }
-        })
+        val target = resolver.resolvePlayerBadge()
+            ?: throw ReflectiveOperationException("无法解析宿主播放器音质标识绑定类")
+        hostTarget = target
+        target.impls.forEach { impl ->
+            hooks.add(
+                runtime.hooks.observe(impl.executeBindings, object : PluginObserver {
+                    override fun after(call: PluginObservation) {
+                        if (closed || call.throwable != null) return
+                        val binding = call.receiver ?: return
+                        try {
+                            onBindingExecuted(binding, target, impl)
+                        } catch (error: Throwable) {
+                            runtime.log("播放器音质标识绑定失败", error)
+                        }
+                    }
+                }),
+            )
+        }
     }
 
     fun refreshAll() {
@@ -188,8 +153,8 @@ internal class PlayerBadgeBinder(
     fun close() {
         if (closed) return
         closed = true
-        runCatching { registration?.close() }
-        registration = null
+        runCatching { hooks.close() }
+        hostTarget = null
         val cleanup = Runnable {
             val entries = synchronized(bindings) {
                 val list = bindings.values.mapNotNull { it.get() }
@@ -202,21 +167,35 @@ internal class PlayerBadgeBinder(
         if (Looper.myLooper() == Looper.getMainLooper()) cleanup.run() else main.post(cleanup)
     }
 
-    private fun onBindingExecuted(binding: Any) {
-        val noText = fieldNoTextBadge.get(binding) as? ImageView ?: return
-        val badgeText = fieldBadgeText.get(binding) as? TextView ?: return
-        val withText = fieldWithTextBadge.get(binding) as? LinearLayout ?: return
-        val karaoke = fieldKaraokeBadge.get(binding) as? View
-        val nativeClick = fieldNativeClick.get(binding) as? View.OnClickListener
-        val stateModel = fieldStateModel.get(binding)
-        val nativeVariant = if (stateModel != null) runCatching { fieldNativeVariant.getInt(stateModel) }.getOrDefault(-1) else -1
-        val y0BitDepth = if (stateModel != null) runCatching { fieldY0BitDepth?.getInt(stateModel) ?: 0 }.getOrDefault(0) else 0
-        val y0SampleRate = if (stateModel != null) runCatching { fieldY0SampleRate?.getInt(stateModel) ?: 0 }.getOrDefault(0) else 0
-        val y0Codec = if (stateModel != null) runCatching { fieldY0Codec?.get(stateModel) as? String }.getOrNull() else null
-        val y0Duration = if (stateModel != null) runCatching { fieldY0Duration?.getInt(stateModel) ?: 0 }.getOrDefault(0) else 0
-        val y0Live = if (stateModel != null) runCatching { fieldY0Live?.getBoolean(stateModel) ?: false }.getOrDefault(false) else false
+    private fun onBindingExecuted(
+        binding: Any,
+        target: HostResolver.PlayerBadgeTarget,
+        impl: HostResolver.PlayerBadgeImplTarget,
+    ) {
+        val rootView = target.rootViewField?.let { runCatching { it.get(binding) as? View }.getOrNull() }
+        val rootCtx = rootView?.context
+        val noText = (if (rootCtx != null) rootView.findViewById<ImageView>(resources.resolveId(rootCtx, "audio_badge_no_text")) else null)
+            ?: target.fallbackNoTextBadge?.let { runCatching { it.get(binding) as? ImageView }.getOrNull() }
+            ?: return
+        val badgeText = (if (rootCtx != null) rootView.findViewById<TextView>(resources.resolveId(rootCtx, "audio_badge_text")) else null)
+            ?: target.fallbackBadgeText?.let { runCatching { it.get(binding) as? TextView }.getOrNull() }
+            ?: return
+        val withText = (if (rootCtx != null) rootView.findViewById<LinearLayout>(resources.resolveId(rootCtx, "audio_badge_with_text")) else null)
+            ?: target.fallbackWithTextBadge?.let { runCatching { it.get(binding) as? LinearLayout }.getOrNull() }
+            ?: return
+        val karaoke = target.karaokeBadgeField?.let { runCatching { it.get(binding) as? View }.getOrNull() }
+        val nativeClick = impl.nativeClickField?.let { runCatching { it.get(binding) as? View.OnClickListener }.getOrNull() }
+        val stateModel = target.stateModelField?.let { runCatching { it.get(binding) }.getOrNull() }
+        val nativeVariant = if (stateModel != null) {
+            runCatching { target.y0Variant?.getInt(stateModel) ?: -1 }.getOrDefault(-1)
+        } else -1
+        val y0BitDepth = if (stateModel != null) runCatching { target.y0BitDepth?.getInt(stateModel) ?: 0 }.getOrDefault(0) else 0
+        val y0SampleRate = if (stateModel != null) runCatching { target.y0SampleRate?.getInt(stateModel) ?: 0 }.getOrDefault(0) else 0
+        val y0Codec = if (stateModel != null) runCatching { target.y0Codec?.get(stateModel) as? String }.getOrNull() else null
+        val y0Duration = if (stateModel != null) runCatching { target.y0Duration?.getInt(stateModel) ?: 0 }.getOrDefault(0) else 0
+        val y0Live = if (stateModel != null) runCatching { target.y0Live?.getBoolean(stateModel) ?: false }.getOrDefault(false) else false
         val y0HasActiveTrack = y0Duration > 0 || y0SampleRate > 0 || !y0Codec.isNullOrBlank() || y0Live
-        val presenter = fieldPresenter.get(binding)
+        val presenter = target.presenterField?.let { runCatching { it.get(binding) }.getOrNull() }
 
         val bound = synchronized(bindings) {
             bindings[binding]?.get() ?: run {
@@ -281,6 +260,7 @@ internal class PlayerBadgeBinder(
         }
         private var lastConfig: MenuConfig? = null
         private var lastFormat: MenuRenderedFormat? = null
+        private var lastEffectiveSnapshot: MenuPlaybackSnapshot = MenuPlaybackSnapshot.empty()
         private var lastVariantApplied: Int = Int.MIN_VALUE
 
         private val touchSlop = ViewConfiguration.get(withTextBadge.context).scaledTouchSlop.toFloat().coerceAtLeast(8f)
@@ -289,6 +269,8 @@ internal class PlayerBadgeBinder(
 
         private val withTextTouch = BadgeTouchController(withTextBadge, isNoTextDolby = false)
         private val noTextTouch = BadgeTouchController(noTextBadge, isNoTextDolby = true)
+        private val withTextA11y = BadgeAccessibilityDelegate(withTextBadge)
+        private val noTextA11y = BadgeAccessibilityDelegate(noTextBadge)
 
         fun apply(
             config: MenuConfig,
@@ -309,12 +291,14 @@ internal class PlayerBadgeBinder(
                 !fromHostBind &&
                 config == lastConfig &&
                 format == lastFormat &&
+                effectiveSnapshot == lastEffectiveSnapshot &&
                 nativeVariant == lastVariantApplied &&
                 listenersInstalled
             if (unchanged) return
 
             lastConfig = config
             lastFormat = format
+            lastEffectiveSnapshot = effectiveSnapshot
             lastVariantApplied = nativeVariant
 
             applyVisuals(config, format)
@@ -452,11 +436,15 @@ internal class PlayerBadgeBinder(
             ownsClick = config.shortPressMenuEnabled
             withTextBadge.isClickable = true
             withTextBadge.isLongClickable = config.longPressMenuEnabled || originalWithTextLongClickable
-            withTextBadge.accessibilityDelegate = createAccessibilityDelegate(withTextBadge, config, snapshot)
+            if (withTextBadge.accessibilityDelegate !== withTextA11y) {
+                withTextBadge.accessibilityDelegate = withTextA11y
+            }
 
             noTextBadge.isClickable = true
             noTextBadge.isLongClickable = config.longPressMenuEnabled || originalNoTextLongClickable
-            noTextBadge.accessibilityDelegate = createAccessibilityDelegate(noTextBadge, config, snapshot)
+            if (noTextBadge.accessibilityDelegate !== noTextA11y) {
+                noTextBadge.accessibilityDelegate = noTextA11y
+            }
 
             val description = buildAccessibilityDescription(snapshot)
             withTextBadge.contentDescription.let { existing ->
@@ -520,17 +508,16 @@ internal class PlayerBadgeBinder(
             return listOf(title, encoding, takeover).filter { it.isNotBlank() }.joinToString("，")
         }
 
-        private fun createAccessibilityDelegate(
-            anchor: View,
-            config: MenuConfig,
-            snapshot: MenuPlaybackSnapshot,
-        ): View.AccessibilityDelegate = object : View.AccessibilityDelegate() {
+        private inner class BadgeAccessibilityDelegate(
+            private val anchor: View,
+        ) : View.AccessibilityDelegate() {
             override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
                 super.onInitializeAccessibilityNodeInfo(host, info)
-                info.contentDescription = buildAccessibilityDescription(snapshot)
+                val cfg = lastConfig ?: configSupplier()
+                info.contentDescription = buildAccessibilityDescription(lastEffectiveSnapshot)
                 info.isClickable = true
-                info.isLongClickable = config.longPressMenuEnabled
-                if (config.shortPressMenuEnabled) {
+                info.isLongClickable = cfg.longPressMenuEnabled
+                if (cfg.shortPressMenuEnabled) {
                     info.addAction(
                         AccessibilityNodeInfo.AccessibilityAction(
                             AccessibilityNodeInfo.ACTION_CLICK,
@@ -538,7 +525,7 @@ internal class PlayerBadgeBinder(
                         ),
                     )
                 }
-                if (config.longPressMenuEnabled) {
+                if (cfg.longPressMenuEnabled) {
                     info.addAction(
                         AccessibilityNodeInfo.AccessibilityAction(
                             AccessibilityNodeInfo.ACTION_LONG_CLICK,
@@ -596,7 +583,7 @@ internal class PlayerBadgeBinder(
             val presenterInstance = presenter
             if (presenterInstance != null) {
                 val fromPresenter = runCatching {
-                    methodPresenterContext?.invoke(presenterInstance) as? android.content.Context
+                    hostTarget?.presenterContextMethod?.invoke(presenterInstance) as? android.content.Context
                 }.getOrNull()
                 if (fromPresenter != null) return fromPresenter
             }

@@ -1,15 +1,10 @@
 package com.excent.audioenhancer
 
 import android.content.Context
+import android.view.KeyEvent
 import android.view.View
 import android.widget.FrameLayout
 import androidx.compose.runtime.Composable
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalDensity
-import kotlin.math.roundToInt
 import androidx.compose.runtime.Recomposer
 import androidx.compose.ui.platform.AndroidUiDispatcher
 import androidx.compose.ui.platform.ComposeView
@@ -28,10 +23,10 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 /** Owns only module AndroidX objects. Never reads the host application's AndroidX owners. */
-internal class SettingsHostView(context: Context, bleedDp: Int = 32) : FrameLayout(context) {
-    // Keep layout/hit bounds unchanged while giving Compose's RenderNode room for
-    // the reference lens expansion and its shadow on every side.
-    private val bleed = (bleedDp * resources.displayMetrics.density).roundToInt()
+internal class SettingsHostView(
+    context: Context,
+    private val onBackPressed: (() -> Unit)? = null,
+) : FrameLayout(context) {
     private var owner = Owner()
     private var compositionScope: CoroutineScope? = null
     private var recomposer: Recomposer? = null
@@ -42,39 +37,29 @@ internal class SettingsHostView(context: Context, bleedDp: Int = 32) : FrameLayo
         setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindowOrReleasedFromPool)
     }
 
-    /** Fade the expanded drawing bounds, including shadows, without clipping to the hit bounds. */
-    var contentAlpha: Float
-        get() = compose.alpha
-        set(value) {
-            compose.alpha = if (value.isFinite()) value.coerceIn(0f, 1f) else 0f
-        }
-
     init {
         clipChildren = false
         clipToPadding = false
+        if (onBackPressed != null) {
+            isFocusable = true
+            isFocusableInTouchMode = true
+        }
         bindOwners()
         addView(compose, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
     }
 
     fun content(block: @Composable () -> Unit) {
-        compose.setContent {
-            val padding = with(LocalDensity.current) { bleed.toDp() }
-            Box(Modifier.fillMaxSize().padding(padding)) { block() }
+        compose.setContent(block)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (onBackPressed != null && event.keyCode == KeyEvent.KEYCODE_BACK) {
+            if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) {
+                onBackPressed.invoke()
+            }
+            return true
         }
-    }
-
-    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        // Measure the composition once at the final bleed size. FrameLayout's first pass at
-        // the unpadded size followed by a second pass made pressed controls alternate constraints.
-        setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), MeasureSpec.getSize(heightMeasureSpec))
-        compose.measure(
-            MeasureSpec.makeMeasureSpec(measuredWidth + bleed * 2, MeasureSpec.EXACTLY),
-            MeasureSpec.makeMeasureSpec(measuredHeight + bleed * 2, MeasureSpec.EXACTLY),
-        )
-    }
-
-    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
-        compose.layout(-bleed, -bleed, width + bleed, height + bleed)
+        return super.dispatchKeyEvent(event)
     }
 
     private fun bindOwners() {
@@ -99,19 +84,15 @@ internal class SettingsHostView(context: Context, bleedDp: Int = 32) : FrameLayo
         super.onAttachedToWindow()
     }
 
-    fun foreground(active: Boolean) {
-        if (owner.lifecycle.currentState != Lifecycle.State.DESTROYED) {
-            owner.registry.currentState = if (active) Lifecycle.State.RESUMED else Lifecycle.State.CREATED
-        }
-    }
-
     fun close() {
         compose.disposeComposition()
         recomposer?.cancel()
         compositionScope?.cancel()
         recomposer = null
         compositionScope = null
-        owner.registry.currentState = Lifecycle.State.DESTROYED
+        if (owner.lifecycle.currentState != Lifecycle.State.DESTROYED) {
+            owner.registry.currentState = Lifecycle.State.DESTROYED
+        }
     }
 
     override fun onDetachedFromWindow() {

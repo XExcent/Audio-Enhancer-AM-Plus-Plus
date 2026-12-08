@@ -19,6 +19,10 @@ internal class NativeDisclosure private constructor(
 ) {
     private val transform = Transformation()
     private val matrix = FloatArray(9)
+    private var enterInitW = 0
+    private var enterInitH = 0
+    private var exitInitW = 0
+    private var exitInitH = 0
 
     fun duration(entering: Boolean): Int = animation(entering)?.computeDurationHint()?.toInt() ?: 0
     private fun animation(entering: Boolean) = if (entering) enter else exit
@@ -28,10 +32,19 @@ internal class NativeDisclosure private constructor(
         val w = layer.size.width.toInt()
         val h = layer.size.height.toInt()
         if (w <= 0 || h <= 0) return
-        if (!anim.isInitialized) {
+        val prevW = if (entering) enterInitW else exitInitW
+        val prevH = if (entering) enterInitH else exitInitH
+        if (!anim.isInitialized || prevW != w || prevH != h) {
             anim.initialize(w, h, w, h)
             anim.startTime = 0
             anim.fillAfter = true
+            if (entering) {
+                enterInitW = w
+                enterInitH = h
+            } else {
+                exitInitW = w
+                exitInitH = h
+            }
         }
         transform.clear()
         anim.getTransformation((anim.computeDurationHint() * fraction.coerceIn(0f, 1f)).toLong(), transform)
@@ -47,14 +60,46 @@ internal class NativeDisclosure private constructor(
     }
 
     companion object {
-        fun from(context: Context, resources: PlayerBadgeResources): NativeDisclosure? = runCatching {
-            val type = context.classLoader.loadClass("androidx.appcompat.app.d\$a")
-            val builder = type.getConstructor(Context::class.java).newInstance(context)
+        fun from(
+            context: Context,
+            resources: PlayerBadgeResources,
+            resolver: HostResolver? = null,
+        ): NativeDisclosure? = runCatching {
             val click = DialogInterface.OnClickListener::class.java
-            val okId = context.resources.getIdentifier("OK", "string", context.packageName)
-            type.getMethod("setPositiveButton", Int::class.javaPrimitiveType, click).invoke(builder, okId, null)
-            type.getMethod("b", CharSequence::class.java, click).invoke(builder, resources.settingsButtonLabel(context), null)
-            val template = type.getMethod("create").invoke(builder) as Dialog
+            val target = resolver?.resolveDialogBuilder()
+            val builder: Any
+            val setPositive: java.lang.reflect.Method
+            val setNegativeId: java.lang.reflect.Method?
+            val setNegativeText: java.lang.reflect.Method?
+            val createMethod: java.lang.reflect.Method
+            if (target != null) {
+                builder = target.ctor.newInstance(context)
+                setPositive = target.setPositiveButton
+                setNegativeId = target.setNegativeButtonId
+                setNegativeText = target.setNegativeButtonText
+                createMethod = target.createMethod
+            } else {
+                val type = context.classLoader.loadClass("androidx.appcompat.app.d\$a")
+                builder = type.getConstructor(Context::class.java).newInstance(context)
+                setPositive = type.getMethod("setPositiveButton", Int::class.javaPrimitiveType, click)
+                setNegativeId = runCatching {
+                    type.getMethod("setNegativeButton", Int::class.javaPrimitiveType, click)
+                }.getOrNull()
+                setNegativeText = runCatching {
+                    type.getMethod("b", CharSequence::class.java, click)
+                }.getOrNull()
+                createMethod = type.getMethod("create")
+            }
+            val okId = resources.resolveStringId(context, PlayerBadgeResources.STRING_OK)
+            setPositive.invoke(builder, okId, null)
+            val settingsId = resources.resolveStringId(context, PlayerBadgeResources.STRING_SETTINGS)
+            when {
+                settingsId != 0 && setNegativeId != null -> setNegativeId.invoke(builder, settingsId, null)
+                setNegativeText != null -> setNegativeText.invoke(builder, resources.settingsButtonLabel(context), null)
+                setNegativeId != null -> setNegativeId.invoke(builder, android.R.string.cancel, null)
+                else -> return@runCatching null
+            }
+            val template = createMethod.invoke(builder) as Dialog
             // Inflate the host panel without showing a second window or intercepting Dialog.show.
             template.create()
             val ok = requireNotNull(template.findViewById<View>(android.R.id.button1))

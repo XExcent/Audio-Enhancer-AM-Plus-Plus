@@ -30,7 +30,7 @@ final class UsbOutput34 implements UsbOutput {
     /** Media tracks seen by the play hook; true while play() is in flight. Weak so released tracks vanish. */
     private final Map<AudioTrack, Boolean> tracks = new WeakHashMap<>();
     private final Set<AudioTrack> routed = Collections.newSetFromMap(new WeakHashMap<>());
-    private final List<PluginRegistration> hooks = new ArrayList<>();
+    private final HookGroup hooks = new HookGroup();
     private boolean enabled, closed, refreshing, dirty, mixerListening, hookFailed;
     /** Our live request, with the preference that existed before it so it can be put back. */
     private Request applied;
@@ -123,11 +123,8 @@ final class UsbOutput34 implements UsbOutput {
 
     private void detach() {
         hookFailed = false;
-        for (PluginRegistration hook : hooks) {
-            try { hook.close(); }
-            catch (RuntimeException error) { runtime.log("USB hook cleanup failed", error); }
-        }
-        hooks.clear();
+        try { hooks.close(); }
+        catch (RuntimeException error) { runtime.log("USB hook cleanup failed", error); }
         if (mixerListening) {
             mixerListening = false;
             try { manager.removeOnPreferredMixerAttributesChangedListener(mixer); }

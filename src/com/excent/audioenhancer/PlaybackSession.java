@@ -49,20 +49,16 @@ final class PlaybackSession {
             String label;
             if (mode != null) {
                 label = mode.label;
-            } else if ("audio/eac3-joc".equals(mimeType)) {
+            } else if (AudioFormatUtil.isDolby(mimeType, codecs)) {
                 label = Mode.ATMOS.label;
-            } else if ("audio/alac".equals(mimeType) || "alac".equals(codecs)) {
+            } else if (AudioFormatUtil.isAlac(mimeType, codecs, null)) {
                 label = sampleRate > 48000 ? Mode.HI_RES.label : Mode.LOSSLESS.label;
-            } else if ("audio/mp4a-latm".equals(mimeType)) {
+            } else if (AudioFormatUtil.isAac(mimeType, codecs)) {
                 label = bitrate <= 0 ? "AAC" : bitrate >= 256000 ? Mode.HIGH.label : Mode.EFFICIENT.label;
             } else {
                 label = mimeType != null ? mimeType : "未知格式";
             }
-            StringBuilder out = new StringBuilder(label);
-            if (sampleRate > 0) out.append(" · ").append(sampleRate).append(" Hz");
-            if (bitDepth > 0) out.append(" · ").append(bitDepth).append(" bit");
-            if (bitrate > 0) out.append(" · ").append(bitrate / 1000).append(" kb/s");
-            return out.toString();
+            return AudioFormatUtil.formatSpecLine(label, sampleRate, bitDepth, bitrate);
         }
 
         @Override public boolean equals(Object o) {
@@ -607,24 +603,9 @@ final class PlaybackSession {
     }
 
     private static boolean sameCodecFamily(FormatInfo a, FormatInfo b) {
-        if (isAacFormat(a) && isAacFormat(b)) return true;
-        if (isAlacFormat(a) && isAlacFormat(b)) return true;
-        return isAtmosFormat(a) && isAtmosFormat(b);
-    }
-
-    private static boolean isAacFormat(FormatInfo f) {
-        return "audio/mp4a-latm".equals(f.mimeType)
-                || "audio/mp4a".equals(f.mimeType)
-                || "audio/aac".equals(f.mimeType)
-                || (f.codecs != null && f.codecs.startsWith("mp4a"));
-    }
-
-    private static boolean isAlacFormat(FormatInfo f) {
-        return "audio/alac".equals(f.mimeType) || "alac".equals(f.codecs);
-    }
-
-    private static boolean isAtmosFormat(FormatInfo f) {
-        return "audio/eac3-joc".equals(f.mimeType) || "ec-3".equals(f.codecs);
+        if (AudioFormatUtil.isAac(a.mimeType, a.codecs) && AudioFormatUtil.isAac(b.mimeType, b.codecs)) return true;
+        if (AudioFormatUtil.isAlac(a.mimeType, a.codecs, null) && AudioFormatUtil.isAlac(b.mimeType, b.codecs, null)) return true;
+        return AudioFormatUtil.isDolby(a.mimeType, a.codecs) && AudioFormatUtil.isDolby(b.mimeType, b.codecs);
     }
 
     /**
