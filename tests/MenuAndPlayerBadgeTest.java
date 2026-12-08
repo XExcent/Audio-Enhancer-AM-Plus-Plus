@@ -213,6 +213,26 @@ public final class MenuAndPlayerBadgeTest {
                 PlayerBadgePolicy.INSTANCE.resolveVisualMode(on,
                         PlayerBadgePolicy.INSTANCE.resolveEffectiveFormat(inactive, 5, 0, 48000, "audio/eac3", true)),
                 "variant 5 shows extended Dolby badge");
+
+        assertEquals("高质量", PlayerBadgeResources.Companion.defaultBadgeLabel(MenuQualityTier.HIGH),
+                "HIGH default badge label uses 高质量");
+        assertEquals("高效", PlayerBadgeResources.Companion.defaultBadgeLabel(MenuQualityTier.EFFICIENT),
+                "EFFICIENT default badge label uses 高效");
+
+        assertTrue(!PlayerBadgeResources.Companion.hasDisclosureIcon(MenuQualityTier.HIGH),
+                "HIGH quick menu has no lossless icon");
+        assertTrue(!PlayerBadgeResources.Companion.hasDisclosureIcon(MenuQualityTier.EFFICIENT),
+                "EFFICIENT quick menu has no lossless icon");
+        assertTrue(!PlayerBadgeResources.Companion.hasDisclosureIcon(MenuQualityTier.OTHER),
+                "OTHER quick menu has no icon");
+        assertTrue(!PlayerBadgeResources.Companion.hasDisclosureIcon(MenuQualityTier.NONE),
+                "NONE quick menu has no icon");
+        assertTrue(PlayerBadgeResources.Companion.hasDisclosureIcon(MenuQualityTier.LOSSLESS),
+                "LOSSLESS keeps lossless disclosure icon");
+        assertTrue(PlayerBadgeResources.Companion.hasDisclosureIcon(MenuQualityTier.HI_RES),
+                "HI_RES keeps lossless disclosure icon");
+        assertTrue(PlayerBadgeResources.Companion.hasDisclosureIcon(MenuQualityTier.ATMOS),
+                "ATMOS keeps Dolby disclosure icon");
     }
 
     private static MenuRenderedFormat activeFormat(MenuQualityTier tier) {

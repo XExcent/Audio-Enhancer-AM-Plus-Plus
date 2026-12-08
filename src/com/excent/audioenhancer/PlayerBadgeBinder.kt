@@ -1,8 +1,6 @@
 package com.excent.audioenhancer
 
 import android.annotation.SuppressLint
-import android.content.res.ColorStateList
-import android.content.res.Configuration
 import android.graphics.drawable.Drawable
 import android.os.Build
 import android.os.Bundle
@@ -26,7 +24,6 @@ import java.lang.reflect.Method
 import java.lang.ref.WeakReference
 import java.util.Collections
 import java.util.WeakHashMap
-import kotlin.math.roundToInt
 
 /**
  * Decision model for how the native 1626 player badge views should be configured.
@@ -263,18 +260,9 @@ internal class PlayerBadgeBinder(
         var presenter: Any? = null
 
         // Captured native baselines before any plugin visual mutation.
-        private val originalNoTextBackground: Drawable? = noTextBadge.background
-        private val originalNoTextPadding = intArrayOf(
-            noTextBadge.paddingLeft,
-            noTextBadge.paddingTop,
-            noTextBadge.paddingRight,
-            noTextBadge.paddingBottom,
-        )
         private val originalNoTextClickable: Boolean = noTextBadge.isClickable
         private val originalNoTextLongClickable: Boolean = noTextBadge.isLongClickable
         private val originalNoTextContentDescription: CharSequence? = noTextBadge.contentDescription
-        private val originalNoTextTint: ColorStateList? = noTextBadge.imageTintList
-        private val originalNoTextDrawable: Drawable? = noTextBadge.drawable
 
         private val originalWithTextContentDescription: CharSequence? = withTextBadge.contentDescription
         private val originalWithTextClickable = withTextBadge.isClickable
@@ -285,7 +273,6 @@ internal class PlayerBadgeBinder(
             (badgeText.layoutParams as? ViewGroup.MarginLayoutParams)?.marginStart ?: 0
 
         private var visualMutated = false
-        private var dolbyStyledUiMode: Int = Int.MIN_VALUE
         private var listenersInstalled = false
         private var ownsTouch = false
         private var ownsClick = false
@@ -370,17 +357,6 @@ internal class PlayerBadgeBinder(
             val context = withTextBadge.context
             when (mode) {
                 PlayerBadgeVisualMode.EXTENDED_DOLBY -> {
-                    val nightMode = context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
-                    if (dolbyStyledUiMode != nightMode) {
-                        val padH = resources.badgePillHorizontalPaddingPx(context)
-                        val padV = resources.badgePillVerticalPaddingPx(context)
-                        resources.dolbyNowPlayingIcon(context)?.let { noTextBadge.setImageDrawable(it) }
-                        noTextBadge.background = resources.losslessBadgePillBackground(context) ?: originalNoTextBackground
-                        noTextBadge.setPadding(padH, padV, padH, padV)
-                        resources.loadColorStateList(context, PlayerBadgeResources.COLOR_SELECTOR_AUDIO_BADGE)
-                            ?.let { noTextBadge.imageTintList = it }
-                        dolbyStyledUiMode = nightMode
-                    }
                     noTextBadge.visibility = View.VISIBLE
                     withTextBadge.visibility = View.GONE
                     karaokeBadge?.visibility = View.INVISIBLE
@@ -393,7 +369,6 @@ internal class PlayerBadgeBinder(
                     } else {
                         MenuQualityTier.EFFICIENT
                     }
-                    restoreNoTextVisualsOnly()
                     badgeIcon?.visibility = View.GONE
                     setBadgeTextMarginStart(0)
                     val label = resources.badgeLabel(context, tier)
@@ -412,25 +387,8 @@ internal class PlayerBadgeBinder(
             }
         }
 
-        private fun restoreNoTextVisualsOnly() {
-            if (dolbyStyledUiMode == Int.MIN_VALUE) return
-            dolbyStyledUiMode = Int.MIN_VALUE
-            noTextBadge.background = originalNoTextBackground
-            noTextBadge.setPadding(
-                originalNoTextPadding[0],
-                originalNoTextPadding[1],
-                originalNoTextPadding[2],
-                originalNoTextPadding[3],
-            )
-            noTextBadge.imageTintList = originalNoTextTint
-            if (originalNoTextDrawable != null) {
-                noTextBadge.setImageDrawable(originalNoTextDrawable)
-            }
-        }
-
         private fun restoreNativeVisuals() {
             visualMutated = false
-            restoreNoTextVisualsOnly()
             setBadgeTextMarginStart(originalBadgeTextMarginStart)
             badgeIcon?.visibility = originalIconVisibility
             if (originalIconDrawable != null) {

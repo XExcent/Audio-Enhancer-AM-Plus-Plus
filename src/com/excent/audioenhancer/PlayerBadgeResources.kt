@@ -11,7 +11,6 @@ import android.util.TypedValue
 import android.view.View
 import java.lang.reflect.Method
 import java.util.Locale
-import kotlin.math.roundToInt
 
 /**
  * Verified Apple Music 7.0.3 (1626) resource and navigation lookups.
@@ -73,20 +72,6 @@ internal class PlayerBadgeResources(
     fun audioBadgeIconId(context: Context): Int = resolveId(context, ID_AUDIO_BADGE_ICON)
     fun settingsAudioQualityId(context: Context): Int = resolveId(context, ID_SETTINGS_AUDIO_QUALITY)
 
-    fun badgePillHorizontalPaddingPx(context: Context): Int =
-        loadDimenPx(
-            context,
-            DIMEN_LOSSLESS_BADGE_HORIZ_MARGIN,
-            (7f * context.resources.displayMetrics.density).roundToInt(),
-        )
-
-    fun badgePillVerticalPaddingPx(context: Context): Int =
-        loadDimenPx(
-            context,
-            DIMEN_LOSSLESS_BADGE_VERT_MARGIN,
-            (3.5f * context.resources.displayMetrics.density).roundToInt(),
-        )
-
     fun nativeCornerRadiusDp(context: Context): Float {
         val id = resolveDimenId(context, DIMEN_CORNER_RADIUS_XL)
         if (id == 0) return 14f
@@ -96,19 +81,20 @@ internal class PlayerBadgeResources(
 
     fun losslessNowPlayingIcon(context: Context): Drawable? = loadDrawable(context, DRAWABLE_NOWPLAYING_LOSSLESS)
     fun dolbyNowPlayingIcon(context: Context): Drawable? = loadDrawable(context, DRAWABLE_NOWPLAYING_DOLBY)
-    fun losslessBadgePillBackground(context: Context): Drawable? = loadDrawable(context, DRAWABLE_BG_LOSSLESS_BADGE)
 
     /**
-     * Reuses verified Apple Music 1626 dialog_quality_disclosure icons where available.
+     * Reuses verified Apple Music 1626 dialog_quality_disclosure icons for Lossless / Hi-Res / Dolby;
+     * High Quality, High Efficiency, and generic tiers render without an icon.
      */
-    fun disclosureIcon(context: Context, tier: MenuQualityTier): Drawable? = when (tier) {
-        MenuQualityTier.LOSSLESS, MenuQualityTier.HI_RES ->
-            loadDrawable(context, DRAWABLE_DISCLOSURE_LOSSLESS) ?: losslessNowPlayingIcon(context)
-        MenuQualityTier.ATMOS ->
-            loadDrawable(context, DRAWABLE_DISCLOSURE_DOLBY) ?: dolbyNowPlayingIcon(context)
-        MenuQualityTier.HIGH, MenuQualityTier.EFFICIENT, MenuQualityTier.OTHER ->
-            loadDrawable(context, DRAWABLE_NOWPLAYING_LOSSLESS)
-        MenuQualityTier.NONE -> null
+    fun disclosureIcon(context: Context, tier: MenuQualityTier): Drawable? {
+        if (!hasDisclosureIcon(tier)) return null
+        return when (tier) {
+            MenuQualityTier.LOSSLESS, MenuQualityTier.HI_RES ->
+                loadDrawable(context, DRAWABLE_DISCLOSURE_LOSSLESS) ?: losslessNowPlayingIcon(context)
+            MenuQualityTier.ATMOS ->
+                loadDrawable(context, DRAWABLE_DISCLOSURE_DOLBY) ?: dolbyNowPlayingIcon(context)
+            MenuQualityTier.HIGH, MenuQualityTier.EFFICIENT, MenuQualityTier.OTHER, MenuQualityTier.NONE -> null
+        }
     }
 
     fun settingsButtonLabel(context: Context): String = loadString(context, STRING_SETTINGS, "设置")
@@ -116,23 +102,22 @@ internal class PlayerBadgeResources(
     fun okButtonLabel(context: Context): String = loadString(context, STRING_OK, "好")
 
     fun badgeLabel(context: Context, tier: MenuQualityTier): String = when (tier) {
-        MenuQualityTier.HI_RES -> loadString(context, STRING_HI_RES_INDICATOR, "高解析度无损")
-        MenuQualityTier.LOSSLESS -> loadString(context, STRING_LOSSLESS_INDICATOR, "无损")
-        MenuQualityTier.ATMOS -> loadString(context, STRING_AX_DOLBY_ATMOS, "Dolby Atmos")
-        MenuQualityTier.HIGH -> "高品质"
-        MenuQualityTier.EFFICIENT -> "标准"
-        MenuQualityTier.OTHER -> "音质"
-        MenuQualityTier.NONE -> ""
+        MenuQualityTier.HI_RES -> loadString(context, STRING_HI_RES_INDICATOR, defaultBadgeLabel(tier))
+        MenuQualityTier.LOSSLESS -> loadString(context, STRING_LOSSLESS_INDICATOR, defaultBadgeLabel(tier))
+        MenuQualityTier.ATMOS -> loadString(context, STRING_AX_DOLBY_ATMOS, defaultBadgeLabel(tier))
+        MenuQualityTier.HIGH -> loadString(context, STRING_HIGH_QUALITY_TITLE, defaultBadgeLabel(tier))
+        MenuQualityTier.EFFICIENT -> loadString(context, STRING_HIGH_EFFICIENCY_TITLE, defaultBadgeLabel(tier))
+        MenuQualityTier.OTHER, MenuQualityTier.NONE -> defaultBadgeLabel(tier)
     }
 
     fun tierTitle(context: Context, tier: MenuQualityTier, customTitle: String? = null): String {
         if (!customTitle.isNullOrBlank()) return customTitle
         return when (tier) {
-            MenuQualityTier.HI_RES -> loadString(context, STRING_HI_RES_INDICATOR, "高解析度无损")
-            MenuQualityTier.LOSSLESS -> loadString(context, STRING_LOSSLESS_INDICATOR, "无损")
-            MenuQualityTier.ATMOS -> "Dolby Atmos"
-            MenuQualityTier.HIGH -> loadString(context, STRING_HIGH_QUALITY_TITLE, "高质量")
-            MenuQualityTier.EFFICIENT -> loadString(context, STRING_HIGH_EFFICIENCY_TITLE, "标准")
+            MenuQualityTier.HI_RES -> loadString(context, STRING_HI_RES_INDICATOR, defaultBadgeLabel(tier))
+            MenuQualityTier.LOSSLESS -> loadString(context, STRING_LOSSLESS_INDICATOR, defaultBadgeLabel(tier))
+            MenuQualityTier.ATMOS -> defaultBadgeLabel(tier)
+            MenuQualityTier.HIGH -> loadString(context, STRING_HIGH_QUALITY_TITLE, defaultBadgeLabel(tier))
+            MenuQualityTier.EFFICIENT -> loadString(context, STRING_HIGH_EFFICIENCY_TITLE, defaultBadgeLabel(tier))
             MenuQualityTier.OTHER -> "当前音频"
             MenuQualityTier.NONE -> "音频质量"
         }
@@ -302,6 +287,21 @@ internal class PlayerBadgeResources(
         const val DIMEN_CORNER_RADIUS_XL = "corner_radius_xl"
         const val DIMEN_LOSSLESS_BADGE_HORIZ_MARGIN = "lossless_badge_horiz_margin"
         const val DIMEN_LOSSLESS_BADGE_VERT_MARGIN = "lossless_badge_vert_margin"
+
+        fun defaultBadgeLabel(tier: MenuQualityTier): String = when (tier) {
+            MenuQualityTier.HI_RES -> "高解析度无损"
+            MenuQualityTier.LOSSLESS -> "无损"
+            MenuQualityTier.ATMOS -> "Dolby Atmos"
+            MenuQualityTier.HIGH -> "高质量"
+            MenuQualityTier.EFFICIENT -> "高效"
+            MenuQualityTier.OTHER -> "音质"
+            MenuQualityTier.NONE -> ""
+        }
+
+        fun hasDisclosureIcon(tier: MenuQualityTier): Boolean =
+            tier == MenuQualityTier.LOSSLESS ||
+                tier == MenuQualityTier.HI_RES ||
+                tier == MenuQualityTier.ATMOS
 
         fun findActivity(context: Context?): Activity? {
             var current = context
