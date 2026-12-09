@@ -453,7 +453,7 @@ internal fun UsbModulePage(
             }
             SwitchPreference(
                 title = "Bit-perfect 逐比特输出",
-                summary = "在 Android 14 及以上，为兼容的 USB DAC 请求与播放格式匹配的逐比特混音器。系统、驱动或设备可能影响输出，部分组合会出现无声或音量异常。\n$summaryText",
+                summary = "在 Android 14 及以上，会在音轨创建前请求与播放格式匹配的逐比特混音器，并将高解析 Float PCM 无损对齐为 USB DAC 原生支持的 24/32-bit 整数格式。系统、驱动或设备可能影响输出，部分组合会出现无声或音量异常。\n$summaryText",
                 checked = bitPerfectChecked,
                 enabled = bitPerfectEnabled,
                 onCheckedChange = { next ->

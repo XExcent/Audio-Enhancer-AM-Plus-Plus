@@ -1,8 +1,8 @@
-# AM++ 音质增强 1.1.1
+# AM++ 音质增强 1.1.2
 
 音质增强为 Android 版 Apple Music 提供按网络排序选轨、播放器内临时切换音质、实验性 USB 输出和音轨提示。适配 **Apple Music 7.0.x–7.1.0-beta（含 `-repackageclasses ""` 等包名结构变化版本，通过结构化 DEX 解析与单模块平滑降级兼容）** 与 **AM++ 1.6.9–1.7.3+**（同时支持 Glasmio 新液态玻璃与旧版 Backdrop 玻璃回退）。本版已完成 R8 优化构建与自动化检查，真机验收待完成。
 
-[下载 1.1.1 插件包](AudioEnhancer-1.1.1.zip?raw=true) · [查看更新日志](CHANGELOG.md)
+[下载 1.1.2 插件包](AudioEnhancer-1.1.2.zip?raw=true) · [查看更新日志](CHANGELOG.md) · [USB 独占宿主方案 C 提案](docs/USB独占模式-AM++宿主方案C提案.md)
 
 ## 安装
 
@@ -19,7 +19,7 @@
 | 模块 | 操作与生效时机 |
 | --- | --- |
 | 音质选择增强 | 按蜂窝网络、Wi-Fi、下载分别启用和排序音质档位。编辑后确认保存，在下一次相应选轨或下载选择时使用。关闭模块会丢弃未提交的路线修改。|
-| USB 音频输出 | 模块和 Bit-perfect 分别保存。Android 14 及以上在兼容的 USB DAC 上，按播放器的输出格式申请系统首选混音器。设备状态随事件更新，拔出后仍可关闭已开启的开关。|
+| USB 音频输出 | 模块和 Bit-perfect 分别保存。Android 14 及以上在兼容的 USB DAC 上，在 `AudioTrack` 创建前按播放格式请求系统逐比特混音器，并将高解析 `Float PCM` 无损对齐为 DAC 原生 24/32-bit 整数 PCM。设备状态随事件更新，拔出后仍可关闭已开启的开关。|
 | 音质选择菜单 | 扩展标识、短按完整菜单、长按快捷浮层与共享元素动画独立启用；「液态玻璃菜单」关闭时默认采用 Apple Music 原生样式，开启后使用液态玻璃与 Miuix 菜单样式。|
 | 音轨提示 | 单独控制音轨选择 Toast。设置保存反馈和无匹配音轨的播放错误可独立显示。|
 
@@ -40,23 +40,23 @@
 
 ```powershell
 python build.py --sdk <SDK目录> --gradle-cache <files-2.1目录>
-python tests/run.py --sdk <SDK目录> --gradle-cache <files-2.1目录> --apk <Apple-Music-1626-base.apk> --plugin-zip AudioEnhancer-1.1.1.zip --ampp-apk <ampp-1.6.9.apk> --ampp-apk <ampp-1.7.1.apk> --ampp-apk <ampp-1.7.2.apk> --ampp-apk <ampp-1.7.3.apk>
+python tests/run.py --sdk <SDK目录> --gradle-cache <files-2.1目录> --apk <Apple-Music-1626-base.apk> --plugin-zip AudioEnhancer-1.1.2.zip --ampp-apk <ampp-1.6.9.apk> --ampp-apk <ampp-1.7.1.apk> --ampp-apk <ampp-1.7.2.apk> --ampp-apk <ampp-1.7.3.apk>
 ```
 
-`build.py` 在 Kotlin/Compose 与 Java 编译后执行 R8（`--release --min-api 26`，配置见 `proguard-rules.pro`）生成优化后的 `classes.dex` 与压缩插件包 `AudioEnhancer-1.1.1.zip`（195,500 B，`code.jar` 183,006 B，`classes.dex` 366,940 B / 384 类），并包含 `plugin.json`、`assets/licenses/LICENSE` 与 `assets/licenses/THIRD_PARTY_NOTICES.md`。SettingsHostView 的来源及许可见 [第三方说明](THIRD_PARTY_NOTICES.md)。
+`build.py` 在 Kotlin/Compose 与 Java 编译后执行 R8（`--release --min-api 26`，配置见 `proguard-rules.pro`）生成优化后的 `classes.dex` 与压缩插件包 `AudioEnhancer-1.1.2.zip`（`200,102 B`，`code.jar` `187,704 B`，`classes.dex` `377,228 B` / `398` 类 / `2,270` 方法 / `2,866` 字符串），并包含 `plugin.json`、`assets/licenses/LICENSE` 与 `assets/licenses/THIRD_PARTY_NOTICES.md`。SettingsHostView 的来源及许可见 [第三方说明](THIRD_PARTY_NOTICES.md)。
 
-本轮完成以下本地编译、体积校验与自动化检查（共 568 项 JVM/跨版本检查）：
+本轮完成以下本地编译、体积校验与自动化检查（共 617 项 JVM/跨版本检查）：
 - `MenuAndPlayerBadgeTest`：124 项（菜单交互、扩展标识与播放器徽标绑定）。
 - `SettingsChecks`：95 项（配置持久化、默认值与保存提示）。
 - `StreamSelectionChecks`：217 项（选轨优先级、手动切换、重载与格式识别及生命周期回滚）。
 - `NativeQualityPageChecks`：57 项（原生一/二级设置页接管与跳过边界）。
-- `HostCompatibilityChecks`：75 项（真实 Apple Music 1626 APK 零线索结构化 DEX 解析、合成 `-repackageclasses ""` 1629 APK 解析、`settings2` 重命名原生页兼容、Glasmio/Backdrop 材质策略、动态 `PlaybackQueueMediaSource.<init>` 捕获与字段合成重载及各模块单点缺失降级回归）。
-- 目标 1626 APK 静态契约核验：37 项资源、14 个类、12 个方法、34 个字段。
-- AM++ `PluginStore` 包规则及跨版本 DEX ABI 检查：对 `ampp-1.6.9.apk`、`ampp-1.7.1.apk`、`ampp-1.7.2.apk`、`ampp-1.7.3.apk` 全部为 `0 missing types, 0 missing methods, 0 missing fields`。
+- `UsbOutputChecks`：72 项（`Float PCM` 逆标定零误差对齐、小端/大端偏移缓冲区非破坏转换、`targetBufferSize` 帧对齐与部分写入消费映射）。
+- `HostCompatibilityChecks`：52 项（合成 `-repackageclasses ""` 1629 APK 解析、`settings2` 重命名原生页兼容、Glasmio/Backdrop 材质策略、动态 `PlaybackQueueMediaSource.<init>` 捕获与字段合成重载及各模块单点缺失降级回归；未传入本地 1626 APK 实包与 `ampp-*.apk` 实包）。
+- AM++ `PluginStore.validateCode` / `validateDex` 规则校验：`AudioEnhancer-1.1.2.zip` 通过（`200,102 B`）。
 
 ## 已知限制与待验收项
 
 - 在一首歌的播放过程中首次打开菜单功能，如果宿主还未上报候选或实际格式，需等下一次播放事件或重新点播。菜单不会补造候选。
-- 在播放中首次开启 USB 请求，当前 AudioTrack 可能要到下次播放或暂停后恢复才被观察到。系统接受请求仅说明首选混音器和格式匹配，整条输出链路是否逐比特一致需要仪器验证。
+- 在播放中首次开启 USB 请求，当前 `AudioTrack` 可能要到下次播放或暂停后恢复才被观察到（高解析 `Float PCM` 音轨需等切歌或重播创建新 `AudioTrack` 后才会触发创建前混音器请求与无损整数转换对齐）。系统接受请求仅说明首选混音器和格式匹配，整条输出链路是否逐比特一致需要仪器验证。
 - 构建依赖按最小闭集配置（`build-dependencies.json`），静态 ABI 与签名检查尚未覆盖真机加载、视觉和手势差异。
 - 尚无真机结果。待验收项包括在 Apple Music 7.0.x–7.1.0-beta 与 AM++ 1.6.9–1.7.3+ 组合上的安装导入、原生一/二级设置页即时置灰与恢复、Glasmio 液态玻璃效果、菜单及设置页预见式返回动画、四种点击及长按组合、真实曲目与缓存/离线下载切换、暂停和重播边界、USB 插拔、其他菜单插件共存、深色模式、大字号、TalkBack、玻璃与动画帧时间，以及反复进出播放器后的内存占用。

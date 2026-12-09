@@ -1,5 +1,26 @@
 # 更新日志
 
+## 1.1.2
+
+基于 1.1.1 针对 Apple Music Android 的高解析 `Float PCM` 管线深化 Android 14+ 实验性 USB Bit-perfect 输出兼容性（PoC 4），并新增面向 AM++ 宿主的 USB 用户态独占输出方案 C（Hybrid `C1 + C3-FD`）技术提案文档。
+
+### 改进 Android 14+ USB Bit-perfect 输出与 Float PCM 对齐（PoC 4）
+
+- 新增 `UsbPcmConverter` 纯 Java 无损线性 PCM 格式选择与 `Float PCM` 对齐转换器：针对 Apple Music `FloatResamplingAudioProcessor` 将 24-bit 高解析音轨（48 / 96 / 192 kHz ALAC）按 `(s24 << 8) * 4.656612875245797E-10` 缩放到 `ENCODING_PCM_FLOAT` 的行为，支持将其按零 LSB 误差逆变换无损对齐为 USB DAC 逐比特混音器声明的 `ENCODING_PCM_32BIT`（优先）或 `ENCODING_PCM_24BIT_PACKED`（小端输出，非破坏性读取输入 `ByteBuffer` 与字节序并严格按帧长缩放缓冲区与已消费字节数）。
+- 在 `UsbOutput34` 拆分 `playbackHooks` 与按需保活的 `writeHooks`：在 `AudioTrack(AudioAttributes, AudioFormat, int, int, int)` 构造函数及 `AudioTrack.Builder` 系列设置器/`build()` **创建音轨之前** 先行请求 `MIXER_BEHAVIOR_BIT_PERFECT` 并改写目标整数编码；创建失败时自动记录拒绝状态并回退还原，防止反复触发异常。
+- 挂接 3 参及 4 参 `AudioTrack.write(ByteBuffer, ...)` 重载与防重入嵌套保护，将写入的整数 PCM 字节数按比例精确映射回 `Float PCM` 消费进度，保持 `ExoPlayer` / `AudioTrackPositionTracker` 时钟、A/V 同步与进度条准确；中途关闭 Bit-perfect 开关时保持已打开转换音轨的 `writeHooks` 直至其 `release()` 释放，避免噪声输出。
+- 同步更新模块设置页说明与状态文案（区分「创建前已对齐转换」「播放途中开启需切歌或重播对齐」「系统拒绝」等场景）。
+
+### 文档与宿主方案提案（方案 C）
+
+- 新增 [USB 独占模式（AM++ 宿主方案 C）技术提案](docs/USB独占模式-AM++宿主方案C提案.md)，基于对 `com.apple.android.music` `7.1.0-beta (1629)` 与 `AM-plus-plus`（`dc0c36b`）源码的实证分析，给出基于宿主轻量级 `libusbdac.so` + `PluginContext` v2 `UsbAudioService` + 可选透明权限代理（Hybrid `C1 + C3-FD`）的完整接口设计与安全边界，供 AM++ 上游协作评估。
+
+### 验证说明
+
+- **617 项本地自动化与跨版本检查全部通过**：`MenuAndPlayerBadgeTest`（124 项）、`SettingsChecks`（95 项）、`StreamSelectionChecks`（217 项）、`NativeQualityPageChecks`（57 项）、`UsbOutputChecks`（72 项，覆盖 `Float PCM` 逆标定零误差还原、`targetBufferSize` 帧对齐、非破坏小/大端缓冲区转换与部分写入字节映射）与 `HostCompatibilityChecks`（52 项，覆盖合成 `-repackageclasses ""` 1629 APK 解析、`settings2` 重命名原生页、Glasmio/Backdrop 材质策略、动态重载与模块降级回归；未传入本地 1626 APK 与历史 AM++ APK 实包）。
+- **产物体积与插件包规则校验**：`AudioEnhancer-1.1.2.zip` 实测 `200,102 B`（`code.jar` `187,704 B`，`classes.dex` `377,228 B` / `398` 类 / `2,270` 方法 / `2,866` 字符串）；通过 AM++ `PluginStore` `validateCode` / `validateDex` 包规则校验。
+- Android 14+ 实机 USB DAC `MIXER_BEHAVIOR_BIT_PERFECT` 建轨前申请与 `Float PCM` 对齐直出表现待上机确认，详见 [README](README.md)。
+
 ## 1.1.1
 
 基于 1.1.0 修复跨版本 Apple Music 上手动切音质时的「宿主缺少安全重载接口（`PlaybackQueueMediaSource.<init>`）」问题，兼容构造函数参数签名变化及中间状态切换场景。
