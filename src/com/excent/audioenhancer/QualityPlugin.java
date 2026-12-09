@@ -40,6 +40,7 @@ public final class QualityPlugin extends AmppPlugin {
     private PlaybackNotifications notifications;
     private StreamSelection selection;
     private MenuIntegration menu;
+    private SingController sing;
     private boolean closed;
 
     @Override public synchronized void onLoad(PluginContext context) throws Exception {
@@ -55,7 +56,7 @@ public final class QualityPlugin extends AmppPlugin {
             runtime.log("无法读取模块配置，本次使用默认设置", problem);
         }
         context.onClose(this::close);
-        for (Settings.Feature module : new Settings.Feature[]{QUALITY, USB, MENU, TOAST}) {
+        for (Settings.Feature module : new Settings.Feature[]{QUALITY, USB, MENU, TOAST, SING}) {
             if (!config.checked(module)) continue;
             try {
                 apply(module, config);
@@ -81,6 +82,44 @@ public final class QualityPlugin extends AmppPlugin {
     synchronized AutoCloseable observeUsbStatus(Consumer<UsbOutput.Status> observer) {
         if (usb != null) return usb.observe(observer);
         observer.accept(usbStatus());
+        return () -> {};
+    }
+
+    synchronized SingController singController() {
+        return sing;
+    }
+
+    synchronized SingUiState singUiState() {
+        if (sing != null) return sing.state();
+        SingDeviceProfile profile = SingDeviceProfile.detect();
+        SingConfig cfg = SingConfig.defaults();
+        if (runtime != null) {
+            try {
+                cfg = new SingConfigStore(runtime.getDataDirectory()).read();
+            } catch (Throwable ignored) {}
+        }
+        return new SingUiState(
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                "未启用",
+                profile.getSummaryText(),
+                cfg,
+                SingModelCatalog.builtInCatalog(),
+                null,
+                false,
+                false,
+                "",
+                ""
+        );
+    }
+
+    synchronized AutoCloseable observeSingState(Consumer<SingUiState> observer) {
+        if (sing != null) return sing.observe(observer);
+        observer.accept(singUiState());
         return () -> {};
     }
 
@@ -138,7 +177,7 @@ public final class QualityPlugin extends AmppPlugin {
                     quality.close();
                     quality = null;
                 }
-                configureSelection(next.checked(QUALITY), menu != null && interactive(next));
+                configureSelection(next.checked(QUALITY), menu != null && interactive(next), next.checked(SING));
                 if (next.checked(QUALITY) && quality == null) {
                     QualityTakeover candidate = new QualityTakeover(runtime, hostResolver, this::currentSettings);
                     candidate.install();
@@ -174,6 +213,9 @@ public final class QualityPlugin extends AmppPlugin {
             case MENU:
                 configureMenu(next);
                 break;
+            case SING:
+                configureSing(next);
+                break;
             default:
                 throw new IllegalArgumentException("Expected a module");
         }
@@ -183,16 +225,17 @@ public final class QualityPlugin extends AmppPlugin {
         return settings.enabled(QUICK_MENU) || settings.enabled(FAST_MENU);
     }
 
-    private void configureSelection(boolean automatic, boolean interactive) throws Exception {
-        if (!automatic && !interactive) {
+    private void configureSelection(boolean automatic, boolean interactive, boolean singGuard) throws Exception {
+        if (!automatic && !interactive && !singGuard) {
             if (selection != null) selection.close();
             selection = null;
+            if (sing != null) sing.refreshSelectionBinding();
             return;
         }
         if (selection == null) {
             StreamSelection candidate = new StreamSelection(runtime, this::currentSettings);
             try {
-                candidate.configure(automatic, interactive);
+                candidate.configure(automatic, interactive, singGuard);
                 candidate.start();
                 selection = candidate;
             } catch (Exception | LinkageError failure) {
@@ -200,7 +243,33 @@ public final class QualityPlugin extends AmppPlugin {
                 throw failure;
             }
         } else {
-            selection.configure(automatic, interactive);
+            selection.configure(automatic, interactive, singGuard);
+        }
+        if (sing != null) sing.refreshSelectionBinding();
+    }
+
+    private void configureSing(Settings next) throws Exception {
+        boolean wantSing = next.checked(SING);
+        if (!wantSing) {
+            if (sing != null) {
+                sing.close();
+                sing = null;
+            }
+            configureSelection(quality != null, menu != null && interactive(next), false);
+            return;
+        }
+        configureSelection(quality != null, menu != null && interactive(next), true);
+        if (sing == null) {
+            SingController candidate = new SingController(runtime, hostResolver, () -> selection);
+            try {
+                candidate.start();
+                sing = candidate;
+            } catch (Exception | LinkageError failure) {
+                candidate.close();
+                throw failure;
+            }
+        } else {
+            sing.refreshSelectionBinding();
         }
     }
 
@@ -210,7 +279,7 @@ public final class QualityPlugin extends AmppPlugin {
             menu.close();
             menu = null;
         }
-        configureSelection(quality != null, interactive(next));
+        configureSelection(quality != null, interactive(next), next.checked(SING));
         if (active) {
             if (menu == null) menu = new MenuIntegration(runtime, hostResolver);
             menu.configure(next, selection);
@@ -219,11 +288,13 @@ public final class QualityPlugin extends AmppPlugin {
 
     private synchronized void close() {
         closed = true;
+        if (sing != null) sing.close();
         if (menu != null) menu.close();
         if (quality != null) quality.close();
         if (selection != null) selection.close();
         if (notifications != null) notifications.close();
         if (usb != null) usb.close();
+        sing = null;
         menu = null;
         quality = null;
         selection = null;

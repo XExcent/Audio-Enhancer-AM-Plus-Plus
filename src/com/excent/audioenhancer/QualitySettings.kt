@@ -36,6 +36,7 @@ internal enum class SettingsModuleDestination(
     USB(Settings.Feature.USB, "USB 音频输出"),
     MENU(Settings.Feature.MENU, "音质选择菜单"),
     TOAST(Settings.Feature.TOAST, "音轨提示"),
+    SING(Settings.Feature.SING, "人声分离 (Sing)"),
 }
 
 internal class SettingsToastPresenter(private val context: Context) {
@@ -130,6 +131,14 @@ internal class QualitySettings(
                     onSettingsChanged = onSettingsChanged,
                 )
                 SettingsModuleDestination.TOAST -> ToastModulePage(
+                    plugin = plugin,
+                    toast = toast,
+                    bottomPadding = bottomPadding,
+                    nestedScroll = nestedScroll,
+                    wide = wide,
+                    onSettingsChanged = onSettingsChanged,
+                )
+                SettingsModuleDestination.SING -> SingModulePage(
                     plugin = plugin,
                     toast = toast,
                     bottomPadding = bottomPadding,

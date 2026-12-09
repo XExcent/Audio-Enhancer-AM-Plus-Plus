@@ -614,7 +614,7 @@ def main():
             "org.jetbrains.compose", "androidx.compose", "androidx.lifecycle", "androidx.savedstate",
             "androidx.annotation", "androidx.collection", "androidx.core", "androidx.activity",
             "androidx.navigationevent", "top.yukonga.miuix.kmp", "org.jetbrains.kotlinx",
-            "org.jetbrains.kotlin", "org.jetbrains",
+            "org.jetbrains.kotlin", "org.jetbrains", "com.microsoft.onnxruntime",
         ]
         refs = []
         for group in args.gradle_cache.iterdir():
@@ -656,7 +656,7 @@ def main():
             subprocess.run([java_exe, "@" + str(argfile)], check=True)
 
         print("==> Compiling full workspace (Kotlin 2.4.10 + Compose + Java 21) into isolated temp dir...")
-        source_root = repo / "src/com/excent/audioenhancer"
+        source_root = repo / "src"
         kt_files = sorted(source_root.rglob("*.kt"))
         java_files = sorted(source_root.rglob("*.java"))
         run_java(
@@ -726,6 +726,7 @@ def main():
             str(repo / "tests/StreamSelectionChecks.java"),
             str(repo / "tests/NativeQualityPageChecks.java"),
             str(repo / "tests/UsbOutputChecks.java"),
+            str(repo / "tests/SingChecks.java"),
             str(repo / "tests/HostCompatibilityChecks.java"),
         ]
         tjavac = out / "test-javac.args"
@@ -763,7 +764,7 @@ def main():
         if args.backdrop_host_jar:
             test_cmd.append(str(args.backdrop_host_jar))
         run_java(test_cmd[1:], "menu-test")
-        for suite in ("SettingsChecks", "StreamSelectionChecks", "NativeQualityPageChecks", "UsbOutputChecks"):
+        for suite in ("SettingsChecks", "StreamSelectionChecks", "NativeQualityPageChecks", "UsbOutputChecks", "SingChecks"):
             run_java(["-cp", run_cp, "com.excent.audioenhancer." + suite], suite)
 
         d8_jar = args.sdk / "build-tools/37.0.0/lib/d8.jar"

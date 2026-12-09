@@ -4,17 +4,19 @@ import argparse
 parser=argparse.ArgumentParser()
 parser.add_argument('--sdk',required=True,type=Path)
 parser.add_argument('--gradle-cache',type=Path,default=Path.home()/'.gradle/caches/modules-2/files-2.1')
+parser.add_argument('--jdk-bin',type=Path,default=None)
 args=parser.parse_args()
 root=Path(__file__).resolve().parent
 manifest=json.loads((root/'plugin.json').read_text(encoding='utf8'))
-source=root/'src'/Path(*manifest['entryClass'].split('.')[:-1])
+source=root/'src'
 java_sources=sorted(source.rglob('*.java'))
 kotlin_sources=sorted(source.rglob('*.kt'))
 cache=args.gradle_cache
 out=(root/'build').resolve();out.mkdir(exist_ok=True)
 refs=[]
+bundled_jars=[]
 pinned=json.loads((root/'build-dependencies.json').read_text(encoding='utf8'))
-groups=['org.jetbrains.compose','androidx.compose','androidx.lifecycle','androidx.savedstate','androidx.annotation','androidx.collection','androidx.core','androidx.activity','androidx.navigationevent','top.yukonga.miuix.kmp','org.jetbrains.kotlinx','org.jetbrains.kotlin','org.jetbrains']
+groups=['org.jetbrains.compose','androidx.compose','androidx.lifecycle','androidx.savedstate','androidx.annotation','androidx.collection','androidx.core','androidx.activity','androidx.navigationevent','top.yukonga.miuix.kmp','org.jetbrains.kotlinx','org.jetbrains.kotlin','org.jetbrains','com.microsoft.onnxruntime']
 for group in cache.iterdir():
  if not any(group.name==g or group.name.startswith(g+'.') for g in groups):continue
  for artifact in group.iterdir():
@@ -29,13 +31,15 @@ for group in cache.iterdir():
     with zipfile.ZipFile(f) as z:
      if 'classes.jar' in z.namelist():
       target=out/(group.name+'-'+artifact.name+'.jar');target.write_bytes(z.read('classes.jar'));refs.append(target)
+      if group.name=='com.microsoft.onnxruntime':
+       bundled_jars.append(target)
 sdk=args.sdk
 android=sdk/'platforms/android-37.0/android.jar'
 sdkjar=root/'lib/ampp-plugin-api-v1.jar'
 refs+=[android,sdkjar]
 compiler=next((cache/'org.jetbrains.kotlin/kotlin-compiler-embeddable/2.4.10').rglob('*.jar'))
 compose=next((cache/'org.jetbrains.kotlin/kotlin-compose-compiler-plugin-embeddable/2.4.10').rglob('*.jar'))
-jdk=Path(__import__('shutil').which('javac')).parent
+jdk=args.jdk_bin if args.jdk_bin is not None else Path(__import__('shutil').which('javac')).parent
 classes_directory=tempfile.TemporaryDirectory(prefix='compile-',dir=out)
 classes=Path(classes_directory.name)
 cp=os.pathsep.join(map(str,refs))
@@ -46,9 +50,18 @@ run(['-Xmx2g','-cp',os.pathsep.join([str(compiler),cp]),'org.jetbrains.kotlin.cl
 javac_args=out/'javac.txt';javac_args.write_text('\n'.join('"'+str(a).replace('\\','/')+'"' for a in ['--release','21','-encoding','UTF-8','-cp',str(classes)+os.pathsep+cp,'-d',str(classes),*map(str,java_sources)]),encoding='utf8')
 subprocess.run([str(jdk/'javac.exe'),'@'+str(javac_args)],check=True)
 with zipfile.ZipFile(out/'plugin.jar','w') as z:
- for f in sorted(classes.rglob('*.class')):z.write(f,f.relative_to(classes).as_posix())
+ written=set()
+ for f in sorted(classes.rglob('*.class')):
+  rel=f.relative_to(classes).as_posix()
+  z.write(f,rel);written.add(rel)
+ for jar in bundled_jars:
+  with zipfile.ZipFile(jar) as src_jar:
+   for info in sorted(src_jar.infolist(),key=lambda e:e.filename):
+    if info.filename.startswith('ai/onnxruntime/') and info.filename.endswith('.class') and info.filename not in written:
+     z.writestr(info.filename,src_jar.read(info.filename));written.add(info.filename)
 r8_jar=out/'code-raw.jar'
-run(['-Xmx2g','-cp',str(sdk/'build-tools/37.0.0/lib/d8.jar'),'com.android.tools.r8.R8','--release','--min-api','26','--pg-conf',str(root/'proguard-rules.pro'),*[v for f in refs for v in ('--lib',str(f))],'--output',str(r8_jar),str(out/'plugin.jar')])
+r8_libs=[f for f in refs if f not in bundled_jars]
+run(['-Xmx2g','-cp',str(sdk/'build-tools/37.0.0/lib/d8.jar'),'com.android.tools.r8.R8','--release','--min-api','26','--pg-conf',str(root/'proguard-rules.pro'),*[v for f in r8_libs for v in ('--lib',str(f))],'--output',str(r8_jar),str(out/'plugin.jar')])
 with zipfile.ZipFile(r8_jar) as src, zipfile.ZipFile(out/'code.jar','w',zipfile.ZIP_DEFLATED,compresslevel=9) as dst:
  for entry in sorted(src.infolist(), key=lambda e: e.filename):
   if re.fullmatch(r'classes(?:[2-9]|[1-9][0-9]+)?\.dex', entry.filename):

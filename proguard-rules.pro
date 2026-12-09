@@ -12,10 +12,17 @@
 -keep class com.excent.audioenhancer.SettingsWindowRootKey
 -keep class com.excent.audioenhancer.SettingsWindowPageKey
 
+# Preserve exact JNI class & native method signatures expected by upstream Sing v1.2 libsing_dsp.so.
+-keep class org.francasio.sing.** { *; }
+
+# Preserve ONNX Runtime Java API & JNI native signatures expected by libonnxruntime4j_jni.so
+# and reflective OnnxRuntime.initialiseAPIBase(23) initialization.
+-keep class ai.onnxruntime.** { *; }
+
 -allowaccessmodification
 -repackageclasses 'c'
 
-# Compile-time / optional AndroidX & Compose annotations absent at runtime
+# Compile-time / optional AndroidX, Compose & ONNX Runtime annotations/references absent at runtime
 -dontwarn kotlin.jvm.internal.**
 -dontwarn org.jetbrains.annotations.**
 -dontwarn androidx.annotation.**
@@ -24,3 +31,4 @@
 -dontwarn top.yukonga.miuix.kmp.**
 -dontwarn kotlinx.coroutines.**
 -dontwarn dev.amenhancer.plugin.api.**
+-dontwarn ai.onnxruntime.**

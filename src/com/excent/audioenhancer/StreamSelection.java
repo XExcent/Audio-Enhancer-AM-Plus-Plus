@@ -5,6 +5,8 @@ import java.io.IOException;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.*;
 import java.util.*;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -36,8 +38,10 @@ final class StreamSelection implements AutoCloseable {
     private volatile boolean installed;
     private volatile boolean automaticEnabled;
     private volatile boolean interactiveEnabled;
+    private volatile boolean singGuardEnabled;
 
     private final AtomicReference<WeakReference<Object>> activePlayerRef = new AtomicReference<>();
+    private final AtomicReference<WeakReference<Object>> lastPlayerContextRef = new AtomicReference<>();
     private final ThreadLocal<ArrayDeque<SelectionFrame>> passes = new ThreadLocal<>();
     private final WeakHashMap<Object, CapturedSourceCtor> capturedSourceCtors = new WeakHashMap<>();
 
@@ -68,6 +72,7 @@ final class StreamSelection implements AutoCloseable {
                 interactiveEnabled = initial.enabled(Settings.Feature.QUICK_MENU)
                         || initial.enabled(Settings.Feature.FAST_MENU)
                         || initial.enabled(Settings.Feature.EXTENDED_BADGE);
+                singGuardEnabled = initial.enabled(Settings.Feature.SING);
             }
             started = true;
             try {
@@ -80,18 +85,25 @@ final class StreamSelection implements AutoCloseable {
     }
 
     void configure(boolean automatic, boolean interactive) {
+        configure(automatic, interactive, singGuardEnabled);
+    }
+
+    void configure(boolean automatic, boolean interactive, boolean singGuard) {
         synchronized (lifecycleLock) {
             configured = true;
             boolean prevAuto = automaticEnabled;
             boolean prevInteractive = interactiveEnabled;
+            boolean prevSingGuard = singGuardEnabled;
             automaticEnabled = automatic;
             interactiveEnabled = interactive;
+            singGuardEnabled = singGuard;
             if (!started) return;
             try {
                 reconcileHooksLocked();
             } catch (Throwable error) {
                 automaticEnabled = prevAuto;
                 interactiveEnabled = prevInteractive;
+                singGuardEnabled = prevSingGuard;
                 try {
                     reconcileHooksLocked();
                 } catch (Throwable rollbackError) {
@@ -142,8 +154,42 @@ final class StreamSelection implements AutoCloseable {
         return executeHostReload(req);
     }
 
+    PlaybackSession.SwitchResult setSingStereoOnly(boolean enable) {
+        return setSingStereoOnly(enable, 0L);
+    }
+
+    /**
+     * Temporarily switches Dolby Atmos playback to the best stereo track while Sing vocal
+     * separation is active, and restores the original track policy when Sing stops.
+     * Never modifies persisted AM++ or Apple Music Dolby settings.
+     *
+     * @param waitReloadMs optional bounded wait (e.g. during module teardown) so an Atmos-restore
+     *                     reload finishes on the player thread before hooks are closed.
+     */
+    PlaybackSession.SwitchResult setSingStereoOnly(boolean enable, long waitReloadMs) {
+        refreshHostSwitchAvailability(activePlayer());
+        Settings.Route preferredRoute = null;
+        if (automaticEnabled) {
+            try {
+                WeakReference<Object> pcRef = lastPlayerContextRef.get();
+                Object pc = pcRef == null ? null : pcRef.get();
+                if (pc != null && targets != null) {
+                    preferredRoute = streamingRoute(pc);
+                } else {
+                    Settings s = safeSettings();
+                    preferredRoute = s.effective(Settings.Scene.WIFI);
+                }
+            } catch (Throwable ignored) {}
+        }
+        PlaybackSession.ReloadRequest req = session.requestSingStereoMode(enable, preferredRoute);
+        if (!req.needsHostReload) {
+            return req.result;
+        }
+        return executeHostReload(req, waitReloadMs);
+    }
+
     private void reconcileHooksLocked() throws Exception {
-        boolean needShared = automaticEnabled || interactiveEnabled;
+        boolean needShared = automaticEnabled || interactiveEnabled || singGuardEnabled;
         if (!needShared) {
             closeAllLocked();
             return;
@@ -287,6 +333,10 @@ final class StreamSelection implements AutoCloseable {
     }
 
     private PlaybackSession.SwitchResult executeHostReload(PlaybackSession.ReloadRequest req) {
+        return executeHostReload(req, 0L);
+    }
+
+    private PlaybackSession.SwitchResult executeHostReload(PlaybackSession.ReloadRequest req, long waitReloadMs) {
         HostTargets t = this.targets;
         Object exoPlayer = activePlayer();
         if (t == null || t.reload == null) {
@@ -300,10 +350,24 @@ final class StreamSelection implements AutoCloseable {
             if (eventHandler == null) {
                 return session.failReload(req, "播放器事件处理器不可用");
             }
-            Runnable reloadAction = () -> performHostReloadOnPlayerThread(t, exoPlayer, req);
+            CountDownLatch done = waitReloadMs > 0L ? new CountDownLatch(1) : null;
+            Runnable reloadAction = () -> {
+                try {
+                    performHostReloadOnPlayerThread(t, exoPlayer, req);
+                } finally {
+                    if (done != null) done.countDown();
+                }
+            };
             boolean posted = (boolean) t.reload.handlerPost.invoke(eventHandler, reloadAction);
             if (!posted) {
                 return session.failReload(req, "播放器事件队列已退出，无法派发重载");
+            }
+            if (done != null) {
+                try {
+                    done.await(waitReloadMs, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
             }
             return req.result;
         } catch (Throwable error) {
@@ -371,7 +435,7 @@ final class StreamSelection implements AutoCloseable {
         // 1. BaseMediaPlayerContext policy hooks (non-exclusive for coexistence).
         out.add(hooks.hook(t.shouldStreamHlsAlways, false, new PluginHook() {
             @Override public void before(PluginCall call) {
-                if (automaticEnabled || interactiveEnabled) {
+                if (automaticEnabled || interactiveEnabled || singGuardEnabled) {
                     call.returnResult(Boolean.TRUE);
                 }
             }
@@ -436,7 +500,7 @@ final class StreamSelection implements AutoCloseable {
         if (t.hlsGetDedicateDownloadedPlaylist != null) {
             out.add(hooks.hook(t.hlsGetDedicateDownloadedPlaylist, false, new PluginHook() {
                 @Override public void before(PluginCall call) {
-                    if (!automaticEnabled && !interactiveEnabled) return;
+                    if (!automaticEnabled && !interactiveEnabled && !singGuardEnabled) return;
                     try {
                         Object factory = call.getReceiver();
                         if (factory == null) return;
@@ -507,7 +571,8 @@ final class StreamSelection implements AutoCloseable {
                     SelectionFrame frame = currentFrame();
                     if (frame == null || frame.selector != call.getReceiver()) return;
                     if (frame.plannedCandidate == null) return;
-                    if (frame.effectiveDecision != PlaybackSession.ControlMode.MANUAL
+                    if (!frame.singStereoEnforced
+                            && frame.effectiveDecision != PlaybackSession.ControlMode.MANUAL
                             && frame.effectiveDecision != PlaybackSession.ControlMode.AUTOMATIC) return;
                     Object[] args = call.getArguments();
                     if (args.length < 2) return;
@@ -528,7 +593,8 @@ final class StreamSelection implements AutoCloseable {
                     if (call.getThrowable() != null || !t.playerTrackSelector.isInstance(call.getReceiver())) return;
                     SelectionFrame frame = currentFrame();
                     if (frame == null || frame.selector != call.getReceiver()) return;
-                    if (frame.effectiveDecision != PlaybackSession.ControlMode.MANUAL
+                    if (!frame.singStereoEnforced
+                            && frame.effectiveDecision != PlaybackSession.ControlMode.MANUAL
                             && frame.effectiveDecision != PlaybackSession.ControlMode.AUTOMATIC) {
                         return;
                     }
@@ -712,6 +778,7 @@ final class StreamSelection implements AutoCloseable {
 
     private EffectivePolicy effectivePolicy(HostTargets t, Object playerContext) throws Exception {
         if (playerContext == null) return EffectivePolicy.NATIVE;
+        lastPlayerContextRef.set(new WeakReference<>(playerContext));
         SelectionFrame frame = currentFrame();
         if (frame != null) {
             if (frame.effectiveDecision == PlaybackSession.ControlMode.NATIVE
@@ -745,6 +812,10 @@ final class StreamSelection implements AutoCloseable {
     }
 
     private Object policyAtmosState(HostTargets t, Object playerContext) throws Exception {
+        SelectionFrame frame = currentFrame();
+        if ((frame != null && frame.excludeAtmos) || session.isSingStereoOnly()) {
+            return t.dolbyOff;
+        }
         EffectivePolicy policy = effectivePolicy(t, playerContext);
         if (policy.manualMode != null) return policy.manualMode == Mode.ATMOS ? t.dolbyAlwaysOn : t.dolbyOff;
         if (policy.autoRoute != null) return policy.autoRoute.active().contains(Mode.ATMOS) ? t.dolbyAlwaysOn : t.dolbyOff;
@@ -766,9 +837,11 @@ final class StreamSelection implements AutoCloseable {
     }
 
     private Integer policyVariant(HostTargets t, Object playerContext, boolean flag, boolean hls) throws Exception {
+        SelectionFrame frame = currentFrame();
+        boolean excludeAtmos = (frame != null && frame.excludeAtmos) || session.isSingStereoOnly();
         EffectivePolicy policy = effectivePolicy(t, playerContext);
         if (policy.manualMode != null) {
-            if (policy.manualMode == Mode.ATMOS && (hls ? !flag : flag)
+            if (!excludeAtmos && policy.manualMode == Mode.ATMOS && (hls ? !flag : flag)
                     && (boolean) t.isEnhancedAudioEnabled.invoke(playerContext)
                     && (boolean) t.isDolbyAtmosAvailableNoArg.invoke(null)) {
                 return 4;
@@ -776,12 +849,15 @@ final class StreamSelection implements AutoCloseable {
             return (int) t.audioQualityGetValue.invoke(t.qualities.get(stereoCeilingFor(policy.manualMode)));
         }
         if (policy.autoRoute != null) {
-            if (policy.autoRoute.active().contains(Mode.ATMOS) && (hls ? !flag : flag)
+            if (!excludeAtmos && policy.autoRoute.active().contains(Mode.ATMOS) && (hls ? !flag : flag)
                     && (boolean) t.isEnhancedAudioEnabled.invoke(playerContext)
                     && (boolean) t.isDolbyAtmosAvailableNoArg.invoke(null)) {
                 return 4;
             }
             return (int) t.audioQualityGetValue.invoke(t.qualities.get(policy.autoRoute.requestStereo()));
+        }
+        if (excludeAtmos) {
+            return (int) t.audioQualityGetValue.invoke(t.qualities.get(Mode.LOSSLESS));
         }
         return null;
     }
@@ -877,13 +953,21 @@ final class StreamSelection implements AutoCloseable {
         Settings.Route autoRoute = null;
         Mode plannedMode = null;
         TrackCandidate plannedCandidate = null;
+        boolean excludeAtmos = plan.excludeAtmos;
+        boolean singStereoEnforced = false;
 
         if (item == null || !item.isSong()) {
             effectiveDecision = PlaybackSession.ControlMode.NATIVE;
+            excludeAtmos = false;
         } else if (effectiveDecision == PlaybackSession.ControlMode.MANUAL) {
-            TrackCandidate manualCandidate = plan.manualTarget == null ? null : candidates.get(plan.manualTarget);
+            Mode targetManual = plan.manualTarget;
+            if (excludeAtmos && targetManual == Mode.ATMOS) {
+                targetManual = pickBestStereoCandidateMode(candidates, plan.singPreferredStereo, null);
+                singStereoEnforced = targetManual != null;
+            }
+            TrackCandidate manualCandidate = targetManual == null ? null : candidates.get(targetManual);
             if (manualCandidate != null) {
-                plannedMode = plan.manualTarget;
+                plannedMode = targetManual;
                 plannedCandidate = manualCandidate;
             } else if (automaticEnabled && item.isStreamingAutoEligible()) {
                 effectiveDecision = PlaybackSession.ControlMode.AUTOMATIC;
@@ -895,6 +979,7 @@ final class StreamSelection implements AutoCloseable {
         if (effectiveDecision == PlaybackSession.ControlMode.AUTOMATIC) {
             autoRoute = streamingRoute(pc);
             for (Mode tier : autoRoute.active()) {
+                if (excludeAtmos && tier == Mode.ATMOS) continue;
                 TrackCandidate c = candidates.get(tier);
                 if (c != null) {
                     plannedMode = tier;
@@ -902,11 +987,44 @@ final class StreamSelection implements AutoCloseable {
                     break;
                 }
             }
+            if (excludeAtmos && plannedCandidate == null) {
+                Mode fallbackStereo = pickBestStereoCandidateMode(candidates, plan.singPreferredStereo, autoRoute);
+                if (fallbackStereo != null) {
+                    plannedMode = fallbackStereo;
+                    plannedCandidate = candidates.get(fallbackStereo);
+                    singStereoEnforced = true;
+                }
+            }
+        } else if (excludeAtmos && plannedCandidate == null && item != null && item.isSong()) {
+            Mode stereoTier = pickBestStereoCandidateMode(candidates, plan.singPreferredStereo, null);
+            if (stereoTier != null) {
+                plannedMode = stereoTier;
+                plannedCandidate = candidates.get(stereoTier);
+                singStereoEnforced = true;
+            }
         }
 
         return new SelectionFrame(selector, periodId, pc, songObj, item, queueId, windowSeq, plan,
                 effectiveDecision, autoRoute, discoveredModes, discoveredFormats,
-                plannedMode, plannedCandidate);
+                plannedMode, plannedCandidate, excludeAtmos, singStereoEnforced);
+    }
+
+    private static Mode pickBestStereoCandidateMode(
+            EnumMap<Mode, TrackCandidate> candidates,
+            Mode preferred,
+            Settings.Route autoRoute) {
+        if (preferred != null && preferred != Mode.ATMOS && candidates.containsKey(preferred)) {
+            return preferred;
+        }
+        if (autoRoute != null) {
+            for (Mode tier : autoRoute.active()) {
+                if (tier != Mode.ATMOS && candidates.containsKey(tier)) return tier;
+            }
+        }
+        for (Mode tier : Settings.TIERS) {
+            if (tier != Mode.ATMOS && candidates.containsKey(tier)) return tier;
+        }
+        return null;
     }
 
     private void applyTrackSelection(HostTargets t, PluginCall call, SelectionFrame frame) throws Exception {
@@ -923,14 +1041,33 @@ final class StreamSelection implements AutoCloseable {
         boolean exceed = t.exceedAudioConstraints.getBoolean(params);
 
         List<Mode> targetOrder;
-        if (frame.effectiveDecision == PlaybackSession.ControlMode.MANUAL) {
+        if (frame.singStereoEnforced) {
+            if (frame.plannedMode == null) {
+                return;
+            }
+            targetOrder = Collections.singletonList(frame.plannedMode);
+        } else if (frame.effectiveDecision == PlaybackSession.ControlMode.MANUAL) {
             if (frame.plannedMode == null) {
                 frame.effectiveDecision = PlaybackSession.ControlMode.NATIVE;
                 return;
             }
             targetOrder = Collections.singletonList(frame.plannedMode);
         } else {
-            targetOrder = frame.autoRoute == null ? Collections.emptyList() : frame.autoRoute.active();
+            List<Mode> baseOrder = frame.autoRoute == null ? Collections.emptyList() : frame.autoRoute.active();
+            if (frame.excludeAtmos) {
+                List<Mode> filtered = new ArrayList<>();
+                for (Mode tier : baseOrder) {
+                    if (tier != Mode.ATMOS) filtered.add(tier);
+                }
+                if (filtered.isEmpty()) {
+                    for (Mode tier : Settings.TIERS) {
+                        if (tier != Mode.ATMOS) filtered.add(tier);
+                    }
+                }
+                targetOrder = filtered;
+            } else {
+                targetOrder = baseOrder;
+            }
         }
 
         Object[] definitions = ((Object[]) call.getResult()).clone();
@@ -985,7 +1122,7 @@ final class StreamSelection implements AutoCloseable {
         }
 
         if (winner == null) {
-            if (frame.effectiveDecision == PlaybackSession.ControlMode.AUTOMATIC) {
+            if (frame.effectiveDecision == PlaybackSession.ControlMode.AUTOMATIC && !frame.singStereoEnforced) {
                 rejectNoTrack(t, call);
             } else {
                 frame.effectiveDecision = PlaybackSession.ControlMode.NATIVE;
@@ -1058,10 +1195,15 @@ final class StreamSelection implements AutoCloseable {
             return;
         }
 
-        // NATIVE or NATIVE_BYPASS: never modify host result, just record real candidates & effective format.
+        // NATIVE, NATIVE_BYPASS, or Sing temporary stereo enforcement on top of native playback.
+        if (frame.singStereoEnforced && effective != null) {
+            updateTargetedFormat(t, owner, frame.songObj, effective);
+        }
         PlaybackSession.FormatInfo observed = effective == null ? null : toFormatInfo(t, owner, effective);
-        String record = frame.effectiveDecision == PlaybackSession.ControlMode.NATIVE_BYPASS && observed != null
-                ? "本次已恢复原生：" + observed.summary() : null;
+        String record = frame.singStereoEnforced && observed != null
+                ? "人声分离临时立体声：" + observed.summary()
+                : (frame.effectiveDecision == PlaybackSession.ControlMode.NATIVE_BYPASS && observed != null
+                ? "本次已恢复原生：" + observed.summary() : null);
         session.onSelectionCompleted(frame.plan, frame.item, frame.queueId, frame.windowSeq,
                 frame.discoveredModes, frame.discoveredFormats,
                 frame.effectiveDecision, false, null, observed, record);
@@ -1225,6 +1367,8 @@ final class StreamSelection implements AutoCloseable {
         final Map<Mode, PlaybackSession.FormatInfo> discoveredFormats;
         final Mode plannedMode;
         final TrackCandidate plannedCandidate;
+        final boolean excludeAtmos;
+        final boolean singStereoEnforced;
         Mode selectedTier;
 
         SelectionFrame(Object selector, Object periodId, Object playerContext, Object songObj,
@@ -1234,7 +1378,8 @@ final class StreamSelection implements AutoCloseable {
                        Settings.Route autoRoute,
                        List<Mode> discoveredModes,
                        Map<Mode, PlaybackSession.FormatInfo> discoveredFormats,
-                       Mode plannedMode, TrackCandidate plannedCandidate) {
+                       Mode plannedMode, TrackCandidate plannedCandidate,
+                       boolean excludeAtmos, boolean singStereoEnforced) {
             this.selector = selector;
             this.periodId = periodId;
             this.playerContext = playerContext;
@@ -1249,6 +1394,8 @@ final class StreamSelection implements AutoCloseable {
             this.discoveredFormats = discoveredFormats;
             this.plannedMode = plannedMode;
             this.plannedCandidate = plannedCandidate;
+            this.excludeAtmos = excludeAtmos;
+            this.singStereoEnforced = singStereoEnforced;
         }
     }
 

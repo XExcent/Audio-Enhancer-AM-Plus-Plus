@@ -1,0 +1,1420 @@
+/*
+ * Apple Music audio-pipeline, vocal-control & badge-avoidance hooks ported from
+ * Sing for Android (https://github.com/22cms/sing-for-android, GPL-3.0).
+ * Rewritten for AM++ PluginHooks / HookGroup with:
+ * - Dynamic SingProxyAudioProcessor injection into DefaultAudioSink (incl. live Configuration)
+ *   so real-time separation works reliably even when AM++ loads plugins asynchronously after
+ *   ExoMediaPlayer was created without VocalsAudioProcessor;
+ * - Null-safe ExoMediaPlayer / ForwardingMediaPlayer guards;
+ * - Structural quality-badge avoidance via HostResolver so Apple Music's "唱歌模式开" pill
+ *   never overlaps whether EXTENDED_BADGE is ON or OFF (2026-12-09).
+ */
+package com.excent.audioenhancer
+
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.HapticFeedbackConstants
+import android.view.LayoutInflater
+import android.view.View
+import android.view.ViewGroup
+import dev.amenhancer.plugin.api.PluginCall
+import dev.amenhancer.plugin.api.PluginContext
+import dev.amenhancer.plugin.api.PluginHook
+import dev.amenhancer.plugin.api.PluginObservation
+import dev.amenhancer.plugin.api.PluginObserver
+import org.francasio.sing.audio.PcmOutput
+import java.lang.ref.WeakReference
+import java.lang.reflect.Field
+import java.lang.reflect.Method
+import java.lang.reflect.Modifier
+import java.nio.ByteBuffer
+import java.util.Collections
+import java.util.WeakHashMap
+
+/**
+ * Manages all Apple Music Sing hooks inside a single AM++ [HookGroup].
+ */
+internal class SingPipelineHooks(
+    private val runtime: PluginContext,
+    private val hostResolver: HostResolver,
+    private val processor: SingAudioProcessor,
+    private val onUserToggleSeparation: (Boolean) -> Boolean,
+    private val onNativeSliderLevel: (Float) -> Unit,
+    private val onLongPressVocalControl: (View) -> Unit,
+    private val isSingReadyForUi: () -> Boolean,
+    private val allowZeroFloor: () -> Boolean,
+    private val currentVocalVolume: () -> Float = { processor.vocalVolume }
+) : AutoCloseable {
+
+    companion object {
+        private const val VOCAL_STATE_PROVIDER = "com.apple.android.music.playback.player.VocalAttenuationStateProvider"
+        private const val VOCAL_STATE_COMPANION = "$VOCAL_STATE_PROVIDER\$Companion"
+        private const val PREM_RESAMPLE = "com.apple.android.music.playback.processors.PremResampleAudioProcessor"
+        private const val SV_AUDIO_RENDERER = "com.apple.android.music.playback.renderer.SVAudioRendererV2"
+        private const val EXO_MEDIA_PLAYER = "com.apple.android.music.playback.player.ExoMediaPlayer"
+        private const val FORWARDING_MEDIA_PLAYER = "com.apple.android.music.playback.player.ForwardingMediaPlayer"
+        private const val DEFAULT_AUDIO_SINK = "com.google.android.exoplayer2.audio.DefaultAudioSink"
+        private const val EXO_FORMAT = "com.google.android.exoplayer2.Format"
+        private const val AUDIO_PROCESSOR = "com.google.android.exoplayer2.audio.AudioProcessor"
+        private const val AUDIO_FORMAT = "com.google.android.exoplayer2.audio.AudioProcessor\$AudioFormat"
+        private const val VOCALS_PROCESSOR = "com.apple.android.music.playback.processors.VocalsAudioProcessor"
+        private const val LOCAL_CONTROLLER = "com.apple.android.music.playback.controller.LocalMediaPlayerController"
+        private const val FADE_CONTROL = "com.apple.android.music.playback.player.PlayerAudioFadeControl"
+        private const val VOCAL_CONTROL_VIEW = "com.apple.android.music.common.views.VocalAttenuationControl"
+        private const val VOCAL_CONTROL_VIEW_FALLBACK = "com.apple.android.music.lyrics.views.VocalAttenuationControl"
+        private const val VOCAL_CONTROL_STATE_ENUM = "com.apple.android.music.common.views.VocalAttenuationControl\$d"
+        private const val LYRICS_FRAGMENT = "com.apple.android.music.player.fragment.PlayerLyricsViewFragment"
+        private const val HOST_BADGE_ANIM_HELPER = "q8.X2"
+
+        @JvmStatic
+        fun ensureVocalsProcessorOnHost(
+            host: Any,
+            vocalsClass: Class<*>,
+            supplier: () -> Any?
+        ): Boolean {
+            var hasNonNull = false
+            fun inspectObject(target: Any, depth: Int) {
+                var c: Class<*>? = target.javaClass
+                while (c != null && c != Any::class.java) {
+                    for (f in c.declaredFields) {
+                        if (Modifier.isStatic(f.modifiers)) continue
+                        val ft = f.type
+                        if (vocalsClass.isAssignableFrom(ft)) {
+                            try {
+                                f.isAccessible = true
+                                val current = f.get(target)
+                                if (current != null) {
+                                    hasNonNull = true
+                                } else {
+                                    val candidate = supplier()
+                                    if (candidate != null && ft.isInstance(candidate)) {
+                                        f.set(target, candidate)
+                                        hasNonNull = true
+                                    }
+                                }
+                            } catch (_: Throwable) {}
+                        } else if (depth == 0 && ft.isArray && ft.componentType?.isPrimitive != true) {
+                            try {
+                                f.isAccessible = true
+                                val arr = f.get(target) as? Array<*> ?: continue
+                                for (elem in arr) {
+                                    if (elem != null && elem.javaClass.name.contains("SVAudioRenderer")) {
+                                        inspectObject(elem, 1)
+                                    }
+                                }
+                            } catch (_: Throwable) {}
+                        } else if (depth == 0 && ft.name.contains("SVAudioRenderer")) {
+                            try {
+                                f.isAccessible = true
+                                val elem = f.get(target)
+                                if (elem != null) inspectObject(elem, 1)
+                            } catch (_: Throwable) {}
+                        }
+                    }
+                    c = c.superclass
+                }
+            }
+            inspectObject(host, 0)
+            return hasNonNull
+        }
+
+        /**
+         * Pure-JVM testable helper: resolves the post-resampler PCM format (outputSampleRate,
+         * channelCount, outputEncoding) from an ExoPlayer `DefaultAudioSink$Configuration` object.
+         *
+         * Crucial for 24-bit/32-bit Lossless tracks: ExoPlayer's `FloatResamplingAudioProcessor`
+         * sits upstream in `toFloatPcmAvailableAudioProcessors` and converts 24-bit/32-bit integer
+         * input into `ENCODING_PCM_FLOAT` (`outputEncoding = 4`, 4 bytes/sample). Reading
+         * `outputEncoding` + `outputPcmFrameSize` FIRST prevents 3-byte vs 4-byte framing corruption
+         * and prevents dividing `inputPcmFrameSize` (6 bytes) by `bytesPerSample(outputEncoding)` (4).
+         */
+        @JvmStatic
+        fun extractFormatSpecFromConfiguration(cfg: Any): IntArray? {
+            fun readInt(target: Any, name: String, def: Int): Int {
+                var c: Class<*>? = target.javaClass
+                while (c != null && c != Any::class.java) {
+                    try {
+                        val f = c.getDeclaredField(name)
+                        f.isAccessible = true
+                        return f.getInt(target)
+                    } catch (_: NoSuchFieldException) {
+                        c = c.superclass
+                    } catch (_: Throwable) {
+                        return def
+                    }
+                }
+                return def
+            }
+
+            var fmtObj: Any? = null
+            var c: Class<*>? = cfg.javaClass
+            while (c != null && c != Any::class.java && fmtObj == null) {
+                for (f in c.declaredFields) {
+                    if (Modifier.isStatic(f.modifiers)) continue
+                    if (f.type.name == EXO_FORMAT || f.name == "inputFormat") {
+                        try {
+                            f.isAccessible = true
+                            fmtObj = f.get(cfg)
+                            if (fmtObj != null) break
+                        } catch (_: Throwable) {}
+                    }
+                }
+                c = c.superclass
+            }
+
+            val inputCh = if (fmtObj != null) readInt(fmtObj, "channelCount", -1) else -1
+            val outSr = readInt(cfg, "outputSampleRate", readInt(cfg, "inputSampleRate", -1))
+            val outEnc = readInt(cfg, "outputEncoding", -1)
+            val outBps = PcmOutput.bytesPerSample(outEnc)
+            if (outSr > 0 && outBps > 0) {
+                val outFrameSize = readInt(cfg, "outputPcmFrameSize", -1)
+                val outCh = when {
+                    outFrameSize > 0 && outFrameSize % outBps == 0 -> outFrameSize / outBps
+                    inputCh > 0 -> inputCh
+                    else -> -1
+                }
+                if (outCh > 0) {
+                    return intArrayOf(outSr, outCh, outEnc)
+                }
+            }
+
+            if (fmtObj != null) {
+                val inSr = readInt(fmtObj, "sampleRate", -1)
+                val inEnc = readInt(fmtObj, "pcmEncoding", -1)
+                if (inSr > 0 && inputCh > 0 && PcmOutput.isSupportedEncoding(inEnc)) {
+                    return intArrayOf(inSr, inputCh, inEnc)
+                }
+            }
+            return null
+        }
+        @JvmStatic
+        fun appendProcessorToConfigObject(
+            container: Any,
+            audioProcessorClass: Class<*>,
+            element: Any
+        ): Boolean {
+            var injected = false
+            var c: Class<*>? = container.javaClass
+            while (c != null && c != Any::class.java) {
+                for (f in c.declaredFields) {
+                    if (Modifier.isStatic(f.modifiers)) continue
+                    val ft = f.type
+                    if (!ft.isArray || ft.componentType != audioProcessorClass) continue
+                    try {
+                        f.isAccessible = true
+                        val arr = f.get(container) as? Array<*> ?: continue
+                        if (arr.any { it === element }) {
+                            injected = true
+                            continue
+                        }
+                        @Suppress("UNCHECKED_CAST")
+                        val expanded = java.lang.reflect.Array.newInstance(audioProcessorClass, arr.size + 1) as Array<Any?>
+                        System.arraycopy(arr, 0, expanded, 0, arr.size)
+                        expanded[arr.size] = element
+                        f.set(container, expanded)
+                        injected = true
+                    } catch (_: Throwable) {}
+                }
+                c = c.superclass
+            }
+            return injected
+        }
+    }
+
+    private data class SinkAudioSpec(val sampleRate: Int, val channelCount: Int, val encoding: Int)
+
+    private class TrackedBadgeViews(
+        val withText: View?,
+        val noText: View?,
+        val karaoke: View?
+    ) {
+        var savedWithTextVis: Int? = null
+        var savedNoTextVis: Int? = null
+        var savedKaraokeVis: Int? = null
+        var suppressed: Boolean = false
+    }
+
+    private val hooks = HookGroup()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val sinkSingState = Collections.synchronizedMap(WeakHashMap<Any, Boolean>())
+    private val sinkFormats = Collections.synchronizedMap(WeakHashMap<Any, SinkAudioSpec>())
+    private val trackedBadges = Collections.synchronizedMap(WeakHashMap<View, TrackedBadgeViews>())
+    private var loggedSinkMount = false
+
+    @Volatile private var installed = false
+    @Volatile private var internalSeekInProgress = false
+    @Volatile private var syncingHostState = false
+    @Volatile private var suppressHostInitLevelUntilMs: Long = 0L
+    @Volatile private var vocalControlFloor: Float? = null
+    @Volatile private var controllerRef: WeakReference<Any>? = null
+    @Volatile private var knownVocalsProcessorRef: WeakReference<Any>? = null
+    @Volatile private var nativeVocalsInActiveSink: Boolean = false
+    @Volatile private var vocalsProcessorClass: Class<*>? = null
+    @Volatile private var audioProcessorClass: Class<*>? = null
+    @Volatile private var audioFormatClass: Class<*>? = null
+    @Volatile private var proxyAudioProcessor: SingProxyAudioProcessor? = null
+    @Volatile private var badgeStateSub: AutoCloseable? = null
+
+    @Synchronized
+    fun install() {
+        if (installed) return
+        val cl = runtime.hostClassLoader
+        vocalsProcessorClass = findClass(VOCALS_PROCESSOR, cl)
+        audioProcessorClass = findClass(AUDIO_PROCESSOR, cl)
+        audioFormatClass = findClass(AUDIO_FORMAT, cl)
+
+        val apCls = audioProcessorClass
+        val afCls = audioFormatClass
+        if (apCls != null && afCls != null) {
+            try {
+                proxyAudioProcessor = SingProxyAudioProcessor(
+                    processor = processor,
+                    audioProcessorInterface = apCls,
+                    audioFormatClass = afCls,
+                    isNativeVocalsActive = { nativeVocalsInActiveSink }
+                )
+            } catch (t: Throwable) {
+                runtime.log("Sing 创建代理 AudioProcessor 失败", t)
+            }
+        }
+
+        try {
+            installVocalStateHooks(cl)
+            installTrackEligibilityHooks(cl)
+            installResamplerGuard(cl)
+            installRendererHooks(cl)
+            installAudioSinkHooks(cl)
+            installVocalsProcessorHooks(cl)
+            installExoPlayerVocalGuards(cl)
+            installCrossFadeGuard(cl)
+            installPlaybackControllerHooks(cl)
+            installVocalControlLongPressHook(cl)
+            installBadgeAvoidanceHooks(cl)
+            badgeStateSub = SingBadgeState.addListener(Runnable {
+                mainHandler.post { applyBadgeAvoidanceToTrackedViews(SingBadgeState.isSingBadgeAvoidanceActive) }
+            })
+            installed = true
+        } catch (t: Throwable) {
+            badgeStateSub?.let { try { it.close() } catch (_: Throwable) {} }
+            badgeStateSub = null
+            hooks.close()
+            throw t
+        }
+    }
+
+    override fun close() {
+        synchronized(this) {
+            installed = false
+            controllerRef = null
+            knownVocalsProcessorRef = null
+            nativeVocalsInActiveSink = false
+            sinkSingState.clear()
+            sinkFormats.clear()
+            badgeStateSub?.let { try { it.close() } catch (_: Throwable) {} }
+            badgeStateSub = null
+            SingBadgeState.setActive(false)
+            mainHandler.post {
+                applyBadgeAvoidanceToTrackedViews(false)
+                trackedBadges.clear()
+            }
+            SingClockSync.reset()
+            hooks.close()
+        }
+    }
+
+    fun notifyHostSeparationState(active: Boolean) {
+        val controller = controllerRef?.get() ?: return
+        if (active) {
+            suppressHostInitLevelUntilMs = System.currentTimeMillis() + 800L
+        }
+        mainHandler.post {
+            syncingHostState = true
+            try {
+                val m = findMethod(controller.javaClass, "setVocalAttenuationMode", Int::class.javaPrimitiveType!!)
+                m?.invoke(controller, if (active) 1 else 0)
+                if (active) {
+                    val levelMethod = findMethod(controller.javaClass, "setVocalAttenuationLevel", Float::class.javaPrimitiveType!!)
+                    levelMethod?.invoke(controller, currentVocalVolume())
+                }
+            } catch (_: Throwable) {
+            } finally {
+                syncingHostState = false
+            }
+        }
+    }
+
+    private fun obtainOrCreateVocalsProcessor(): Any? {
+        knownVocalsProcessorRef?.get()?.let { return it }
+        val cls = vocalsProcessorClass ?: return null
+        return synchronized(this) {
+            knownVocalsProcessorRef?.get()?.let { return@synchronized it }
+            try {
+                clearStaticForceDisable(cls)
+                val zeroArg = cls.declaredConstructors.firstOrNull { it.parameterTypes.isEmpty() }
+                val instance = if (zeroArg != null) {
+                    zeroArg.isAccessible = true
+                    zeroArg.newInstance()
+                } else {
+                    null
+                }
+                if (instance != null) {
+                    try { setField(instance, "FORCE_DISABLE", false) } catch (_: Throwable) {}
+                    knownVocalsProcessorRef = WeakReference(instance)
+                }
+                instance
+            } catch (_: Throwable) {
+                null
+            }
+        }
+    }
+
+    private fun clearStaticForceDisable(procCls: Class<*>) {
+        try {
+            val f = findField(procCls, "FORCE_DISABLE") ?: return
+            if (Modifier.isStatic(f.modifiers)) {
+                f.setBoolean(null, false)
+            }
+        } catch (_: Throwable) {}
+    }
+
+    private fun installVocalStateHooks(cl: ClassLoader) {
+        for (clsName in listOf(VOCAL_STATE_COMPANION, VOCAL_STATE_PROVIDER)) {
+            val cls = findClass(clsName, cl) ?: continue
+            findMethod(cls, "isDeviceSupported")?.let { m ->
+                hooks.add(runtime.hooks.hook(m, false, object : PluginHook {
+                    override fun before(call: PluginCall) {
+                        call.returnResult(true)
+                    }
+                }))
+            }
+            findMethod(cls, "isCodecInputSupported", String::class.java)?.let { m ->
+                hooks.add(runtime.hooks.hook(m, false, object : PluginHook {
+                    override fun before(call: PluginCall) {
+                        val mime = (call.arguments.firstOrNull() as? String)?.trim()?.lowercase().orEmpty()
+                        val allowed = mime.contains("mp4a") || mime.contains("aac") || mime.contains("alac") ||
+                            mime.contains("ac3") || mime.contains("ac-3") || mime.contains("ec-3") || mime.contains("joc")
+                        if (allowed) {
+                            call.returnResult(true)
+                        }
+                    }
+                }))
+            }
+        }
+    }
+
+    private fun installTrackEligibilityHooks(cl: ClassLoader) {
+        val itemClasses = listOf(
+            "com.apple.android.music.model.BasePlaybackItem",
+            "com.apple.android.music.playback.model.StoreMediaItem",
+            "com.apple.android.music.playback.model.LibraryMediaItem",
+            "com.apple.android.music.playback.model.RadioMediaItem"
+        )
+        for (name in itemClasses) {
+            val cls = findClass(name, cl) ?: continue
+            val m = findMethod(cls, "isVocalAttenuationAllowed") ?: continue
+            hooks.add(runtime.hooks.hook(m, false, object : PluginHook {
+                override fun before(call: PluginCall) {
+                    if (isSingReadyForUi()) {
+                        call.returnResult(true)
+                    }
+                }
+            }))
+        }
+    }
+
+    private fun installResamplerGuard(cl: ClassLoader) {
+        val resampleCls = findClass(PREM_RESAMPLE, cl) ?: return
+        val formatCls = audioFormatClass ?: return
+        val notSet = try {
+            formatCls.getField("NOT_SET").get(null)
+        } catch (_: Throwable) {
+            null
+        } ?: return
+        val configure = findMethod(resampleCls, "configure", formatCls) ?: return
+        hooks.add(runtime.hooks.hook(configure, false, object : PluginHook {
+            override fun before(call: PluginCall) {
+                if (processor.isEnabled) {
+                    call.returnResult(notSet)
+                }
+            }
+        }))
+    }
+
+    private fun installRendererHooks(cl: ClassLoader) {
+        val rendererCls = findClass(SV_AUDIO_RENDERER, cl) ?: return
+        val apCls = audioProcessorClass
+
+        // Non-destructive SVAudioRendererV2.createAudioProcessors(): keep all existing processors,
+        // and append VocalsAudioProcessor or our SingProxyAudioProcessor if absent.
+        if (apCls != null) {
+            findMethod(rendererCls, "createAudioProcessors")?.let { m ->
+                hooks.add(runtime.hooks.hook(m, false, object : PluginHook {
+                    override fun after(call: PluginCall) {
+                        if (call.throwable != null) return
+                        val arr = call.result as? Array<*> ?: return
+                        val existingVocals = arr.firstOrNull { it != null && it.javaClass.name.contains("VocalsAudioProcessor") }
+                        if (existingVocals != null) {
+                            knownVocalsProcessorRef = WeakReference(existingVocals)
+                            return
+                        }
+                        val proxyInst = proxyAudioProcessor?.proxyInstance
+                        if (proxyInst != null && arr.any { it === proxyInst }) return
+                        val addition = obtainOrCreateVocalsProcessor() ?: proxyInst ?: return
+                        @Suppress("UNCHECKED_CAST")
+                        val expanded = java.lang.reflect.Array.newInstance(apCls, arr.size + 1) as Array<Any?>
+                        System.arraycopy(arr, 0, expanded, 0, arr.size)
+                        expanded[arr.size] = addition
+                        call.returnResult(expanded)
+                    }
+                }))
+            }
+        }
+
+        findMethod(rendererCls, "onPositionReset", Long::class.javaPrimitiveType!!, Boolean::class.javaPrimitiveType!!)?.let { m ->
+            hooks.add(runtime.hooks.observe(m, object : PluginObserver {
+                override fun after(call: PluginObservation) {
+                    if (processor.isEnabled) processor.reset()
+                }
+            }))
+        }
+
+        findMethod(rendererCls, "render", Long::class.javaPrimitiveType!!, Long::class.javaPrimitiveType!!)?.let { m ->
+            hooks.add(runtime.hooks.observe(m, object : PluginObserver {
+                override fun after(call: PluginObservation) {
+                    if (processor.needsBurst && call.receiver != null) {
+                        processor.maybeBurstDecode(call.receiver)
+                    }
+                }
+            }))
+        }
+
+        findMethod(rendererCls, "getPositionUs")?.let { m ->
+            hooks.add(runtime.hooks.hook(m, false, object : PluginHook {
+                override fun after(call: PluginCall) {
+                    if (!processor.isEnabled) return
+                    val raw = (call.result as? Number)?.toLong() ?: return
+                    val adjusted = SingClockSync.adjustPositionUs(raw)
+                    if (adjusted != raw) {
+                        call.returnResult(adjusted)
+                    }
+                }
+            }))
+        }
+    }
+
+    private fun extractFormatSpecFromSink(sink: Any): SinkAudioSpec? {
+        // Always prefer live DefaultAudioSink$Configuration's post-resampler output fields
+        // (outputSampleRate, outputEncoding, outputPcmFrameSize) so 24-bit/32-bit Lossless
+        // tracks converted by FloatResamplingAudioProcessor report ENCODING_PCM_FLOAT (4 bytes)
+        // instead of raw 24-bit inputFormat.pcmEncoding (3 bytes).
+        try {
+            var c: Class<*>? = sink.javaClass
+            while (c != null && c != Any::class.java) {
+                for (f in c.declaredFields) {
+                    if (Modifier.isStatic(f.modifiers)) continue
+                    f.isAccessible = true
+                    val cfg = f.get(sink) ?: continue
+                    if (!cfg.javaClass.name.contains("Configuration")) continue
+                    val parsed = extractFormatSpecFromConfiguration(cfg)
+                    if (parsed != null) {
+                        return SinkAudioSpec(parsed[0], parsed[1], parsed[2]).also {
+                            sinkFormats[sink] = it
+                        }
+                    }
+                }
+                c = c.superclass
+            }
+        } catch (_: Throwable) {}
+        return sinkFormats[sink]
+    }
+
+    private fun hasLiveConfiguration(sink: Any): Boolean {
+        var c: Class<*>? = sink.javaClass
+        while (c != null && c != Any::class.java) {
+            for (f in c.declaredFields) {
+                if (Modifier.isStatic(f.modifiers)) continue
+                try {
+                    f.isAccessible = true
+                    val obj = f.get(sink) ?: continue
+                    if (obj.javaClass.name.contains("Configuration")) return true
+                } catch (_: Throwable) {}
+            }
+            c = c.superclass
+        }
+        return false
+    }
+
+    private fun ensureSinkHasSingProcessor(sink: Any) {
+        val apCls = audioProcessorClass ?: return
+        try {
+            val toInt = getField(sink, "toIntPcmAvailableAudioProcessors") as? Array<*>
+            val toFloat = getField(sink, "toFloatPcmAvailableAudioProcessors") as? Array<*>
+            val existingVocals = toInt?.firstOrNull { it != null && it.javaClass.name.contains("VocalsAudioProcessor") }
+                ?: toFloat?.firstOrNull { it != null && it.javaClass.name.contains("VocalsAudioProcessor") }
+
+            // If DefaultAudioSink was already configured before AM++ loaded our plugin and has no
+            // existing VocalsAudioProcessor, prefer SingProxyAudioProcessor directly (an unconfigured
+            // zero-arg VocalsAudioProcessor would return isActive()==false until next configure()).
+            val alreadyConfigured = hasLiveConfiguration(sink)
+            val targetProcessor: Any? = when {
+                existingVocals != null -> {
+                    knownVocalsProcessorRef = WeakReference(existingVocals)
+                    existingVocals
+                }
+                alreadyConfigured && proxyAudioProcessor != null -> proxyAudioProcessor?.proxyInstance
+                else -> obtainOrCreateVocalsProcessor() ?: proxyAudioProcessor?.proxyInstance
+            }
+            if (targetProcessor == null) return
+
+            val isProxy = targetProcessor === proxyAudioProcessor?.proxyInstance
+            fun hasSameProcessor(arr: Array<*>): Boolean =
+                arr.any { it === targetProcessor || (!isProxy && it != null && it.javaClass.name.contains("VocalsAudioProcessor")) }
+
+            if (toInt != null && !hasSameProcessor(toInt)) {
+                @Suppress("UNCHECKED_CAST")
+                val expandedInt = java.lang.reflect.Array.newInstance(apCls, toInt.size + 1) as Array<Any?>
+                System.arraycopy(toInt, 0, expandedInt, 0, toInt.size)
+                expandedInt[toInt.size] = targetProcessor
+                setField(sink, "toIntPcmAvailableAudioProcessors", expandedInt)
+            }
+            if (toFloat != null && !hasSameProcessor(toFloat)) {
+                @Suppress("UNCHECKED_CAST")
+                val expandedFloat = java.lang.reflect.Array.newInstance(apCls, toFloat.size + 1) as Array<Any?>
+                System.arraycopy(toFloat, 0, expandedFloat, 0, toFloat.size)
+                expandedFloat[toFloat.size] = targetProcessor
+                setField(sink, "toFloatPcmAvailableAudioProcessors", expandedFloat)
+            }
+
+            // CRITICAL: ExoPlayer's setupAudioProcessors() reads configuration.availableAudioProcessors
+            // (which is already cached after configure()). Patch configuration & pendingConfiguration too!
+            var c: Class<*>? = sink.javaClass
+            while (c != null && c != Any::class.java) {
+                for (f in c.declaredFields) {
+                    if (Modifier.isStatic(f.modifiers)) continue
+                    f.isAccessible = true
+                    val obj = f.get(sink) ?: continue
+                    if (obj.javaClass.name.contains("Configuration")) {
+                        appendProcessorToConfigObject(obj, apCls, targetProcessor)
+                    }
+                }
+                c = c.superclass
+            }
+
+            // If injecting SingProxyAudioProcessor mid-track, configure it with the sink's LIVE post-resampler PCM format!
+            if (isProxy && processor.isEnabled) {
+                val proxy = proxyAudioProcessor
+                if (proxy != null) {
+                    extractFormatSpecFromSink(sink)?.let { spec ->
+                        proxy.configureRaw(spec.sampleRate, spec.channelCount, spec.encoding)
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            runtime.log("Sing 挂载 DefaultAudioSink 处理器失败", t)
+        }
+    }
+
+    private fun installAudioSinkHooks(cl: ClassLoader) {
+        val sinkCls = findClass(DEFAULT_AUDIO_SINK, cl) ?: return
+        val apCls = audioProcessorClass ?: return
+        val formatCls = findClass(EXO_FORMAT, cl)
+
+        for (ctor in sinkCls.declaredConstructors) {
+            ctor.isAccessible = true
+            hooks.add(runtime.hooks.observe(ctor, object : PluginObserver {
+                override fun after(call: PluginObservation) {
+                    val sink = call.receiver ?: return
+                    ensureSinkHasSingProcessor(sink)
+                }
+            }))
+        }
+
+        // Observe DefaultAudioSink.configure(Format, ...):
+        // - before: ensure our processor is in toInt/toFloat BEFORE Configuration snapshots & configures the chain;
+        // - after: read post-resampler Configuration.outputSampleRate/outputEncoding (e.g. PCM_FLOAT on 24-bit Lossless).
+        if (formatCls != null) {
+            val configureMethods = sinkCls.declaredMethods.filter { m ->
+                m.name == "configure" && m.parameterTypes.isNotEmpty() && m.parameterTypes[0] == formatCls
+            }
+            for (m in configureMethods) {
+                m.isAccessible = true
+                hooks.add(runtime.hooks.observe(m, object : PluginObserver {
+                    override fun before(call: PluginObservation) {
+                        val sink = call.receiver ?: return
+                        ensureSinkHasSingProcessor(sink)
+                    }
+
+                    override fun after(call: PluginObservation) {
+                        if (call.throwable != null) return
+                        val sink = call.receiver ?: return
+                        val spec = extractFormatSpecFromSink(sink)
+                        if (spec != null) {
+                            proxyAudioProcessor?.configureRaw(spec.sampleRate, spec.channelCount, spec.encoding)
+                        }
+                    }
+                }))
+            }
+        }
+
+        findMethod(sinkCls, "setupAudioProcessors")?.let { m ->
+            hooks.add(runtime.hooks.observe(m, object : PluginObserver {
+                override fun before(call: PluginObservation) {
+                    val sink = call.receiver ?: return
+                    // Reset stale cross-call flag before ExoPlayer queries each processor's isActive().
+                    nativeVocalsInActiveSink = false
+                    if (processor.isEnabled) {
+                        ensureSinkHasSingProcessor(sink)
+                    }
+                }
+
+                override fun after(call: PluginObservation) {
+                    val sink = call.receiver ?: return
+                    val active = processor.isEnabled
+                    sinkSingState[sink] = active
+                    try {
+                        val current = getField(sink, "activeAudioProcessors") as? Array<*> ?: return
+                        val proxyInst = proxyAudioProcessor?.proxyInstance
+                        val hasNativeVocals = current.any { it != null && it.javaClass.name.contains("VocalsAudioProcessor") }
+                        val hasProxy = proxyInst != null && current.any { it === proxyInst }
+                        nativeVocalsInActiveSink = active && hasNativeVocals
+
+                        if (!active && (hasNativeVocals || hasProxy)) {
+                            val kept = current.filter { p ->
+                                p != null && p !== proxyInst && !p.javaClass.name.contains("VocalsAudioProcessor")
+                            }
+                            current.filter { p ->
+                                p != null && (p === proxyInst || p.javaClass.name.contains("VocalsAudioProcessor"))
+                            }.forEach { p ->
+                                findMethod(p!!.javaClass, "flush")?.invoke(p)
+                            }
+                            @Suppress("UNCHECKED_CAST")
+                            val newActive = java.lang.reflect.Array.newInstance(apCls, kept.size) as Array<Any?>
+                            kept.forEachIndexed { i, p -> newActive[i] = p }
+                            setField(sink, "activeAudioProcessors", newActive)
+                            setField(sink, "outputBuffers", arrayOfNulls<ByteBuffer>(kept.size))
+                            findMethod(sink.javaClass, "flushAudioProcessors")?.invoke(sink)
+                            nativeVocalsInActiveSink = false
+                        } else if (active && hasNativeVocals && hasProxy) {
+                            // If both native VocalsAudioProcessor and proxy became active simultaneously, drop proxy to guarantee zero double processing.
+                            val kept = current.filter { p -> p != null && p !== proxyInst }
+                            findMethod(proxyInst.javaClass, "flush")?.invoke(proxyInst)
+                            @Suppress("UNCHECKED_CAST")
+                            val newActive = java.lang.reflect.Array.newInstance(apCls, kept.size) as Array<Any?>
+                            kept.forEachIndexed { i, p -> newActive[i] = p }
+                            setField(sink, "activeAudioProcessors", newActive)
+                            setField(sink, "outputBuffers", arrayOfNulls<ByteBuffer>(kept.size))
+                            findMethod(sink.javaClass, "flushAudioProcessors")?.invoke(sink)
+                        } else if (active && !hasNativeVocals && !hasProxy && proxyInst != null) {
+                            // Direct fallback: if setupAudioProcessors still didn't pick up our proxy,
+                            // configure it with live post-resampler output format and append to activeAudioProcessors!
+                            val proxy = proxyAudioProcessor
+                            if (proxy != null) {
+                                extractFormatSpecFromSink(sink)?.let { spec ->
+                                    proxy.configureRaw(spec.sampleRate, spec.channelCount, spec.encoding)
+                                }
+                                if (proxy.isActiveNow()) {
+                                    @Suppress("UNCHECKED_CAST")
+                                    val newActive = java.lang.reflect.Array.newInstance(apCls, current.size + 1) as Array<Any?>
+                                    System.arraycopy(current, 0, newActive, 0, current.size)
+                                    newActive[current.size] = proxyInst
+                                    setField(sink, "activeAudioProcessors", newActive)
+                                    setField(sink, "outputBuffers", arrayOfNulls<ByteBuffer>(newActive.size))
+                                    findMethod(sink.javaClass, "flushAudioProcessors")?.invoke(sink)
+                                    if (!loggedSinkMount) {
+                                        loggedSinkMount = true
+                                        runtime.log("Sing 已通过 DirectAudioSink 挂载实时分离代理处理器", null)
+                                    }
+                                }
+                            }
+                        } else if (active && (hasNativeVocals || hasProxy) && !loggedSinkMount) {
+                            loggedSinkMount = true
+                            val via = if (hasNativeVocals) "VocalsAudioProcessor" else "DirectAudioSink"
+                            runtime.log("Sing 音频处理链已激活 ($via)", null)
+                        }
+                    } catch (t: Throwable) {
+                        runtime.log("Sing 同步 DefaultAudioSink.activeAudioProcessors 失败", t)
+                    }
+                }
+            }))
+        }
+
+        val writeBufferMethod = sinkCls.declaredMethods.firstOrNull { m ->
+            m.name == "writeBuffer" &&
+                m.parameterTypes.size >= 2 &&
+                m.parameterTypes[0] == ByteBuffer::class.java &&
+                m.parameterTypes[1] == Long::class.javaPrimitiveType
+        }?.apply { isAccessible = true }
+
+        val handleBufferMethods = sinkCls.declaredMethods.filter { m ->
+            m.name == "handleBuffer" &&
+                m.parameterTypes.size >= 2 &&
+                m.parameterTypes[0] == ByteBuffer::class.java &&
+                m.parameterTypes[1] == Long::class.javaPrimitiveType
+        }
+        for (m in handleBufferMethods) {
+            m.isAccessible = true
+            hooks.add(runtime.hooks.hook(m, false, object : PluginHook {
+                override fun before(call: PluginCall) {
+                    val sink = call.receiver ?: return
+                    val active = processor.isEnabled
+                    if (sinkSingState[sink] == active) return
+                    try {
+                        if (active) {
+                            ensureSinkHasSingProcessor(sink)
+                        }
+                        val inputBuf = getField(sink, "inputBuffer")
+                        if (inputBuf == null) {
+                            var outputBuf = getField(sink, "outputBuffer") as? ByteBuffer
+                            if (outputBuf != null && writeBufferMethod != null) {
+                                val ts = (call.arguments[1] as? Number)?.toLong() ?: 0L
+                                if (writeBufferMethod.parameterTypes.size == 2) {
+                                    writeBufferMethod.invoke(sink, outputBuf, ts)
+                                } else {
+                                    val wbArgs = arrayOfNulls<Any?>(writeBufferMethod.parameterTypes.size)
+                                    wbArgs[0] = outputBuf
+                                    wbArgs[1] = ts
+                                    for (i in 2 until wbArgs.size) {
+                                        wbArgs[i] = if (i < call.arguments.size) call.arguments[i] else 0
+                                    }
+                                    writeBufferMethod.invoke(sink, *wbArgs)
+                                }
+                                outputBuf = getField(sink, "outputBuffer") as? ByteBuffer
+                            }
+                            if (outputBuf != null) {
+                                call.returnResult(false)
+                                return
+                            }
+                            findMethod(sink.javaClass, "setupAudioProcessors")?.invoke(sink)
+                        }
+                    } catch (t: Throwable) {
+                        runtime.log("Sing 动态重建音频处理链失败", t)
+                    }
+                }
+            }))
+        }
+    }
+
+    private fun installVocalsProcessorHooks(cl: ClassLoader) {
+        val procCls = vocalsProcessorClass ?: return
+        clearStaticForceDisable(procCls)
+        val formatCls = audioFormatClass
+
+        if (formatCls != null) {
+            findMethod(procCls, "onConfigure", formatCls)?.let { m ->
+                hooks.add(runtime.hooks.hook(m, false, object : PluginHook {
+                    override fun after(call: PluginCall) {
+                        if (call.throwable == null && call.arguments.isNotEmpty() && call.arguments[0] != null) {
+                            call.returnResult(call.arguments[0])
+                        }
+                    }
+                }))
+            }
+        }
+
+        for (ctor in procCls.declaredConstructors) {
+            ctor.isAccessible = true
+            hooks.add(runtime.hooks.observe(ctor, object : PluginObserver {
+                override fun after(call: PluginObservation) {
+                    val target = call.receiver ?: return
+                    knownVocalsProcessorRef = WeakReference(target)
+                    try {
+                        setField(target, "FORCE_DISABLE", false)
+                    } catch (_: Throwable) {}
+                }
+            }))
+        }
+
+        findMethod(procCls, "queueInput", ByteBuffer::class.java)?.let { m ->
+            hooks.add(runtime.hooks.hook(m, false, object : PluginHook {
+                override fun before(call: PluginCall) {
+                    val target = call.receiver ?: return
+                    val buf = call.arguments.firstOrNull() as? ByteBuffer ?: return
+                    processor.processQueueInput(target, buf)
+                    call.returnResult(null)
+                }
+            }))
+        }
+
+        findMethod(procCls, "onFlush")?.let { m ->
+            hooks.add(runtime.hooks.observe(m, object : PluginObserver {
+                override fun after(call: PluginObservation) {
+                    if (processor.isEnabled) processor.reset()
+                }
+            }))
+        }
+
+        findMethod(procCls, "onQueueEndOfStream")?.let { m ->
+            hooks.add(runtime.hooks.observe(m, object : PluginObserver {
+                override fun after(call: PluginObservation) {
+                    if (processor.isEnabled) processor.onEndOfStream()
+                }
+            }))
+        }
+
+        findMethod(procCls, "getOutput")?.let { m ->
+            hooks.add(runtime.hooks.hook(m, false, object : PluginHook {
+                override fun before(call: PluginCall) {
+                    val target = call.receiver ?: return
+                    if (!processor.isEnabled) return
+                    val currentOut = try {
+                        getField(target, "outputBuffer") as? ByteBuffer
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    if (currentOut == null || !currentOut.hasRemaining()) {
+                        processor.drainPendingOutput(target)
+                    }
+                }
+            }))
+        }
+
+        findMethod(procCls, "isEnded")?.let { m ->
+            hooks.add(runtime.hooks.hook(m, false, object : PluginHook {
+                override fun after(call: PluginCall) {
+                    if (processor.isEnabled && call.result == true) {
+                        call.returnResult(processor.isEnded())
+                    }
+                }
+            }))
+        }
+
+        // Note: slider volume updates are handled exclusively at LocalMediaPlayerController.setVocalAttenuationLevel
+        // (and ExoMediaPlayer fallback), NOT on VocalsAudioProcessor.setLevel, preventing double-invocation and
+        // host init setLevel(1.0f) clobbering user's vocalVolume to unity gain.
+
+        findMethod(procCls, "setMode", Int::class.javaPrimitiveType!!)?.let { m ->
+            hooks.add(runtime.hooks.hook(m, false, object : PluginHook {
+                override fun before(call: PluginCall) {
+                    if (syncingHostState) return
+                    val mode = (call.arguments.firstOrNull() as? Number)?.toInt() ?: return
+                    val wantEnable = mode == 1
+                    val accepted = onUserToggleSeparation(wantEnable)
+                    if (wantEnable && !accepted) {
+                        call.returnResult(null)
+                    }
+                }
+            }))
+        }
+    }
+
+    private fun installExoPlayerVocalGuards(cl: ClassLoader) {
+        val exoCls = findClass(EXO_MEDIA_PLAYER, cl)
+        val vocalsCls = vocalsProcessorClass
+        if (exoCls != null) {
+            findMethod(exoCls, "setVocalAttenuationMode", Int::class.javaPrimitiveType!!)?.let { m ->
+                hooks.add(runtime.hooks.hook(m, false, object : PluginHook {
+                    override fun before(call: PluginCall) {
+                        val player = call.receiver ?: return
+                        val mode = (call.arguments.firstOrNull() as? Number)?.toInt() ?: 0
+                        val hasProcessor = vocalsCls != null &&
+                            ensureVocalsProcessorOnHost(player, vocalsCls) { obtainOrCreateVocalsProcessor() }
+                        if (!hasProcessor) {
+                            if (!syncingHostState) {
+                                onUserToggleSeparation(mode == 1)
+                            }
+                            call.returnResult(null)
+                        }
+                    }
+
+                    override fun after(call: PluginCall) {
+                        val err = call.throwable
+                        if (err is NullPointerException) {
+                            runtime.log("Sing 拦截 ExoMediaPlayer.setVocalAttenuationMode 空指针", err)
+                            call.returnResult(null)
+                        }
+                    }
+                }))
+            }
+
+            findMethod(exoCls, "setVocalAttenuationLevel", Float::class.javaPrimitiveType!!)?.let { m ->
+                hooks.add(runtime.hooks.hook(m, false, object : PluginHook {
+                    override fun before(call: PluginCall) {
+                        val player = call.receiver ?: return
+                        val hasProcessor = vocalsCls != null &&
+                            ensureVocalsProcessorOnHost(player, vocalsCls) { obtainOrCreateVocalsProcessor() }
+                        if (!hasProcessor) {
+                            call.returnResult(null)
+                        }
+                    }
+
+                    override fun after(call: PluginCall) {
+                        val err = call.throwable
+                        if (err is NullPointerException) {
+                            runtime.log("Sing 拦截 ExoMediaPlayer.setVocalAttenuationLevel 空指针", err)
+                            call.returnResult(null)
+                        }
+                    }
+                }))
+            }
+        }
+
+        val fwdCls = findClass(FORWARDING_MEDIA_PLAYER, cl)
+        if (fwdCls != null) {
+            findMethod(fwdCls, "setVocalAttenuationMode", Int::class.javaPrimitiveType!!)?.let { m ->
+                hooks.add(runtime.hooks.hook(m, false, object : PluginHook {
+                    override fun after(call: PluginCall) {
+                        if (call.throwable is NullPointerException) {
+                            call.returnResult(null)
+                        }
+                    }
+                }))
+            }
+            findMethod(fwdCls, "setVocalAttenuationLevel", Float::class.javaPrimitiveType!!)?.let { m ->
+                hooks.add(runtime.hooks.hook(m, false, object : PluginHook {
+                    override fun after(call: PluginCall) {
+                        if (call.throwable is NullPointerException) {
+                            call.returnResult(null)
+                        }
+                    }
+                }))
+            }
+        }
+    }
+
+    private fun installCrossFadeGuard(cl: ClassLoader) {
+        val fadeCls = findClass(FADE_CONTROL, cl) ?: return
+        findMethod(fadeCls, "isCrossFadeEnabled")?.let { m ->
+            hooks.add(runtime.hooks.hook(m, false, object : PluginHook {
+                override fun before(call: PluginCall) {
+                    if (processor.isEnabled) {
+                        call.returnResult(false)
+                    }
+                }
+            }))
+        }
+    }
+
+    private fun installPlaybackControllerHooks(cl: ClassLoader) {
+        val ctrlCls = findClass(LOCAL_CONTROLLER, cl) ?: return
+        for (ctor in ctrlCls.declaredConstructors) {
+            ctor.isAccessible = true
+            hooks.add(runtime.hooks.observe(ctor, object : PluginObserver {
+                override fun after(call: PluginObservation) {
+                    call.receiver?.let { controllerRef = WeakReference(it) }
+                }
+            }))
+        }
+
+        findMethod(ctrlCls, "setVocalAttenuationLevel", Float::class.javaPrimitiveType!!)?.let { m ->
+            hooks.add(runtime.hooks.hook(m, false, object : PluginHook {
+                override fun before(call: PluginCall) {
+                    call.receiver?.let { controllerRef = WeakReference(it) }
+                    if (syncingHostState) return
+                    // Only apply native slider level when Sing is actively running.
+                    if (!processor.isEnabled) return
+                    val raw = (call.arguments.firstOrNull() as? Number)?.toFloat() ?: 0f
+                    // Suppress Apple Music's automatic init/sync setVocalAttenuationLevel(1.0f)
+                    // right after Sing turns ON so it NEVER wipes user's vocalVolume back to 1.0f!
+                    val now = System.currentTimeMillis()
+                    if (now < suppressHostInitLevelUntilMs && raw >= 0.995f && currentVocalVolume() < 0.95f) {
+                        val restored = currentVocalVolume()
+                        if (call.arguments.isNotEmpty()) call.arguments[0] = restored
+                        return
+                    }
+                    val floor = vocalControlFloor
+                    val level = if (!raw.isFinite()) {
+                        0.0f
+                    } else if (allowZeroFloor()) {
+                        when {
+                            raw <= 0.005f || (floor != null && raw <= floor + 0.002f) -> 0.0f
+                            raw >= 0.995f -> 1.0f
+                            else -> raw.coerceIn(0.0f, 1.0f)
+                        }
+                    } else {
+                        raw.coerceIn(0.0f, 1.0f)
+                    }
+                    if (call.arguments.isNotEmpty()) {
+                        call.arguments[0] = level
+                    }
+                    onNativeSliderLevel(level)
+                }
+            }))
+        }
+
+        findMethod(ctrlCls, "setVocalAttenuationMode", Int::class.javaPrimitiveType!!)?.let { m ->
+            hooks.add(runtime.hooks.hook(m, false, object : PluginHook {
+                override fun before(call: PluginCall) {
+                    val controller = call.receiver ?: return
+                    controllerRef = WeakReference(controller)
+                    if (syncingHostState) return
+                    val mode = (call.arguments.firstOrNull() as? Number)?.toInt() ?: return
+                    val wantEnable = mode == 1
+                    val wasActive = processor.isEnabled
+                    val posBefore = if (wasActive && !wantEnable) readControllerPosition(controller) else -1L
+                    val cushionMs = if (wasActive && !wantEnable) processor.bufferedCushionMs else 0L
+
+                    if (wantEnable) {
+                        suppressHostInitLevelUntilMs = System.currentTimeMillis() + 800L
+                    }
+                    val accepted = onUserToggleSeparation(wantEnable)
+                    if (wantEnable && !accepted) {
+                        call.returnResult(null)
+                        return
+                    }
+
+                    if (wasActive && !wantEnable && posBefore >= 0L && cushionMs > 240L) {
+                        val delayMs = cushionMs - 240L
+                        mainHandler.postDelayed({
+                            try {
+                                val ctrl = controllerRef?.get() ?: controller
+                                val nowPos = readControllerPosition(ctrl).takeIf { it >= 0L } ?: posBefore
+                                val targetMs = if (nowPos >= posBefore + delayMs / 2) {
+                                    (nowPos - delayMs).coerceAtLeast(0L)
+                                } else {
+                                    (posBefore - 300L).coerceAtLeast(0L)
+                                }
+                                internalSeekInProgress = true
+                                findMethod(ctrl.javaClass, "seekToPosition", Long::class.javaPrimitiveType!!)
+                                    ?.invoke(ctrl, targetMs)
+                            } catch (_: Throwable) {
+                            } finally {
+                                internalSeekInProgress = false
+                            }
+                        }, 120L)
+                    }
+                }
+            }))
+        }
+
+        findMethod(ctrlCls, "seekToPosition", Long::class.javaPrimitiveType!!)?.let { m ->
+            hooks.add(runtime.hooks.observe(m, object : PluginObserver {
+                override fun after(call: PluginObservation) {
+                    if (!internalSeekInProgress && processor.isEnabled) processor.reset()
+                }
+            }))
+        }
+        for (name in listOf("skipToNextItem", "skipToPreviousItem")) {
+            findMethod(ctrlCls, name)?.let { m ->
+                hooks.add(runtime.hooks.observe(m, object : PluginObserver {
+                    override fun after(call: PluginObservation) {
+                        if (processor.isEnabled) processor.reset()
+                    }
+                }))
+            }
+        }
+        findMethod(ctrlCls, "skipToQueueItemWithId", Long::class.javaPrimitiveType!!)?.let { m ->
+            hooks.add(runtime.hooks.observe(m, object : PluginObserver {
+                override fun after(call: PluginObservation) {
+                    if (processor.isEnabled) processor.reset()
+                }
+            }))
+        }
+    }
+
+    private fun installVocalControlLongPressHook(cl: ClassLoader) {
+        val controlCls = findClass(VOCAL_CONTROL_VIEW, cl)
+            ?: findClass(VOCAL_CONTROL_VIEW_FALLBACK, cl)
+            ?: return
+        // Discover Apple Music's native non-zero vocal floor constant (if present) for allowZeroFloor snapping.
+        try {
+            for (f in controlCls.declaredFields) {
+                if (Modifier.isStatic(f.modifiers) && f.type == Float::class.javaPrimitiveType) {
+                    f.isAccessible = true
+                    val v = f.getFloat(null)
+                    if (v in 0.02f..0.25f) {
+                        vocalControlFloor = v
+                        break
+                    }
+                }
+            }
+        } catch (_: Throwable) {}
+
+        for (ctor in controlCls.declaredConstructors) {
+            ctor.isAccessible = true
+            hooks.add(runtime.hooks.observe(ctor, object : PluginObserver {
+                override fun after(call: PluginObservation) {
+                    val view = call.receiver as? View ?: return
+                    view.post {
+                        try {
+                            view.isLongClickable = true
+                            view.setOnLongClickListener {
+                                it.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                onLongPressVocalControl(it)
+                                true
+                            }
+                        } catch (_: Throwable) {}
+                    }
+                }
+            }))
+        }
+    }
+
+    private fun trackBadgeViewsByIdentity(
+        withText: View?,
+        noText: View?,
+        karaoke: View?,
+        refreshSavedVisibility: Boolean
+    ): TrackedBadgeViews? {
+        val key = withText ?: noText ?: return null
+        return synchronized(trackedBadges) {
+            val existing = trackedBadges[key]
+                ?: noText?.let { trackedBadges[it] }
+                ?: withText?.let { trackedBadges[it] }
+            val entry = if (existing != null && existing.withText === withText && existing.noText === noText) {
+                existing
+            } else {
+                TrackedBadgeViews(withText, noText, karaoke)
+            }
+            if (withText != null) trackedBadges[withText] = entry
+            if (noText != null) trackedBadges[noText] = entry
+            if (refreshSavedVisibility) {
+                entry.savedWithTextVis = withText?.visibility
+                entry.savedNoTextVis = noText?.visibility
+                entry.suppressed = false
+            }
+            entry
+        }
+    }
+
+    /**
+     * Structural quality-badge avoidance so Apple Music's "唱歌模式已开启 / Sing" pill shows cleanly
+     * in the badge slot even when AM++'s MENU / EXTENDED_BADGE module is OFF.
+     * Uses non-exclusive observe() so it coexists cleanly with [PlayerBadgeBinder] when MENU is ON.
+     */
+    private fun installBadgeAvoidanceHooks(cl: ClassLoader) {
+        // 1. Structural player badge binding (works on 1626, 1629, and repackaged builds)
+        val badgeTarget = try {
+            hostResolver.resolvePlayerBadge()
+        } catch (_: Throwable) {
+            null
+        }
+        if (badgeTarget != null) {
+            for (impl in badgeTarget.impls) {
+                hooks.add(runtime.hooks.observe(impl.executeBindings, object : PluginObserver {
+                    override fun after(call: PluginObservation) {
+                        if (call.throwable != null) return
+                        // When AM++'s PlayerBadgeBinder is installed (MENU / EXTENDED_BADGE ON),
+                        // PlayerBadgeBinder solely owns these executeBindings views via SING_AVOIDANCE.
+                        if (SingBadgeState.hasActiveBadgeBinder) return
+                        val binding = call.receiver ?: return
+                        try {
+                            val rootView = badgeTarget.rootViewField?.get(binding) as? View
+                            val ctx = rootView?.context
+                            val pkg = runtime.hostPackageName
+                            val withTextId = if (ctx != null) ctx.resources.getIdentifier("audio_badge_with_text", "id", pkg) else 0
+                            val noTextId = if (ctx != null) ctx.resources.getIdentifier("audio_badge_no_text", "id", pkg) else 0
+                            val withText = (if (withTextId != 0) rootView?.findViewById<View>(withTextId) else null)
+                                ?: badgeTarget.fallbackWithTextBadge?.get(binding) as? View
+                            val noText = (if (noTextId != 0) rootView?.findViewById<View>(noTextId) else null)
+                                ?: badgeTarget.fallbackNoTextBadge?.get(binding) as? View
+                            val karaoke = badgeTarget.karaokeBadgeField?.get(binding) as? View
+                            val tracked = trackBadgeViewsByIdentity(
+                                withText = withText,
+                                noText = noText,
+                                karaoke = karaoke,
+                                refreshSavedVisibility = true
+                            )
+                            if (tracked != null && SingBadgeState.isSingBadgeAvoidanceActive) {
+                                applyAvoidanceToEntry(tracked, true)
+                            }
+                        } catch (_: Throwable) {}
+                    }
+                }))
+            }
+        }
+
+        // 2. PlayerLyricsViewFragment.onCreateView & karaoke-badge updater void(VocalAttenuationControl$d)
+        val lyricsFragCls = findClass(LYRICS_FRAGMENT, cl)
+        if (lyricsFragCls != null) {
+            findMethod(
+                lyricsFragCls,
+                "onCreateView",
+                LayoutInflater::class.java,
+                ViewGroup::class.java,
+                Bundle::class.java
+            )?.let { m ->
+                hooks.add(runtime.hooks.observe(m, object : PluginObserver {
+                    override fun after(call: PluginObservation) {
+                        val view = call.result as? View ?: return
+                        try {
+                            val pkg = runtime.hostPackageName
+                            val withTextId = view.resources.getIdentifier("audio_badge_with_text", "id", pkg)
+                            val noTextId = view.resources.getIdentifier("audio_badge_no_text", "id", pkg)
+                            val withText = if (withTextId != 0) view.findViewById<View>(withTextId) else null
+                            val noText = if (noTextId != 0) view.findViewById<View>(noTextId) else null
+                            val unmanagedWithText = withText?.takeUnless { SingBadgeState.isManagedView(it) }
+                            val unmanagedNoText = noText?.takeUnless { SingBadgeState.isManagedView(it) }
+                            val tracked = trackBadgeViewsByIdentity(
+                                withText = unmanagedWithText,
+                                noText = unmanagedNoText,
+                                karaoke = null,
+                                refreshSavedVisibility = false
+                            )
+                            if (tracked != null && SingBadgeState.isSingBadgeAvoidanceActive) {
+                                applyAvoidanceToEntry(tracked, true)
+                            }
+                        } catch (_: Throwable) {}
+                    }
+                }))
+            }
+
+            // Guard host karaoke-badge updater void(VocalAttenuationControl$d) so its fade animations
+            // never flash the lossless/quality badge back over the "唱歌模式已开启 / Sing" pill.
+            val vacDCls = findClass(VOCAL_CONTROL_STATE_ENUM, cl)
+            if (vacDCls != null) {
+                val updater = lyricsFragCls.declaredMethods.firstOrNull { m ->
+                    m.returnType == Void.TYPE &&
+                        m.parameterTypes.size == 1 &&
+                        m.parameterTypes[0] == vacDCls
+                }
+                if (updater != null) {
+                    updater.isAccessible = true
+                    hooks.add(runtime.hooks.observe(updater, object : PluginObserver {
+                        override fun after(call: PluginObservation) {
+                            if (SingBadgeState.isSingBadgeAvoidanceActive) {
+                                applyBadgeAvoidanceToTrackedViews(true)
+                            }
+                        }
+                    }))
+                }
+            }
+        }
+
+        // 3. Guard host badge fade-animation helper q8.X2.I(View, int, boolean) when present
+        val x2Cls = findClass(HOST_BADGE_ANIM_HELPER, cl)
+        if (x2Cls != null) {
+            findMethod(x2Cls, "I", View::class.java, Int::class.javaPrimitiveType!!, Boolean::class.javaPrimitiveType!!)?.let { m ->
+                hooks.add(runtime.hooks.observe(m, object : PluginObserver {
+                    override fun after(call: PluginObservation) {
+                        val v = call.arguments.firstOrNull() as? View ?: return
+                        if (!SingBadgeState.isSingBadgeAvoidanceActive) return
+                        val isTracked = synchronized(trackedBadges) { trackedBadges.containsKey(v) }
+                        if (isTracked || SingBadgeState.isManagedView(v)) {
+                            v.animate()?.cancel()
+                            v.alpha = 0f
+                            v.visibility = View.GONE
+                        }
+                    }
+                }))
+            }
+        }
+    }
+
+    private fun applyBadgeAvoidanceToTrackedViews(active: Boolean) {
+        val uniqueEntries = synchronized(trackedBadges) {
+            val seen = java.util.IdentityHashMap<TrackedBadgeViews, Boolean>()
+            val list = ArrayList<TrackedBadgeViews>()
+            for (e in trackedBadges.values) {
+                if (seen.put(e, true) == null) list.add(e)
+            }
+            list
+        }
+        for (entry in uniqueEntries) {
+            if (SingBadgeState.isManagedView(entry.withText) ||
+                SingBadgeState.isManagedView(entry.noText) ||
+                SingBadgeState.isManagedView(entry.karaoke)
+            ) {
+                continue
+            }
+            try {
+                applyAvoidanceToEntry(entry, active)
+            } catch (_: Throwable) {}
+        }
+    }
+
+    private fun applyAvoidanceToEntry(entry: TrackedBadgeViews, active: Boolean) {
+        if (active) {
+            if (!entry.suppressed) {
+                if (entry.savedWithTextVis == null) entry.savedWithTextVis = entry.withText?.visibility
+                if (entry.savedNoTextVis == null) entry.savedNoTextVis = entry.noText?.visibility
+                entry.suppressed = true
+            }
+            // Hide quality badges so Apple Music's native "唱歌模式已开启 / Sing" pill owns the slot
+            // without ever forcing an unpopulated karaokeBadge visible.
+            entry.withText?.let {
+                it.animate()?.cancel()
+                it.alpha = 0f
+                it.visibility = View.GONE
+            }
+            entry.noText?.let {
+                it.animate()?.cancel()
+                it.alpha = 0f
+                it.visibility = View.GONE
+            }
+        } else if (entry.suppressed) {
+            entry.suppressed = false
+            entry.withText?.let {
+                it.animate()?.cancel()
+                it.alpha = 1f
+                entry.savedWithTextVis?.let { vis -> it.visibility = vis }
+            }
+            entry.noText?.let {
+                it.animate()?.cancel()
+                it.alpha = 1f
+                entry.savedNoTextVis?.let { vis -> it.visibility = vis }
+            }
+            entry.savedWithTextVis = null
+            entry.savedNoTextVis = null
+            entry.savedKaraokeVis = null
+        }
+    }
+
+    private fun readControllerPosition(controller: Any): Long {
+        return try {
+            (findMethod(controller.javaClass, "getCurrentPosition")?.invoke(controller) as? Number)?.toLong() ?: -1L
+        } catch (_: Throwable) {
+            -1L
+        }
+    }
+
+    private fun findFieldByTypeName(target: Any, typeName: String): Any? {
+        var c: Class<*>? = target.javaClass
+        while (c != null && c != Any::class.java) {
+            for (f in c.declaredFields) {
+                if (Modifier.isStatic(f.modifiers)) continue
+                if (f.type.name == typeName) {
+                    f.isAccessible = true
+                    return f.get(target)
+                }
+            }
+            c = c.superclass
+        }
+        return null
+    }
+
+    private fun readIntField(target: Any, name: String, defaultValue: Int): Int {
+        return try {
+            findField(target.javaClass, name)?.getInt(target) ?: defaultValue
+        } catch (_: Throwable) {
+            defaultValue
+        }
+    }
+
+    private fun findClass(name: String, cl: ClassLoader): Class<*>? = try {
+        Class.forName(name, false, cl)
+    } catch (_: Throwable) {
+        null
+    }
+
+    private fun findMethod(cls: Class<*>, name: String, vararg params: Class<*>): Method? {
+        var c: Class<*>? = cls
+        while (c != null) {
+            try {
+                return c.getDeclaredMethod(name, *params).apply { isAccessible = true }
+            } catch (_: NoSuchMethodException) {
+                c = c.superclass
+            }
+        }
+        return null
+    }
+
+    private fun findField(cls: Class<*>, name: String): Field? {
+        var c: Class<*>? = cls
+        while (c != null) {
+            try {
+                return c.getDeclaredField(name).apply { isAccessible = true }
+            } catch (_: NoSuchFieldException) {
+                c = c.superclass
+            }
+        }
+        return null
+    }
+
+    private fun getField(target: Any, name: String): Any? =
+        findField(target.javaClass, name)?.get(target)
+
+    private fun setField(target: Any, name: String, value: Any?) {
+        findField(target.javaClass, name)?.set(target, value)
+    }
+}

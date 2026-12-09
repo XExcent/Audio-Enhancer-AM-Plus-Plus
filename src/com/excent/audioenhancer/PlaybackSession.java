@@ -45,6 +45,12 @@ final class PlaybackSession {
             this.channelCount = channelCount;
         }
 
+        boolean isDolby() {
+            return mode == Mode.ATMOS
+                    || AudioFormatUtil.isDolby(mimeType, codecs)
+                    || channelCount > 2;
+        }
+
         String summary() {
             String label;
             if (mode != null) {
@@ -140,6 +146,7 @@ final class PlaybackSession {
         final boolean switchable;
         final String switchUnavailableReason;
         final String lastSelectionRecord;
+        final boolean singStereoOnly;
 
         Snapshot(long sessionId, long revision, Item item,
                  List<Mode> availableModes, Map<Mode, FormatInfo> candidateFormats,
@@ -147,6 +154,19 @@ final class PlaybackSession {
                  Mode manualMode, boolean nativeBypassed, boolean switching,
                  FormatInfo actualFormat, FormatInfo selectedFormat,
                  boolean switchable, String switchUnavailableReason, String lastSelectionRecord) {
+            this(sessionId, revision, item, availableModes, candidateFormats, controlMode,
+                    automaticApplied, automaticMode, manualMode, nativeBypassed, switching,
+                    actualFormat, selectedFormat, switchable, switchUnavailableReason,
+                    lastSelectionRecord, false);
+        }
+
+        Snapshot(long sessionId, long revision, Item item,
+                 List<Mode> availableModes, Map<Mode, FormatInfo> candidateFormats,
+                 ControlMode controlMode, boolean automaticApplied, Mode automaticMode,
+                 Mode manualMode, boolean nativeBypassed, boolean switching,
+                 FormatInfo actualFormat, FormatInfo selectedFormat,
+                 boolean switchable, String switchUnavailableReason, String lastSelectionRecord,
+                 boolean singStereoOnly) {
             this.sessionId = sessionId;
             this.revision = revision;
             this.item = item;
@@ -163,9 +183,27 @@ final class PlaybackSession {
             this.switchable = switchable;
             this.switchUnavailableReason = switchUnavailableReason;
             this.lastSelectionRecord = lastSelectionRecord;
+            this.singStereoOnly = singStereoOnly;
         }
 
         boolean hasItem() { return item != null; }
+
+        boolean isPlayingDolby() {
+            if (actualFormat != null) return actualFormat.isDolby();
+            return selectedFormat != null && selectedFormat.isDolby();
+        }
+
+        Mode bestStereoMode(Settings.Route preferredRoute) {
+            if (preferredRoute != null) {
+                for (Mode tier : preferredRoute.active()) {
+                    if (tier != Mode.ATMOS && availableModes.contains(tier)) return tier;
+                }
+            }
+            for (Mode tier : Settings.TIERS) {
+                if (tier != Mode.ATMOS && availableModes.contains(tier)) return tier;
+            }
+            return null;
+        }
 
         boolean canRestoreNative() {
             return switchable && (controlMode == ControlMode.MANUAL || controlMode == ControlMode.AUTOMATIC);
@@ -204,14 +242,24 @@ final class PlaybackSession {
         final long reloadToken;
         final ControlMode decision;
         final Mode manualTarget;
+        final boolean excludeAtmos;
+        final Mode singPreferredStereo;
 
         SelectionPlan(boolean activeSession, long sessionId, long reloadToken,
                       ControlMode decision, Mode manualTarget) {
+            this(activeSession, sessionId, reloadToken, decision, manualTarget, false, null);
+        }
+
+        SelectionPlan(boolean activeSession, long sessionId, long reloadToken,
+                      ControlMode decision, Mode manualTarget,
+                      boolean excludeAtmos, Mode singPreferredStereo) {
             this.activeSession = activeSession;
             this.sessionId = sessionId;
             this.reloadToken = reloadToken;
             this.decision = decision;
             this.manualTarget = manualTarget;
+            this.excludeAtmos = excludeAtmos;
+            this.singPreferredStereo = singPreferredStereo;
         }
     }
 
@@ -242,10 +290,16 @@ final class PlaybackSession {
         final Mode automaticMode;
         final boolean switching;
         final boolean awaitingReloadSelection;
+        final boolean singStereoOnly;
+        final boolean singForcedStereoOnCurrentSession;
+        final Mode singTargetStereoMode;
+        final OverrideSnapshot preSingOverride;
 
         OverrideSnapshot(ControlMode override, Mode manualMode, ControlMode controlMode,
                          boolean automaticApplied, Mode automaticMode,
-                         boolean switching, boolean awaitingReloadSelection) {
+                         boolean switching, boolean awaitingReloadSelection,
+                         boolean singStereoOnly, boolean singForcedStereoOnCurrentSession,
+                         Mode singTargetStereoMode, OverrideSnapshot preSingOverride) {
             this.override = override;
             this.manualMode = manualMode;
             this.controlMode = controlMode;
@@ -253,6 +307,10 @@ final class PlaybackSession {
             this.automaticMode = automaticMode;
             this.switching = switching;
             this.awaitingReloadSelection = awaitingReloadSelection;
+            this.singStereoOnly = singStereoOnly;
+            this.singForcedStereoOnCurrentSession = singForcedStereoOnCurrentSession;
+            this.singTargetStereoMode = singTargetStereoMode;
+            this.preSingOverride = preSingOverride;
         }
     }
 
@@ -335,6 +393,12 @@ final class PlaybackSession {
     private ControlMode overrideState = ControlMode.NATIVE;
     private Mode manualMode;
 
+    // Transient (never persisted) Sing stereo-only guard state.
+    private boolean singStereoOnly;
+    private boolean singForcedStereoOnCurrentSession;
+    private Mode singTargetStereoMode;
+    private OverrideSnapshot preSingOverride;
+
     // Effective observed selection state for the current play.
     private ControlMode controlMode = ControlMode.NATIVE;
     private boolean automaticApplied;
@@ -357,6 +421,10 @@ final class PlaybackSession {
             this.interactiveEnabled = interactive;
             if (!active) {
                 resetSessionLocked(false);
+                singStereoOnly = false;
+                singForcedStereoOnCurrentSession = false;
+                singTargetStereoMode = null;
+                preSingOverride = null;
                 preparedPeriods.clear();
                 recentFormats.clear();
                 hostSwitchAvailable = false;
@@ -415,6 +483,10 @@ final class PlaybackSession {
 
     String selectionRecord() {
         synchronized (lock) { return lastSelectionRecord; }
+    }
+
+    boolean isSingStereoOnly() {
+        synchronized (lock) { return singStereoOnly; }
     }
 
     Snapshot snapshot() {
@@ -477,20 +549,26 @@ final class PlaybackSession {
                 isActive = false;
             }
 
+            boolean excludeAtmos = singStereoOnly;
+            Mode singStereo = isActive && singStereoOnly ? singTargetStereoMode : null;
             if (isActive) {
                 if (overrideState == ControlMode.MANUAL && manualMode != null) {
-                    return new SelectionPlan(true, sessionId, activeReloadToken, ControlMode.MANUAL, manualMode);
+                    return new SelectionPlan(true, sessionId, activeReloadToken,
+                            ControlMode.MANUAL, manualMode, excludeAtmos, singStereo);
                 }
                 if (overrideState == ControlMode.NATIVE_BYPASS) {
-                    return new SelectionPlan(true, sessionId, activeReloadToken, ControlMode.NATIVE_BYPASS, null);
+                    return new SelectionPlan(true, sessionId, activeReloadToken,
+                            ControlMode.NATIVE_BYPASS, null, excludeAtmos, singStereo);
                 }
             }
             if (automaticEnabled && item != null && item.isStreamingAutoEligible()) {
                 return new SelectionPlan(isActive, isActive ? sessionId : NO_SESSION,
-                        isActive ? activeReloadToken : 0L, ControlMode.AUTOMATIC, null);
+                        isActive ? activeReloadToken : 0L, ControlMode.AUTOMATIC, null,
+                        excludeAtmos, singStereo);
             }
             return new SelectionPlan(isActive, isActive ? sessionId : NO_SESSION,
-                    isActive ? activeReloadToken : 0L, ControlMode.NATIVE, null);
+                    isActive ? activeReloadToken : 0L, ControlMode.NATIVE, null,
+                    excludeAtmos, singStereo);
         }
     }
 
@@ -540,6 +618,10 @@ final class PlaybackSession {
                         this.actualFormat = null;
                     }
                     awaitingReloadSelection = false;
+                }
+                if (plan.excludeAtmos && singStereoOnly && cleanModes.contains(Mode.ATMOS)
+                        && chosenFormat != null && !chosenFormat.isDolby()) {
+                    this.singForcedStereoOnCurrentSession = true;
                 }
                 if (selectionRecordUpdate != null && !selectionRecordUpdate.isEmpty()) {
                     lastSelectionRecord = selectionRecordUpdate;
@@ -839,6 +921,151 @@ final class PlaybackSession {
     }
 
     /**
+     * Temporarily enforces stereo-only track selection while Sing vocal separation is actively running,
+     * switching a Dolby Atmos song to the best available stereo track and restoring the original
+     * Dolby/auto/native strategy when Sing stops — without ever mutating persisted user settings.
+     */
+    ReloadRequest requestSingStereoMode(boolean enable, Settings.Route preferredAutoRoute) {
+        Snapshot notify = null;
+        ReloadRequest req;
+        synchronized (lock) {
+            if (!active) {
+                return rejected(SwitchResult.Status.NOT_ACTIVE, "选轨服务未启用，无法协调杜比音轨");
+            }
+            if (enable) {
+                if (singStereoOnly && !isPlayingDolbyLocked()) {
+                    Snapshot snap = buildSnapshotLocked();
+                    return new ReloadRequest(sessionId, activeReloadToken, activeQueueId, false,
+                            new SwitchResult(SwitchResult.Status.NO_OP, sessionId, snap, "人声分离立体声保护已生效"), null);
+                }
+                if (currentItem == null || !currentItem.isSong() || activeQueueId < 0) {
+                    singStereoOnly = true;
+                    singForcedStereoOnCurrentSession = false;
+                    singTargetStereoMode = null;
+                    preSingOverride = null;
+                    revision++;
+                    Snapshot snap = buildSnapshotLocked();
+                    notify = snap;
+                    req = new ReloadRequest(sessionId, activeReloadToken, activeQueueId, false,
+                            new SwitchResult(SwitchResult.Status.NO_OP, sessionId, snap, "人声分离已就绪，播放歌曲时将自动避开杜比全景声"), null);
+                } else if (!isPlayingDolbyLocked()) {
+                    singStereoOnly = true;
+                    singForcedStereoOnCurrentSession = false;
+                    singTargetStereoMode = null;
+                    preSingOverride = null;
+                    revision++;
+                    Snapshot snap = buildSnapshotLocked();
+                    notify = snap;
+                    req = new ReloadRequest(sessionId, activeReloadToken, activeQueueId, false,
+                            new SwitchResult(SwitchResult.Status.NO_OP, sessionId, snap, "当前已是立体声音轨"), null);
+                } else {
+                    Mode bestStereo = findBestStereoModeLocked(preferredAutoRoute);
+                    if (bestStereo == null) {
+                        singStereoOnly = false;
+                        singForcedStereoOnCurrentSession = false;
+                        singTargetStereoMode = null;
+                        preSingOverride = null;
+                        revision++;
+                        Snapshot snap = buildSnapshotLocked();
+                        notify = snap;
+                        req = new ReloadRequest(sessionId, activeReloadToken, activeQueueId, false,
+                                new SwitchResult(SwitchResult.Status.MODE_UNAVAILABLE, sessionId, snap,
+                                        "当前曲目未找到可用的普通立体声音轨，已中止人声分离以保持正常播放"), null);
+                    } else if (!hostSwitchAvailable) {
+                        singStereoOnly = false;
+                        singForcedStereoOnCurrentSession = false;
+                        singTargetStereoMode = null;
+                        preSingOverride = null;
+                        revision++;
+                        Snapshot snap = buildSnapshotLocked();
+                        notify = snap;
+                        req = new ReloadRequest(sessionId, activeReloadToken, activeQueueId, false,
+                                new SwitchResult(SwitchResult.Status.HOST_UNAVAILABLE, sessionId, snap,
+                                        "无法切换杜比音轨（" + (hostSwitchUnavailableReason != null ? hostSwitchUnavailableReason : "宿主不可用") + "）"), null);
+                    } else {
+                        OverrideSnapshot rollback = captureOverrideLocked();
+                        long token = ++reloadTokenSequence;
+                        preSingOverride = rollback;
+                        singStereoOnly = true;
+                        singForcedStereoOnCurrentSession = true;
+                        singTargetStereoMode = bestStereo;
+                        switching = true;
+                        awaitingReloadSelection = true;
+                        activeReloadToken = token;
+                        revision++;
+                        Snapshot snap = buildSnapshotLocked();
+                        notify = snap;
+                        req = new ReloadRequest(sessionId, token, activeQueueId, true,
+                                new SwitchResult(SwitchResult.Status.APPLIED, sessionId, snap,
+                                        "人声分离已临时从杜比全景声切换至立体声：" + bestStereo.label),
+                                rollback);
+                    }
+                }
+            } else {
+                if (!singStereoOnly && !singForcedStereoOnCurrentSession) {
+                    Snapshot snap = buildSnapshotLocked();
+                    return new ReloadRequest(sessionId, activeReloadToken, activeQueueId, false,
+                            new SwitchResult(SwitchResult.Status.NO_OP, sessionId, snap, "未处于人声分离立体声覆盖状态"), null);
+                }
+                OverrideSnapshot rollback = captureOverrideLocked();
+                boolean shouldRestoreAtmos = singForcedStereoOnCurrentSession
+                        && currentItem != null && currentItem.isSong() && activeQueueId >= 0
+                        && hostSwitchAvailable
+                        && (availableModes.isEmpty() || availableModes.contains(Mode.ATMOS));
+                OverrideSnapshot restoreTarget = preSingOverride;
+                singStereoOnly = false;
+                singForcedStereoOnCurrentSession = false;
+                singTargetStereoMode = null;
+                preSingOverride = null;
+                if (restoreTarget != null) {
+                    overrideState = restoreTarget.override;
+                    manualMode = restoreTarget.manualMode;
+                }
+                if (shouldRestoreAtmos) {
+                    long token = ++reloadTokenSequence;
+                    switching = true;
+                    awaitingReloadSelection = true;
+                    activeReloadToken = token;
+                    revision++;
+                    Snapshot snap = buildSnapshotLocked();
+                    notify = snap;
+                    req = new ReloadRequest(sessionId, token, activeQueueId, true,
+                            new SwitchResult(SwitchResult.Status.APPLIED, sessionId, snap,
+                                    "人声分离已关闭，正在恢复原有杜比音轨策略"),
+                            rollback);
+                } else {
+                    revision++;
+                    Snapshot snap = buildSnapshotLocked();
+                    notify = snap;
+                    req = new ReloadRequest(sessionId, activeReloadToken, activeQueueId, false,
+                            new SwitchResult(SwitchResult.Status.NO_OP, sessionId, snap,
+                                    "人声分离已关闭，已恢复原有音轨选择策略"),
+                            null);
+                }
+            }
+        }
+        if (notify != null) dispatch(notify);
+        return req;
+    }
+
+    private boolean isPlayingDolbyLocked() {
+        if (actualFormat != null) return actualFormat.isDolby();
+        return selectedFormat != null && selectedFormat.isDolby();
+    }
+
+    private Mode findBestStereoModeLocked(Settings.Route preferredAutoRoute) {
+        if (preferredAutoRoute != null) {
+            for (Mode tier : preferredAutoRoute.active()) {
+                if (tier != Mode.ATMOS && availableModes.contains(tier)) return tier;
+            }
+        }
+        for (Mode tier : Settings.TIERS) {
+            if (tier != Mode.ATMOS && availableModes.contains(tier)) return tier;
+        }
+        return null;
+    }
+
+    /**
      * Checks whether a posted host reload is still the latest valid reload for this session.
      */
     boolean isReloadCurrent(long expectedSessionId, long expectedReloadToken, long expectedQueueId) {
@@ -869,6 +1096,10 @@ final class PlaybackSession {
                 this.automaticMode = prev.automaticMode;
                 this.switching = prev.switching;
                 this.awaitingReloadSelection = prev.awaitingReloadSelection;
+                this.singStereoOnly = prev.singStereoOnly;
+                this.singForcedStereoOnCurrentSession = prev.singForcedStereoOnCurrentSession;
+                this.singTargetStereoMode = prev.singTargetStereoMode;
+                this.preSingOverride = prev.preSingOverride;
                 revision++;
                 notify = buildSnapshotLocked();
             }
@@ -888,7 +1119,8 @@ final class PlaybackSession {
 
     private OverrideSnapshot captureOverrideLocked() {
         return new OverrideSnapshot(overrideState, manualMode, controlMode,
-                automaticApplied, automaticMode, switching, awaitingReloadSelection);
+                automaticApplied, automaticMode, switching, awaitingReloadSelection,
+                singStereoOnly, singForcedStereoOnCurrentSession, singTargetStereoMode, preSingOverride);
     }
 
     private void startNewSessionLocked(long queueId, Item item, long windowSeq) {
@@ -907,6 +1139,9 @@ final class PlaybackSession {
         this.awaitingReloadSelection = false;
         this.selectedFormat = null;
         this.actualFormat = null;
+        this.singForcedStereoOnCurrentSession = false;
+        this.singTargetStereoMode = null;
+        this.preSingOverride = null;
     }
 
     private void resetSessionLocked(boolean bumpSessionId) {
@@ -929,6 +1164,9 @@ final class PlaybackSession {
         this.awaitingReloadSelection = false;
         this.selectedFormat = null;
         this.actualFormat = null;
+        this.singForcedStereoOnCurrentSession = false;
+        this.singTargetStereoMode = null;
+        this.preSingOverride = null;
     }
 
     private void hydrateFromPreparedLocked(PreparedPeriod prepared) {
@@ -940,6 +1178,10 @@ final class PlaybackSession {
         this.automaticApplied = prepared.automaticApplied;
         this.automaticMode = prepared.automaticApplied ? prepared.automaticMode : null;
         this.selectedFormat = prepared.selectedFormat;
+        if (this.singStereoOnly && prepared.availableModes.contains(Mode.ATMOS)
+                && prepared.selectedFormat != null && !prepared.selectedFormat.isDolby()) {
+            this.singForcedStereoOnCurrentSession = true;
+        }
     }
 
     private void putPreparedLocked(PreparedPeriod prepared) {
@@ -1013,7 +1255,8 @@ final class PlaybackSession {
                 selectedFormat,
                 canSwitch,
                 reason,
-                lastSelectionRecord
+                lastSelectionRecord,
+                singStereoOnly
         );
     }
 

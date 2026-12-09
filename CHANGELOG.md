@@ -1,5 +1,34 @@
 # 更新日志
 
+## 1.2.0
+
+基于 1.1.2 完整移植并集成开源项目 [Sing for Android](https://github.com/22cms/sing-for-android)（GPL-3.0），为 Apple Music Android 客户端新增独立、默认关闭的**实时人声分离 (Sing)** 模块，支持按需下载推理引擎与模型权重、人声/伴奏独立调节、高通 QNN / GPU / CPU 多后端自动回退、杜比全景声临时切立体声兼容，以及播放器音质标识避让（开关扩展音质标识均生效）。
+
+### 新增实时人声分离 (Sing) 模块
+
+- **独立模块与配置隔离**：在 `Settings` 中新增默认关闭的 `SING` 开关（完全向后兼容既有 `modules-v2` 配置，不迁移不重置现有用户设置），Sing 专属配置独立持久化于 `sing-v1.properties`；不触碰 USB 音频输出与其余既有模块逻辑。
+- **实时音频处理管线与异步加载兼容**：
+  - 复用上游 `StftEngine`、`VrChunking`、`VrDspEngine`、`PcmOutput`、`NativeInferenceBackend` 与 `MnnInferenceBackend`（匹配上游 v1.2 `libsing_dsp.so` JNI ABI），新增支持独立人声/伴奏增益的 `SingStemMixer`、`SingSeparationEngine` 与 `SingAudioProcessor`。
+  - 新增标准 ExoPlayer `AudioProcessor` 动态代理 `SingProxyAudioProcessor`，解决 AM++ 异步加载晚于 `ExoMediaPlayer` / `DefaultAudioSink` 构造导致的原生 `VocalsAudioProcessor == null` 闪退与不生效问题；同时精确读取 `DefaultAudioSink$Configuration` 经 `FloatResamplingAudioProcessor` 后的 `outputSampleRate / outputEncoding / outputPcmFrameSize`，兼容 16-bit、24-bit/32-bit 无损与浮点 PCM。
+  - 修复宿主启动期 `setVocalAttenuationLevel(1.0f)` 覆盖用户人声增益的问题，支持长按歌词页 `VocalAttenuationControl` 弹出独立人声/伴奏双滑块混音浮窗 `SingMixerOverlay`，并保持歌词时钟同步与暂停/恢复/Seek/切歌状态清理。
+- **推理后端与按需资源管理（方案 A）**：
+  - 保持基础插件包轻量，不内嵌大型 `.so` 与模型权重；首次下载模型时按需拉取上游 v1.2 DSP/MNN 库、ONNX Runtime 与 Qualcomm QNN Runtime 并在本地目录执行 SHA-256 / SHA-1 哈希校验与 `0555` 权限配置，下载失败或取消绝不影响 Apple Music 正常播放。
+  - 完整保留内置 6 组模型（含 `Apple Sing (Vi-NNet 原生参考引擎)` / `vi_nnet_fp32.vinet`、UVR-MDX-NET、Kim Inst、VR 3-Band 与 Karaoke 系列）及其精确 Git-LFS SHA-256 校验，支持目录更新检查、进度显示、取消下载与完整性核验。
+  - 针对骁龙 8 Elite / 小米 17（`SM8850` / Hexagon `V81`）等设备优化 QNN 依赖预加载顺序、动态维度钉死与原子化 EP-Context `.onnx` 缓存，NPU 不可用时自动平滑回退至 NNAPI / GPU(MNN) / XNNPACK / CPU。
+- **Dolby Atmos 临时立体声兼容策略**：
+  - 遵循 Apple Music Sing 产品逻辑：仅在用户实际启动实时人声分离时临时覆盖杜比选轨策略并切至普通立体声音轨，停止分离或关闭模块后自动恢复原有杜比策略且不修改任何持久化音质设置；自动处理切歌至预加载杜比曲目与仅提供杜比全景声曲目的安全回退。
+- **音质标识避让（扩展音质标识开/关均生效）**：
+  - 新增 `SingBadgeState` 协调机制：开启实时人声分离时自动隐藏质量徽标（`audio_badge_with_text` / `audio_badge_no_text`），为 Apple Music 原生「唱歌模式已开启 / Sing」胶囊让出槽位；无论是否开启「扩展音质标识」或「音质选择菜单」，均无重叠且关闭分离后精确恢复原音质标识（含 `nativeVariant == 4 / 5` 杜比标识）。
+
+### 开源许可与署名
+
+- 完整保留 Sing for Android（GPL-3.0）、MNN（Apache-2.0）、ONNX Runtime（MIT）与 Qualcomm QNN SDK 的版权及许可声明，详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 与插件包内 `assets/licenses/`。
+
+### 验证说明
+
+- **865 项本地自动化与跨版本检查全部通过**：`MenuAndPlayerBadgeTest`（124 项）、`SettingsChecks`（100 项）、`StreamSelectionChecks`（217 项）、`NativeQualityPageChecks`（57 项）、`UsbOutputChecks`（72 项）、`SingChecks`（243 项，覆盖人声/伴奏混音数学、多格式 PCM 往返、VR 分块、设备探测与后端回退规划、模型目录与 SHA-256 校验、`SingProxyAudioProcessor`、24-bit 无损 float 配置解析、运行库摘要校验、杜比临时切立体声与恢复、音质标识避让双模式协调）及 `HostCompatibilityChecks`（52 项）。
+- **产物体积与 AM++ 1.7.3 真包 ABI 校验**：`AudioEnhancer-1.2.0.zip` 实测 `348,835 B`（`code.jar` `335,728 B`，`classes.dex` `689,880 B` / `671` 类）；通过 AM++ `PluginStore` `validateCode` / `validateDex` 包规则校验，且对 `AM-plus-plus-v1.7.3.apk` 的 DEX ABI 校验为 **`0 missing types, 0 missing methods, 0 missing fields`**。
+
 ## 1.1.2
 
 基于 1.1.1 针对 Apple Music Android 的高解析 `Float PCM` 管线深化 Android 14+ 实验性 USB Bit-perfect 输出兼容性（PoC 4），并新增面向 AM++ 宿主的 USB 用户态独占输出方案 C（Hybrid `C1 + C3-FD`）技术提案文档。

@@ -50,6 +50,7 @@
   "androidx.savedstate/savedstate-android": "1.4.0",
   "androidx.savedstate/savedstate-compose": "1.4.0",
   "androidx.savedstate/savedstate-compose-android": "1.4.0",
+  "com.microsoft.onnxruntime/onnxruntime-android-qnn": "1.29.0",
   "org.jetbrains/annotations": "26.0.1",
   "org.jetbrains.androidx.lifecycle/lifecycle-common": "2.11.0",
   "org.jetbrains.androidx.lifecycle/lifecycle-common-jvm": "2.11.0",
