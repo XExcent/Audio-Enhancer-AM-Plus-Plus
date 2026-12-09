@@ -1,5 +1,25 @@
 # 更新日志
 
+## 1.2.3
+
+参考上游 [Sing for Android](https://github.com/22cms/sing-for-android) 在零新增外部依赖前提下，以 Material 3 Expressive（M3E）设计语言完整重写「人声分离」前端与模型管理交互，并同步翻新播放器内长按混音浮窗。
+
+### 「人声分离」M3E 前端与交互逻辑重写
+
+- **零依赖 M3E 组件库与动态配色**：新增 `SingM3eComponents`，在 Android 12+ 自动读取系统 Material You 动态调色板（旧系统回退经典 Apple Music Sing 深/浅配色），纯 Compose / Canvas 实现分组圆角卡片（`SingGroupedSection`）、物理弹簧动效、带勾选图标的 M3E 开关、Connected ButtonGroup 联动胶囊按钮、粗轨道滑块、波浪下载进度条（Wavy Progress）、单选按钮、筛选 Chip 与全套矢量图标。
+- **独立「选择模型」子页面**：拆出独立 `SingModelSelectionScreen`，支持按「人声输出 / 伴奏输出 / 保留和声 / 模型架构（MDX-NET、VR 3-Band、Vi-NNet）」筛选；每组模型支持折叠/弹簧展开全部版本、多引擎 **ONNX / MNN 标签页切换**、全精度（`FP16` / `QDQ16` / `FP32` / `Native`）自由选择、行内波浪进度下载与取消、删除管理、在线检查目录更新以及硬件加速建议卡。
+- **主页面逻辑完善与模型自适应联动**：
+  - 顶部状态与当前模型分组卡 + 快捷操作栏（开启/停止分离、选择模型、校验模型）+ 实时混音双滑块与单行 Connected 预设按钮。
+  - 「分离设置」补齐暴露「允许完全消除人声」与「平滑人声过渡」全部 4 项开关。
+  - 「性能与硬件加速」按当前选中模型类型自适应联动（Vi-NNet 自动隐藏硬件目标与 MNN 精度，ONNX 自动隐藏 MNN 精度），硬件目标改用 Connected ButtonGroup 并配动态说明，CPU 线程数改用步进滑块。
+  - 新增上游同款「处理管线与引擎详情」技术卡；子页返回复用 `SettingsPageWindow` 原生 `OnBackPressedCallback`，兼容预测式返回且零 `BackHandlerKt` 依赖。
+- **播放器内长按混音浮窗翻新**：`SingMixerOverlay` 升级为 M3E 深色圆角底部面板（顶部把手、动态取色胶囊分离开关、粗轨道滑块与实时高亮 Connected 4 分段预设）。
+
+### 验证说明
+
+- **879 项本地自动化与跨版本检查全部通过**：`MenuAndPlayerBadgeTest`（151 项）、`SettingsChecks`（79 项）、`StreamSelectionChecks`（217 项）、`NativeQualityPageChecks`（57 项）、`UsbOutputChecks`（72 项）、`SingChecks`（251 项）与 `HostCompatibilityChecks`（52 项）。
+- **产物体积与 AM++ 1.7.3 真包 ABI 校验**：`AudioEnhancer-1.2.3.zip` 实测 `431,577 B`（`code.jar` `418,931 B`，`classes.dex` `864,444 B` / `838` 类）；通过 AM++ `PluginStore` `validateCode` / `validateDex` 包规则校验，且对 `AM-plus-plus-v1.7.3.apk` 的 DEX ABI 校验为 **`0 missing types, 0 missing methods, 0 missing fields`**。
+
 ## 1.2.2
 
 基于 1.2.0 全面打磨播放器音质菜单交互、液态玻璃多插件/多样式跟随、软键盘误弹出修复以及人声分离页面体验。

@@ -30,6 +30,33 @@ data class SingModelVersion(
     val isMnn: Boolean get() = format.equals("mnn", ignoreCase = true) || fileName.endsWith(".mnn", true)
     val isVinet: Boolean get() = format.equals("vinet", ignoreCase = true) || fileName.endsWith(".vinet", true)
     val sizeMb: Double get() = sizeBytes.toDouble() / (1024.0 * 1024.0)
+
+    val engineKey: String
+        get() = when {
+            isVinet -> "native"
+            isMnn -> "mnn"
+            else -> "onnx"
+        }
+
+    val engineBadge: String
+        get() = when {
+            isVinet -> "Native"
+            isMnn -> "MNN"
+            else -> "ONNX"
+        }
+
+    val precisionBadge: String
+        get() = precision.uppercase()
+
+    val shortDisplayTitle: String
+        get() = when {
+            isVinet -> "Native NEON (FP32)"
+            precision.equals("qdq16", ignoreCase = true) -> "$engineBadge INT16 QDQ"
+            else -> "$engineBadge ${precision.uppercase()}"
+        }
+
+    val sizeFormatted: String
+        get() = if (sizeBytes > 0L) String.format(java.util.Locale.US, "%.1f MB", sizeMb) else "未知大小"
 }
 
 data class SingModelEntry(
@@ -47,6 +74,25 @@ data class SingModelEntry(
     val sampleRate: Int,
     val versions: List<SingModelVersion>
 ) {
+    val isDefaultModel: Boolean
+        get() = id.equals("uvr_mdxnet_1", ignoreCase = true)
+
+    val isViNNetModel: Boolean
+        get() = isTimeDomain || id.startsWith("apple_sing", ignoreCase = true) ||
+            versions.any { it.isVinet }
+
+    val familyName: String
+        get() = when {
+            isViNNetModel -> "Vi-NNet"
+            isVrModel -> "VR 3-Band"
+            else -> "MDX-NET"
+        }
+
+    val targetStemKey: String
+        get() = if (isInstrumental) "instrumental" else "vocal"
+
+    val targetStemLabel: String
+        get() = if (isInstrumental) "伴奏输出" else "人声输出"
     fun toModelSpec(version: SingModelVersion): SingModelSpec = SingModelSpec(
         id = id,
         name = name,

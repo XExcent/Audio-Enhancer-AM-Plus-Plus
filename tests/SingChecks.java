@@ -45,6 +45,7 @@ public final class SingChecks {
         testLosslessFloatConfigurationExtraction();
         testRuntimeArtifactDigests();
         testSingBadgeAvoidanceModes();
+        testModelCatalogUiMetadata();
         System.out.println(checks + " Sing integration checks passed");
     }
 
@@ -649,6 +650,31 @@ public final class SingChecks {
             check(!SingBadgeState.isManagedView(fakeView), "managed view unmarked");
         }
         check(!SingBadgeState.getHasActiveBadgeBinder(), "badge binder ownership released cleanly");
+    }
+
+    private static void testModelCatalogUiMetadata() {
+        SingCatalogSnapshot cat = SingModelCatalog.builtInCatalog();
+        SingModelEntry mdx = cat.findModel("uvr_mdxnet_1");
+        SingModelEntry vr = cat.findModel("vr_3b_44100");
+        SingModelEntry vinet = cat.findModel("apple_sing");
+        check(mdx != null && mdx.isDefaultModel(), "uvr_mdxnet_1 marked as default recommended model");
+        check("MDX-NET".equals(mdx.getFamilyName()) && "vocal".equals(mdx.getTargetStemKey()),
+            "uvr_mdxnet_1 family & stem metadata");
+        check(vr != null && "VR 3-Band".equals(vr.getFamilyName()), "vr_3b_44100 family metadata");
+        check(vinet != null && vinet.isViNNetModel() && "Vi-NNet".equals(vinet.getFamilyName()),
+            "apple_sing Vi-NNet family metadata");
+        SingModelVersion fp16Onnx = cat.findVersion("uvr_mdxnet_1", "UVR_MDXNET_1_9703_fp16.onnx");
+        SingModelVersion qdqOnnx = cat.findVersion("uvr_mdxnet_1", "UVR_MDXNET_1_9703_qdq16.onnx");
+        SingModelVersion fp16Mnn = cat.findVersion("uvr_mdxnet_1", "UVR_MDXNET_1_9703_fp16.mnn");
+        SingModelVersion vinetVer = cat.findVersion("apple_sing", "vi_nnet_fp32.vinet");
+        check(fp16Onnx != null && "onnx".equals(fp16Onnx.getEngineKey()) && "ONNX FP16".equals(fp16Onnx.getShortDisplayTitle()),
+            "ONNX FP16 version display metadata");
+        check(qdqOnnx != null && "ONNX INT16 QDQ".equals(qdqOnnx.getShortDisplayTitle()),
+            "ONNX QDQ16 version display metadata");
+        check(fp16Mnn != null && "mnn".equals(fp16Mnn.getEngineKey()) && "MNN".equals(fp16Mnn.getEngineBadge()),
+            "MNN FP16 version display metadata");
+        check(vinetVer != null && "native".equals(vinetVer.getEngineKey()) && "Native".equals(vinetVer.getEngineBadge()),
+            "Vi-NNet Native version display metadata");
     }
 
     private static void deleteRecursively(File f) {

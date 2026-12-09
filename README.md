@@ -1,10 +1,10 @@
 # AM++ 音质增强（Audio Enhancer）
 
-为 Android 版 Apple Music 提供模块化音质与播放体验增强的 [AM++](https://github.com/Zennmn/AM-plus-plus) 插件（插件 ID：`com.excent.audioenhancer`，作者：Excent，当前版本：**1.2.2**）。
+为 Android 版 Apple Music 提供模块化音质与播放体验增强的 [AM++](https://github.com/Zennmn/AM-plus-plus) 插件（插件 ID：`com.excent.audioenhancer`，作者：Excent，当前版本：**1.2.3**）。
 
 适配 **Apple Music 7.0.x–7.1.0-beta**（通过结构化 DEX 解析与单模块平滑降级，兼容 `-repackageclasses ""` 等包结构变化版本）与 **AM++ 1.6.9–1.7.3+**。
 
-[下载 1.2.2 插件包](AudioEnhancer-1.2.2.zip?raw=true) · [更新日志](CHANGELOG.md) · [第三方许可说明](THIRD_PARTY_NOTICES.md) · [长按音质菜单选型](docs/长按音质菜单选型.md) · [USB 独占宿主方案 C 提案](docs/USB独占模式-AM++宿主方案C提案.md)
+[下载 1.2.3 插件包](AudioEnhancer-1.2.3.zip?raw=true) · [更新日志](CHANGELOG.md) · [第三方许可说明](THIRD_PARTY_NOTICES.md) · [长按音质菜单选型](docs/长按音质菜单选型.md) · [USB 独占宿主方案 C 提案](docs/USB独占模式-AM++宿主方案C提案.md)
 
 ---
 
@@ -51,11 +51,11 @@
 
 ### 3. 人声分离
 
-基于开源项目 [Sing for Android](https://github.com/22cms/sing-for-android)（GPL-3.0）完整移植，独立配置持久化于 `sing-v1.properties`：
+基于开源项目 [Sing for Android](https://github.com/22cms/sing-for-android)（GPL-3.0）完整移植，采用零外部依赖自绘的 **Material 3 Expressive（M3E）** 前端界面（Android 12+ 支持系统 Material You 动态配色）与独立配置持久化（`sing-v1.properties`）：
 
-- **实时人声分离与独立混音**：支持人声音量与伴奏音量独立 `0–100%` 实时调节，提供单行四分段快捷预设（**纯伴奏 / 跟唱 / 原唱 / 纯人声**）、**保留侧边和声 (Preserve Side)** 与 **原生滑块双向调节（伴奏 ↔ 清唱）**；在 Apple Music 歌词页长按麦克风按钮可调出双滑块独立混音浮窗。
-- **多后端硬件加速与回退**：支持自动选择、高通 **QNN / Hexagon HTP (NPU)**（针对骁龙 8 Elite / SM8850 等优化依赖预加载、动态维度钉死与原子化 EP-Context 缓存）、**NNAPI**、**GPU (MNN)**、**XNNPACK** 与 **CPU**（支持线程数设置、节能缓冲限速 Eco Mode 与 MNN FP16 低精度加速）。NPU 不可用时平滑回退，绝不阻塞正常播放。
-- **按需下载与完整性校验**：基础插件包保持轻量，不打包大型 `.so` 或权重文件。首次下载模型时按需拉取上游 DSP/MNN 运行库、ONNX Runtime 与 Qualcomm QNN Runtime 并完成 SHA-256 / SHA-1 校验。内置 6 组模型（含 `Apple Sing (Vi-NNet 原生参考引擎)` 与 UVR-MDX-NET / Kim Inst / VR 3-Band / Karaoke 系列），支持在线检查目录更新、下载进度显示、随时取消与模型完整性校验；下载失败或文件损坏不会影响 Apple Music 正常播放。
+- **实时人声分离与独立混音**：支持人声音量与伴奏音量独立 `0–100%` 实时调节，提供单行 M3E Connected ButtonGroup 快捷预设（**纯伴奏 / 跟唱 / 原唱 / 纯人声**），支持 **保留侧边和声**、**双向滑块模式（伴奏 ↔ 清唱）**、**允许完全消除人声** 与 **平滑人声过渡**；在 Apple Music 歌词页长按麦克风按钮可调出 M3E 深色圆角双滑块混音浮窗。
+- **独立「选择模型」页与按需下载**：基础插件包保持轻量，不打包大型 `.so` 或权重文件。独立模型选择子页支持按人声/伴奏输出、保留和声与架构家族（`MDX-NET` / `VR 3-Band` / `Vi-NNet`）筛选，每组模型支持折叠/展开全部版本与 **ONNX / MNN 引擎标签切换**，自由选择 `FP16 / QDQ16 / FP32 / Native` 精度并支持行内波浪进度条下载、取消、在线目录更新检查与 SHA-256 完整性校验。内置 6 组模型（含 `Apple Sing (Vi-NNet 原生参考引擎)` 与 UVR-MDX-NET / Kim Inst / VR 3-Band / Karaoke 系列）；下载失败或文件损坏绝不影响 Apple Music 正常播放。
+- **多后端硬件加速与模型自适应联动**：性能设置根据所选模型自动隐藏不适用项（Vi-NNet 隐藏硬件目标与 MNN 精度，ONNX 隐藏 MNN 精度），硬件目标采用 Connected ButtonGroup 一键切换（**自动 / 高通 QNN Hexagon NPU / GPU / NNAPI / CPU**）并配 CPU 推理线程数步进滑块、节能缓冲限速（Eco Mode）与处理管线/引擎详情卡。NPU 不可用时平滑回退，绝不阻塞正常播放。
 - **Dolby Atmos 兼容策略**：遵循 Apple Music Sing 产品逻辑——仅在用户实际启动实时人声分离时临时切换至普通立体声音轨，停止分离或关闭模块后自动恢复用户原有杜比策略，不改动任何持久化音质配置；若歌曲仅有杜比全景声音轨则明确提示并安全回退。
 - **播放管线兼容**：通过 ExoPlayer `AudioProcessor` 动态代理适配 AM++ 异步加载与 16-bit / 24-bit / 32-bit / Float PCM 输出，支持暂停、恢复、Seek、切歌与队列切换并尽可能保持歌词同步。
 
@@ -72,7 +72,7 @@
 
 ## 安装与使用
 
-1. 下载最新插件包 [AudioEnhancer-1.2.2.zip](AudioEnhancer-1.2.2.zip?raw=true) 到手机。
+1. 下载最新插件包 [AudioEnhancer-1.2.3.zip](AudioEnhancer-1.2.3.zip?raw=true) 到手机。
 2. 打开 **AM++** → 插件管理 → 导入 ZIP 并启用「音质增强」。
 3. 按宿主提示重启 Apple Music，进入 AM++ 插件设置页面，按需开启所需模块：
    - 使用自动选轨：进入「音质选择增强」，启用模块并为对应网络/下载场景勾选排序音质档位后点击「确定」。
@@ -87,22 +87,22 @@
 
 ```powershell
 python build.py --sdk <SDK目录> --gradle-cache <files-2.1目录>
-python tests/run.py --sdk <SDK目录> --gradle-cache <files-2.1目录> --plugin-zip AudioEnhancer-1.2.2.zip --ampp-apk <AM-plus-plus-v1.7.3.apk>
+python tests/run.py --sdk <SDK目录> --gradle-cache <files-2.1目录> --plugin-zip AudioEnhancer-1.2.3.zip --ampp-apk <AM-plus-plus-v1.7.3.apk>
 ```
 
-`build.py` 会编译全部 Kotlin / Compose / Java 源码，执行 R8 优化压缩（`--release --min-api 26`，规则见 `proguard-rules.pro`），并打包生成 `AudioEnhancer-1.2.2.zip`（内含 `plugin.json`、`code.jar`、`assets/licenses/LICENSE` 与 `assets/licenses/THIRD_PARTY_NOTICES.md`）。
+`build.py` 会编译全部 Kotlin / Compose / Java 源码，执行 R8 优化压缩（`--release --min-api 26`，规则见 `proguard-rules.pro`），并打包生成 `AudioEnhancer-1.2.3.zip`（内含 `plugin.json`、`code.jar`、`assets/licenses/LICENSE` 与 `assets/licenses/THIRD_PARTY_NOTICES.md`）。
 
-### 当前版本验证结果（v1.2.2）
+### 当前版本验证结果（v1.2.3）
 
-- **全量本地自动化检查（共 871 项全部通过）**：
+- **全量本地自动化检查（共 879 项全部通过）**：
   - `MenuAndPlayerBadgeTest`：151 项（快捷/更快菜单交互、原生规格排版、扩展标识、Kifranei/AM++ 清透与常规液态玻璃优先级）
   - `SettingsChecks`：79 项（配置持久化、默认值、旧键向后兼容与保存提示）
   - `StreamSelectionChecks`：217 项（选轨优先级、手动切换、重载与格式识别及生命周期回滚）
   - `NativeQualityPageChecks`：57 项（原生一/二级设置页接管与跳过边界）
   - `UsbOutputChecks`：72 项（`Float PCM` 零误差对齐、小端/大端非破坏转换与写入映射）
-  - `SingChecks`：243 项（人声/伴奏混音数学、多格式 PCM、VR 分块、设备探测与后端回退、模型目录与 SHA-256 校验、ExoPlayer `AudioProcessor` 代理、杜比临时切立体声与音质标识避让）
+  - `SingChecks`：251 项（人声/伴奏混音数学、多格式 PCM、VR 分块、设备探测与后端回退、模型目录与 UI 元数据、SHA-256 校验、ExoPlayer `AudioProcessor` 代理、杜比临时切立体声与音质标识避让）
   - `HostCompatibilityChecks`：52 项（跨版本结构化 DEX 解析、`settings2` 兼容、材质策略与模块降级回归）
-- **产物体积与 ABI 校验**：`AudioEnhancer-1.2.2.zip` 实测 `356,171 B`（`code.jar` `342,911 B`，`classes.dex` `700,604 B` / `675` 类）；通过 AM++ `PluginStore.validateCode` / `validateDex` 规则校验，对 `AM-plus-plus-v1.7.3.apk` 的 DEX ABI 校验为 **`0 missing types, 0 missing methods, 0 missing fields`**。
+- **产物体积与 ABI 校验**：`AudioEnhancer-1.2.3.zip` 实测 `431,577 B`（`code.jar` `418,931 B`，`classes.dex` `864,444 B` / `838` 类）；通过 AM++ `PluginStore.validateCode` / `validateDex` 规则校验，对 `AM-plus-plus-v1.7.3.apk` 的 DEX ABI 校验为 **`0 missing types, 0 missing methods, 0 missing fields`**。
 
 ---
 

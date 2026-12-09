@@ -97,55 +97,70 @@ internal class QualitySettings(
         val onSettingsChanged: () -> Unit = {
             if (!closed) revision++
         }
-        val opened = SettingsPageWindow.open(
-            context = context,
-            title = destination.title,
-            onClosed = {
-                activeWindow = null
-                if (!closed) revision++
-            },
-        ) { bottomPadding, nestedScroll, wide ->
-            when (destination) {
-                SettingsModuleDestination.QUALITY -> QualityModulePage(
-                    plugin = plugin,
-                    toast = toast,
-                    bottomPadding = bottomPadding,
-                    nestedScroll = nestedScroll,
-                    wide = wide,
-                    onSettingsChanged = onSettingsChanged,
-                )
-                SettingsModuleDestination.USB -> UsbModulePage(
-                    plugin = plugin,
-                    toast = toast,
-                    bottomPadding = bottomPadding,
-                    nestedScroll = nestedScroll,
-                    wide = wide,
-                    onSettingsChanged = onSettingsChanged,
-                )
-                SettingsModuleDestination.MENU -> MenuModulePage(
-                    plugin = plugin,
-                    toast = toast,
-                    bottomPadding = bottomPadding,
-                    nestedScroll = nestedScroll,
-                    wide = wide,
-                    onSettingsChanged = onSettingsChanged,
-                )
-                SettingsModuleDestination.TOAST -> ToastModulePage(
-                    plugin = plugin,
-                    toast = toast,
-                    bottomPadding = bottomPadding,
-                    nestedScroll = nestedScroll,
-                    wide = wide,
-                    onSettingsChanged = onSettingsChanged,
-                )
-                SettingsModuleDestination.SING -> SingModulePage(
-                    plugin = plugin,
-                    toast = toast,
-                    bottomPadding = bottomPadding,
-                    nestedScroll = nestedScroll,
-                    wide = wide,
-                    onSettingsChanged = onSettingsChanged,
-                )
+        val opened = if (destination == SettingsModuleDestination.SING) {
+            SettingsPageWindow.open(
+                context = context,
+                title = destination.title,
+                onClosed = {
+                    activeWindow = null
+                    if (!closed) revision++
+                },
+                customChrome = true,
+                customContent = { bottomPadding, onBack, setBackInterceptor ->
+                    SingModulePage(
+                        plugin = plugin,
+                        toast = toast,
+                        bottomPadding = bottomPadding,
+                        onBack = onBack,
+                        setBackInterceptor = setBackInterceptor,
+                        onSettingsChanged = onSettingsChanged,
+                    )
+                },
+            )
+        } else {
+            SettingsPageWindow.open(
+                context = context,
+                title = destination.title,
+                onClosed = {
+                    activeWindow = null
+                    if (!closed) revision++
+                },
+            ) { bottomPadding, nestedScroll, wide ->
+                when (destination) {
+                    SettingsModuleDestination.QUALITY -> QualityModulePage(
+                        plugin = plugin,
+                        toast = toast,
+                        bottomPadding = bottomPadding,
+                        nestedScroll = nestedScroll,
+                        wide = wide,
+                        onSettingsChanged = onSettingsChanged,
+                    )
+                    SettingsModuleDestination.USB -> UsbModulePage(
+                        plugin = plugin,
+                        toast = toast,
+                        bottomPadding = bottomPadding,
+                        nestedScroll = nestedScroll,
+                        wide = wide,
+                        onSettingsChanged = onSettingsChanged,
+                    )
+                    SettingsModuleDestination.MENU -> MenuModulePage(
+                        plugin = plugin,
+                        toast = toast,
+                        bottomPadding = bottomPadding,
+                        nestedScroll = nestedScroll,
+                        wide = wide,
+                        onSettingsChanged = onSettingsChanged,
+                    )
+                    SettingsModuleDestination.TOAST -> ToastModulePage(
+                        plugin = plugin,
+                        toast = toast,
+                        bottomPadding = bottomPadding,
+                        nestedScroll = nestedScroll,
+                        wide = wide,
+                        onSettingsChanged = onSettingsChanged,
+                    )
+                    SettingsModuleDestination.SING -> Unit
+                }
             }
         }
         if (opened != null) {

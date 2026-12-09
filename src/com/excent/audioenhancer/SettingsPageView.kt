@@ -24,6 +24,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -151,7 +154,9 @@ internal class SettingsPageWindow private constructor(
             context: Context,
             title: String,
             onClosed: () -> Unit,
-            content: @Composable (bottomPadding: Dp, nestedScroll: NestedScrollConnection, wide: Boolean) -> Unit,
+            customChrome: Boolean = false,
+            customContent: (@Composable (bottomPadding: Dp, onBack: () -> Unit, setBackInterceptor: ((() -> Boolean)?) -> Unit) -> Unit)? = null,
+            content: @Composable (bottomPadding: Dp, nestedScroll: NestedScrollConnection, wide: Boolean) -> Unit = { _, _, _ -> },
         ): SettingsPageWindow? {
             val activity = PlayerBadgeResources.findActivity(context) ?: return null
             if (activity.isFinishing || activity.isDestroyed) return null
@@ -179,7 +184,12 @@ internal class SettingsPageWindow private constructor(
             val pageEntered = mutableStateOf(false)
             val configuration = mutableStateOf(initialConfig)
             var windowHandle: SettingsPageWindow? = null
-            val requestBack: () -> Unit = { windowHandle?.requestClose() }
+            var backInterceptor: (() -> Boolean)? = null
+            val requestBack: () -> Unit = {
+                if (backInterceptor?.invoke() != true) {
+                    windowHandle?.requestClose()
+                }
+            }
 
             // Fallback callback sits below NavDisplay's PredictiveBackHandlerWithSessions while backStack.size > 1,
             // and absorbs stray back presses during exit settle so the pop transition cannot be cut off.
@@ -252,11 +262,26 @@ internal class SettingsPageWindow private constructor(
                                         }
                                     }
                                     Box(Modifier.fillMaxSize()) {
-                                        SettingsWindowScaffold(
-                                            title = title,
-                                            onBack = requestBack,
-                                            content = content,
-                                        )
+                                        if (customChrome && customContent != null) {
+                                            val navBottom = WindowInsets.navigationBars
+                                                .asPaddingValues()
+                                                .calculateBottomPadding()
+                                            Box(
+                                                Modifier
+                                                    .fillMaxSize()
+                                                    .imePadding(),
+                                            ) {
+                                                customContent(navBottom, requestBack) { interceptor ->
+                                                    backInterceptor = interceptor
+                                                }
+                                            }
+                                        } else {
+                                            SettingsWindowScaffold(
+                                                title = title,
+                                                onBack = requestBack,
+                                                content = content,
+                                            )
+                                        }
                                         if (popRequested.value) {
                                             Box(Modifier.matchParentSize().pointerInput(Unit) {
                                                 awaitPointerEventScope {
