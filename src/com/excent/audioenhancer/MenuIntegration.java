@@ -149,8 +149,8 @@ public final class MenuIntegration implements AutoCloseable {
                 settings.enabled(Settings.Feature.EXTENDED_BADGE),
                 settings.enabled(Settings.Feature.QUICK_MENU),
                 settings.enabled(Settings.Feature.FAST_MENU),
-                settings.enabled(Settings.Feature.QUICK_ANIMATION),
-                settings.enabled(Settings.Feature.FAST_ANIMATION),
+                false,
+                false,
                 settings.enabled(Settings.Feature.LIQUID_GLASS_MENU));
     }
 
@@ -368,16 +368,23 @@ public final class MenuIntegration implements AutoCloseable {
         return new MenuPlaybackSnapshot(rendered, candidates, takeover, s.switchable, s.switchUnavailableReason, s.sessionId);
     }
 
-    private static String formatCandidateSubtitle(PlaybackSession.FormatInfo cf) {
-        List<String> parts = new ArrayList<>(4);
-        if (cf.bitDepth > 0) parts.add(cf.bitDepth + "-bit");
+    static String formatCandidateSubtitle(PlaybackSession.FormatInfo cf) {
+        List<String> parts = new ArrayList<>(3);
+        String khzText = null;
         if (cf.sampleRate > 0) {
             float khz = cf.sampleRate / 1000f;
-            parts.add((khz % 1f == 0f ? Integer.toString((int) khz) : String.format(Locale.US, "%.1f", khz)) + " kHz");
+            khzText = (khz % 1f == 0f ? Integer.toString((int) khz) : String.format(Locale.US, "%.1f", khz)) + " kHz";
         }
-        if (cf.bitrate > 0) parts.add((cf.bitrate / 1000) + " kb/s");
+        if (cf.bitDepth > 0 && khzText != null) {
+            parts.add(cf.bitDepth + " 位/" + khzText);
+        } else if (cf.bitDepth > 0) {
+            parts.add(cf.bitDepth + " 位");
+        } else if (khzText != null) {
+            parts.add(khzText);
+        }
         String codec = AudioFormatUtil.displayCodec(cf.mimeType, cf.codecs, "alac");
         if (codec != null && !codec.isEmpty()) parts.add(codec);
+        if (cf.bitrate > 0) parts.add((cf.bitrate / 1000) + " kb/s");
         return String.join(" · ", parts);
     }
 

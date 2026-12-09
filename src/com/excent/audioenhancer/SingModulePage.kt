@@ -1,12 +1,24 @@
 package com.excent.audioenhancer
 
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -15,12 +27,27 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import java.util.function.Consumer
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -46,6 +73,7 @@ internal fun SingModulePage(
     onSettingsChanged: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     var saved by remember { mutableStateOf(plugin.currentSettings()) }
     var moduleStatus by remember { mutableStateOf(safeModuleStatus(plugin, Settings.Feature.SING)) }
     var busy by remember { mutableStateOf(false) }
@@ -88,8 +116,8 @@ internal fun SingModulePage(
         // 1. Master switch
         Card(Modifier.fillMaxWidth()) {
             SwitchPreference(
-                title = "启用人声分离模块 (Sing)",
-                summary = "基于开源 Sing for Android 移植。默认关闭；仅启用模块不会影响杜比全景声播放，也不会强制下载模型。",
+                title = "启用人声分离",
+                summary = "默认关闭；仅在开启实时分离时生效，不会强制下载模型。",
                 checked = singEnabled,
                 enabled = !busy,
                 onCheckedChange = { nextEnabled ->
@@ -170,30 +198,57 @@ internal fun SingModulePage(
                 )
             }
 
+            val presets = listOf(
+                Triple("纯伴奏", 0.0f, 1.0f),
+                Triple("跟唱", 0.15f, 1.0f),
+                Triple("原唱", 1.0f, 1.0f),
+                Triple("纯人声", 1.0f, 0.0f),
+            )
             Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Button(
-                    modifier = Modifier.weight(1f),
-                    enabled = singEnabled,
-                    onClick = { plugin.singController()?.setStemVolumes(0.0f, 1.0f) },
-                ) { Text("纯伴奏") }
-                Button(
-                    modifier = Modifier.weight(1f),
-                    enabled = singEnabled,
-                    onClick = { plugin.singController()?.setStemVolumes(0.15f, 1.0f) },
-                ) { Text("跟唱") }
-                Button(
-                    modifier = Modifier.weight(1f),
-                    enabled = singEnabled,
-                    onClick = { plugin.singController()?.setStemVolumes(1.0f, 1.0f) },
-                ) { Text("原唱") }
-                Button(
-                    modifier = Modifier.weight(1f),
-                    enabled = singEnabled,
-                    onClick = { plugin.singController()?.setStemVolumes(1.0f, 0.0f) },
-                ) { Text("纯人声") }
+                val curV = singState.config.vocalVolume
+                val curA = singState.config.accompanimentVolume
+                presets.forEach { (label, pv, pa) ->
+                    val active = abs(curV - pv) <= 0.02f && abs(curA - pa) <= 0.02f
+                    val chipShape = RoundedCornerShape(12.dp)
+                    val bgColor = if (active) {
+                        MiuixTheme.colorScheme.primary
+                    } else {
+                        MiuixTheme.colorScheme.secondaryContainer
+                    }
+                    val fgColor = if (active) {
+                        MiuixTheme.colorScheme.onPrimary
+                    } else {
+                        MiuixTheme.colorScheme.onSecondaryContainer
+                    }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(40.dp)
+                            .alpha(if (singEnabled) 1f else 0.45f)
+                            .clip(chipShape)
+                            .background(bgColor, chipShape)
+                            .clickable(enabled = singEnabled, role = Role.Button) {
+                                plugin.singController()?.setStemVolumes(pv, pa)
+                            }
+                            .padding(horizontal = 4.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = label,
+                            color = fgColor,
+                            fontSize = 13.sp,
+                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
             }
         }
 
@@ -232,15 +287,6 @@ internal fun SingModulePage(
                         reloadBackend = true
                     )
                     toast.show(msg)
-                },
-            )
-            SwitchPreference(
-                title = "杜比全景声临时切至立体声",
-                summary = "仅在启动实时人声分离时临时覆盖杜比选轨策略，关闭人声分离后自动恢复原有杜比设置（不修改持久化配置）。",
-                checked = singState.config.autoSwitchAtmosToStereo,
-                enabled = singEnabled && !busy,
-                onCheckedChange = { checked ->
-                    plugin.singController()?.updateConfig({ it.copy(autoSwitchAtmosToStereo = checked) })
                 },
             )
             SwitchPreference(
@@ -418,6 +464,151 @@ internal fun SingModulePage(
 
         SettingsNoticeText(
             text = "提示：首次下载模型时将同步按需拉取上游 Sing for Android v1.2 DSP/MNN 运行库与 ONNX Runtime / 高通 QNN 运行库并执行哈希校验。下载失败或模型损坏绝不会影响 Apple Music 正常播放。",
+        )
+
+        // 5. Upstream project credit card (clickable GitHub link)
+        Card(Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "关于此功能",
+                    style = MiuixTheme.textStyles.body2,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable(role = Role.Button) {
+                            openUpstreamProjectLink(context, toast)
+                        }
+                        .padding(vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    GitHubMarkIcon(
+                        tint = MiuixTheme.colorScheme.onSurface,
+                        modifier = Modifier.size(26.dp),
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = "Sing for Android",
+                            style = MiuixTheme.textStyles.title4,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = "Original project by 22cms · GPL-3.0",
+                            style = MiuixTheme.textStyles.body2,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    ExternalLinkIcon(
+                        tint = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                Text(
+                    text = "本功能移植自 Sing for Android，并针对 AM++ 音质增强进行了适配与修改。",
+                    style = MiuixTheme.textStyles.body2,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                )
+            }
+        }
+    }
+}
+
+private const val UPSTREAM_SING_GITHUB_URL = "https://github.com/22cms/sing-for-android"
+
+private fun openUpstreamProjectLink(context: Context, toast: SettingsToastPresenter) {
+    val opened = runCatching {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(UPSTREAM_SING_GITHUB_URL)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+        true
+    }.getOrDefault(false)
+    if (!opened) {
+        toast.show("无法打开链接：$UPSTREAM_SING_GITHUB_URL")
+    }
+}
+
+@Composable
+private fun GitHubMarkIcon(tint: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier) {
+        val sx = size.width / 24f
+        val sy = size.height / 24f
+        val path = Path().apply {
+            // Simplified GitHub Octocat silhouette (24x24 viewBox)
+            moveTo(12f * sx, 2f * sy)
+            cubicTo(6.48f * sx, 2f * sy, 2f * sx, 6.58f * sy, 2f * sx, 12.26f * sy)
+            cubicTo(2f * sx, 16.79f * sy, 4.87f * sx, 20.63f * sy, 8.84f * sx, 21.99f * sy)
+            cubicTo(9.34f * sx, 22.08f * sy, 9.52f * sx, 21.77f * sy, 9.52f * sx, 21.50f * sy)
+            cubicTo(9.52f * sx, 21.26f * sy, 9.51f * sx, 20.46f * sy, 9.51f * sx, 19.61f * sy)
+            cubicTo(6.73f * sx, 20.23f * sy, 6.14f * sx, 18.41f * sy, 6.14f * sx, 18.41f * sy)
+            cubicTo(5.68f * sx, 17.23f * sy, 5.03f * sx, 16.92f * sy, 5.03f * sx, 16.92f * sy)
+            cubicTo(4.12f * sx, 16.29f * sy, 5.10f * sx, 16.30f * sy, 5.10f * sx, 16.30f * sy)
+            cubicTo(6.10f * sx, 16.37f * sy, 6.63f * sx, 17.36f * sy, 6.63f * sx, 17.36f * sy)
+            cubicTo(7.52f * sx, 18.92f * sy, 8.97f * sx, 18.47f * sy, 9.54f * sx, 18.21f * sy)
+            cubicTo(9.63f * sx, 17.55f * sy, 9.89f * sx, 17.10f * sy, 10.18f * sx, 16.84f * sy)
+            cubicTo(7.96f * sx, 16.58f * sy, 5.62f * sx, 15.70f * sy, 5.62f * sx, 11.77f * sy)
+            cubicTo(5.62f * sx, 10.65f * sy, 6.01f * sx, 9.74f * sy, 6.65f * sx, 9.02f * sy)
+            cubicTo(6.55f * sx, 8.76f * sy, 6.20f * sx, 7.72f * sy, 6.75f * sx, 6.31f * sy)
+            cubicTo(6.75f * sx, 6.31f * sy, 7.59f * sx, 6.03f * sy, 9.50f * sx, 7.36f * sy)
+            cubicTo(10.30f * sx, 7.13f * sy, 11.15f * sx, 7.02f * sy, 12.00f * sx, 7.02f * sy)
+            cubicTo(12.85f * sx, 7.02f * sy, 13.70f * sx, 7.13f * sy, 14.50f * sx, 7.36f * sy)
+            cubicTo(16.41f * sx, 6.03f * sy, 17.25f * sx, 6.31f * sy, 17.25f * sx, 6.31f * sy)
+            cubicTo(17.80f * sx, 7.72f * sy, 17.45f * sx, 8.76f * sx, 17.35f * sx, 9.02f * sy)
+            cubicTo(17.99f * sx, 9.74f * sy, 18.38f * sx, 10.65f * sy, 18.38f * sx, 11.77f * sy)
+            cubicTo(18.38f * sx, 15.71f * sy, 16.04f * sx, 16.58f * sy, 13.81f * sx, 16.83f * sy)
+            cubicTo(14.17f * sx, 17.15f * sy, 14.49f * sx, 17.78f * sy, 14.49f * sx, 18.75f * sy)
+            cubicTo(14.49f * sx, 20.13f * sy, 14.48f * sx, 21.24f * sy, 14.48f * sx, 21.50f * sy)
+            cubicTo(14.48f * sx, 21.77f * sy, 14.66f * sx, 22.09f * sy, 15.17f * sx, 21.99f * sy)
+            cubicTo(19.14f * sx, 20.63f * sy, 22f * sx, 16.79f * sy, 22f * sx, 12.26f * sy)
+            cubicTo(22f * sx, 6.58f * sy, 17.52f * sx, 2f * sy, 12f * sx, 2f * sy)
+            close()
+        }
+        drawPath(path = path, color = tint)
+    }
+}
+
+@Composable
+private fun ExternalLinkIcon(tint: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier) {
+        val w = size.width
+        val h = size.height
+        val stroke = Stroke(width = 1.7.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val boxPath = Path().apply {
+            moveTo(w * 0.56f, h * 0.22f)
+            lineTo(w * 0.22f, h * 0.22f)
+            lineTo(w * 0.22f, h * 0.78f)
+            lineTo(w * 0.78f, h * 0.78f)
+            lineTo(w * 0.78f, h * 0.44f)
+        }
+        drawPath(path = boxPath, color = tint, style = stroke)
+        val arrowHead = Path().apply {
+            moveTo(w * 0.56f, h * 0.18f)
+            lineTo(w * 0.82f, h * 0.18f)
+            lineTo(w * 0.82f, h * 0.44f)
+        }
+        drawPath(path = arrowHead, color = tint, style = stroke)
+        drawLine(
+            color = tint,
+            start = Offset(w * 0.48f, h * 0.52f),
+            end = Offset(w * 0.81f, h * 0.19f),
+            strokeWidth = 1.7.dp.toPx(),
+            cap = StrokeCap.Round,
         )
     }
 }

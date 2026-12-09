@@ -147,14 +147,13 @@ internal class SingController(
         currentTrackIsDolby = nowDolby
         dolbyOverrideActive = snap.singStereoOnly
 
-        // Safety net for preloaded Atmos tracks or Atmos-only tracks while Sing is active:
-        // 1. If a preloaded Atmos period started playing while Sing is ON and has stereo fallback, reload to stereo!
-        // 2. If it has NO stereo fallback (or autoSwitchAtmosToStereo is OFF), stop Sing immediately.
+        // Always switch preloaded Dolby Atmos track to Stereo while vocal separation is active;
+        // if no stereo track exists, stop vocal separation cleanly rather than feeding Atmos to stereo model.
         if (separationActive && nowDolby && !snap.switching) {
             val hasStereo = snap.availableModes.any { it != Mode.ATMOS }
             val sel = selectionSupplier()
-            if (config.autoSwitchAtmosToStereo && hasStereo && sel != null) {
-                runtime.log("检测到预加载的杜比全景声曲目，自动重载切换至普通立体声音轨以保持人声分离", null)
+            if (hasStereo && sel != null) {
+                runtime.log("检测到预加载的杜比全景声曲目，自动切换至普通立体声音轨以保持人声分离", null)
                 val res = sel.setSingStereoOnly(true)
                 if (!res.isAccepted()) {
                     deactivateSeparationInternal(
@@ -167,13 +166,9 @@ internal class SingController(
                 publishState()
                 return
             }
-            runtime.log("检测到无法切换立体声的杜比曲目，已自动停止人声分离以保持正常播放", null)
+            runtime.log("检测到无立体声音轨的杜比曲目，已自动停止人声分离以保持正常播放", null)
             deactivateSeparationInternal(
-                reason = if (!hasStereo) {
-                    "当前曲目仅提供杜比全景声且无立体声备用轨，已自动停止人声分离"
-                } else {
-                    "当前正在播放杜比全景声且未开启自动切立体声，已自动停止人声分离"
-                },
+                reason = "当前曲目仅提供杜比全景声且无立体声备用轨，已自动停止人声分离",
                 restoreSelection = true
             )
             return
@@ -286,7 +281,7 @@ internal class SingController(
     @Synchronized
     private fun handleSeparationToggle(enable: Boolean, fromHost: Boolean): Boolean {
         if (!moduleEnabled || closed) {
-            lastError = "请先启用「人声分离 (Sing)」模块"
+            lastError = "请先启用「人声分离」模块"
             publishState()
             return false
         }
@@ -330,9 +325,10 @@ internal class SingController(
             return false
         }
 
-        // Dolby Atmos compatibility: temporarily switch Atmos -> Stereo ONLY when actually starting Sing!
+        // Dolby Atmos policy: unconditionally switch Dolby Atmos -> Stereo when starting Sing,
+        // and restore original Dolby policy when Sing stops.
         val sel = selectionSupplier()
-        if (config.autoSwitchAtmosToStereo && sel != null) {
+        if (sel != null) {
             val result = sel.setSingStereoOnly(true)
             if (!result.isAccepted()) {
                 lastError = result.reason ?: "无法从杜比全景声切换至立体声，已中止人声分离"
@@ -343,14 +339,14 @@ internal class SingController(
             }
             dolbyOverrideActive = result.snapshot.singStereoOnly
             if (result.status == PlaybackSession.SwitchResult.Status.APPLIED) {
-                lastMessage = result.reason ?: "已临时从杜比全景声切换至立体声音轨"
+                lastMessage = result.reason ?: "已从杜比全景声切换至立体声音轨"
                 if (fromHost) showToast(lastMessage)
             } else {
                 lastMessage = "实时人声分离已开启 (${audioProcessor.activeProviderShort})"
             }
         } else {
             if (currentTrackIsDolby) {
-                lastError = "当前正在播放杜比全景声，不允许直接运行立体声人声分离"
+                lastError = "当前正在播放杜比全景声且无法切换至立体声，已中止人声分离"
                 showToast(lastError)
                 publishState()
                 return false

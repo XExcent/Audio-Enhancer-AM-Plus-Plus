@@ -40,20 +40,20 @@ public final class SettingsChecks {
         for (boolean quick : new boolean[]{false, true}) {
             for (boolean fast : new boolean[]{false, true}) {
                 Settings menu = applied.withSwitch(Settings.Feature.MENU, true)
-                        .withSwitch(Settings.Feature.QUICK_MENU, quick).withSwitch(Settings.Feature.FAST_MENU, fast)
-                        .withSwitch(Settings.Feature.QUICK_ANIMATION, true).withSwitch(Settings.Feature.FAST_ANIMATION, true);
-                check(menu.enabled(Settings.Feature.QUICK_ANIMATION) == quick, "quick animation parent");
-                check(menu.enabled(Settings.Feature.FAST_ANIMATION) == fast, "fast animation parent");
+                        .withSwitch(Settings.Feature.QUICK_MENU, quick).withSwitch(Settings.Feature.FAST_MENU, fast);
                 Settings off = menu.withSwitch(Settings.Feature.MENU, false);
                 check(!off.enabled(Settings.Feature.QUICK_MENU) && !off.enabled(Settings.Feature.FAST_MENU),
                         "menu master disables features");
                 Settings reloaded = Settings.decode(off.encode()).withSwitch(Settings.Feature.MENU, true);
                 check(reloaded.enabled(Settings.Feature.QUICK_MENU) == quick && reloaded.enabled(Settings.Feature.FAST_MENU) == fast,
                         "menu settings restored independently");
-                check(reloaded.checked(Settings.Feature.QUICK_ANIMATION) && reloaded.checked(Settings.Feature.FAST_ANIMATION),
-                        "saved child values survive master off");
             }
         }
+        // Legacy modules-v2 files containing removed QUICK_ANIMATION/FAST_ANIMATION keys still decode cleanly.
+        String legacyAnimV2 = new String(applied.encode(), java.nio.charset.StandardCharsets.ISO_8859_1)
+                + "QUICK_ANIMATION=true\nFAST_ANIMATION=true\n";
+        Settings legacyAnimDecoded = Settings.decode(legacyAnimV2.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
+        check(legacyAnimDecoded.checked(Settings.Feature.QUALITY), "legacy animation keys ignored safely");
 
         Settings glassOn = defaults.withSwitch(Settings.Feature.MENU, true)
                 .withSwitch(Settings.Feature.LIQUID_GLASS_MENU, true);

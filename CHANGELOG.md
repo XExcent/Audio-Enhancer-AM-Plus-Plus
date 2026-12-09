@@ -1,5 +1,33 @@
 # 更新日志
 
+## 1.2.2
+
+基于 1.2.0 全面打磨播放器音质菜单交互、液态玻璃多插件/多样式跟随、软键盘误弹出修复以及人声分离页面体验。
+
+### 液态玻璃材质跟随升级（Kifranei 优先 → AM++ 清透 / 常规）
+
+- **兼容 Kifranei 媒体插件（`dev.kifranei.ampp.media`）**：打开音质菜单时实时探测 `PluginManager.sessions` 中 Kifranei 插件的运行状态并读取其最新 `settings.json`，当其弹窗液态玻璃处于启用状态时优先按其配置渲染（完整支持 `bottom_bar` 底栏样式、`more_menu` 更多菜单样式与 `no_frost` 无磨砂清透）。
+- **跟随 AM++ 最新版清透与常规风格**：未启用 Kifranei 弹窗玻璃时，自动读取 AM++ `phone_liquid_glass_material_style`（`CLEAR` 清透 / `REGULAR` 常规）与弥散度设置，调用 `RegularGlassKt.regularGlass` 并兼容旧版 Backdrop 玻璃回退。
+
+### 音质选择菜单优化与软键盘修复
+
+- **快捷音质选择菜单（短按）**：候选音轨副标题统一遵循 Apple Music 原生位数与排列规范（高解析度/无损为 `24 位/48 kHz · ALAC · 1904 kb/s`，其他为 `48 kHz · AAC · 403 kb/s`，比特率置末）。
+- **更快的音质选择菜单（长按）**：精简为更紧凑、更窄的快捷浮层（宽度 `132–172 dp` 并采用左右不对称留白，手指在右侧滑动选择时左侧文字完整可见）；移除顶部当前音轨栏、规格副标题与 `✓` 标记，改为纯高光指示选中，手指移出菜单外时高光消失（松手不做更改）。
+- **移除无效开关**：清理音质选择菜单中无实际视觉差异的「共享元素过渡动画」开关（保持旧配置向后兼容读取）。
+- **修复退出音质菜单弹出软键盘**：针对快捷菜单与更快菜单同步修复焦点回落问题——在 Android 13+ 上通过 `OnBackInvokedCallback` 处理返回键且浮层全程不向窗口抢夺焦点，退出移除视图时增加 `DecorView` 焦点保护与次帧兜底 IME 隐藏，避免焦点意外落入底层搜索框触发软键盘。
+
+### 人声分离页面体验优化
+
+- 统一去除界面标题中的「(Sing)」后缀，定名为「人声分离」。
+- 重排「纯伴奏 / 跟唱 / 原唱 / 纯人声」快捷预设为单行四等分圆角分段按钮，解决三字按钮换行问题。
+- 简化杜比全景声兼容逻辑并移除多余开关：播放杜比音轨时开启人声分离自动临时切换回立体声音轨，停止后自动恢复原杜比策略。
+- 在人声分离设置页底部新增可点击跳转的 [Sing for Android](https://github.com/22cms/sing-for-android) 原项目开源署名卡片。
+
+### 验证说明
+
+- **871 项本地自动化与跨版本检查全部通过**：`MenuAndPlayerBadgeTest`（151 项）、`SettingsChecks`（79 项）、`StreamSelectionChecks`（217 项）、`NativeQualityPageChecks`（57 项）、`UsbOutputChecks`（72 项）、`SingChecks`（243 项）与 `HostCompatibilityChecks`（52 项）。
+- **产物体积与 AM++ 1.7.3 真包 ABI 校验**：`AudioEnhancer-1.2.2.zip` 实测 `356,171 B`（`code.jar` `342,911 B`，`classes.dex` `700,604 B` / `675` 类）；通过 AM++ `PluginStore` `validateCode` / `validateDex` 包规则校验，且对 `AM-plus-plus-v1.7.3.apk` 的 DEX ABI 校验为 **`0 missing types, 0 missing methods, 0 missing fields`**。
+
 ## 1.2.0
 
 基于 1.1.2 完整移植并集成开源项目 [Sing for Android](https://github.com/22cms/sing-for-android)（GPL-3.0），为 Apple Music Android 客户端新增独立、默认关闭的**实时人声分离 (Sing)** 模块，支持按需下载推理引擎与模型权重、人声/伴奏独立调节、高通 QNN / GPU / CPU 多后端自动回退、杜比全景声临时切立体声兼容，以及播放器音质标识避让（开关扩展音质标识均生效）。

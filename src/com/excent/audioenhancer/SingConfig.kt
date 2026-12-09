@@ -24,7 +24,6 @@ data class SingConfig(
     val smoothVocalRamp: Boolean = true,
     val ecoMode: Boolean = true,
     val mnnLowPrecision: Boolean = true,
-    val autoSwitchAtmosToStereo: Boolean = true,
     val catalogVersion: Int = 3
 ) {
     enum class HardwareTarget(val key: String, val label: String) {
@@ -93,7 +92,6 @@ data class SingConfig(
                 smoothVocalRamp = bool("smoothVocalRamp", true),
                 ecoMode = bool("ecoMode", true),
                 mnnLowPrecision = bool("mnnLowPrecision", true),
-                autoSwitchAtmosToStereo = bool("autoSwitchAtmosToStereo", true),
                 catalogVersion = integer("catalogVersion", 3).coerceAtLeast(1)
             )
         }
@@ -125,7 +123,6 @@ data class SingConfig(
         props.setProperty("smoothVocalRamp", clean.smoothVocalRamp.toString())
         props.setProperty("ecoMode", clean.ecoMode.toString())
         props.setProperty("mnnLowPrecision", clean.mnnLowPrecision.toString())
-        props.setProperty("autoSwitchAtmosToStereo", clean.autoSwitchAtmosToStereo.toString())
         props.setProperty("catalogVersion", clean.catalogVersion.toString())
         val out = ByteArrayOutputStream()
         props.store(out, "AM++ AudioEnhancer Sing Settings")

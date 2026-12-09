@@ -62,7 +62,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.Card
-import top.yukonga.miuix.kmp.basic.HorizontalDivider
 import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
@@ -501,7 +500,6 @@ internal fun MenuModulePage(
         }
         SmallTitle(text = "快捷音质选择")
         Card(Modifier.fillMaxWidth()) {
-            val quickEnabled = runner.saved.enabled(Settings.Feature.QUICK_MENU)
             SwitchPreference(
                 title = "快捷音质选择",
                 summary = "点击播放器中的音质标识时打开快捷音质选择菜单",
@@ -512,21 +510,9 @@ internal fun MenuModulePage(
                     runner.toggle(Settings.Feature.QUICK_MENU, it)
                 },
             )
-            HorizontalDivider(Modifier.padding(horizontal = 16.dp))
-            SwitchPreference(
-                title = "共享元素过渡动画",
-                summary = "打开与关闭快捷音质选择菜单时启用共享元素过渡",
-                checked = runner.saved.checked(Settings.Feature.QUICK_ANIMATION),
-                enabled = quickEnabled && !runner.busy,
-                onCheckedChange = {
-                    if (!quickEnabled || runner.busy) return@SwitchPreference
-                    runner.toggle(Settings.Feature.QUICK_ANIMATION, it)
-                },
-            )
         }
         SmallTitle(text = "更快的音质选择")
         Card(Modifier.fillMaxWidth()) {
-            val fastEnabled = runner.saved.enabled(Settings.Feature.FAST_MENU)
             SwitchPreference(
                 title = "更快的音质选择",
                 summary = FAST_MENU_SUMMARY,
@@ -537,23 +523,12 @@ internal fun MenuModulePage(
                     runner.toggle(Settings.Feature.FAST_MENU, it)
                 },
             )
-            HorizontalDivider(Modifier.padding(horizontal = 16.dp))
-            SwitchPreference(
-                title = "共享元素过渡动画",
-                summary = "打开与关闭更快的音质选择菜单时启用共享元素过渡",
-                checked = runner.saved.checked(Settings.Feature.FAST_ANIMATION),
-                enabled = fastEnabled && !runner.busy,
-                onCheckedChange = {
-                    if (!fastEnabled || runner.busy) return@SwitchPreference
-                    runner.toggle(Settings.Feature.FAST_ANIMATION, it)
-                },
-            )
         }
         SmallTitle(text = "菜单样式")
         Card(Modifier.fillMaxWidth()) {
             SwitchPreference(
                 title = "液态玻璃菜单",
-                summary = "开启后使用液态玻璃及 Miuix 菜单样式，关闭后使用 Apple Music 原生样式",
+                summary = "开启后优先跟随 Kifranei 媒体插件的弹窗玻璃样式，未启用时跟随 AM++ 液态玻璃（支持常规与清透样式），不可用时回退至 Miuix 或原生样式",
                 checked = runner.saved.checked(Settings.Feature.LIQUID_GLASS_MENU),
                 enabled = menuEnabled && !runner.busy,
                 onCheckedChange = {

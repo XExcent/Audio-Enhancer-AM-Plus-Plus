@@ -109,6 +109,8 @@ internal class NativeDisclosure private constructor(
             (panel.parent as ViewGroup).removeView(panel)
             ok.setOnClickListener(null)
             settings.setOnClickListener(null)
+            ok.isFocusableInTouchMode = false
+            settings.isFocusableInTouchMode = false
             val theme = template.context
             val windowStyle = theme.obtainStyledAttributes(intArrayOf(android.R.attr.windowAnimationStyle))
             val style = try { windowStyle.getResourceId(0, android.R.style.Animation_Dialog) }

@@ -142,7 +142,7 @@ class PlayerBadgeGestureState(
                 val insideAnchor = anchorBounds.contains(x, y, margin = anchorTolerancePx)
                 if (insideMenu) everEnteredMenu = true
                 val nextHovered = hit?.takeIf { it.enabled }?.id
-                val nextCancelZone = !insideMenu && !insideAnchor
+                val nextCancelZone = (!insideMenu && !insideAnchor) || (everEnteredMenu && !insideMenu)
                 if (nextHovered != hoveredItemId || nextCancelZone != inCancelZone) {
                     val haptic = if (nextHovered != null && nextHovered != hoveredItemId) {
                         PlayerBadgeHaptic.SELECTION_TICK

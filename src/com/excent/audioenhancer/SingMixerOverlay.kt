@@ -9,7 +9,6 @@ import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
 import android.view.ViewGroup
 import android.view.Window
-import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.Switch
@@ -51,7 +50,7 @@ internal object SingMixerOverlay {
         }
 
         val titleView = TextView(activity).apply {
-            text = "人声分离实时混音 (Sing)"
+            text = "人声分离实时混音"
             textSize = 17f
             setTextColor(Color.WHITE)
         }
@@ -96,16 +95,23 @@ internal object SingMixerOverlay {
             setPadding(0, dpPx(14), 0, dpPx(6))
         }
         fun addPreset(label: String, v: Float, a: Float) {
-            val btn = Button(activity).apply {
+            val btn = TextView(activity).apply {
                 text = label
-                textSize = 12f
-                isAllCaps = false
+                textSize = 13f
+                maxLines = 1
+                gravity = Gravity.CENTER
+                setTextColor(Color.WHITE)
+                setPadding(dpPx(4), dpPx(9), dpPx(4), dpPx(9))
+                background = GradientDrawable().apply {
+                    setColor(Color.argb(56, 255, 255, 255))
+                    cornerRadius = dpPx(12).toFloat()
+                }
                 setOnClickListener {
                     controller.setStemVolumes(v, a)
                 }
             }
             presetRow.addView(btn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                setMargins(dpPx(3), 0, dpPx(3), 0)
+                setMargins(dpPx(4), 0, dpPx(4), 0)
             })
         }
         addPreset("纯伴奏", 0.0f, 1.0f)

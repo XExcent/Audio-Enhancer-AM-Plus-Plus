@@ -82,16 +82,47 @@ public final class MenuAndPlayerBadgeTest {
         Settings sMenuAndFast = sAllOff
                 .withSwitch(Settings.Feature.MENU, true)
                 .withSwitch(Settings.Feature.EXTENDED_BADGE, true)
-                .withSwitch(Settings.Feature.FAST_MENU, true)
-                .withSwitch(Settings.Feature.FAST_ANIMATION, true)
-                .withSwitch(Settings.Feature.QUICK_ANIMATION, true); // parent QUICK_MENU is off -> must stay false!
+                .withSwitch(Settings.Feature.FAST_MENU, true);
         MenuConfig mapped = MenuIntegration.fromSettings(sMenuAndFast);
         assertTrue(mapped.extendedBadgesEnabled, "EXTENDED_BADGE maps to extendedBadgesEnabled");
         assertTrue(!mapped.shortPressMenuEnabled, "QUICK_MENU off keeps shortPressMenuEnabled false");
-        assertTrue(!mapped.shortPressSharedElementEnabled, "QUICK_ANIMATION gated by parent QUICK_MENU");
+        assertTrue(!mapped.shortPressSharedElementEnabled, "shared element animation option removed (always false)");
         assertTrue(mapped.longPressMenuEnabled, "FAST_MENU maps to longPressMenuEnabled");
-        assertTrue(mapped.longPressSharedElementEnabled, "FAST_ANIMATION maps to longPressSharedElementEnabled");
+        assertTrue(!mapped.longPressSharedElementEnabled, "long-press shared element animation option removed (always false)");
         assertTrue(!mapped.liquidGlassMenuEnabled, "LIQUID_GLASS_MENU off keeps liquidGlassMenuEnabled false");
+
+        // Verify Apple Music native candidate subtitle formatting:
+        // Hi-Res / Lossless -> "24 位/48 kHz · ALAC · 1904 kb/s"; AAC/other -> "48 kHz · AAC · 403 kb/s" (bitrate last).
+        assertEquals("24 位/48 kHz · ALAC · 1904 kb/s",
+                MenuIntegration.formatCandidateSubtitle(new PlaybackSession.FormatInfo(
+                        Mode.LOSSLESS, "audio/alac", "alac", 48000, 24, 1904000, 2)),
+                "lossless subtitle uses Apple Music native 24 位/48 kHz · ALAC · 1904 kb/s");
+        assertEquals("24 位/192 kHz · ALAC · 4608 kb/s",
+                MenuIntegration.formatCandidateSubtitle(new PlaybackSession.FormatInfo(
+                        Mode.HI_RES, "audio/alac", "alac", 192000, 24, 4608000, 2)),
+                "hi-res subtitle uses Apple Music native 24 位/192 kHz · ALAC · 4608 kb/s");
+        assertEquals("48 kHz · AAC · 403 kb/s",
+                MenuIntegration.formatCandidateSubtitle(new PlaybackSession.FormatInfo(
+                        Mode.HIGH, "audio/mp4a-latm", "mp4a.40.2", 48000, 0, 403000, 2)),
+                "high quality subtitle uses 48 kHz · AAC · 403 kb/s");
+        assertEquals("48 kHz · AAC · 138 kb/s",
+                MenuIntegration.formatCandidateSubtitle(new PlaybackSession.FormatInfo(
+                        Mode.EFFICIENT, "audio/mp4a-latm", "mp4a.40.5", 48000, 0, 138000, 2)),
+                "efficient subtitle uses 48 kHz · AAC · 138 kb/s");
+
+        // Verify compact quick-menu highlight-only policy (no checkmark, clears on cancel zone)
+        assertTrue(QuickMenuHighlightPolicy.INSTANCE.isRowHighlighted("LOSSLESS", true, null, false),
+                "compact quick menu highlights currently selected row initially");
+        assertTrue(!QuickMenuHighlightPolicy.INSTANCE.isRowHighlighted("HIGH", false, null, false),
+                "compact quick menu does not highlight unselected row initially");
+        assertTrue(QuickMenuHighlightPolicy.INSTANCE.isRowHighlighted("HIGH", false, "HIGH", false),
+                "compact quick menu highlights hovered row");
+        assertTrue(!QuickMenuHighlightPolicy.INSTANCE.isRowHighlighted("LOSSLESS", true, "HIGH", false),
+                "compact quick menu moves highlight off selected row when hovering another row");
+        assertTrue(!QuickMenuHighlightPolicy.INSTANCE.isRowHighlighted("LOSSLESS", true, null, true),
+                "compact quick menu clears ALL highlights when finger exits menu (inCancelZone=true)");
+        assertTrue(!QuickMenuHighlightPolicy.INSTANCE.isRowHighlighted("HIGH", false, "HIGH", true),
+                "compact quick menu clears hover highlight when inCancelZone=true");
 
         Settings sWithGlass = sMenuAndFast.withSwitch(Settings.Feature.LIQUID_GLASS_MENU, true);
         assertTrue(MenuIntegration.fromSettings(sWithGlass).liquidGlassMenuEnabled,
@@ -305,6 +336,18 @@ public final class MenuAndPlayerBadgeTest {
         PlayerBadgeGestureEffect cancel = g5.onUp(10f, 10f, anchor, menu, targets, false);
         assertTrue(cancel instanceof PlayerBadgeGestureEffect.CancelMenu, "release outside cancels menu");
 
+        // 6b. Long-press -> slide into menu -> slide back out onto anchor -> marks inCancelZone=true (highlight disappears)
+        PlayerBadgeGestureState g5b = new PlayerBadgeGestureState(16f, 12f);
+        g5b.onDown(150f, 520f, false, true);
+        g5b.onLongPressTimeout(true);
+        g5b.onMove(150f, 310f, anchor, menu, targets); // enter menu
+        PlayerBadgeGestureEffect backToAnchor = g5b.onMove(150f, 520f, anchor, menu, targets);
+        assertTrue(backToAnchor instanceof PlayerBadgeGestureEffect.HoverChanged, "exiting menu back to anchor updates hover");
+        assertTrue(((PlayerBadgeGestureEffect.HoverChanged) backToAnchor).getInCancelZone(),
+                "sliding out of menu after entering sets inCancelZone=true so highlight vanishes");
+        assertTrue(g5b.onUp(150f, 520f, anchor, menu, targets, false) instanceof PlayerBadgeGestureEffect.CancelMenu,
+                "releasing after sliding out cancels with no change");
+
         // 7. Long-press + slide over disabled row -> does not commit disabled item
         PlayerBadgeGestureState g6 = new PlayerBadgeGestureState(16f, 12f);
         g6.onDown(150f, 520f, false, true);
@@ -353,11 +396,49 @@ public final class MenuAndPlayerBadgeTest {
                 35, false, false, false, false, 0, false, null));
         assertEquals(MenuMaterialTier.UNAVAILABLE, d6.getTier(), "reports UNAVAILABLE when all 3 tiers fail");
 
-        // Liquid glass menu disabled -> always uses Apple Music native style (even when glass + Miuix available)
+        // Liquid glass menu disabled -> always uses Apple Music native style (even when Kifranei or AM++ glass available)
         MenuMaterialDecision dNative = MenuMaterialPolicy.INSTANCE.resolve(new MenuMaterialProbe(
-                35, true, true, true, true, 4, true, 0xFF1C1C1E, false));
+                35, true, true, true, true, 4, true, 0xFF1C1C1E, false, 50, true, KifraneiPopupGlassStyle.NO_FROST));
         assertEquals(MenuMaterialTier.APPLE_MUSIC_BOTTOM_BAR, dNative.getTier(),
-                "liquidGlassMenuEnabled=false selects Apple Music native style");
+                "liquidGlassMenuEnabled=false selects Apple Music native style even when Kifranei active");
+
+        // Priority 1a: Kifranei popup glass overrides AM++ glass (even when AM++ glass toggle is OFF)
+        MenuMaterialDecision dKifMore = MenuMaterialPolicy.INSTANCE.resolve(new MenuMaterialProbe(
+                35, true, false, false, true, 4, true, 0xFF1C1C1E, true, 50, false, KifraneiPopupGlassStyle.MORE_MENU));
+        assertEquals(MenuMaterialTier.AMPP_BOTTOM_BAR_GLASS, dKifMore.getTier(), "Kifranei MORE_MENU selects glass tier");
+        assertEquals(KifraneiPopupGlassStyle.MORE_MENU, dKifMore.getKifraneiPopupGlassStyle(), "preserves Kifranei MORE_MENU style");
+
+        MenuMaterialDecision dKifNoFrost = MenuMaterialPolicy.INSTANCE.resolve(new MenuMaterialProbe(
+                35, true, true, true, true, 4, true, 0xFF1C1C1E, true, 50, false, KifraneiPopupGlassStyle.NO_FROST));
+        assertEquals(KifraneiPopupGlassStyle.NO_FROST, dKifNoFrost.getKifraneiPopupGlassStyle(), "Kifranei NO_FROST takes priority over AM++");
+        assertTrue(dKifNoFrost.getClearMaterial(), "Kifranei NO_FROST marks clearMaterial=true");
+
+        // Priority 1b: Without Kifranei, follows AM++ Clear vs Regular styles faithfully
+        MenuMaterialDecision dAmppClear = MenuMaterialPolicy.INSTANCE.resolve(new MenuMaterialProbe(
+                35, true, true, true, true, 4, true, 0xFF1C1C1E, true, 65, true, null));
+        assertEquals(MenuMaterialTier.AMPP_BOTTOM_BAR_GLASS, dAmppClear.getTier(), "AM++ Clear selects glass tier");
+        assertEquals(null, dAmppClear.getKifraneiPopupGlassStyle(), "AM++ Clear has null Kifranei style");
+        assertTrue(dAmppClear.getClearMaterial(), "AM++ Clear sets clearMaterial=true");
+        assertEquals(65, dAmppClear.getDiffusionPercent(), "AM++ Clear preserves diffusionPercent");
+
+        MenuMaterialDecision dAmppRegular = MenuMaterialPolicy.INSTANCE.resolve(new MenuMaterialProbe(
+                35, true, true, true, true, 4, true, 0xFF1C1C1E, true, 40, false, null));
+        assertEquals(MenuMaterialTier.AMPP_BOTTOM_BAR_GLASS, dAmppRegular.getTier(), "AM++ Regular selects glass tier");
+        assertTrue(!dAmppRegular.getClearMaterial(), "AM++ Regular sets clearMaterial=false");
+
+        // Kifranei settings.json parsing
+        assertEquals(KifraneiPopupGlassStyle.NO_FROST,
+                MenuMaterialResolver.parseKifraneiGlassStyleJson("{\"player_glass\":true,\"popup_glass_style\":\"no_frost\"}"),
+                "parses Kifranei no_frost");
+        assertEquals(KifraneiPopupGlassStyle.MORE_MENU,
+                MenuMaterialResolver.parseKifraneiGlassStyleJson("{\"player_glass\":true,\"popup_glass_style\":\"more_menu\"}"),
+                "parses Kifranei more_menu");
+        assertEquals(KifraneiPopupGlassStyle.BOTTOM_BAR,
+                MenuMaterialResolver.parseKifraneiGlassStyleJson("{\"quality_glass\":true}"),
+                "parses legacy Kifranei glass flag with default bottom_bar");
+        assertEquals(null,
+                MenuMaterialResolver.parseKifraneiGlassStyleJson("{\"player_glass\":false,\"popup_glass_style\":\"no_frost\"}"),
+                "Kifranei player_glass=false yields null so AM++ glass takes over");
 
         MenuMaterialDecision dNativeMissing = MenuMaterialPolicy.INSTANCE.resolve(new MenuMaterialProbe(
                 35, true, true, true, true, 4, true, null, false));

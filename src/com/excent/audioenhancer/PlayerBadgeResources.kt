@@ -137,15 +137,18 @@ internal class PlayerBadgeResources(
                 if (!formatted.isNullOrBlank()) return formatted
             }
             val khzText = if (khz % 1f == 0f) khz.toInt().toString() else String.format(Locale.US, "%.1f", khz)
-            return "${format.bitDepth}-bit/$khzText kHz ${format.codec}"
+            return "${format.bitDepth} 位/$khzText kHz ${format.codec}"
         }
-        if (format.bitDepth > 0) parts += "${format.bitDepth}-bit"
-        if (khz > 0f) {
-            val khzText = if (khz % 1f == 0f) khz.toInt().toString() else String.format(Locale.US, "%.1f", khz)
-            parts += "$khzText kHz"
+        val khzText = if (khz > 0f) {
+            (if (khz % 1f == 0f) khz.toInt().toString() else String.format(Locale.US, "%.1f", khz)) + " kHz"
+        } else null
+        when {
+            format.bitDepth > 0 && khzText != null -> parts += "${format.bitDepth} 位/$khzText"
+            format.bitDepth > 0 -> parts += "${format.bitDepth} 位"
+            khzText != null -> parts += khzText
         }
-        if (format.bitrateBps > 0) parts += "${format.bitrateBps / 1000} kb/s"
         if (!format.codec.isNullOrBlank()) parts += format.codec
+        if (format.bitrateBps > 0) parts += "${format.bitrateBps / 1000} kb/s"
         return parts.joinToString(" · ")
     }
 

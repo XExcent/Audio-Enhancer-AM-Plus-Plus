@@ -10,6 +10,8 @@ import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import androidx.compose.runtime.mutableStateOf
@@ -72,7 +74,7 @@ internal class MenuOverlayHost(
             dismissInternal(immediate = true)
 
             val sourceView = decor.getChildAt(0) ?: activity.findViewById(android.R.id.content) ?: decor
-            val materialDecision = MenuMaterialResolver.probe(activity, sourceView, resources, config.liquidGlassMenuEnabled)
+            val materialDecision = MenuMaterialResolver.probe(activity, sourceView, resources, config.liquidGlassMenuEnabled, runtime)
             lastResolvedTier = materialDecision.tier
             if (materialDecision.tier == MenuMaterialTier.UNAVAILABLE) {
                 runtime.log("音质菜单三级材质全部不可用：${materialDecision.reason}", null)
@@ -205,6 +207,8 @@ internal class MenuOverlayHost(
         private var backCallback: Any? = null
         private var destroyed = false
         private var exitAnimationDurationMs: Long = 200L
+        private var prevFocusRef: java.lang.ref.WeakReference<View>? = null
+        private var prevFocusWasEditText: Boolean = false
 
         private val uiState = mutableStateOf(
             MenuOverlayUiState(
@@ -232,9 +236,13 @@ internal class MenuOverlayHost(
             }
         }
 
-        private val island = SettingsHostView(activity) {
-            requestDismiss()
-        }
+        // On Android 13+, OnBackInvokedCallback intercepts Back without stealing window focus,
+        // preventing Android from focusing Apple Music's hidden search EditText and popping up
+        // the soft keyboard when the overlay is removed.
+        private val island = SettingsHostView(
+            context = activity,
+            onBackPressed = if (Build.VERSION.SDK_INT >= 33) null else ({ requestDismiss() }),
+        )
 
         fun mount() {
             if (destroyed) return
@@ -269,13 +277,25 @@ internal class MenuOverlayHost(
                 )
             }
 
+            val currentFocused = activity.currentFocus
+            prevFocusRef = currentFocused?.let { java.lang.ref.WeakReference(it) }
+            prevFocusWasEditText = currentFocused is EditText
+            if (Build.VERSION.SDK_INT >= 33) {
+                // Prevent ComposeView / AndroidComposeView from stealing touch-mode focus on Android 13+;
+                // touch input & OnBackInvokedCallback work without changing window focus.
+                island.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+                island.compose.isFocusable = false
+                island.compose.isFocusableInTouchMode = false
+            }
             anchorView.addOnAttachStateChangeListener(anchorDetachListener)
             decor.addView(
                 island,
                 ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
             )
             island.elevation = 24f * activity.resources.displayMetrics.density
-            island.requestFocus()
+            if (Build.VERSION.SDK_INT < 33) {
+                island.requestFocus()
+            }
             registerBackCallback()
         }
 
@@ -304,6 +324,7 @@ internal class MenuOverlayHost(
                     sourceView = sourceView,
                     resources = resources,
                     liquidGlassMenuEnabled = config.liquidGlassMenuEnabled,
+                    runtime = runtime,
                 )
                 if (nextDecision.tier == MenuMaterialTier.UNAVAILABLE) {
                     dismissInternal(immediate = true)
@@ -392,8 +413,38 @@ internal class MenuOverlayHost(
             runCatching { anchorView.removeOnAttachStateChangeListener(anchorDetachListener) }
             backdropSession?.close()
             backdropSession = null
-            island.close()
-            (island.parent as? ViewGroup)?.removeView(island)
+            // Block descendant focus search while detaching our overlay so Android never auto-focuses
+            // an underlying EditText (e.g. Apple Music's search input) and pops up the soft keyboard.
+            val oldDescFocusability = decor.descendantFocusability
+            decor.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+            try {
+                island.isFocusable = false
+                island.isFocusableInTouchMode = false
+                island.clearFocus()
+                island.close()
+                (island.parent as? ViewGroup)?.removeView(island)
+            } finally {
+                decor.descendantFocusability = oldDescFocusability
+            }
+            if (!prevFocusWasEditText) {
+                val prev = prevFocusRef?.get()
+                if (prev != null && prev.isAttachedToWindow && prev !is EditText) {
+                    runCatching { prev.requestFocus() }
+                }
+                val clearStrayIme = Runnable {
+                    val cur = activity.currentFocus
+                    if (cur is EditText) {
+                        runCatching { cur.clearFocus() }
+                        runCatching {
+                            val imm = activity.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                            imm?.hideSoftInputFromWindow(decor.windowToken, 0)
+                        }
+                    }
+                }
+                clearStrayIme.run()
+                // Also guard the next traversal frame in case ViewRootImpl runs focus fallback after detach.
+                decor.post(clearStrayIme)
+            }
             runCatching { onDismissComplete() }
         }
 

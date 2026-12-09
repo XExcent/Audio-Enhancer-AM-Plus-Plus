@@ -16,10 +16,26 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import dev.amenhancer.plugin.api.AmppPlugin
+import dev.amenhancer.plugin.api.PluginContext
+import java.io.File
 import java.lang.reflect.Constructor
 import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.util.WeakHashMap
+
+/**
+ * Popup liquid-glass style defined by Kifranei's `dev.kifranei.ampp.media` plugin (`PopupGlassStyle`).
+ */
+internal enum class KifraneiPopupGlassStyle(val key: String) {
+    BOTTOM_BAR("bottom_bar"),
+    MORE_MENU("more_menu"),
+    NO_FROST("no_frost");
+
+    companion object {
+        fun fromKey(key: String?): KifraneiPopupGlassStyle =
+            values().firstOrNull { it.key.equals(key?.trim(), ignoreCase = true) } ?: BOTTOM_BAR
+    }
+}
 
 /**
  * Pure capability probe inputs for deterministic material-tier resolution tests.
@@ -36,6 +52,7 @@ internal data class MenuMaterialProbe @JvmOverloads constructor(
     val liquidGlassMenuEnabled: Boolean = true,
     val amppDiffusionPercent: Int = 50,
     val amppClearMaterial: Boolean = false,
+    val kifraneiPopupGlassStyle: KifraneiPopupGlassStyle? = null,
 )
 
 internal data class MenuMaterialDecision @JvmOverloads constructor(
@@ -45,14 +62,17 @@ internal data class MenuMaterialDecision @JvmOverloads constructor(
     val reason: String,
     val diffusionPercent: Int = 50,
     val clearMaterial: Boolean = false,
+    val kifraneiPopupGlassStyle: KifraneiPopupGlassStyle? = null,
 )
 
 /**
- * Resolves menu surface material strictly in the required order:
- * 1. Verified AM++ enabled & usable liquid-glass bottom bar
- * 2. Miuix menu material
- * 3. Apple Music native bottom bar
- * 4. UNAVAILABLE (reports to coordinator for approval; never simulates glass with fake gradients/CSS)
+ * Resolves menu surface material strictly in priority order:
+ * 1. When liquid glass menu is ON:
+ *    a. Kifranei (`dev.kifranei.ampp.media`) popup glass style if installed, active & `player_glass` enabled
+ *    b. AM++ liquid-glass bottom bar (following AM++ Clear / Regular style & diffusion)
+ *    c. Miuix menu material
+ *    d. Apple Music native bottom bar
+ * 2. When liquid glass menu is OFF: Apple Music native style.
  */
 internal object MenuMaterialPolicy {
     fun resolve(probe: MenuMaterialProbe): MenuMaterialDecision {
@@ -72,19 +92,38 @@ internal object MenuMaterialPolicy {
                 reason = "Liquid glass menu disabled and Apple Music native surface color unresolved",
             )
         }
+        // Priority 1a: Kifranei media plugin popup glass style takes precedence when active.
         if (probe.sdkInt >= 33 &&
             probe.hardwareAccelerated &&
-            probe.amppGlassEnabledInPrefs &&
-            probe.amppGlassRuntimeHealthy &&
+            probe.kifraneiPopupGlassStyle != null &&
             probe.amppBackdropAvailable
         ) {
             return MenuMaterialDecision(
                 tier = MenuMaterialTier.AMPP_BOTTOM_BAR_GLASS,
                 panelBlurDp = probe.amppPanelBlurDp.coerceIn(0, 24),
                 appleMusicSurfaceColor = probe.appleMusicBottomBarColor,
-                reason = "AM++ bottom-bar liquid glass enabled and usable",
+                reason = "Kifranei popup liquid glass (${probe.kifraneiPopupGlassStyle.key})",
+                diffusionPercent = probe.amppDiffusionPercent.coerceIn(0, 100),
+                clearMaterial = probe.kifraneiPopupGlassStyle == KifraneiPopupGlassStyle.NO_FROST,
+                kifraneiPopupGlassStyle = probe.kifraneiPopupGlassStyle,
+            )
+        }
+        // Priority 1b: AM++ native liquid glass (Regular or Clear material style).
+        if (probe.sdkInt >= 33 &&
+            probe.hardwareAccelerated &&
+            probe.amppGlassEnabledInPrefs &&
+            probe.amppGlassRuntimeHealthy &&
+            probe.amppBackdropAvailable
+        ) {
+            val styleLabel = if (probe.amppClearMaterial) "clear" else "regular"
+            return MenuMaterialDecision(
+                tier = MenuMaterialTier.AMPP_BOTTOM_BAR_GLASS,
+                panelBlurDp = probe.amppPanelBlurDp.coerceIn(0, 24),
+                appleMusicSurfaceColor = probe.appleMusicBottomBarColor,
+                reason = "AM++ bottom-bar liquid glass ($styleLabel)",
                 diffusionPercent = probe.amppDiffusionPercent.coerceIn(0, 100),
                 clearMaterial = probe.amppClearMaterial,
+                kifraneiPopupGlassStyle = null,
             )
         }
         if (probe.miuixAvailable) {
@@ -174,6 +213,71 @@ internal object MenuMaterialResolver {
     private const val KEY_DIFFUSION_PERCENT = "phone_liquid_glass_diffusion_percent"
     private const val DEFAULT_DIFFUSION_PERCENT = 50
     private const val KEY_MATERIAL_STYLE = "phone_liquid_glass_material_style"
+    private const val KIFRANEI_PLUGIN_ID = "dev.kifranei.ampp.media"
+
+    /**
+     * Pure-JVM testable parser for Kifranei `dev.kifranei.ampp.media/settings.json`.
+     * Returns the selected [KifraneiPopupGlassStyle] when `player_glass` (or legacy glass keys)
+     * is enabled, or `null` when Kifranei popup glass is turned off.
+     */
+    @JvmStatic
+    fun parseKifraneiGlassStyleJson(jsonText: String): KifraneiPopupGlassStyle? {
+        fun boolField(key: String): Boolean? {
+            val m = Regex("\"${Regex.escape(key)}\"\\s*:\\s*(true|false)", RegexOption.IGNORE_CASE)
+                .find(jsonText) ?: return null
+            return m.groupValues[1].equals("true", ignoreCase = true)
+        }
+        val explicitPlayerGlass = boolField("player_glass")
+        val glassEnabled = explicitPlayerGlass ?: listOf(
+            "quality_glass", "more_glass", "confirmation_glass", "sleep_glass"
+        ).any { boolField(it) == true }
+        if (!glassEnabled) return null
+        val styleMatch = Regex("\"popup_glass_style\"\\s*:\\s*\"([^\"]+)\"").find(jsonText)
+        return KifraneiPopupGlassStyle.fromKey(styleMatch?.groupValues?.get(1))
+    }
+
+    private fun detectActiveKifraneiGlassStyle(runtime: PluginContext?): KifraneiPopupGlassStyle? {
+        if (runtime == null) return null
+        val dataParent = runCatching { runtime.dataDirectory?.parentFile }.getOrNull()
+        val settingsFile = dataParent?.let { File(File(it, KIFRANEI_PLUGIN_ID), "settings.json") }
+
+        // 1. Check live AM++ PluginManager.sessions when accessible so disabled/uninstalled Kifranei never triggers.
+        val liveSessionState: Pair<Boolean, Any?>? = runCatching {
+            val outerField = runtime.javaClass.declaredFields.firstOrNull {
+                it.type.name == "dev.amenhancer.plugin.runtime.PluginManager" || it.name == "this$0"
+            } ?: return@runCatching null
+            outerField.isAccessible = true
+            val manager = outerField.get(runtime) ?: return@runCatching null
+            val sessionsField = manager.javaClass.getDeclaredField("sessions").apply { isAccessible = true }
+            val sessions = sessionsField.get(manager) as? Map<*, *> ?: return@runCatching null
+            val sess = sessions[KIFRANEI_PLUGIN_ID]
+            Pair(sess != null, sess)
+        }.getOrNull()
+
+        if (liveSessionState != null && !liveSessionState.first) {
+            return null
+        }
+
+        // 2. Read Kifranei's live settings.json (always fresh so style changes take effect immediately).
+        if (settingsFile != null && settingsFile.isFile) {
+            val parsed = runCatching { parseKifraneiGlassStyleJson(settingsFile.readText(Charsets.UTF_8)) }.getOrNull()
+            if (parsed != null) return parsed
+            // Explicit settings file says player_glass is OFF -> fall through to AM++ glass!
+            return null
+        }
+
+        // 3. Fallback if Kifranei session is live but settings.json not yet written: read PopupGlassStyle.current via reflection.
+        val sessionObj = liveSessionState?.second ?: return null
+        return runCatching {
+            val pluginField = sessionObj.javaClass.getDeclaredField("plugin").apply { isAccessible = true }
+            val pluginObj = pluginField.get(sessionObj) ?: return@runCatching null
+            val styleCls = Class.forName("dev.kifranei.ampp.media.PopupGlassStyle", false, pluginObj.javaClass.classLoader)
+            val currentField = styleCls.getDeclaredField("current").apply { isAccessible = true }
+            val cur = currentField.get(null) ?: return@runCatching null
+            val keyMethod = styleCls.getMethod("getKey")
+            KifraneiPopupGlassStyle.fromKey(keyMethod.invoke(cur) as? String)
+        }.getOrNull()
+    }
 
     private data class LegacyDrawBridge(
         val drawBackdropDefault: Method,
@@ -213,6 +317,7 @@ internal object MenuMaterialResolver {
         sourceView: View,
         resources: PlayerBadgeResources,
         liquidGlassMenuEnabled: Boolean = true,
+        runtime: PluginContext? = null,
     ): MenuMaterialDecision {
         if (!liquidGlassMenuEnabled) {
             return MenuMaterialPolicy.resolve(
@@ -229,6 +334,7 @@ internal object MenuMaterialResolver {
                 ),
             )
         }
+        val kifraneiStyle = detectActiveKifraneiGlassStyle(runtime)
         val prefs = runCatching {
             activity.applicationContext.getSharedPreferences(AMPP_PREFS_NAME, Context.MODE_PRIVATE)
         }.getOrNull()
@@ -242,11 +348,13 @@ internal object MenuMaterialResolver {
             prefs?.getInt(KEY_DIFFUSION_PERCENT, DEFAULT_DIFFUSION_PERCENT) ?: DEFAULT_DIFFUSION_PERCENT
         }.getOrDefault(DEFAULT_DIFFUSION_PERCENT)
         val clearMaterial = runCatching {
-            prefs?.getString(KEY_MATERIAL_STYLE, "regular").equals("clear", ignoreCase = true)
+            prefs?.getString(KEY_MATERIAL_STYLE, "regular")?.trim().equals("clear", ignoreCase = true)
         }.getOrDefault(false)
 
         val runtimeHealthy = isAmppGlassRuntimeHealthy(activity)
-        val backdropAvailable = if (Build.VERSION.SDK_INT >= 33 && glassEnabled && runtimeHealthy) {
+        val needBackdrop = Build.VERSION.SDK_INT >= 33 &&
+            (kifraneiStyle != null || (glassEnabled && runtimeHealthy))
+        val backdropAvailable = if (needBackdrop) {
             resolveAmppBackdropBridge() != null
         } else {
             false
@@ -264,6 +372,7 @@ internal object MenuMaterialResolver {
             liquidGlassMenuEnabled = true,
             amppDiffusionPercent = diffusionPercent,
             amppClearMaterial = clearMaterial,
+            kifraneiPopupGlassStyle = kifraneiStyle,
         )
         return MenuMaterialPolicy.resolve(probe)
     }
@@ -286,9 +395,12 @@ internal object MenuMaterialResolver {
     }
 
     /**
-     * Applies AM++ bottom-bar liquid glass material: prefers Glasmio RegularGlass (AM++ 1.7.2+) and
-     * falls back to legacy DrawBackdropModifier (AM++ 1.6.9-1.7.1). Returns null only if every glass
-     * path fails so caller can fall back immediately to Tier 2/3.
+     * Applies liquid-glass material:
+     * 1. When [kifraneiPopupGlassStyle] is non-null, renders Kifranei's exact `popupGlass` style
+     *    (`BOTTOM_BAR`, `MORE_MENU`, or `NO_FROST`) via host `drawBackdrop` (falling back to AM++
+     *    `RegularGlass` if legacy `drawBackdrop` is unavailable).
+     * 2. Otherwise follows AM++'s native Glasmio `RegularGlass` (`clearMaterial` = Clear vs Regular,
+     *    plus `diffusionPercent`), falling back to legacy `drawBackdrop` on AM++ 1.6.9–1.7.1.
      */
     fun applyAmppBottomBarGlassModifier(
         modifier: Modifier,
@@ -299,12 +411,32 @@ internal object MenuMaterialResolver {
         isDark: Boolean,
         diffusionPercent: Int = DEFAULT_DIFFUSION_PERCENT,
         clearMaterial: Boolean = false,
+        kifraneiPopupGlassStyle: KifraneiPopupGlassStyle? = null,
         onFailure: (Throwable) -> Unit,
     ): Modifier? {
         val resolved = resolveAmppBackdropBridge() ?: return null
         var lastError: Throwable? = null
         val shapeProvider: () -> Shape = { shape }
 
+        // Priority 1: Kifranei popup glass styles (exact match to GlassPlayerDialog.kt `popupGlass`)
+        if (kifraneiPopupGlassStyle != null) {
+            resolved.legacyDraw?.let { legacy ->
+                val applied = runCatching {
+                    invokeKifraneiPopupGlass(
+                        modifier = modifier,
+                        session = session,
+                        shape = shape,
+                        shapeProvider = shapeProvider,
+                        density = density,
+                        style = kifraneiPopupGlassStyle,
+                        legacy = legacy,
+                    )
+                }.onFailure { lastError = it }.getOrNull()
+                if (applied != null) return applied
+            }
+        }
+
+        // Priority 2: AM++ 1.7.2+ Glasmio RegularGlass (supports both Regular and Clear material styles)
         resolved.regularGlassDefault?.let { regular ->
             val applied = runCatching {
                 val types = regular.parameterTypes
@@ -324,14 +456,15 @@ internal object MenuMaterialResolver {
             if (applied != null) return applied
         }
 
+        // Priority 3: AM++ 1.6.9–1.7.1 legacy DrawBackdropModifier (also honors clearMaterial)
         resolved.legacyDraw?.let { legacy ->
             val applied = runCatching {
                 val blurPx = with(density) { panelBlurDp.coerceIn(0, 24).dp.toPx() }
                 val maxLensPx = with(density) { 24.dp.toPx() }
-                val surfaceTint = if (isDark) {
-                    Color(0xFF121212).copy(alpha = 0.24f)
-                } else {
-                    Color(0xFFFAFAFA).copy(alpha = 0.24f)
+                val surfaceTint = when {
+                    clearMaterial -> Color.Transparent
+                    isDark -> Color(0xFF121212).copy(alpha = 0.24f)
+                    else -> Color(0xFFFAFAFA).copy(alpha = 0.24f)
                 }
                 val effects: (Any) -> Unit = { scope ->
                     legacy.vibrancyMethod.invoke(null, scope)
@@ -347,25 +480,89 @@ internal object MenuMaterialResolver {
                         legacy.lensDefaultMethod.invoke(null, scope, edge, edge, false, false, 12, null)
                     }
                 }
-                val onDrawSurface: DrawScope.() -> Unit = { drawRect(surfaceTint) }
-                val types = legacy.drawBackdropDefault.parameterTypes
-                val count = types.size
-                val args = arrayOfNulls<Any>(count)
-                fillDefaultPrimitives(args, types)
-                args[0] = modifier
-                args[1] = session.backdropObject
-                args[2] = shapeProvider
-                args[3] = effects
-                args[legacy.surfaceParamIndex] = onDrawSurface
-                args[count - 2] = MenuMaterialPolicy.drawBackdropDefaultMask(count, legacy.surfaceParamIndex)
-                args[count - 1] = null
-                (legacy.drawBackdropDefault.invoke(null, *args) as Modifier).clip(shape)
+                val onDrawSurface: DrawScope.() -> Unit = if (clearMaterial) {
+                    {}
+                } else {
+                    { drawRect(surfaceTint) }
+                }
+                invokeLegacyDrawBackdrop(modifier, session, shape, shapeProvider, effects, onDrawSurface, legacy)
             }.onFailure { lastError = it }.getOrNull()
             if (applied != null) return applied
         }
 
         lastError?.let(onFailure)
         return null
+    }
+
+    private fun invokeKifraneiPopupGlass(
+        modifier: Modifier,
+        session: AmppBackdropSession,
+        shape: Shape,
+        shapeProvider: () -> Shape,
+        density: Density,
+        style: KifraneiPopupGlassStyle,
+        legacy: LegacyDrawBridge,
+    ): Modifier {
+        val effects: (Any) -> Unit = when (style) {
+            KifraneiPopupGlassStyle.BOTTOM_BAR -> { scope ->
+                legacy.vibrancyMethod.invoke(null, scope)
+                invokeBlur(legacy.blurDefaultMethod, scope, with(density) { 4.dp.toPx() })
+                val packedSize = (legacy.scopeSizeMethod.invoke(scope) as? Long) ?: 0L
+                val widthPx = Float.fromBits((packedSize ushr 32).toInt())
+                val heightPx = Float.fromBits((packedSize and 0xFFFFFFFFL).toInt())
+                val minDim = minOf(widthPx, heightPx)
+                val maxEdge = with(density) { 24.dp.toPx() }
+                val edge = if (minDim > 0f) minOf(maxEdge, minDim * 0.375f) else maxEdge
+                if (edge > 0f) {
+                    legacy.lensDefaultMethod.invoke(null, scope, edge, edge, false, false, 12, null)
+                }
+            }
+            KifraneiPopupGlassStyle.MORE_MENU -> { scope ->
+                legacy.vibrancyMethod.invoke(null, scope)
+                invokeBlur(legacy.blurDefaultMethod, scope, with(density) { 24.dp.toPx() })
+                val h = with(density) { 12.dp.toPx() }
+                val d = with(density) { 20.dp.toPx() }
+                legacy.lensDefaultMethod.invoke(null, scope, h, d, false, false, 12, null)
+            }
+            KifraneiPopupGlassStyle.NO_FROST -> { scope ->
+                legacy.vibrancyMethod.invoke(null, scope)
+                invokeBlur(legacy.blurDefaultMethod, scope, with(density) { 20.dp.toPx() })
+                val h = with(density) { 20.dp.toPx() }
+                val d = with(density) { 32.dp.toPx() }
+                legacy.lensDefaultMethod.invoke(null, scope, h, d, false, false, 12, null)
+            }
+        }
+        val surfaceTint = Color(0xFF1C1C1E).copy(alpha = 0.18f)
+        val onDrawSurface: DrawScope.() -> Unit = when (style) {
+            KifraneiPopupGlassStyle.BOTTOM_BAR, KifraneiPopupGlassStyle.MORE_MENU -> {
+                { drawRect(surfaceTint) }
+            }
+            KifraneiPopupGlassStyle.NO_FROST -> ({})
+        }
+        return invokeLegacyDrawBackdrop(modifier, session, shape, shapeProvider, effects, onDrawSurface, legacy)
+    }
+
+    private fun invokeLegacyDrawBackdrop(
+        modifier: Modifier,
+        session: AmppBackdropSession,
+        shape: Shape,
+        shapeProvider: () -> Shape,
+        effects: (Any) -> Unit,
+        onDrawSurface: DrawScope.() -> Unit,
+        legacy: LegacyDrawBridge,
+    ): Modifier {
+        val types = legacy.drawBackdropDefault.parameterTypes
+        val count = types.size
+        val args = arrayOfNulls<Any>(count)
+        fillDefaultPrimitives(args, types)
+        args[0] = modifier
+        args[1] = session.backdropObject
+        args[2] = shapeProvider
+        args[3] = effects
+        args[legacy.surfaceParamIndex] = onDrawSurface
+        args[count - 2] = MenuMaterialPolicy.drawBackdropDefaultMask(count, legacy.surfaceParamIndex)
+        args[count - 1] = null
+        return (legacy.drawBackdropDefault.invoke(null, *args) as Modifier).clip(shape)
     }
 
     private fun fillDefaultPrimitives(args: Array<Any?>, types: Array<Class<*>>) {

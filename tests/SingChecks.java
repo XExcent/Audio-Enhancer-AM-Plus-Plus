@@ -284,12 +284,11 @@ public final class SingChecks {
             SingConfig initial = store.read();
             check(initial.getSelectedModelId().isEmpty(), "initial model empty (no forced download)");
             check(initial.getHardwareTarget() == SingConfig.HardwareTarget.AUTO, "initial target AUTO");
-            check(initial.getAutoSwitchAtmosToStereo(), "Atmos auto-switch defaults ON");
 
             SingConfig custom = new SingConfig(
                 "uvr_mdxnet_1", "UVR_MDXNET_1_9703_fp16.onnx",
                 SingConfig.HardwareTarget.NPU, 99, 1.5f, -0.2f,
-                true, true, true, false, false, true, true, 3
+                true, true, true, false, false, true, 3
             );
             store.write(custom);
             SingConfig readBack = store.read();
@@ -299,6 +298,11 @@ public final class SingChecks {
             checkNear(readBack.getVocalVolume(), 1.0f, 1e-6f, "vocal clamped upper");
             checkNear(readBack.getAccompanimentVolume(), 0.0f, 1e-6f, "inst clamped lower");
             check(readBack.getPreserveSide() && readBack.getTwoWaySlider(), "flags persisted");
+
+            // Legacy sing-v1.properties containing removed autoSwitchAtmosToStereo key decodes cleanly
+            String legacySing = "version=1\nselectedModelId=uvr_mdxnet_1\nautoSwitchAtmosToStereo=false\n";
+            SingConfig decodedLegacySing = SingConfig.decode(legacySing.getBytes("UTF-8"));
+            check("uvr_mdxnet_1".equals(decodedLegacySing.getSelectedModelId()), "legacy autoSwitchAtmosToStereo ignored safely");
         } finally {
             deleteRecursively(tmpDir);
         }
