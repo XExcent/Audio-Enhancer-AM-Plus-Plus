@@ -19,6 +19,7 @@ final class NativeQualityPage implements AutoCloseable {
 
     private final PluginContext context;
     private final BooleanSupplier active;
+    private final BooleanSupplier nativeDolbySupported;
     private final Resources resources;
     private final int spatialId, downloadSpatialId, qualityId;
     private final Class<?> vmTop, vmQuality, categoryClass;
@@ -30,8 +31,16 @@ final class NativeQualityPage implements AutoCloseable {
     private final HookGroup registrations = new HookGroup();
 
     NativeQualityPage(PluginContext context, BooleanSupplier active) throws ReflectiveOperationException {
+        this(context, active, () -> true);
+    }
+
+    NativeQualityPage(
+            PluginContext context,
+            BooleanSupplier active,
+            BooleanSupplier nativeDolbySupported) throws ReflectiveOperationException {
         this.context = context;
         this.active = active;
+        this.nativeDolbySupported = nativeDolbySupported != null ? nativeDolbySupported : () -> false;
         this.resources = context.getApplication().getResources();
         this.spatialId = optionalStringId("settings_dolby_atmos_preference_title");
         this.downloadSpatialId = optionalStringId("setting_dolby_atmos_download_title");
@@ -124,7 +133,15 @@ final class NativeQualityPage implements AutoCloseable {
         if (!categoryClass.isInstance(elem)) return null;
         List<?> rows = (List<?>) categoryItems.get(elem);
         if (rows == null || rows.isEmpty()) return null;
-        String spatialTitle = stringOrNull(downloads ? downloadSpatialId : spatialId);
+        boolean allowSpatialTakeover = false;
+        try {
+            allowSpatialTakeover = nativeDolbySupported.getAsBoolean();
+        } catch (Throwable ignored) {
+            allowSpatialTakeover = false;
+        }
+        String spatialTitle = allowSpatialTakeover
+                ? stringOrNull(downloads ? downloadSpatialId : spatialId)
+                : null;
         String audioQualityTitle = downloads ? null : stringOrNull(qualityId);
         List<Object> changedRows = null;
         for (int rowIndex = 0; rowIndex < rows.size(); rowIndex++) {

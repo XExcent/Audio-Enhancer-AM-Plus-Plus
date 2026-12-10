@@ -13,10 +13,11 @@ internal class QualityDragState {
     private var grabOffset = 0f
     private var active = emptyList<Mode>()
 
-    fun start(value: Mode, y: Float, route: Settings.Route) {
+    fun start(value: Mode, y: Float, route: Settings.Route, includeAtmos: Boolean = true) {
         val rect = bounds[value] ?: return
-        if (value !in route.active()) return
-        active = route.active().toList()
+        val visibleActive = route.active(includeAtmos)
+        if (value !in visibleActive) return
+        active = visibleActive.toList()
         grabOffset = y - rect.top
         pointerY = y
         tier = value
@@ -65,10 +66,14 @@ internal class QualityDragState {
         }
     }
 
-    fun drop(route: Settings.Route): Settings.Route {
+    fun drop(route: Settings.Route, includeAtmos: Boolean = true): Settings.Route {
         val selected = tier ?: return route
         val to = target()
-        val result = if (route.active() == active) route.move(active.indexOf(selected), to) else route
+        val result = if (route.active(includeAtmos) == active) {
+            route.moveActiveTier(selected, to, includeAtmos)
+        } else {
+            route
+        }
         cancel()
         return result
     }

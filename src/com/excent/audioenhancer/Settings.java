@@ -30,6 +30,26 @@ final class Settings {
             this.enabledCount = enabledCount;
         }
         List<Mode> active() { return order.subList(0, enabledCount); }
+        List<Mode> active(boolean includeAtmos) {
+            if (includeAtmos) return active();
+            List<Mode> visible = new ArrayList<>(enabledCount);
+            for (int i = 0; i < enabledCount; i++) {
+                Mode m = order.get(i);
+                if (m != Mode.ATMOS) visible.add(m);
+            }
+            return Collections.unmodifiableList(visible);
+        }
+        List<Mode> visibleOrder(boolean includeAtmos) {
+            if (includeAtmos) return order;
+            List<Mode> visible = new ArrayList<>(order.size());
+            for (Mode m : order) {
+                if (m != Mode.ATMOS) visible.add(m);
+            }
+            return Collections.unmodifiableList(visible);
+        }
+        boolean hasOnlyAtmosEnabled() {
+            return enabledCount == 1 && order.get(0) == Mode.ATMOS;
+        }
         Route toggle(Mode mode, boolean enabled) {
             int index = order.indexOf(mode);
             if ((index < enabledCount) == enabled) return this;
@@ -43,6 +63,33 @@ final class Settings {
             if (from < 0 || to < 0 || from >= enabledCount || to >= enabledCount) return this;
             List<Mode> changed = new ArrayList<>(order);
             changed.add(to, changed.remove(from));
+            return new Route(changed, enabledCount);
+        }
+        /**
+         * Moves an active tier within the visible subset while preserving hidden {@link Mode#ATMOS}
+         * enabled state and relative slot unchanged.
+         */
+        Route moveActiveTier(Mode tier, int targetVisibleIndex, boolean includeAtmos) {
+            if (includeAtmos) {
+                return move(order.indexOf(tier), targetVisibleIndex);
+            }
+            if (tier == null || tier == Mode.ATMOS) return this;
+            List<Mode> visibleActive = active(false);
+            int fromVisible = visibleActive.indexOf(tier);
+            if (fromVisible < 0 || targetVisibleIndex < 0
+                    || targetVisibleIndex >= visibleActive.size()
+                    || fromVisible == targetVisibleIndex) {
+                return this;
+            }
+            List<Mode> reordered = new ArrayList<>(visibleActive);
+            reordered.add(targetVisibleIndex, reordered.remove(fromVisible));
+            List<Mode> changed = new ArrayList<>(order);
+            int vi = 0;
+            for (int i = 0; i < enabledCount; i++) {
+                if (changed.get(i) != Mode.ATMOS) {
+                    changed.set(i, reordered.get(vi++));
+                }
+            }
             return new Route(changed, enabledCount);
         }
         String encode() {

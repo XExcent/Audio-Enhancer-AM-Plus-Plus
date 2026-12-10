@@ -32,6 +32,7 @@ public final class QualityPlugin extends AmppPlugin {
 
     private PluginContext runtime;
     private HostResolver hostResolver;
+    private DolbyCapabilityManager dolbyCapability;
     private SettingsStore store;
     private volatile Settings config = Settings.defaults();
     private final EnumMap<Settings.Feature, String> errors = new EnumMap<>(Settings.Feature.class);
@@ -49,6 +50,7 @@ public final class QualityPlugin extends AmppPlugin {
         }
         runtime = context;
         hostResolver = new HostResolver(context);
+        dolbyCapability = new DolbyCapabilityManager(context);
         store = new SettingsStore(runtime.getDataDirectory());
         try {
             config = store.read();
@@ -74,6 +76,23 @@ public final class QualityPlugin extends AmppPlugin {
 
     Settings currentSettings() { return config; }
     synchronized String moduleStatus(Settings.Feature module) { return errors.getOrDefault(module, ""); }
+
+    synchronized DolbyCapabilityManager.Snapshot dolbyCapabilitySnapshot() {
+        return dolbyCapability == null
+                ? new DolbyCapabilityManager.Snapshot(
+                        DolbyCapabilityManager.Status.UNKNOWN, "uninitialized", "plugin not loaded", 0L, 0L)
+                : dolbyCapability.currentSnapshot();
+    }
+
+    synchronized DolbyCapabilityManager.Snapshot refreshDolbyCapability() {
+        return dolbyCapability == null ? dolbyCapabilitySnapshot() : dolbyCapability.refresh();
+    }
+
+    synchronized AutoCloseable observeDolbyCapability(Consumer<DolbyCapabilityManager.Snapshot> observer) {
+        if (dolbyCapability != null) return dolbyCapability.observe(observer);
+        observer.accept(dolbyCapabilitySnapshot());
+        return () -> {};
+    }
 
     synchronized UsbOutput.Status usbStatus() {
         return usb == null ? new UsbOutput.Status(false, "USB 音频输出已关闭") : usb.status();
@@ -179,7 +198,7 @@ public final class QualityPlugin extends AmppPlugin {
                 }
                 configureSelection(next.checked(QUALITY), menu != null && interactive(next), next.checked(SING));
                 if (next.checked(QUALITY) && quality == null) {
-                    QualityTakeover candidate = new QualityTakeover(runtime, hostResolver, this::currentSettings);
+                    QualityTakeover candidate = new QualityTakeover(runtime, hostResolver, this::currentSettings, dolbyCapability);
                     candidate.install();
                     quality = candidate;
                 }
@@ -233,7 +252,7 @@ public final class QualityPlugin extends AmppPlugin {
             return;
         }
         if (selection == null) {
-            StreamSelection candidate = new StreamSelection(runtime, this::currentSettings);
+            StreamSelection candidate = new StreamSelection(runtime, this::currentSettings, dolbyCapability);
             try {
                 candidate.configure(automatic, interactive, singGuard);
                 candidate.start();
@@ -281,7 +300,7 @@ public final class QualityPlugin extends AmppPlugin {
         }
         configureSelection(quality != null, interactive(next), next.checked(SING));
         if (active) {
-            if (menu == null) menu = new MenuIntegration(runtime, hostResolver);
+            if (menu == null) menu = new MenuIntegration(runtime, hostResolver, dolbyCapability);
             menu.configure(next, selection);
         }
     }
@@ -294,12 +313,14 @@ public final class QualityPlugin extends AmppPlugin {
         if (selection != null) selection.close();
         if (notifications != null) notifications.close();
         if (usb != null) usb.close();
+        if (dolbyCapability != null) dolbyCapability.close();
         sing = null;
         menu = null;
         quality = null;
         selection = null;
         notifications = null;
         usb = null;
+        dolbyCapability = null;
     }
 
     @Override public PluginSettingsSession createSettings(Context context) {

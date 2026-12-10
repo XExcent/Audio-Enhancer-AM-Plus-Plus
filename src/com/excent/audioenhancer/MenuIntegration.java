@@ -24,6 +24,7 @@ import java.util.Objects;
 public final class MenuIntegration implements AutoCloseable {
     private final PluginContext runtime;
     private final HostResolver resolver;
+    private final DolbyCapabilityManager dolbyCapability;
     private final PlayerBadgeResources resources;
     private final Object lock = new Object();
 
@@ -40,6 +41,7 @@ public final class MenuIntegration implements AutoCloseable {
     // Optional StreamSelection bridge state (when wired via configure(Settings, StreamSelection)).
     private StreamSelection boundSelection;
     private PluginRegistration selectionListenerReg;
+    private AutoCloseable dolbyListenerReg;
 
     // Lightweight read-only ExoMediaPlayer format observer used when EXTENDED_BADGE is enabled
     // without an active StreamSelection instance.
@@ -50,12 +52,17 @@ public final class MenuIntegration implements AutoCloseable {
      * {@link #configure(Settings, StreamSelection)} call.
      */
     public MenuIntegration(PluginContext runtime) {
-        this(runtime, new HostResolver(runtime));
+        this(runtime, new HostResolver(runtime), null);
     }
 
     MenuIntegration(PluginContext runtime, HostResolver resolver) {
+        this(runtime, resolver, null);
+    }
+
+    MenuIntegration(PluginContext runtime, HostResolver resolver, DolbyCapabilityManager dolbyCapability) {
         this.runtime = Objects.requireNonNull(runtime, "runtime");
         this.resolver = resolver != null ? resolver : new HostResolver(runtime);
+        this.dolbyCapability = dolbyCapability;
         this.resources = new PlayerBadgeResources(
                 runtime.getHostPackageName(),
                 runtime.getHostClassLoader(),
@@ -72,6 +79,7 @@ public final class MenuIntegration implements AutoCloseable {
             MenuActionDelegate actionDelegate) {
         this.runtime = Objects.requireNonNull(runtime, "runtime");
         this.resolver = new HostResolver(runtime);
+        this.dolbyCapability = null;
         this.resources = new PlayerBadgeResources(
                 runtime.getHostPackageName(),
                 runtime.getHostClassLoader(),
@@ -135,10 +143,11 @@ public final class MenuIntegration implements AutoCloseable {
             this.config = nextConfig;
             overlayHost.updateConfig(nextConfig);
             if (selection != null) {
-                MenuPlaybackSnapshot adapted = adaptSessionSnapshot(selection.snapshot());
+                MenuPlaybackSnapshot adapted = adaptSessionSnapshot(selection.snapshot(), isNativeDolbyAllowed());
                 this.snapshot = adapted;
                 overlayHost.updateSnapshot(adapted);
             }
+            ensureDolbyObserverLocked();
             badgeBinder.refreshAll();
         }
     }
@@ -212,6 +221,7 @@ public final class MenuIntegration implements AutoCloseable {
             if (closed) return;
             closed = true;
             closeSelectionBindingLocked();
+            closeDolbyObserverLocked();
             closeFallbackFormatObserversLocked();
             badgeBinder.close();
             overlayHost.close();
@@ -236,10 +246,10 @@ public final class MenuIntegration implements AutoCloseable {
             closeSelectionBindingLocked();
             boundSelection = selection;
             if (selection != null) {
-                this.dataProvider = () -> adaptSessionSnapshot(selection.snapshot());
+                this.dataProvider = () -> adaptSessionSnapshot(selection.snapshot(), isNativeDolbyAllowed());
                 selectionListenerReg = selection.addListener(sessionSnap -> {
                     if (closed) return;
-                    MenuPlaybackSnapshot adapted = adaptSessionSnapshot(sessionSnap);
+                    MenuPlaybackSnapshot adapted = adaptSessionSnapshot(sessionSnap, isNativeDolbyAllowed());
                     this.snapshot = adapted;
                     overlayHost.updateSnapshot(adapted);
                     refreshBinderIfReady();
@@ -261,6 +271,32 @@ public final class MenuIntegration implements AutoCloseable {
             selectionListenerReg = null;
         }
         boundSelection = null;
+    }
+
+    private boolean isNativeDolbyAllowed() {
+        return dolbyCapability == null || dolbyCapability.isNativeDolbySupported();
+    }
+
+    private void ensureDolbyObserverLocked() {
+        if (dolbyCapability == null || dolbyListenerReg != null) return;
+        dolbyListenerReg = dolbyCapability.observe(capSnap -> {
+            if (closed) return;
+            StreamSelection sel = boundSelection;
+            if (sel != null) {
+                MenuPlaybackSnapshot adapted = adaptSessionSnapshot(
+                        sel.snapshot(), capSnap != null && capSnap.isNativeDolbySupported());
+                this.snapshot = adapted;
+                overlayHost.updateSnapshot(adapted);
+                refreshBinderIfReady();
+            }
+        });
+    }
+
+    private void closeDolbyObserverLocked() {
+        if (dolbyListenerReg != null) {
+            try { dolbyListenerReg.close(); } catch (Throwable ignored) {}
+            dolbyListenerReg = null;
+        }
     }
 
     private void closeFallbackFormatObserversLocked() {
@@ -303,6 +339,10 @@ public final class MenuIntegration implements AutoCloseable {
     }
 
     static MenuPlaybackSnapshot adaptSessionSnapshot(PlaybackSession.Snapshot s) {
+        return adaptSessionSnapshot(s, true);
+    }
+
+    static MenuPlaybackSnapshot adaptSessionSnapshot(PlaybackSession.Snapshot s, boolean allowDolbyCandidate) {
         if (s == null) return MenuPlaybackSnapshot.empty();
         PlaybackSession.FormatInfo fmt = s.actualFormat;
         long queueId = s.item != null ? s.item.queueId : -1L;
@@ -321,6 +361,9 @@ public final class MenuIntegration implements AutoCloseable {
         List<MenuTrackCandidate> candidates = new ArrayList<>();
         if (s.availableModes != null) {
             for (Mode mode : s.availableModes) {
+                if (!allowDolbyCandidate && mode == Mode.ATMOS) {
+                    continue;
+                }
                 PlaybackSession.FormatInfo cf = s.candidateFormats != null ? s.candidateFormats.get(mode) : null;
                 boolean isSelected = (s.controlMode == PlaybackSession.ControlMode.MANUAL && s.manualMode == mode)
                         || (currentMode == mode);
@@ -452,7 +495,8 @@ public final class MenuIntegration implements AutoCloseable {
                 return MenuActionResult.rejected("无法识别目标音质：" + candidate.title);
             }
             PlaybackSession.SwitchResult res = sel.selectMode(sessionId, target);
-            MenuPlaybackSnapshot updated = res.snapshot != null ? adaptSessionSnapshot(res.snapshot) : null;
+            MenuPlaybackSnapshot updated = res.snapshot != null
+                    ? adaptSessionSnapshot(res.snapshot, isNativeDolbyAllowed()) : null;
             return res.isAccepted()
                     ? MenuActionResult.accepted(res.reason, updated)
                     : MenuActionResult.rejected(res.reason);
@@ -465,7 +509,8 @@ public final class MenuIntegration implements AutoCloseable {
                 return MenuActionResult.rejected("选轨服务未启用");
             }
             PlaybackSession.SwitchResult res = sel.restoreNative(sessionId);
-            MenuPlaybackSnapshot updated = res.snapshot != null ? adaptSessionSnapshot(res.snapshot) : null;
+            MenuPlaybackSnapshot updated = res.snapshot != null
+                    ? adaptSessionSnapshot(res.snapshot, isNativeDolbyAllowed()) : null;
             return res.isAccepted()
                     ? MenuActionResult.accepted(res.reason, updated)
                     : MenuActionResult.rejected(res.reason);

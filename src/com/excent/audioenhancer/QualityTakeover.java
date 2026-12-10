@@ -8,18 +8,39 @@ final class QualityTakeover implements AutoCloseable {
     private final PluginContext runtime;
     private final HostResolver resolver;
     private final Supplier<Settings> settings;
+    private final DolbyCapabilityManager dolbyCapability;
+    private final boolean ownsDolbyCapability;
     private DownloadPolicy downloads;
     private NativeQualityPage nativePage;
     private volatile boolean active;
 
     QualityTakeover(PluginContext runtime, HostResolver resolver, Supplier<Settings> settings) {
+        this(runtime, resolver, settings, null);
+    }
+
+    QualityTakeover(
+            PluginContext runtime,
+            HostResolver resolver,
+            Supplier<Settings> settings,
+            DolbyCapabilityManager dolbyCapability) {
         this.runtime = runtime;
         this.resolver = resolver;
         this.settings = settings;
+        if (dolbyCapability != null) {
+            this.dolbyCapability = dolbyCapability;
+            this.ownsDolbyCapability = false;
+        } else {
+            this.dolbyCapability = new DolbyCapabilityManager(runtime);
+            this.ownsDolbyCapability = true;
+        }
     }
 
     void install() {
-        DownloadPolicy dl = new DownloadPolicy(runtime, resolver, () -> settings.get().effective(Settings.Scene.DOWNLOAD));
+        DownloadPolicy dl = new DownloadPolicy(
+                runtime,
+                resolver,
+                () -> settings.get().effective(Settings.Scene.DOWNLOAD),
+                dolbyCapability::isNativeDolbySupported);
         try {
             dl.install();
             downloads = dl;
@@ -28,7 +49,10 @@ final class QualityTakeover implements AutoCloseable {
             runtime.log("下载音质接管在当前宿主版本不可用，已跳过", error);
         }
         try {
-            NativeQualityPage np = new NativeQualityPage(runtime, () -> active);
+            NativeQualityPage np = new NativeQualityPage(
+                    runtime,
+                    () -> active,
+                    dolbyCapability::isNativeDolbySupported);
             try {
                 np.install();
                 nativePage = np;
@@ -51,6 +75,9 @@ final class QualityTakeover implements AutoCloseable {
         if (downloads != null) {
             downloads.close();
             downloads = null;
+        }
+        if (ownsDolbyCapability && dolbyCapability != null) {
+            dolbyCapability.close();
         }
     }
 }

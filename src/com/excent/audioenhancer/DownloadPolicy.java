@@ -3,6 +3,7 @@ package com.excent.audioenhancer;
 import dev.amenhancer.plugin.api.*;
 import java.lang.reflect.*;
 import java.util.*;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
 final class DownloadPolicy implements AutoCloseable {
@@ -11,15 +12,25 @@ final class DownloadPolicy implements AutoCloseable {
     private final PluginContext runtime;
     private final HostResolver resolver;
     private final Supplier<Settings.Route> route;
+    private final BooleanSupplier nativeDolbySupported;
 
     DownloadPolicy(PluginContext runtime, Supplier<Settings.Route> route) {
-        this(runtime, new HostResolver(runtime), route);
+        this(runtime, new HostResolver(runtime), route, () -> true);
     }
 
     DownloadPolicy(PluginContext runtime, HostResolver resolver, Supplier<Settings.Route> route) {
+        this(runtime, resolver, route, () -> true);
+    }
+
+    DownloadPolicy(
+            PluginContext runtime,
+            HostResolver resolver,
+            Supplier<Settings.Route> route,
+            BooleanSupplier nativeDolbySupported) {
         this.runtime = runtime;
         this.resolver = resolver;
         this.route = route;
+        this.nativeDolbySupported = nativeDolbySupported != null ? nativeDolbySupported : () -> false;
     }
 
     private Class<?> type(String name) throws ClassNotFoundException {
@@ -43,7 +54,18 @@ final class DownloadPolicy implements AutoCloseable {
             @Override public void before(PluginCall call) throws Exception {
                 Map<?, ?> offered = (Map<?, ?>) call.getArguments()[1];
                 Settings.Route snapshot = route.get();
-                for (Mode tier : snapshot.active()) {
+                boolean allowDolby;
+                try {
+                    allowDolby = nativeDolbySupported.getAsBoolean();
+                } catch (Throwable ignored) {
+                    allowDolby = false;
+                }
+                // Preserve Apple Music native download behavior if the user's saved route only had
+                // Mode.ATMOS enabled and native Dolby is unavailable/unknown on this device.
+                if (!allowDolby && snapshot.hasOnlyAtmosEnabled()) {
+                    return;
+                }
+                for (Mode tier : snapshot.active(allowDolby)) {
                     Object uri = null;
                     int bestRate = -1, bestBitrate = -1;
                     for (Map.Entry<?, ?> entry : offered.entrySet()) {

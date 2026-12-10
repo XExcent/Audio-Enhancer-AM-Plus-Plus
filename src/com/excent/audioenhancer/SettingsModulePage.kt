@@ -87,6 +87,23 @@ internal fun QualityModulePage(
     var scene by remember { mutableStateOf(Settings.Scene.CELLULAR) }
     var busy by remember { mutableStateOf(false) }
     var savingRoutes by remember { mutableStateOf(false) }
+    var dolbySnapshot by remember { mutableStateOf(safeDolbySnapshot(plugin)) }
+
+    DisposableEffect(plugin) {
+        var active = true
+        runCatching { plugin.refreshDolbyCapability() }.getOrNull()?.let { dolbySnapshot = it }
+        val handle = runCatching {
+            plugin.observeDolbyCapability(Consumer { next ->
+                if (active && next != null) {
+                    dolbySnapshot = next
+                }
+            })
+        }.getOrNull()
+        onDispose {
+            active = false
+            runCatching { handle?.close() }
+        }
+    }
 
     val scope = rememberCoroutineScope()
     val scenes = remember { Settings.Scene.values().toList() }
@@ -94,12 +111,16 @@ internal fun QualityModulePage(
     val qualityEnabled = saved.checked(Settings.Feature.QUALITY)
     val same = draft.same(scene)
     val route = draft.effective(scene)
+    val showAtmos = dolbySnapshot.isNativeDolbySupported
+    val visibleOrder = remember(route, showAtmos) { route.visibleOrder(showAtmos) }
+    val visibleActiveCount = remember(route, showAtmos) { route.active(showAtmos).size }
     val hasChanges = !sameRoutes(draft, saved)
     val controlsEnabled = qualityEnabled && !busy
-    val drag = remember(scene, same) { QualityDragState() }
+    val drag = remember(scene, same, showAtmos) { QualityDragState() }
     val currentRoute by rememberUpdatedState(route)
     val currentScene by rememberUpdatedState(scene)
     val currentControlsEnabled by rememberUpdatedState(controlsEnabled)
+    val currentShowAtmos by rememberUpdatedState(showAtmos)
     val haptics = LocalHapticFeedback.current
     val density = LocalDensity.current
     val horizontalPadding = if (wide) 16.dp else 12.dp
@@ -110,7 +131,7 @@ internal fun QualityModulePage(
         draftVersion++
     }
 
-    LaunchedEffect(qualityEnabled, same, busy) {
+    LaunchedEffect(qualityEnabled, same, busy, showAtmos) {
         if (!qualityEnabled || same || busy) {
             drag.cancel()
         }
@@ -215,9 +236,9 @@ internal fun QualityModulePage(
                     },
                 )
                 Card(Modifier.fillMaxWidth()) {
-                    route.order.forEachIndexed { index, tier ->
+                    visibleOrder.forEachIndexed { index, tier ->
                         key(tier) {
-                            val active = index < route.enabledCount
+                            val active = index < visibleActiveCount
                             val rowEditable = controlsEnabled && !same
                             val draggable = active && rowEditable
                             val currentDraggable by rememberUpdatedState(draggable)
@@ -263,19 +284,19 @@ internal fun QualityModulePage(
                                                             editDraft {
                                                                 it.withRoute(
                                                                     currentScene,
-                                                                    currentRoute.move(currentIndex, currentIndex - 1),
+                                                                    currentRoute.moveActiveTier(tier, currentIndex - 1, currentShowAtmos),
                                                                 )
                                                             }
                                                             true
                                                         })
                                                     }
-                                                    if (index + 1 < route.enabledCount) {
+                                                    if (index + 1 < visibleActiveCount) {
                                                         add(CustomAccessibilityAction("下移") {
                                                             if (!currentDraggable) return@CustomAccessibilityAction false
                                                             editDraft {
                                                                 it.withRoute(
                                                                     currentScene,
-                                                                    currentRoute.move(currentIndex, currentIndex + 1),
+                                                                    currentRoute.moveActiveTier(tier, currentIndex + 1, currentShowAtmos),
                                                                 )
                                                             }
                                                             true
@@ -288,7 +309,7 @@ internal fun QualityModulePage(
                                                     detectDragGesturesAfterLongPress(
                                                         onDragStart = { offset ->
                                                             if (!currentDraggable) return@detectDragGesturesAfterLongPress
-                                                            drag.start(tier, handleTop + offset.y, currentRoute)
+                                                            drag.start(tier, handleTop + offset.y, currentRoute, currentShowAtmos)
                                                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                                         },
                                                         onDrag = { change, amount ->
@@ -302,7 +323,7 @@ internal fun QualityModulePage(
                                                         onDragEnd = {
                                                             if (currentDraggable) {
                                                                 editDraft {
-                                                                    it.withRoute(currentScene, drag.drop(currentRoute))
+                                                                    it.withRoute(currentScene, drag.drop(currentRoute, currentShowAtmos))
                                                                 }
                                                             } else {
                                                                 drag.cancel()
@@ -351,6 +372,17 @@ internal fun QualityModulePage(
                             }
                         }
                     }
+                }
+            }
+            if (!showAtmos) {
+                item("dolby-capability-notice") {
+                    SettingsNoticeText(
+                        text = if (dolbySnapshot.isUnknown) {
+                            "当前无法可靠确认原生 Dolby Atmos 能力，已隐藏空间音频选项并保留 Apple Music 原生行为（不删除已保存的配置）。"
+                        } else {
+                            "当前设备或音频路径不支持原生 Dolby Atmos，已隐藏空间音频选项（不删除已保存的配置）。"
+                        },
+                    )
                 }
             }
             item("save-help") {
@@ -686,3 +718,14 @@ internal fun safeModuleStatus(plugin: QualityPlugin, feature: Settings.Feature):
 
 private fun safeUsbStatus(plugin: QualityPlugin): UsbOutput.Status =
     runCatching { plugin.usbStatus() }.getOrElse { UsbOutput.Status(false, "正在检测 USB 音频设备") }
+
+private fun safeDolbySnapshot(plugin: QualityPlugin): DolbyCapabilityManager.Snapshot =
+    runCatching { plugin.dolbyCapabilitySnapshot() }.getOrElse {
+        DolbyCapabilityManager.Snapshot(
+            DolbyCapabilityManager.Status.UNKNOWN,
+            "ui",
+            "unavailable",
+            0L,
+            0L,
+        )
+    }

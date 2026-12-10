@@ -1,5 +1,26 @@
 # 更新日志
 
+## 1.2.4
+
+建立统一的原生 Dolby Atmos 能力检测机制并完成全模块适配，严格复用 Apple Music 自身能力判断接口，在不支持原生杜比的设备或音频路径上隐藏相关选项且保留用户原有持久化配置。
+
+### 统一原生 Dolby Atmos 能力检测与路由刷新
+
+- **复用 Apple Music 原生能力接口**：新增 `DolbyCapabilityManager`，统一反射调用 `com.apple.android.music.util.AudioDeviceCapabilities.isDolbyAtmosAvailable()` 与 `isDolbyAtmosAvailable(AudioCapabilities)`，不凭品牌/型号/系统属性推测、不篡改原生能力结果；明确隔离「设备与当前路径原生能力」「用户持久化偏好」「Sing 运行时会话限制」与「实际播放音轨状态」四层状态。
+- **音频路由热插拔刷新与容错降级**：通过 `AudioManager.registerAudioDeviceCallback` 监听音频输出设备增删并执行 150ms 防抖刷新及观察者通知；当接口调用异常或宿主版本变动缺失类时安全降级为 `UNKNOWN`，记录去重日志并保留 Apple Music 原生行为，绝不影响正常音乐播放。
+
+### 全模块杜比功能适配
+
+- **音质选择增强设置页**：原生杜比不可用或无法确认时直接隐藏「空间音频」行（非置灰），并在调整、拖动排序或保存其余 4 档立体声音质时通过 `Settings.Route.moveActiveTier` 完整保留隐藏的历史杜比开关与相对位置；原生杜比恢复可用时立即重新显现。
+- **音轨选择与下载策略**：`StreamSelection` 与 `DownloadPolicy` 在原生杜比不可用/未知时不覆盖原生 `DolbyAtmosState`（不再强制 `ALWAYS_ON`）、自动跳过 `Mode.ATMOS` 并顺延匹配立体声档位；若历史配置仅启用了 `Mode.ATMOS`，安全回退至 Apple Music 原生策略而不触发停播或下载失败。
+- **快捷 / 更快音质选择菜单与原生设置接管**：`MenuIntegration` 在原生杜比不可用时隐藏候选列表中的 `Mode.ATMOS`（且 `selectMode` 拦截过期杜比手动切换），同时保持音质标识、菜单头部与音轨 Toast 如实反映真实播放格式；`NativeQualityPage` 仅在原生杜比确认可用时接管一级「空间音频」与「下载空间音频」行，不可用/未知时完全保留原生行为。
+- **Sing 兼容性保持不变**：Sing 启动时仅施加会话级临时立体声限制，绝不标记设备不支持杜比或隐藏杜比设置，停止后恢复原音轨策略。
+
+### 验证说明
+
+- **933 项本地自动化与跨版本检查全部通过**：新增 `DolbyCapabilityChecks`（54 项，覆盖原生支持/不支持、音频路由切换、历史杜比配置保序留存、Sing 正交性、原生接口失败/缺失降级与 `NativeQualityPage`/`DownloadPolicy` 能力门控），叠加 `MenuAndPlayerBadgeTest`（151）、`SettingsChecks`（79）、`StreamSelectionChecks`（217）、`NativeQualityPageChecks`（57）、`UsbOutputChecks`（72）、`SingChecks`（251）与 `HostCompatibilityChecks`（52）。
+- **产物体积与 AM++ 1.7.3 真包 ABI 校验**：`AudioEnhancer-1.2.4.zip` 实测 `436,396 B`（`code.jar` `423,983 B`，`classes.dex` `874,824 B` / `845` 类）；通过 AM++ `PluginStore` `validateCode` / `validateDex` 包规则校验，且对 `AM-plus-plus-v1.7.3.apk` 的 DEX ABI 校验为 **`0 missing types, 0 missing methods, 0 missing fields`**。
+
 ## 1.2.3
 
 参考上游 [Sing for Android](https://github.com/22cms/sing-for-android) 在零新增外部依赖前提下，以 Material 3 Expressive（M3E）设计语言完整重写「人声分离」前端与模型管理交互，并同步翻新播放器内长按混音浮窗。

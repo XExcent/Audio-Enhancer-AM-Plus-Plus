@@ -727,6 +727,7 @@ def main():
             str(repo / "tests/NativeQualityPageChecks.java"),
             str(repo / "tests/UsbOutputChecks.java"),
             str(repo / "tests/SingChecks.java"),
+            str(repo / "tests/DolbyCapabilityChecks.java"),
             str(repo / "tests/HostCompatibilityChecks.java"),
         ]
         tjavac = out / "test-javac.args"
@@ -764,7 +765,7 @@ def main():
         if args.backdrop_host_jar:
             test_cmd.append(str(args.backdrop_host_jar))
         run_java(test_cmd[1:], "menu-test")
-        for suite in ("SettingsChecks", "StreamSelectionChecks", "NativeQualityPageChecks", "UsbOutputChecks", "SingChecks"):
+        for suite in ("SettingsChecks", "StreamSelectionChecks", "NativeQualityPageChecks", "UsbOutputChecks", "SingChecks", "DolbyCapabilityChecks"):
             run_java(["-cp", run_cp, "com.excent.audioenhancer." + suite], suite)
 
         d8_jar = args.sdk / "build-tools/37.0.0/lib/d8.jar"
