@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.verticalScroll
@@ -96,6 +97,20 @@ private val MENU_BODY1_SIZE = 15.sp
 private val MENU_BODY2_SIZE = 13.sp
 
 internal const val MENU_ITEM_EXIT_TAKEOVER_ID = "__ampp_audio_exit_takeover_current_play__"
+
+/**
+ * Pure visual constants mirroring Kifranei's `GlassAudioQualityCard` and `GlassPlayerDialog`
+ * (`32dp` outer radius, `360dp` max dialog width, `48dp` capsule `LiquidButton` height,
+ * neutral white/gray surface alphas without accent tint).
+ */
+internal object KifraneiMenuVisualSpec {
+    const val FULL_CORNER_DP = 32f
+    const val QUICK_CORNER_DP = 24f
+    const val FULL_MAX_WIDTH_DP = 360f
+    const val BUTTON_HEIGHT_DP = 48f
+    const val SECONDARY_BUTTON_ALPHA = 0.15f
+    const val PRIMARY_BUTTON_ALPHA = 0.95f
+}
 
 /**
  * Pure highlight policy for the compact long-press quick menu (`LONG_PRESS_QUICK`):
@@ -270,15 +285,14 @@ internal fun MenuAnchoredOverlayContent(
     }
 
     val renderBody: @Composable (MenuPalette) -> Unit = { palette ->
-        val kifraneiStyle = state.materialDecision.kifraneiPopupGlassStyle
-        val cornerDp = remember(isGlass, isAppleNative, isQuickCompact, kifraneiStyle, hostContext) {
+        val cornerDp = remember(isGlass, isAppleNative, isQuickCompact, hostContext) {
             when {
-                isGlass && kifraneiStyle != null -> if (isQuickCompact) 20f else 28f
-                isGlass -> if (isQuickCompact) 18f else 22f
+                isGlass -> if (isQuickCompact) KifraneiMenuVisualSpec.QUICK_CORNER_DP else KifraneiMenuVisualSpec.FULL_CORNER_DP
                 isAppleNative -> resources.nativeCornerRadiusDp(hostContext)
                 else -> 16f
             }
         }
+        val fullMaxWidthDp = if (isGlass) KifraneiMenuVisualSpec.FULL_MAX_WIDTH_DP.dp else 320.dp
         val gapPx = with(density) { 10.dp.roundToPx() }
         val marginPx = with(density) { 12.dp.roundToPx() }
         val placement = remember(state.anchorBounds, state.safeWindowBounds, measuredSize, gapPx, marginPx) {
@@ -336,7 +350,7 @@ internal fun MenuAnchoredOverlayContent(
                             (if (isQuickCompact) QUICK_MENU_MIN_WIDTH else MENU_MIN_WIDTH).roundToPx()
                         }.coerceAtMost(constraints.maxWidth)
                         val maxPopupWLimit = with(density) {
-                            (if (isQuickCompact) QUICK_MENU_MAX_WIDTH else 320.dp).roundToPx()
+                            (if (isQuickCompact) QUICK_MENU_MAX_WIDTH else fullMaxWidthDp).roundToPx()
                         }.coerceAtMost(constraints.maxWidth)
                         val maxPopupWidth = (state.safeWindowBounds.width - marginPx * 2f)
                             .roundToInt()
@@ -428,16 +442,22 @@ internal fun MenuAnchoredOverlayContent(
                     else -> miuixSurfaceModifier(baseSurfaceModifier, shape, palette.surfaceContainer)
                 }
 
+                val contentAlphaModifier = if (state.config.sharedElementEnabled(state.mode)) {
+                    Modifier.graphicsLayer {
+                        val sharedFrame = evaluateSharedFrame(fractionProgress.value)
+                        alpha = if (sharedFrame.active) sharedFrame.contentAlpha else 1f
+                    }
+                } else {
+                    Modifier
+                }
+
                 Column(
                     modifier = materialModifier
                         .widthIn(
                             min = if (isQuickCompact) QUICK_MENU_MIN_WIDTH else MENU_MIN_WIDTH,
-                            max = if (isQuickCompact) QUICK_MENU_MAX_WIDTH else 320.dp,
+                            max = if (isQuickCompact) QUICK_MENU_MAX_WIDTH else fullMaxWidthDp,
                         )
-                        .graphicsLayer {
-                            val sharedFrame = evaluateSharedFrame(fractionProgress.value)
-                            alpha = if (sharedFrame.active) sharedFrame.contentAlpha else 1f
-                        }
+                        .then(contentAlphaModifier)
                         .pointerInput(Unit) {
                             // Consume taps inside the card so they don't hit the outside scrim.
                             detectTapGestures {}
@@ -451,6 +471,7 @@ internal fun MenuAnchoredOverlayContent(
                             resources = resources,
                             inCancelZone = state.dragging && state.inCancelZone,
                             isAppleNative = isAppleNative,
+                            isGlass = isGlass,
                             contentColor = palette.contentColor,
                             summaryColor = palette.summaryColor,
                             accentColor = palette.accentColor,
@@ -463,7 +484,8 @@ internal fun MenuAnchoredOverlayContent(
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f, fill = false)
-                            .verticalScroll(rememberScrollState()),
+                            .verticalScroll(rememberScrollState())
+                            .padding(vertical = if (isGlass) (if (isQuickCompact) 6.dp else 8.dp) else 0.dp),
                     ) {
                         val candidates = state.snapshot.orderedCandidates
                         val showExitRow = state.snapshot.takeoverState.canExitForCurrentPlay()
@@ -510,6 +532,7 @@ internal fun MenuAnchoredOverlayContent(
                                 MenuCandidateRow(
                                     candidate = candidate,
                                     compactMode = isQuickCompact,
+                                    isGlass = isGlass,
                                     enabled = rowEnabled,
                                     isHovered = isHighlighted,
                                     isFirst = index == 0,
@@ -539,6 +562,7 @@ internal fun MenuAnchoredOverlayContent(
                             Spacer(
                                 Modifier
                                     .fillMaxWidth()
+                                    .padding(horizontal = if (isGlass) 18.dp else 0.dp, vertical = if (isGlass) 4.dp else 0.dp)
                                     .height(0.5.dp)
                                     .background(palette.dividerColor),
                             )
@@ -554,6 +578,7 @@ internal fun MenuAnchoredOverlayContent(
                             }
                             MenuExitTakeoverRow(
                                 compactMode = isQuickCompact,
+                                isGlass = isGlass,
                                 isHovered = isHovered,
                                 isLast = true,
                                 contentColor = palette.contentColor,
@@ -585,14 +610,17 @@ internal fun MenuAnchoredOverlayContent(
                         )
                     }
 
-                    // Short-press full menu reuses Apple Music native disclosure action buttons (Settings + OK).
+                    // Short-press full menu reuses Apple Music native disclosure action buttons (Settings + OK),
+                    // or host LiquidButton pills when liquid glass is active.
                     if (state.mode == MenuPresentationMode.SHORT_PRESS_FULL) {
-                        Spacer(
-                            Modifier
-                                .fillMaxWidth()
-                                .height(0.5.dp)
-                                .background(palette.dividerColor),
-                        )
+                        if (!isGlass) {
+                            Spacer(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .height(0.5.dp)
+                                    .background(palette.dividerColor),
+                            )
+                        }
                         if (disclosure != null) AndroidView(
                             factory = { disclosure.buttons },
                             modifier = Modifier.fillMaxWidth(),
@@ -604,6 +632,8 @@ internal fun MenuAnchoredOverlayContent(
                             settingsLabel = settingsLabel,
                             okLabel = okLabel,
                             isAppleNative = isAppleNative,
+                            isGlass = isGlass,
+                            backdropSession = activeBackdrop,
                             palette = palette,
                             onOpenSettings = onOpenSettings,
                             onDismiss = onDismissRequest,
@@ -615,34 +645,28 @@ internal fun MenuAnchoredOverlayContent(
     }
 
     if (isGlass || isAppleNative) {
-        val kifraneiActive = state.materialDecision.kifraneiPopupGlassStyle != null
-        val clearActive = state.materialDecision.clearMaterial
-        val palette = remember(isGlass, isAppleNative, isDark, kifraneiActive, clearActive, hostContext) {
-            val accent = Color(resources.nativeAccentColor(hostContext))
+        val palette = remember(isGlass, isAppleNative, isDark, hostContext) {
             if (isGlass) {
-                val useLightOnGlass = kifraneiActive || isDark
-                val content = if (useLightOnGlass) Color.White else Color(0xFF141414)
-                val summary = content.copy(alpha = if (kifraneiActive) 0.78f else if (isDark) 0.72f else 0.68f)
-                val scrimAlpha = when {
-                    kifraneiActive -> 0.18f
-                    clearActive -> 0.22f
-                    else -> 0.32f
-                }
+                // Apple Music's player/lyrics surface is dark & artwork-tinted; always use neutral crisp white
+                // ink and Kifranei's 0.18f dim scrim on liquid glass so lyrics stay bright and text never turns black.
+                val content = Color.White
+                val summary = Color.White.copy(alpha = 0.78f)
                 MenuPalette(
                     scrimColor = Color.Black,
-                    scrimAlphaMultiplier = scrimAlpha,
-                    surfaceContainer = if (useLightOnGlass) Color(0xE01C1C1E) else Color(0xE0F2F2F7),
-                    secondaryBg = if (useLightOnGlass) Color.White.copy(alpha = 0.15f) else Color.Black.copy(alpha = 0.08f),
-                    primaryBg = if (useLightOnGlass) Color.White.copy(alpha = 0.94f) else Color(0xFF141414),
-                    primaryText = if (useLightOnGlass) Color.Black else Color.White,
+                    scrimAlphaMultiplier = 0.18f,
+                    surfaceContainer = Color(0xE01C1C1E),
+                    secondaryBg = Color.White.copy(alpha = KifraneiMenuVisualSpec.SECONDARY_BUTTON_ALPHA),
+                    primaryBg = Color.White.copy(alpha = KifraneiMenuVisualSpec.PRIMARY_BUTTON_ALPHA),
+                    primaryText = Color.Black,
                     contentColor = content,
                     summaryColor = summary,
                     disabledColor = summary.copy(alpha = 0.55f),
-                    accentColor = accent,
-                    dividerColor = if (useLightOnGlass) Color.White.copy(alpha = 0.16f) else Color.Black.copy(alpha = 0.10f),
-                    hoverFill = if (useLightOnGlass) Color.White.copy(alpha = 0.16f) else Color.Black.copy(alpha = 0.08f),
+                    accentColor = Color.White,
+                    dividerColor = Color.White.copy(alpha = 0.16f),
+                    hoverFill = Color.White.copy(alpha = 0.20f),
                 )
             } else {
+                val accent = Color(resources.nativeAccentColor(hostContext))
                 val content = Color(resources.nativeLabelColor(hostContext))
                 val summary = Color(resources.nativeSecondaryLabelColor(hostContext))
                 MenuPalette(
@@ -746,6 +770,7 @@ private fun MenuHeaderSection(
     resources: PlayerBadgeResources,
     inCancelZone: Boolean,
     isAppleNative: Boolean,
+    isGlass: Boolean,
     contentColor: Color,
     summaryColor: Color,
     accentColor: Color,
@@ -763,6 +788,73 @@ private fun MenuHeaderSection(
         takeover.manualOverrideActive -> "本次播放已手动切换"
         takeover.autoTakeoverActive -> "自动接管生效中"
         else -> "自动接管未开启"
+    }
+
+    if (isGlass && mode == MenuPresentationMode.SHORT_PRESS_FULL) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 22.dp, end = 22.dp, top = 22.dp, bottom = 14.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            if (disclosureDrawable != null) {
+                NativeDrawableIcon(
+                    drawable = disclosureDrawable,
+                    tint = Color.White,
+                    modifier = Modifier.size(width = 88.dp, height = 68.dp),
+                )
+                Spacer(Modifier.height(12.dp))
+            }
+            MenuLabel(
+                text = title,
+                fontSize = 22.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = Color.White,
+                textAlign = TextAlign.Center,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (encoding.isNotBlank()) {
+                Spacer(Modifier.height(4.dp))
+                MenuLabel(
+                    text = encoding,
+                    fontSize = 16.sp,
+                    color = Color.White.copy(alpha = 0.80f),
+                    textAlign = TextAlign.Center,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (!format.sourceNote.isNullOrBlank()) {
+                Spacer(Modifier.height(6.dp))
+                MenuLabel(
+                    text = format.sourceNote,
+                    fontSize = 14.sp,
+                    color = Color.White.copy(alpha = 0.75f),
+                    textAlign = TextAlign.Center,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+            MenuLabel(
+                text = statusText,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                color = Color.White.copy(alpha = 0.72f),
+                textAlign = TextAlign.Center,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Spacer(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp)
+                .height(0.5.dp)
+                .background(dividerColor),
+        )
+        return
     }
 
     if (isAppleNative && mode == MenuPresentationMode.SHORT_PRESS_FULL) {
@@ -929,6 +1021,7 @@ private fun MenuHeaderSection(
 private fun MenuCandidateRow(
     candidate: MenuTrackCandidate,
     compactMode: Boolean,
+    isGlass: Boolean,
     enabled: Boolean,
     isHovered: Boolean,
     isFirst: Boolean,
@@ -941,26 +1034,40 @@ private fun MenuCandidateRow(
     onBoundsChanged: (MenuBounds) -> Unit,
     onClick: () -> Unit,
 ) {
-    val startPad = if (compactMode) QUICK_MENU_START_PAD else MENU_INSIDE_H_PAD
-    val endPad = if (compactMode) QUICK_MENU_END_PAD else MENU_INSIDE_H_PAD
-    val topPad = if (compactMode) {
-        if (isFirst) 11.dp else QUICK_MENU_V_PAD
-    } else {
-        if (isFirst) 14.dp else MENU_MIDDLE_V_PAD
+    val startPad = when {
+        isGlass && compactMode -> 10.dp
+        isGlass -> 14.dp
+        compactMode -> QUICK_MENU_START_PAD
+        else -> MENU_INSIDE_H_PAD
     }
-    val bottomPad = if (compactMode) {
-        if (isLast) 11.dp else QUICK_MENU_V_PAD
-    } else {
-        if (isLast) 14.dp else MENU_MIDDLE_V_PAD
+    val endPad = when {
+        isGlass && compactMode -> 16.dp
+        isGlass -> 14.dp
+        compactMode -> QUICK_MENU_END_PAD
+        else -> MENU_INSIDE_H_PAD
+    }
+    val topPad = when {
+        isGlass && compactMode -> 9.dp
+        isGlass -> 11.dp
+        compactMode -> if (isFirst) 11.dp else QUICK_MENU_V_PAD
+        else -> if (isFirst) 14.dp else MENU_MIDDLE_V_PAD
+    }
+    val bottomPad = when {
+        isGlass && compactMode -> 9.dp
+        isGlass -> 11.dp
+        compactMode -> if (isLast) 11.dp else QUICK_MENU_V_PAD
+        else -> if (isLast) 14.dp else MENU_MIDDLE_V_PAD
     }
     val showAccent = if (compactMode) isHovered else candidate.selected
     val titleColor = when {
         !enabled -> disabledColor
+        isGlass -> Color.White
         showAccent -> accentColor
         else -> contentColor
     }
     val subColor = when {
         !enabled -> disabledColor
+        isGlass -> Color.White.copy(alpha = if (candidate.selected || isHovered) 0.86f else 0.70f)
         candidate.selected -> accentColor.copy(alpha = 0.85f)
         else -> summaryColor
     }
@@ -973,17 +1080,31 @@ private fun MenuCandidateRow(
         if (candidate.selected) append("，当前已选")
         if (!enabled) append("，不可用")
     }
+    val glassRowShape = if (compactMode) RoundedCornerShape(12.dp) else RoundedCornerShape(14.dp)
+    val rowBackground = when {
+        isHovered && enabled -> hoverFill
+        isGlass && !compactMode && candidate.selected && enabled -> Color.White.copy(alpha = 0.11f)
+        else -> Color.Transparent
+    }
+    val baseModifier = Modifier
+        .fillMaxWidth()
+        .onGloballyPositioned { coords ->
+            val b = coords.boundsInWindow()
+            onBoundsChanged(MenuBounds(b.left, b.top, b.right, b.bottom))
+        }
+    val styledModifier = if (isGlass) {
+        baseModifier
+            .padding(horizontal = if (compactMode) 6.dp else 10.dp, vertical = 2.dp)
+            .clip(glassRowShape)
+            .background(rowBackground, glassRowShape)
+    } else {
+        baseModifier.background(rowBackground)
+    }
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
-        modifier = Modifier
-            .fillMaxWidth()
-            .onGloballyPositioned { coords ->
-                val b = coords.boundsInWindow()
-                onBoundsChanged(MenuBounds(b.left, b.top, b.right, b.bottom))
-            }
-            .background(if (isHovered && enabled) hoverFill else Color.Transparent)
+        modifier = styledModifier
             .selectable(
                 selected = candidate.selected,
                 enabled = enabled,
@@ -1006,7 +1127,7 @@ private fun MenuCandidateRow(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 MenuLabel(
                     text = candidate.title,
-                    fontSize = if (compactMode) 14.sp else MENU_BODY1_SIZE,
+                    fontSize = if (compactMode) 14.sp else if (isGlass) 16.sp else MENU_BODY1_SIZE,
                     fontWeight = if (showAccent || isHovered) FontWeight.SemiBold else FontWeight.Medium,
                     color = titleColor,
                     maxLines = 1,
@@ -1017,7 +1138,7 @@ private fun MenuCandidateRow(
                     MenuLabel(
                         text = candidate.badgeTag,
                         fontSize = 11.sp,
-                        color = if (showAccent) accentColor else summaryColor,
+                        color = if (isGlass) Color.White.copy(alpha = if (showAccent) 0.88f else 0.70f) else if (showAccent) accentColor else summaryColor,
                         maxLines = 1,
                     )
                 }
@@ -1034,7 +1155,7 @@ private fun MenuCandidateRow(
         }
         if (!compactMode && candidate.selected) {
             CheckmarkIcon(
-                tint = if (enabled) accentColor else disabledColor,
+                tint = if (!enabled) disabledColor else if (isGlass) Color.White else accentColor,
                 modifier = Modifier
                     .padding(start = MENU_CHECK_START_PAD)
                     .size(MENU_CHECK_SIZE),
@@ -1046,6 +1167,7 @@ private fun MenuCandidateRow(
 @Composable
 private fun MenuExitTakeoverRow(
     compactMode: Boolean,
+    isGlass: Boolean,
     isHovered: Boolean,
     isLast: Boolean,
     contentColor: Color,
@@ -1055,23 +1177,48 @@ private fun MenuExitTakeoverRow(
     onBoundsChanged: (MenuBounds) -> Unit,
     onClick: () -> Unit,
 ) {
-    val startPad = if (compactMode) QUICK_MENU_START_PAD else MENU_INSIDE_H_PAD
-    val endPad = if (compactMode) QUICK_MENU_END_PAD else MENU_INSIDE_H_PAD
-    val topPad = if (compactMode) QUICK_MENU_V_PAD else MENU_MIDDLE_V_PAD
-    val bottomPad = if (compactMode) {
-        if (isLast) 11.dp else QUICK_MENU_V_PAD
+    val startPad = when {
+        isGlass && compactMode -> 10.dp
+        isGlass -> 14.dp
+        compactMode -> QUICK_MENU_START_PAD
+        else -> MENU_INSIDE_H_PAD
+    }
+    val endPad = when {
+        isGlass && compactMode -> 16.dp
+        isGlass -> 14.dp
+        compactMode -> QUICK_MENU_END_PAD
+        else -> MENU_INSIDE_H_PAD
+    }
+    val topPad = when {
+        isGlass && compactMode -> 9.dp
+        isGlass -> 11.dp
+        compactMode -> QUICK_MENU_V_PAD
+        else -> MENU_MIDDLE_V_PAD
+    }
+    val bottomPad = when {
+        isGlass && compactMode -> 9.dp
+        isGlass -> 11.dp
+        compactMode -> if (isLast) 11.dp else QUICK_MENU_V_PAD
+        else -> if (isLast) 14.dp else MENU_MIDDLE_V_PAD
+    }
+    val glassRowShape = if (compactMode) RoundedCornerShape(12.dp) else RoundedCornerShape(14.dp)
+    val baseModifier = Modifier
+        .fillMaxWidth()
+        .onGloballyPositioned { coords ->
+            val b = coords.boundsInWindow()
+            onBoundsChanged(MenuBounds(b.left, b.top, b.right, b.bottom))
+        }
+    val styledModifier = if (isGlass) {
+        baseModifier
+            .padding(horizontal = if (compactMode) 6.dp else 10.dp, vertical = 2.dp)
+            .clip(glassRowShape)
+            .background(if (isHovered) hoverFill else Color.Transparent, glassRowShape)
     } else {
-        if (isLast) 14.dp else MENU_MIDDLE_V_PAD
+        baseModifier.background(if (isHovered) hoverFill else Color.Transparent)
     }
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier
-            .fillMaxWidth()
-            .onGloballyPositioned { coords ->
-                val b = coords.boundsInWindow()
-                onBoundsChanged(MenuBounds(b.left, b.top, b.right, b.bottom))
-            }
-            .background(if (isHovered) hoverFill else Color.Transparent)
+        modifier = styledModifier
             .clickable(role = Role.Button, onClick = onClick)
             .semantics { contentDescription = "本次停止接管，仅对当前播放生效" }
             .padding(
@@ -1084,15 +1231,15 @@ private fun MenuExitTakeoverRow(
         Column(Modifier.weight(1f)) {
             MenuLabel(
                 text = "本次停止接管",
-                fontSize = if (compactMode) 14.sp else MENU_BODY1_SIZE,
+                fontSize = if (compactMode) 14.sp else if (isGlass) 16.sp else MENU_BODY1_SIZE,
                 fontWeight = if (isHovered) FontWeight.SemiBold else FontWeight.Medium,
-                color = if (compactMode && isHovered) accentColor else contentColor,
+                color = if (isGlass) Color.White else if (compactMode && isHovered) accentColor else contentColor,
             )
             if (!compactMode) {
                 MenuLabel(
                     text = "仅本次播放恢复原生选轨",
                     fontSize = MENU_BODY2_SIZE,
-                    color = summaryColor,
+                    color = if (isGlass) Color.White.copy(alpha = 0.70f) else summaryColor,
                 )
             }
         }
@@ -1104,10 +1251,108 @@ private fun MenuNativeFooterButtons(
     settingsLabel: String,
     okLabel: String,
     isAppleNative: Boolean,
+    isGlass: Boolean,
+    backdropSession: AmppBackdropSession?,
     palette: MenuPalette,
     onOpenSettings: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    if (isGlass) {
+        // Exact match to Kifranei GlassAudioQualityCard / GlassDeleteConfirmation:
+        // Host LiquidButton pills (48dp height, 10dp spacing):
+        // left secondary = translucent glass (white @ 0.15f, white 17sp SemiBold),
+        // right primary = bright white glass pill (white @ 0.95f, black 17sp SemiBold).
+        val buttonHeight = KifraneiMenuVisualSpec.BUTTON_HEIGHT_DP.dp
+        val secondaryTint = Color.White.copy(alpha = KifraneiMenuVisualSpec.SECONDARY_BUTTON_ALPHA)
+        val primaryTint = Color.White.copy(alpha = KifraneiMenuVisualSpec.PRIMARY_BUTTON_ALPHA)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 22.dp, end = 22.dp, top = 12.dp, bottom = 22.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Box(Modifier.weight(1f)) {
+                HostLiquidButton(
+                    onClick = onOpenSettings,
+                    session = backdropSession,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(buttonHeight)
+                        .semantics { contentDescription = settingsLabel },
+                    surfaceColor = secondaryTint,
+                    fallback = {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(buttonHeight)
+                                .clip(CircleShape)
+                                .background(secondaryTint, CircleShape)
+                                .border(0.5.dp, Color.White.copy(alpha = 0.28f), CircleShape)
+                                .clickable(role = Role.Button, onClick = onOpenSettings)
+                                .semantics { contentDescription = settingsLabel },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            MenuLabel(
+                                text = settingsLabel,
+                                fontSize = 17.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White,
+                                maxLines = 1,
+                            )
+                        }
+                    },
+                ) {
+                    MenuLabel(
+                        text = settingsLabel,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White,
+                        maxLines = 1,
+                    )
+                }
+            }
+            Box(Modifier.weight(1f)) {
+                HostLiquidButton(
+                    onClick = onDismiss,
+                    session = backdropSession,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(buttonHeight)
+                        .semantics { contentDescription = okLabel },
+                    surfaceColor = primaryTint,
+                    fallback = {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(buttonHeight)
+                                .clip(CircleShape)
+                                .background(primaryTint, CircleShape)
+                                .clickable(role = Role.Button, onClick = onDismiss)
+                                .semantics { contentDescription = okLabel },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            MenuLabel(
+                                text = okLabel,
+                                fontSize = 17.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.Black,
+                                maxLines = 1,
+                            )
+                        }
+                    },
+                ) {
+                    MenuLabel(
+                        text = okLabel,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.Black,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+        return
+    }
     if (isAppleNative) {
         Row(
             modifier = Modifier

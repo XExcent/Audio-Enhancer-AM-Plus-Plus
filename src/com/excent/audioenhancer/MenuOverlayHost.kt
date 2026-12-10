@@ -33,6 +33,7 @@ internal class MenuOverlayHost(
     private val hitTargets = ConcurrentHashMap<String, MenuHitTarget>()
     @Volatile private var activeMenuBounds: MenuBounds? = null
     @Volatile private var lastResolvedTier: MenuMaterialTier = MenuMaterialTier.UNAVAILABLE
+    @Volatile private var lastLoggedMaterialReason: String? = null
 
     private var activeSession: Session? = null
     private var lifecycleCallbacks: Application.ActivityLifecycleCallbacks? = null
@@ -76,6 +77,11 @@ internal class MenuOverlayHost(
             val sourceView = decor.getChildAt(0) ?: activity.findViewById(android.R.id.content) ?: decor
             val materialDecision = MenuMaterialResolver.probe(activity, sourceView, resources, config.liquidGlassMenuEnabled, runtime)
             lastResolvedTier = materialDecision.tier
+            val diagKey = "${materialDecision.tier}:${materialDecision.reason}:lb=${MenuMaterialResolver.resolveLiquidButtonMethod() != null}"
+            if (diagKey != lastLoggedMaterialReason) {
+                lastLoggedMaterialReason = diagKey
+                runtime.log("音质菜单材质解析: $diagKey", null)
+            }
             if (materialDecision.tier == MenuMaterialTier.UNAVAILABLE) {
                 runtime.log("音质菜单三级材质全部不可用：${materialDecision.reason}", null)
                 runCatching { actionDelegate.onMaterialFallbackExhausted(materialDecision.reason) }

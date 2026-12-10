@@ -1,5 +1,21 @@
 # 更新日志
 
+## 1.2.5
+
+将液态玻璃音质菜单从底板折射、卡片几何与头部排版到底部按钮全面对齐 [Kifranei 媒体插件](https://github.com/Kifranei/AM-plus-plus-media-plugin) 风格，直接调用 AM++ 宿主真实 `LiquidButton` 胶囊组件，并修复深色播放页文字变黑问题。
+
+### 液态玻璃音质菜单与 Kifranei 全套视觉对齐
+
+- **真实宿主 `LiquidButton` 胶囊按钮**：在 `MenuMaterialResolver` 新增 `HostLiquidButton`，从共享的 AM++ 宿主 ClassLoader 反射调用与 Kifranei `GlassAudioQualityCard` 完全相同的 `com.kyant.backdrop.catalog.components.LiquidButton`（`48dp` 高度、真实背景折射与高光交互、左「设置」半透明白字 / 右「好」亮白黑字、`17sp SemiBold`、移除按钮上方割裂分割线），旧版 AM++ 缺失该类时自动回退至 `CircleShape` 胶囊按钮。
+- **卡片与排版统一对齐**：液态玻璃菜单统一采用 `32dp` 外圆角（更快窄菜单 `24dp`）、`360dp` 最大宽度、`0.18f` 轻遮罩（卡外歌词不再过度压暗）、居中大号纯白音质图标（`88×68dp`）+ `22sp SemiBold` 标题 + `16sp` 80% 白编码信息、中性白文字与内缩 `14dp` 圆角胶囊行高亮及纯白 `✓`。
+- **Kifranei 桥接与 AM++ 1.7.3 精度修复**：修正 `PluginRunState` 运行态过滤（匹配 1.7.3 实际枚举 `ACTIVE / BLOCKED / DISABLED / FAILED / LOADING / UNSUPPORTED`）并支持按插件类名前缀回退探测；优先按 AM++ 1.7.3 18 参数 `drawBackdrop-C9DIU9E$default` 实测字节码（`onDrawSurface` 索引 13 / 掩码 `0x6FF8`）渲染 Kifranei 折射与轻蒙版，同时保留直调 Kifranei `GlassPlayerDialogKt.popupGlass` 回退链路；未启用 Kifranei 时继续跟随 AM++ 常规/清透液态玻璃设置。
+- **修复深色播放页黑字问题**：液态玻璃菜单统一使用中性纯白前景，并为 `PlayerBadgeResources.nativeAccentColor` 增加亮度与饱和度保护，避免 Apple Music 深色播放页返回 `#FF000000` 导致文字与勾选图标发黑。
+
+### 验证说明
+
+- **952 项本地自动化与跨版本检查全部通过**：`MenuAndPlayerBadgeTest` 扩充至 **170 项**（新增 `LiquidButton-nBX6wN0` 签名、Kifranei `popupGlass` 反射签名、`32dp`/`360dp`/`48dp` 视觉规格、AM++ 1.7.3 18 参数 `0x6FF8` 掩码与 `isUsableAccentColor` 校验），叠加 `SettingsChecks`（79）、`StreamSelectionChecks`（217）、`NativeQualityPageChecks`（57）、`UsbOutputChecks`（72）、`SingChecks`（251）、`DolbyCapabilityChecks`（54）与 `HostCompatibilityChecks`（52）。
+- **产物体积与 AM++ 1.7.3 真包 ABI 校验**：`AudioEnhancer-1.2.5.zip` 实测 `442,626 B`（`code.jar` `430,010 B`，`classes.dex` `888,732 B` / `856` 类）；通过 AM++ `PluginStore` `validateCode` / `validateDex` 包规则校验，且对 `AM-plus-plus-v1.7.3.apk` 的 DEX ABI 校验为 **`0 missing types, 0 missing methods, 0 missing fields`**。
+
 ## 1.2.4
 
 建立统一的原生 Dolby Atmos 能力检测机制并完成全模块适配，严格复用 Apple Music 自身能力判断接口，在不支持原生杜比的设备或音频路径上隐藏相关选项且保留用户原有持久化配置。

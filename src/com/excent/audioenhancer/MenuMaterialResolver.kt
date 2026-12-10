@@ -7,6 +7,10 @@ import android.os.Build
 import android.view.View
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.currentComposer
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
@@ -18,6 +22,7 @@ import androidx.compose.ui.unit.dp
 import dev.amenhancer.plugin.api.AmppPlugin
 import dev.amenhancer.plugin.api.PluginContext
 import java.io.File
+import java.lang.ref.WeakReference
 import java.lang.reflect.Constructor
 import java.lang.reflect.Field
 import java.lang.reflect.Method
@@ -183,6 +188,42 @@ internal object MenuMaterialPolicy {
             -1
         }
     }
+
+    /**
+     * Verifies AM++ host `com.kyant.backdrop.catalog.components.LiquidButtonKt.LiquidButton-*`
+     * signature (`onClick, backdrop, modifier, isInteractive, tint, surfaceColor, content, composer, changed, default`).
+     */
+    fun isLiquidButtonSignature(methodName: String, parameterTypeNames: List<String>): Boolean {
+        if (!methodName.startsWith("LiquidButton-") || parameterTypeNames.size != 10) return false
+        return parameterTypeNames[0] == "kotlin.jvm.functions.Function0" &&
+            parameterTypeNames[1] == "com.kyant.backdrop.Backdrop" &&
+            parameterTypeNames[2] == "androidx.compose.ui.Modifier" &&
+            parameterTypeNames[3] == "boolean" &&
+            parameterTypeNames[4] == "long" &&
+            parameterTypeNames[5] == "long" &&
+            parameterTypeNames[6] == "kotlin.jvm.functions.Function3" &&
+            parameterTypeNames[7] == "androidx.compose.runtime.Composer" &&
+            parameterTypeNames[8] == "int" &&
+            parameterTypeNames[9] == "int"
+    }
+
+    /**
+     * Verifies Kifranei `dev.kifranei.ampp.media.GlassPlayerDialogKt.popupGlass` (including Kotlin
+     * `internal` mangled forms like `popupGlass$media_plugin_release`).
+     */
+    fun isKifraneiPopupGlassSignature(
+        methodName: String,
+        parameterTypeNames: List<String>,
+        returnTypeName: String,
+    ): Boolean {
+        if (methodName != "popupGlass" && !methodName.startsWith("popupGlass$")) return false
+        if (methodName.endsWith("\$default") || parameterTypeNames.size != 4) return false
+        return returnTypeName == "androidx.compose.ui.Modifier" &&
+            parameterTypeNames[0] == "androidx.compose.ui.Modifier" &&
+            parameterTypeNames[1] == "com.kyant.backdrop.Backdrop" &&
+            parameterTypeNames[2] == "androidx.compose.ui.graphics.Shape" &&
+            parameterTypeNames[3] == "dev.kifranei.ampp.media.PopupGlassStyle"
+    }
 }
 
 /**
@@ -237,11 +278,14 @@ internal object MenuMaterialResolver {
     }
 
     private fun detectActiveKifraneiGlassStyle(runtime: PluginContext?): KifraneiPopupGlassStyle? {
-        if (runtime == null) return null
+        if (runtime == null) {
+            liveKifraneiLoaderRef = null
+            return null
+        }
         val dataParent = runCatching { runtime.dataDirectory?.parentFile }.getOrNull()
         val settingsFile = dataParent?.let { File(File(it, KIFRANEI_PLUGIN_ID), "settings.json") }
 
-        // 1. Check live AM++ PluginManager.sessions when accessible so disabled/uninstalled Kifranei never triggers.
+        // 1. Check live AM++ PluginManager.sessions when accessible so disabled/uninstalled/failed Kifranei never triggers.
         val liveSessionState: Pair<Boolean, Any?>? = runCatching {
             val outerField = runtime.javaClass.declaredFields.firstOrNull {
                 it.type.name == "dev.amenhancer.plugin.runtime.PluginManager" || it.name == "this$0"
@@ -251,32 +295,66 @@ internal object MenuMaterialResolver {
             val sessionsField = manager.javaClass.getDeclaredField("sessions").apply { isAccessible = true }
             val sessions = sessionsField.get(manager) as? Map<*, *> ?: return@runCatching null
             val sess = sessions[KIFRANEI_PLUGIN_ID]
-            Pair(sess != null, sess)
+                ?: sessions.values.firstOrNull { candidate ->
+                    val p = runCatching {
+                        candidate?.javaClass?.getDeclaredField("plugin")?.apply { isAccessible = true }?.get(candidate)
+                    }.getOrNull()
+                    p?.javaClass?.name?.startsWith("$KIFRANEI_PLUGIN_ID.") == true
+                }
+                ?: return@runCatching Pair(false, null)
+            val stateName = runCatching {
+                val stateMethod = sess.javaClass.getMethod("getState")
+                (stateMethod.invoke(sess) as? Enum<*>)?.name
+            }.getOrNull()
+            if (stateName != null && (stateName == "FAILED" || stateName == "BLOCKED" || stateName == "DISABLED" || stateName == "UNSUPPORTED")) {
+                return@runCatching Pair(false, null)
+            }
+            val pluginObj = runCatching {
+                val pluginField = sess.javaClass.getDeclaredField("plugin").apply { isAccessible = true }
+                pluginField.get(sess)
+            }.getOrNull()
+            if (pluginObj == null) {
+                return@runCatching Pair(false, null)
+            }
+            Pair(true, pluginObj)
         }.getOrNull()
 
         if (liveSessionState != null && !liveSessionState.first) {
+            liveKifraneiLoaderRef = null
             return null
         }
+
+        val pluginObj = liveSessionState?.second
+        val kifraneiLoader = pluginObj?.javaClass?.classLoader
 
         // 2. Read Kifranei's live settings.json (always fresh so style changes take effect immediately).
         if (settingsFile != null && settingsFile.isFile) {
             val parsed = runCatching { parseKifraneiGlassStyleJson(settingsFile.readText(Charsets.UTF_8)) }.getOrNull()
-            if (parsed != null) return parsed
+            if (parsed != null) {
+                liveKifraneiLoaderRef = kifraneiLoader?.let { WeakReference(it) }
+                return parsed
+            }
             // Explicit settings file says player_glass is OFF -> fall through to AM++ glass!
+            liveKifraneiLoaderRef = null
             return null
         }
 
-        // 3. Fallback if Kifranei session is live but settings.json not yet written: read PopupGlassStyle.current via reflection.
-        val sessionObj = liveSessionState?.second ?: return null
-        return runCatching {
-            val pluginField = sessionObj.javaClass.getDeclaredField("plugin").apply { isAccessible = true }
-            val pluginObj = pluginField.get(sessionObj) ?: return@runCatching null
-            val styleCls = Class.forName("dev.kifranei.ampp.media.PopupGlassStyle", false, pluginObj.javaClass.classLoader)
-            val currentField = styleCls.getDeclaredField("current").apply { isAccessible = true }
-            val cur = currentField.get(null) ?: return@runCatching null
-            val keyMethod = styleCls.getMethod("getKey")
-            KifraneiPopupGlassStyle.fromKey(keyMethod.invoke(cur) as? String)
+        // 3. Fallback if Kifranei session is live but settings.json not yet written: inspect live configured MediaSettings.
+        if (pluginObj == null || kifraneiLoader == null) {
+            liveKifraneiLoaderRef = null
+            return null
+        }
+        val fromLiveConfig = runCatching {
+            val cfgField = pluginObj.javaClass.getDeclaredField("configured").apply { isAccessible = true }
+            val cfg = cfgField.get(pluginObj) ?: return@runCatching null
+            val glassEnabled = (cfg.javaClass.getMethod("getPlayerGlass").invoke(cfg) as? Boolean) == true
+            if (!glassEnabled) return@runCatching null
+            val styleObj = cfg.javaClass.getMethod("getPopupGlassStyle").invoke(cfg) ?: return@runCatching null
+            val key = styleObj.javaClass.getMethod("getKey").invoke(styleObj) as? String
+            KifraneiPopupGlassStyle.fromKey(key)
         }.getOrNull()
+        liveKifraneiLoaderRef = if (fromLiveConfig != null) WeakReference(kifraneiLoader) else null
+        return fromLiveConfig
     }
 
     private data class LegacyDrawBridge(
@@ -295,6 +373,7 @@ internal object MenuMaterialResolver {
         val viewBackdropClose: Method,
         val regularGlassDefault: Method?,
         val legacyDraw: LegacyDrawBridge?,
+        val liquidButtonMethod: Method?,
     )
 
     private data class GlassRuntimeHandles(
@@ -307,10 +386,13 @@ internal object MenuMaterialResolver {
 
     @Volatile private var bridgeResolved = false
     @Volatile private var bridge: AmppBackdropBridge? = null
+    @Volatile private var liveKifraneiLoaderRef: WeakReference<ClassLoader>? = null
     @Volatile private var runtimeHandlesResolved = false
     @Volatile private var runtimeHandles: GlassRuntimeHandles? = null
     @Volatile private var miuixChecked = false
     @Volatile private var miuixAvailableCache = false
+
+    fun resolveLiquidButtonMethod(): Method? = resolveAmppBackdropBridge()?.liquidButtonMethod
 
     fun probe(
         activity: Activity,
@@ -418,7 +500,10 @@ internal object MenuMaterialResolver {
         var lastError: Throwable? = null
         val shapeProvider: () -> Shape = { shape }
 
-        // Priority 1: Kifranei popup glass styles (exact match to GlassPlayerDialog.kt `popupGlass`)
+        // Priority 1: Kifranei popup glass styles (vibrancy + blur + lens via host `drawBackdrop`).
+        // Prefer our AM++ 1.7.3-verified `invokeKifraneiPopupGlass` (exact `onDrawSurface` index 13 /
+        // mask 0x6FF8) so Kifranei's HostBackdropCompat index mismatch on 18-param hosts never breaks
+        // surface/rim rendering, falling back to live Kifranei `popupGlass` if `legacyDraw` is absent.
         if (kifraneiPopupGlassStyle != null) {
             resolved.legacyDraw?.let { legacy ->
                 val applied = runCatching {
@@ -433,6 +518,17 @@ internal object MenuMaterialResolver {
                     )
                 }.onFailure { lastError = it }.getOrNull()
                 if (applied != null) return applied
+            }
+            val kifraneiLoader = liveKifraneiLoaderRef?.get()
+            if (kifraneiLoader != null) {
+                val liveApplied = invokeLiveKifraneiPluginPopupGlass(
+                    modifier = modifier,
+                    backdropObject = session.backdropObject,
+                    shape = shape,
+                    style = kifraneiPopupGlassStyle,
+                    kifraneiLoader = kifraneiLoader,
+                )
+                if (liveApplied != null) return liveApplied
             }
         }
 
@@ -494,6 +590,36 @@ internal object MenuMaterialResolver {
         return null
     }
 
+    /**
+     * Directly invokes Kifranei's live `dev.kifranei.ampp.media.GlassPlayerDialogKt.popupGlass`
+     * from Kifranei's loaded plugin [ClassLoader], so panel refraction, blur, tint, and rim stay
+     * 100% identical to the installed Kifranei plugin version.
+     */
+    internal fun invokeLiveKifraneiPluginPopupGlass(
+        modifier: Modifier,
+        backdropObject: Any,
+        shape: Shape,
+        style: KifraneiPopupGlassStyle,
+        kifraneiLoader: ClassLoader,
+    ): Modifier? = runCatching {
+        val dialogKt = Class.forName("dev.kifranei.ampp.media.GlassPlayerDialogKt", false, kifraneiLoader)
+        val styleCls = Class.forName("dev.kifranei.ampp.media.PopupGlassStyle", false, kifraneiLoader)
+        val getKey = styleCls.getMethod("getKey")
+        val constants = styleCls.enumConstants ?: return@runCatching null
+        val styleEnum = constants.firstOrNull { c ->
+            (getKey.invoke(c) as? String).equals(style.key, ignoreCase = true)
+        } ?: constants.firstOrNull() ?: return@runCatching null
+        val popupMethod = dialogKt.declaredMethods.firstOrNull { m ->
+            java.lang.reflect.Modifier.isStatic(m.modifiers) &&
+                MenuMaterialPolicy.isKifraneiPopupGlassSignature(
+                    methodName = m.name,
+                    parameterTypeNames = m.parameterTypes.map { it.name },
+                    returnTypeName = m.returnType.name,
+                )
+        }?.apply { isAccessible = true } ?: return@runCatching null
+        (popupMethod.invoke(null, modifier, backdropObject, shape, styleEnum) as? Modifier)?.clip(shape)
+    }.getOrNull()
+
     private fun invokeKifraneiPopupGlass(
         modifier: Modifier,
         session: AmppBackdropSession,
@@ -532,7 +658,9 @@ internal object MenuMaterialResolver {
                 legacy.lensDefaultMethod.invoke(null, scope, h, d, false, false, 12, null)
             }
         }
-        val surfaceTint = Color(0xFF1C1C1E).copy(alpha = 0.18f)
+        // Match Kifranei's crystal-clear vibrant popup glass on AM++ 1.7.3 (subtle dark veil so white text
+        // stays crisp over bright album artwork without muddying vibrancy + lens refraction).
+        val surfaceTint = Color(0xFF1C1C1E).copy(alpha = 0.12f)
         val onDrawSurface: DrawScope.() -> Unit = when (style) {
             KifraneiPopupGlassStyle.BOTTOM_BAR, KifraneiPopupGlassStyle.MORE_MENU -> {
                 { drawRect(surfaceTint) }
@@ -787,6 +915,17 @@ internal object MenuMaterialResolver {
                     )
                 }.getOrNull()
 
+                val liquidButtonMethod = runCatching {
+                    val owner = Class.forName("com.kyant.backdrop.catalog.components.LiquidButtonKt", false, loader)
+                    owner.declaredMethods.firstOrNull { m ->
+                        java.lang.reflect.Modifier.isStatic(m.modifiers) &&
+                            MenuMaterialPolicy.isLiquidButtonSignature(
+                                methodName = m.name,
+                                parameterTypeNames = m.parameterTypes.map { it.name },
+                            )
+                    }?.apply { isAccessible = true }
+                }.getOrNull()
+
                 if (regularGlassDefault == null && legacyDraw == null) return@runCatching null
                 AmppBackdropBridge(
                     viewBackdropCtor2 = ctor2,
@@ -795,10 +934,48 @@ internal object MenuMaterialResolver {
                     viewBackdropClose = closeMethod,
                     regularGlassDefault = regularGlassDefault,
                     legacyDraw = legacyDraw,
+                    liquidButtonMethod = liquidButtonMethod,
                 )
             }.getOrNull()
             bridgeResolved = true
             return bridge
         }
+    }
+}
+
+/**
+ * Invokes AM++ host's real `com.kyant.backdrop.catalog.components.LiquidButton` (the exact liquid
+ * glass pill button Kifranei's `GlassAudioQualityCard` and `GlassDeleteConfirmation` use), falling
+ * back cleanly to [fallback] when running on a host build without `LiquidButtonKt`.
+ */
+@Composable
+internal fun HostLiquidButton(
+    onClick: () -> Unit,
+    session: AmppBackdropSession?,
+    modifier: Modifier = Modifier,
+    isInteractive: Boolean = true,
+    tint: Color = Color.Unspecified,
+    surfaceColor: Color = Color.Unspecified,
+    fallback: @Composable () -> Unit,
+    content: @Composable RowScope.() -> Unit,
+) {
+    val method = remember { MenuMaterialResolver.resolveLiquidButtonMethod() }
+    if (method != null && session != null) {
+        val composer = currentComposer
+        method.invoke(
+            null,
+            onClick,
+            session.backdropObject,
+            modifier,
+            isInteractive,
+            tint.value.toLong(),
+            surfaceColor.value.toLong(),
+            content,
+            composer,
+            0,
+            0,
+        )
+    } else {
+        fallback()
     }
 }

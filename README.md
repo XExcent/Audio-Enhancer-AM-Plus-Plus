@@ -1,10 +1,10 @@
 # AM++ 音质增强（Audio Enhancer）
 
-为 Android 版 Apple Music 提供模块化音质与播放体验增强的 [AM++](https://github.com/Zennmn/AM-plus-plus) 插件（插件 ID：`com.excent.audioenhancer`，作者：Excent，当前版本：**1.2.4**）。
+为 Android 版 Apple Music 提供模块化音质与播放体验增强的 [AM++](https://github.com/Zennmn/AM-plus-plus) 插件（插件 ID：`com.excent.audioenhancer`，作者：Excent，当前版本：**1.2.5**）。
 
 适配 **Apple Music 7.0.x–7.1.0-beta**（通过结构化 DEX 解析与单模块平滑降级，兼容 `-repackageclasses ""` 等包结构变化版本）与 **AM++ 1.6.9–1.7.3+**。
 
-[下载 1.2.4 插件包](AudioEnhancer-1.2.4.zip?raw=true) · [更新日志](CHANGELOG.md) · [第三方许可说明](THIRD_PARTY_NOTICES.md) · [长按音质菜单选型](docs/长按音质菜单选型.md) · [USB 独占宿主方案 C 提案](docs/USB独占模式-AM++宿主方案C提案.md)
+[下载 1.2.5 插件包](AudioEnhancer-1.2.5.zip?raw=true) · [更新日志](CHANGELOG.md) · [第三方许可说明](THIRD_PARTY_NOTICES.md) · [长按音质菜单选型](docs/长按音质菜单选型.md) · [USB 独占宿主方案 C 提案](docs/USB独占模式-AM++宿主方案C提案.md)
 
 ---
 
@@ -43,7 +43,7 @@
   - 按住拖动至目标项松手即切换；
   - 手指移出菜单区域后高光消失，此时松手不做任何更改；
   - 原地松手后也可继续点选。
-- **液态玻璃菜单**：默认关闭（采用 Apple Music 原生菜单样式）。开启后每次打开菜单均实时探测并按以下优先级渲染：
+- **液态玻璃菜单**：默认关闭（采用 Apple Music 原生菜单样式）。开启后采用与 Kifranei 音质卡一致的 `32dp` 大圆角居中卡片、中性白圆角胶囊行高亮、`0.18f` 轻遮罩与 AM++ 宿主真实 `48dp` 胶囊 `LiquidButton`（左半透明白字「设置」/ 右亮白黑字「好」），并实时按以下优先级渲染材质：
   1. **Kifranei 媒体插件（优先）**：若已安装并活跃运行 [Kifranei 媒体插件](https://github.com/Kifranei/AM-plus-plus-media-plugin)（`dev.kifranei.ampp.media`）且启用了弹窗液态玻璃，自动跟随其当前样式（`bottom_bar` 底栏样式 / `more_menu` 更多菜单样式 / `no_frost` 无磨砂清透）。
   2. **AM++ 原生液态玻璃**：未启用 Kifranei 弹窗玻璃时，自动跟随 AM++ 最新版液态玻璃风格（同时适配 **常规 Regular** 与 **清透 Clear** 材质及弥散度，并兼容旧版 Backdrop 玻璃）。
   3. **平滑回退**：上述材质不可用时自动回退至 Miuix 或 Apple Music 原生材质。
@@ -73,7 +73,7 @@
 
 ## 安装与使用
 
-1. 下载最新插件包 [AudioEnhancer-1.2.4.zip](AudioEnhancer-1.2.4.zip?raw=true) 到手机。
+1. 下载最新插件包 [AudioEnhancer-1.2.5.zip](AudioEnhancer-1.2.5.zip?raw=true) 到手机。
 2. 打开 **AM++** → 插件管理 → 导入 ZIP 并启用「音质增强」。
 3. 按宿主提示重启 Apple Music，进入 AM++ 插件设置页面，按需开启所需模块：
    - 使用自动选轨：进入「音质选择增强」，启用模块并为对应网络/下载场景勾选排序音质档位后点击「确定」。
@@ -88,15 +88,15 @@
 
 ```powershell
 python build.py --sdk <SDK目录> --gradle-cache <files-2.1目录>
-python tests/run.py --sdk <SDK目录> --gradle-cache <files-2.1目录> --plugin-zip AudioEnhancer-1.2.4.zip --ampp-apk <AM-plus-plus-v1.7.3.apk>
+python tests/run.py --sdk <SDK目录> --gradle-cache <files-2.1目录> --plugin-zip AudioEnhancer-1.2.5.zip --ampp-apk <AM-plus-plus-v1.7.3.apk>
 ```
 
-`build.py` 会编译全部 Kotlin / Compose / Java 源码，执行 R8 优化压缩（`--release --min-api 26`，规则见 `proguard-rules.pro`），并打包生成 `AudioEnhancer-1.2.4.zip`（内含 `plugin.json`、`code.jar`、`assets/licenses/LICENSE` 与 `assets/licenses/THIRD_PARTY_NOTICES.md`）。
+`build.py` 会编译全部 Kotlin / Compose / Java 源码，执行 R8 优化压缩（`--release --min-api 26`，规则见 `proguard-rules.pro`），并打包生成 `AudioEnhancer-1.2.5.zip`（内含 `plugin.json`、`code.jar`、`assets/licenses/LICENSE` 与 `assets/licenses/THIRD_PARTY_NOTICES.md`）。
 
-### 当前版本验证结果（v1.2.4）
+### 当前版本验证结果（v1.2.5）
 
-- **全量本地自动化检查（共 933 项全部通过）**：
-  - `MenuAndPlayerBadgeTest`：151 项（快捷/更快菜单交互、原生规格排版、扩展标识、Kifranei/AM++ 清透与常规液态玻璃优先级）
+- **全量本地自动化检查（共 952 项全部通过）**：
+  - `MenuAndPlayerBadgeTest`：170 项（快捷/更快菜单交互、原生规格排版、扩展标识、Kifranei/AM++ 液态玻璃优先级、宿主 `LiquidButton` 与 18 参数 `drawBackdrop` 签名及黑字保护）
   - `SettingsChecks`：79 项（配置持久化、默认值、旧键向后兼容与保存提示）
   - `StreamSelectionChecks`：217 项（选轨优先级、手动切换、重载与格式识别及生命周期回滚）
   - `NativeQualityPageChecks`：57 项（原生一/二级设置页接管与跳过边界）
@@ -104,7 +104,7 @@ python tests/run.py --sdk <SDK目录> --gradle-cache <files-2.1目录> --plugin-
   - `SingChecks`：251 项（人声/伴奏混音数学、多格式 PCM、VR 分块、设备探测与后端回退、模型目录与 UI 元数据、SHA-256 校验、ExoPlayer `AudioProcessor` 代理、杜比临时切立体声与音质标识避让）
   - `DolbyCapabilityChecks`：54 项（原生杜比支持/不支持、音频路由变化刷新、历史杜比配置保序留存、Sing 正交性、原生接口异常/缺失降级与原生设置/下载能力门控）
   - `HostCompatibilityChecks`：52 项（跨版本结构化 DEX 解析、`settings2` 兼容、材质策略与模块降级回归）
-- **产物体积与 ABI 校验**：`AudioEnhancer-1.2.4.zip` 实测 `436,396 B`（`code.jar` `423,983 B`，`classes.dex` `874,824 B` / `845` 类），通过 AM++ `PluginStore` `validateCode` / `validateDex` 包规则校验，对 `AM-plus-plus-v1.7.3.apk` 的 DEX ABI 校验为 **`0 missing types, 0 missing methods, 0 missing fields`**。
+- **产物体积与 ABI 校验**：`AudioEnhancer-1.2.5.zip` 实测 `442,626 B`（`code.jar` `430,010 B`，`classes.dex` `888,732 B` / `856` 类），通过 AM++ `PluginStore` `validateCode` / `validateDex` 包规则校验，对 `AM-plus-plus-v1.7.3.apk` 的 DEX ABI 校验为 **`0 missing types, 0 missing methods, 0 missing fields`**。
 
 ---
 

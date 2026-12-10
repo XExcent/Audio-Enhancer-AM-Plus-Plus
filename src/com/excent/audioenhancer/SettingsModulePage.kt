@@ -560,7 +560,7 @@ internal fun MenuModulePage(
         Card(Modifier.fillMaxWidth()) {
             SwitchPreference(
                 title = "液态玻璃菜单",
-                summary = "开启后优先跟随 Kifranei 媒体插件的弹窗玻璃样式，未启用时跟随 AM++ 液态玻璃（支持常规与清透样式），不可用时回退至 Miuix 或原生样式",
+                summary = "开启后优先复用 Kifranei 媒体插件的弹窗玻璃与按钮样式，未启用时跟随 AM++ 液态玻璃（支持常规与清透样式），不可用时回退至 Miuix 或原生样式",
                 checked = runner.saved.checked(Settings.Feature.LIQUID_GLASS_MENU),
                 enabled = menuEnabled && !runner.busy,
                 onCheckedChange = {

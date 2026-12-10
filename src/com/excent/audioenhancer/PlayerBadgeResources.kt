@@ -211,11 +211,13 @@ internal class PlayerBadgeResources(
     fun nativeAccentColor(context: Context): Int {
         val typed = TypedValue()
         if (context.theme.resolveAttribute(android.R.attr.colorAccent, typed, true)) {
-            if (typed.resourceId != 0) {
-                runCatching { return context.getColor(typed.resourceId) }
+            val resolved = when {
+                typed.resourceId != 0 -> runCatching { context.getColor(typed.resourceId) }.getOrNull()
+                typed.type >= TypedValue.TYPE_FIRST_COLOR_INT && typed.type <= TypedValue.TYPE_LAST_COLOR_INT -> typed.data
+                else -> null
             }
-            if (typed.type >= TypedValue.TYPE_FIRST_COLOR_INT && typed.type <= TypedValue.TYPE_LAST_COLOR_INT) {
-                return typed.data
+            if (resolved != null && isUsableAccentColor(resolved)) {
+                return resolved
             }
         }
         return 0xFFFA233B.toInt()
@@ -254,6 +256,22 @@ internal class PlayerBadgeResources(
     companion object {
         const val NAV_HELPER_CLASS = "M9.p"
         const val NAV_HELPER_METHOD = "a"
+
+        @JvmStatic
+        fun isUsableAccentColor(argb: Int): Boolean {
+            val alpha = (argb ushr 24) and 0xFF
+            if (alpha < 0x80) return false
+            val r = (argb ushr 16) and 0xFF
+            val g = (argb ushr 8) and 0xFF
+            val b = argb and 0xFF
+            val maxC = maxOf(r, maxOf(g, b))
+            val minC = minOf(r, minOf(g, b))
+            val luminance = (0.2126f * r + 0.7152f * g + 0.0722f * b) / 255f
+            // Reject near-black / achromatic dark theme defaults (e.g. #FF000000 on Apple Music player).
+            if (luminance < 0.18f) return false
+            if (maxC - minC < 24 && luminance < 0.75f) return false
+            return true
+        }
 
         const val ID_AUDIO_BADGE_ICON = "audio_badge_icon"
         const val ID_SETTINGS_AUDIO_QUALITY = "settings_audio_quality"

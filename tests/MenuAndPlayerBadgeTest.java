@@ -472,6 +472,60 @@ public final class MenuAndPlayerBadgeTest {
         assertEquals(13, surf18, "18-param AM++ 1.7.1 drawBackdrop onDrawSurface index is 13");
         int mask18 = MenuMaterialPolicy.INSTANCE.drawBackdropDefaultMask(18, surf18);
         assertEquals(0, mask18 & (1 << 12), "18-param onDrawSurface bit 12 cleared");
+        assertEquals(0x6FF8, mask18, "18-param AM++ 1.7.3 drawBackdrop mask matches 0x6FF8");
+
+        // Guard against Apple Music dark player returning #FF000000 for android.R.attr.colorAccent
+        assertTrue(!PlayerBadgeResources.isUsableAccentColor(0xFF000000), "rejects pure black accent color");
+        assertTrue(!PlayerBadgeResources.isUsableAccentColor(0xFF1C1C1E), "rejects dark gray accent color");
+        assertTrue(!PlayerBadgeResources.isUsableAccentColor(0x20FA233B), "rejects transparent accent color");
+        assertTrue(PlayerBadgeResources.isUsableAccentColor(0xFFFA233B), "accepts Apple Music red accent color");
+        assertTrue(PlayerBadgeResources.isUsableAccentColor(0xFFFFFFFF), "accepts crisp white accent color");
+
+        // Host LiquidButton reflection signature matching (AM++ 1.7.x LiquidButton-nBX6wN0)
+        List<String> liquidBtnParams = Arrays.asList(
+                "kotlin.jvm.functions.Function0",
+                "com.kyant.backdrop.Backdrop",
+                "androidx.compose.ui.Modifier",
+                "boolean",
+                "long",
+                "long",
+                "kotlin.jvm.functions.Function3",
+                "androidx.compose.runtime.Composer",
+                "int",
+                "int");
+        assertTrue(MenuMaterialPolicy.INSTANCE.isLiquidButtonSignature("LiquidButton-nBX6wN0", liquidBtnParams),
+                "matches real AM++ host LiquidButton-nBX6wN0 signature");
+        assertTrue(!MenuMaterialPolicy.INSTANCE.isLiquidButtonSignature("LiquidButton", liquidBtnParams),
+                "rejects unmangled LiquidButton name");
+        assertTrue(!MenuMaterialPolicy.INSTANCE.isLiquidButtonSignature("LiquidButton-nBX6wN0", liquidBtnParams.subList(0, 9)),
+                "rejects LiquidButton with wrong parameter count");
+
+        // Live Kifranei plugin GlassPlayerDialogKt.popupGlass reflection signature matching
+        List<String> kifraneiPopupParams = Arrays.asList(
+                "androidx.compose.ui.Modifier",
+                "com.kyant.backdrop.Backdrop",
+                "androidx.compose.ui.graphics.Shape",
+                "dev.kifranei.ampp.media.PopupGlassStyle");
+        assertTrue(MenuMaterialPolicy.INSTANCE.isKifraneiPopupGlassSignature(
+                "popupGlass$media_plugin_release", kifraneiPopupParams, "androidx.compose.ui.Modifier"),
+                "matches Kotlin internal mangled Kifranei popupGlass method");
+        assertTrue(MenuMaterialPolicy.INSTANCE.isKifraneiPopupGlassSignature(
+                "popupGlass", kifraneiPopupParams, "androidx.compose.ui.Modifier"),
+                "matches public Kifranei popupGlass method");
+        assertTrue(!MenuMaterialPolicy.INSTANCE.isKifraneiPopupGlassSignature(
+                "popupGlass$default", kifraneiPopupParams, "androidx.compose.ui.Modifier"),
+                "rejects $default bridge for direct Kifranei popupGlass call");
+        assertTrue(!MenuMaterialPolicy.INSTANCE.isKifraneiPopupGlassSignature(
+                "popupGlass$media_plugin_release", kifraneiPopupParams, "java.lang.Object"),
+                "rejects wrong return type for Kifranei popupGlass");
+
+        // Kifranei GlassAudioQualityCard visual parity spec checks
+        assertEquals(32f, KifraneiMenuVisualSpec.FULL_CORNER_DP, "Kifranei full card corner radius matches 32dp");
+        assertEquals(24f, KifraneiMenuVisualSpec.QUICK_CORNER_DP, "Kifranei quick card corner radius is 24dp");
+        assertEquals(360f, KifraneiMenuVisualSpec.FULL_MAX_WIDTH_DP, "Kifranei full card max width matches 360dp");
+        assertEquals(48f, KifraneiMenuVisualSpec.BUTTON_HEIGHT_DP, "Kifranei LiquidButton height matches 48dp");
+        assertEquals(0.15f, KifraneiMenuVisualSpec.SECONDARY_BUTTON_ALPHA, "Kifranei secondary LiquidButton surface alpha matches 0.15");
+        assertEquals(0.95f, KifraneiMenuVisualSpec.PRIMARY_BUTTON_ALPHA, "Kifranei primary LiquidButton surface alpha matches 0.95");
 
         // If real ampp-backdrop-host.jar is supplied, verify reflection lookup against actual bytecode!
         if (backdropHostJarPath != null && new File(backdropHostJarPath).isFile()) {
