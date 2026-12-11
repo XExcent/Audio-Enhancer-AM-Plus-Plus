@@ -233,6 +233,8 @@ internal class SingPipelineHooks(
         var savedNoTextVis: Int? = null
         var savedKaraokeVis: Int? = null
         var suppressed: Boolean = false
+        var fadingOut: Boolean = false
+        var lastHandledTransitionSeq: Long = -1L
     }
 
     private val hooks = HookGroup()
@@ -292,7 +294,10 @@ internal class SingPipelineHooks(
             installVocalControlLongPressHook(cl)
             installBadgeAvoidanceHooks(cl)
             badgeStateSub = SingBadgeState.addListener(Runnable {
-                mainHandler.post { applyBadgeAvoidanceToTrackedViews(SingBadgeState.isSingBadgeAvoidanceActive) }
+                val active = SingBadgeState.isSingBadgeAvoidanceActive
+                val transition = SingBadgeState.lastTransition
+                val seq = SingBadgeState.transitionSeq
+                mainHandler.post { applyBadgeAvoidanceToTrackedViews(active, transition, seq, fromHostBind = false) }
             })
             installed = true
         } catch (t: Throwable) {
@@ -313,9 +318,14 @@ internal class SingPipelineHooks(
             sinkFormats.clear()
             badgeStateSub?.let { try { it.close() } catch (_: Throwable) {} }
             badgeStateSub = null
-            SingBadgeState.setActive(false)
+            SingBadgeState.resetImmediate()
             mainHandler.post {
-                applyBadgeAvoidanceToTrackedViews(false)
+                applyBadgeAvoidanceToTrackedViews(
+                    active = false,
+                    transition = SingBadgeTransition.RESTORE_IMMEDIATE,
+                    transitionSeq = SingBadgeState.transitionSeq,
+                    fromHostBind = false
+                )
                 trackedBadges.clear()
             }
             SingClockSync.reset()
@@ -1080,7 +1090,10 @@ internal class SingPipelineHooks(
         findMethod(ctrlCls, "seekToPosition", Long::class.javaPrimitiveType!!)?.let { m ->
             hooks.add(runtime.hooks.observe(m, object : PluginObserver {
                 override fun after(call: PluginObservation) {
-                    if (!internalSeekInProgress && processor.isEnabled) processor.reset()
+                    if (!internalSeekInProgress) {
+                        if (processor.isEnabled) processor.reset()
+                        SingBadgeState.onPlaybackSeekOrSkip()
+                    }
                 }
             }))
         }
@@ -1089,6 +1102,7 @@ internal class SingPipelineHooks(
                 hooks.add(runtime.hooks.observe(m, object : PluginObserver {
                     override fun after(call: PluginObservation) {
                         if (processor.isEnabled) processor.reset()
+                        SingBadgeState.onPlaybackSeekOrSkip()
                     }
                 }))
             }
@@ -1097,6 +1111,7 @@ internal class SingPipelineHooks(
             hooks.add(runtime.hooks.observe(m, object : PluginObserver {
                 override fun after(call: PluginObservation) {
                     if (processor.isEnabled) processor.reset()
+                    SingBadgeState.onPlaybackSeekOrSkip()
                 }
             }))
         }
@@ -1159,9 +1174,17 @@ internal class SingPipelineHooks(
             if (withText != null) trackedBadges[withText] = entry
             if (noText != null) trackedBadges[noText] = entry
             if (refreshSavedVisibility) {
-                entry.savedWithTextVis = withText?.visibility
-                entry.savedNoTextVis = noText?.visibility
-                entry.suppressed = false
+                val wtVis = withText?.visibility
+                val ntVis = noText?.visibility
+                if (!entry.suppressed || wtVis != View.INVISIBLE) {
+                    entry.savedWithTextVis = wtVis
+                }
+                if (!entry.suppressed || ntVis != View.INVISIBLE) {
+                    entry.savedNoTextVis = ntVis
+                }
+                if (!SingBadgeState.isSingBadgeAvoidanceActive) {
+                    entry.suppressed = false
+                }
             }
             entry
         }
@@ -1206,7 +1229,13 @@ internal class SingPipelineHooks(
                                 refreshSavedVisibility = true
                             )
                             if (tracked != null && SingBadgeState.isSingBadgeAvoidanceActive) {
-                                applyAvoidanceToEntry(tracked, true)
+                                applyAvoidanceToEntry(
+                                    entry = tracked,
+                                    active = true,
+                                    transition = SingBadgeState.lastTransition,
+                                    transitionSeq = SingBadgeState.transitionSeq,
+                                    fromHostBind = true
+                                )
                             }
                         } catch (_: Throwable) {}
                     }
@@ -1242,7 +1271,13 @@ internal class SingPipelineHooks(
                                 refreshSavedVisibility = false
                             )
                             if (tracked != null && SingBadgeState.isSingBadgeAvoidanceActive) {
-                                applyAvoidanceToEntry(tracked, true)
+                                applyAvoidanceToEntry(
+                                    entry = tracked,
+                                    active = true,
+                                    transition = SingBadgeTransition.HOLD_HIDDEN,
+                                    transitionSeq = SingBadgeState.transitionSeq,
+                                    fromHostBind = true
+                                )
                             }
                         } catch (_: Throwable) {}
                     }
@@ -1263,7 +1298,12 @@ internal class SingPipelineHooks(
                     hooks.add(runtime.hooks.observe(updater, object : PluginObserver {
                         override fun after(call: PluginObservation) {
                             if (SingBadgeState.isSingBadgeAvoidanceActive) {
-                                applyBadgeAvoidanceToTrackedViews(true)
+                                applyBadgeAvoidanceToTrackedViews(
+                                    active = true,
+                                    transition = SingBadgeState.lastTransition,
+                                    transitionSeq = SingBadgeState.transitionSeq,
+                                    fromHostBind = true
+                                )
                             }
                         }
                     }))
@@ -1279,11 +1319,13 @@ internal class SingPipelineHooks(
                     override fun after(call: PluginObservation) {
                         val v = call.arguments.firstOrNull() as? View ?: return
                         if (!SingBadgeState.isSingBadgeAvoidanceActive) return
+                        val targetVis = (call.arguments.getOrNull(1) as? Number)?.toInt() ?: View.VISIBLE
+                        if (targetVis != View.VISIBLE) return
                         val isTracked = synchronized(trackedBadges) { trackedBadges.containsKey(v) }
                         if (isTracked || SingBadgeState.isManagedView(v)) {
                             v.animate()?.cancel()
                             v.alpha = 0f
-                            v.visibility = View.GONE
+                            v.visibility = View.INVISIBLE
                         }
                     }
                 }))
@@ -1291,7 +1333,12 @@ internal class SingPipelineHooks(
         }
     }
 
-    private fun applyBadgeAvoidanceToTrackedViews(active: Boolean) {
+    private fun applyBadgeAvoidanceToTrackedViews(
+        active: Boolean,
+        transition: SingBadgeTransition,
+        transitionSeq: Long,
+        fromHostBind: Boolean
+    ) {
         val uniqueEntries = synchronized(trackedBadges) {
             val seen = java.util.IdentityHashMap<TrackedBadgeViews, Boolean>()
             val list = ArrayList<TrackedBadgeViews>()
@@ -1308,42 +1355,95 @@ internal class SingPipelineHooks(
                 continue
             }
             try {
-                applyAvoidanceToEntry(entry, active)
+                applyAvoidanceToEntry(entry, active, transition, transitionSeq, fromHostBind)
             } catch (_: Throwable) {}
         }
     }
 
-    private fun applyAvoidanceToEntry(entry: TrackedBadgeViews, active: Boolean) {
+    private fun fadeOutBadgeView(view: View, entry: TrackedBadgeViews) {
+        if (view.visibility == View.VISIBLE && view.alpha > 0.01f) {
+            entry.fadingOut = true
+            view.animate()?.cancel()
+            view.animate()
+                ?.alpha(0f)
+                ?.setDuration(SingBadgeState.FADE_OUT_DURATION_MS)
+                ?.withEndAction {
+                    entry.fadingOut = false
+                    if (SingBadgeState.isSingBadgeAvoidanceActive) {
+                        view.alpha = 0f
+                        view.visibility = View.INVISIBLE
+                    }
+                }
+                ?.start()
+        } else {
+            view.animate()?.cancel()
+            view.alpha = 0f
+            if (view.visibility == View.VISIBLE) {
+                view.visibility = View.INVISIBLE
+            }
+        }
+    }
+
+    private fun restoreBadgeView(view: View, savedVis: Int?, animateFadeIn: Boolean) {
+        view.animate()?.cancel()
+        if (savedVis != null) {
+            view.visibility = savedVis
+        }
+        if (animateFadeIn && view.visibility == View.VISIBLE) {
+            view.alpha = 0f
+            view.animate()
+                ?.alpha(1f)
+                ?.setDuration(SingBadgeState.FADE_IN_DURATION_MS)
+                ?.start()
+        } else {
+            view.alpha = 1f
+        }
+    }
+
+    private fun applyAvoidanceToEntry(
+        entry: TrackedBadgeViews,
+        active: Boolean,
+        transition: SingBadgeTransition,
+        transitionSeq: Long,
+        fromHostBind: Boolean
+    ) {
         if (active) {
             if (!entry.suppressed) {
                 if (entry.savedWithTextVis == null) entry.savedWithTextVis = entry.withText?.visibility
                 if (entry.savedNoTextVis == null) entry.savedNoTextVis = entry.noText?.visibility
                 entry.suppressed = true
             }
-            // Hide quality badges so Apple Music's native "唱歌模式已开启 / Sing" pill owns the slot
-            // without ever forcing an unpopulated karaokeBadge visible.
-            entry.withText?.let {
-                it.animate()?.cancel()
-                it.alpha = 0f
-                it.visibility = View.GONE
-            }
-            entry.noText?.let {
-                it.animate()?.cancel()
-                it.alpha = 0f
-                it.visibility = View.GONE
+            val shouldAnimateFadeOut = !fromHostBind &&
+                transition == SingBadgeTransition.FADE_OUT &&
+                transitionSeq != entry.lastHandledTransitionSeq
+            entry.lastHandledTransitionSeq = transitionSeq
+
+            if (shouldAnimateFadeOut) {
+                entry.withText?.let { fadeOutBadgeView(it, entry) }
+                entry.noText?.let { fadeOutBadgeView(it, entry) }
+            } else if (!entry.fadingOut) {
+                // Keep quality badges quietly hidden during Sing active & 3.5s post-disable hold
+                // without interrupting an in-flight 250ms fade-out or shifting layout with GONE.
+                entry.withText?.let {
+                    it.animate()?.cancel()
+                    it.alpha = 0f
+                    if (it.visibility == View.VISIBLE) it.visibility = View.INVISIBLE
+                }
+                entry.noText?.let {
+                    it.animate()?.cancel()
+                    it.alpha = 0f
+                    if (it.visibility == View.VISIBLE) it.visibility = View.INVISIBLE
+                }
             }
         } else if (entry.suppressed) {
             entry.suppressed = false
-            entry.withText?.let {
-                it.animate()?.cancel()
-                it.alpha = 1f
-                entry.savedWithTextVis?.let { vis -> it.visibility = vis }
-            }
-            entry.noText?.let {
-                it.animate()?.cancel()
-                it.alpha = 1f
-                entry.savedNoTextVis?.let { vis -> it.visibility = vis }
-            }
+            entry.fadingOut = false
+            val animateFadeIn = !fromHostBind &&
+                transition == SingBadgeTransition.FADE_IN &&
+                transitionSeq != entry.lastHandledTransitionSeq
+            entry.lastHandledTransitionSeq = transitionSeq
+            entry.withText?.let { restoreBadgeView(it, entry.savedWithTextVis, animateFadeIn) }
+            entry.noText?.let { restoreBadgeView(it, entry.savedNoTextVis, animateFadeIn) }
             entry.savedWithTextVis = null
             entry.savedNoTextVis = null
             entry.savedKaraokeVis = null

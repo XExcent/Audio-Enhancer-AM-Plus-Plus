@@ -627,17 +627,93 @@ public final class SingChecks {
             "extended badge OFF restores NATIVE_UNMODIFIED when Sing stops");
 
         // SingBadgeState listener & binder ownership coordination
-        SingBadgeState.setActive(false);
+        SingBadgeState.resetImmediate();
         int[] notifications = new int[]{0};
         try (AutoCloseable sub = SingBadgeState.addListener(() -> notifications[0]++)) {
             SingBadgeState.setActive(true);
             check(SingBadgeState.INSTANCE.isSingBadgeAvoidanceActive() && notifications[0] == 1,
                 "SingBadgeState notifies listeners on false -> true");
+            check(SingBadgeState.INSTANCE.getLastTransition() == SingBadgeTransition.FADE_OUT,
+                "SingBadgeState enters FADE_OUT when Sing turns ON");
             SingBadgeState.setActive(true);
             check(notifications[0] == 1, "SingBadgeState suppresses duplicate notifications");
             SingBadgeState.setActive(false);
             check(!SingBadgeState.INSTANCE.isSingBadgeAvoidanceActive() && notifications[0] == 2,
                 "SingBadgeState notifies listeners on true -> false");
+            check(SingBadgeState.INSTANCE.getLastTransition() == SingBadgeTransition.RESTORE_IMMEDIATE,
+                "setActive(false) performs immediate restore");
+        }
+
+        // Upstream Sing timing state machine: 250ms fade-out, 3500ms post-disable hold, 300ms fade-in,
+        // seek/skip immediate restore during hold, re-enable cancelling cooldown.
+        check(SingBadgeState.FADE_OUT_DURATION_MS == 250L, "fade-out duration matches upstream 250ms");
+        check(SingBadgeState.DISABLE_COOLDOWN_MS == 3500L, "post-disable hold matches upstream 3500ms");
+        check(SingBadgeState.FADE_IN_DURATION_MS == 300L, "fade-in duration matches upstream 300ms");
+
+        final Runnable[] scheduledTask = new Runnable[]{null};
+        final long[] scheduledDelay = new long[]{-1L};
+        final int[] cancelledCount = new int[]{0};
+        SingBadgeState.setTimerSchedulerForTests((delayMs, task) -> {
+            scheduledDelay[0] = delayMs;
+            scheduledTask[0] = task;
+            return () -> {
+                cancelledCount[0]++;
+                if (scheduledTask[0] == task) {
+                    scheduledTask[0] = null;
+                }
+            };
+        });
+        try {
+            SingBadgeState.resetImmediate();
+            // 1. Sing ON -> FADE_OUT, seek while Sing ON does NOT prematurely restore
+            SingBadgeState.onSingModeChanged(true);
+            check(SingBadgeState.INSTANCE.isSingEnabled(), "Sing enabled flag set");
+            check(SingBadgeState.INSTANCE.isSingBadgeAvoidanceActive(), "badge suppressed while Sing ON");
+            check(SingBadgeState.INSTANCE.getLastTransition() == SingBadgeTransition.FADE_OUT, "transition is FADE_OUT");
+            SingBadgeState.onPlaybackSeekOrSkip();
+            check(SingBadgeState.INSTANCE.isSingBadgeAvoidanceActive(), "seek while Sing ON keeps badge suppressed");
+
+            // 2. Sing OFF -> stays suppressed for 3500ms (HOLD_HIDDEN) while Apple Music shows "Sing Off"
+            SingBadgeState.onSingModeChanged(false);
+            check(!SingBadgeState.INSTANCE.isSingEnabled(), "Sing enabled flag cleared on OFF");
+            check(SingBadgeState.INSTANCE.isSingBadgeAvoidanceActive(), "badge stays hidden during 3.5s cooldown");
+            check(SingBadgeState.INSTANCE.getLastTransition() == SingBadgeTransition.HOLD_HIDDEN, "transition is HOLD_HIDDEN");
+            check(scheduledDelay[0] == 3500L && scheduledTask[0] != null, "3500ms cooldown timer scheduled");
+
+            // 3. Cooldown elapses -> smoothly transitions to FADE_IN
+            Runnable pending = scheduledTask[0];
+            scheduledTask[0] = null;
+            pending.run();
+            check(!SingBadgeState.INSTANCE.isSingBadgeAvoidanceActive(), "badge restored after 3.5s cooldown");
+            check(SingBadgeState.INSTANCE.getLastTransition() == SingBadgeTransition.FADE_IN, "transition is FADE_IN");
+
+            // 4. Sing ON -> OFF -> Seek/Skip during cooldown immediately cancels timer & restores
+            SingBadgeState.onSingModeChanged(true);
+            SingBadgeState.onSingModeChanged(false);
+            check(SingBadgeState.INSTANCE.isSingBadgeAvoidanceActive() && scheduledTask[0] != null,
+                "cooldown armed before seek/skip");
+            int cancelsBefore = cancelledCount[0];
+            SingBadgeState.onPlaybackSeekOrSkip();
+            check(!SingBadgeState.INSTANCE.isSingBadgeAvoidanceActive(), "seek/skip during cooldown restores badge immediately");
+            check(SingBadgeState.INSTANCE.getLastTransition() == SingBadgeTransition.RESTORE_IMMEDIATE,
+                "seek/skip uses RESTORE_IMMEDIATE");
+            check(cancelledCount[0] == cancelsBefore + 1 && scheduledTask[0] == null,
+                "seek/skip cancels pending 3.5s cooldown timer");
+
+            // 5. Sing ON -> OFF -> ON before 3.5s cancels timer & stays smoothly suppressed
+            SingBadgeState.onSingModeChanged(true);
+            SingBadgeState.onSingModeChanged(false);
+            int cancelsBeforeReenable = cancelledCount[0];
+            SingBadgeState.onSingModeChanged(true);
+            check(SingBadgeState.INSTANCE.isSingEnabled() && SingBadgeState.INSTANCE.isSingBadgeAvoidanceActive(),
+                "re-enabling during cooldown keeps Sing & avoidance active");
+            check(cancelledCount[0] == cancelsBeforeReenable + 1 && scheduledTask[0] == null,
+                "re-enabling cancels pending 3.5s cooldown timer");
+            check(SingBadgeState.INSTANCE.getLastTransition() == SingBadgeTransition.FADE_OUT,
+                "re-enabling emits FADE_OUT");
+        } finally {
+            SingBadgeState.setTimerSchedulerForTests(null);
+            SingBadgeState.resetImmediate();
         }
 
         check(!SingBadgeState.getHasActiveBadgeBinder(), "no active badge binder initially");

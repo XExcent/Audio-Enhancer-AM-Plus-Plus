@@ -105,14 +105,14 @@ internal class QualitySettings(
                     activeWindow = null
                     if (!closed) revision++
                 },
-                customChrome = true,
-                customContent = { bottomPadding, onBack, setBackInterceptor ->
+                customContent = { bottomPadding, onBack, modelSelection, openModelSelection ->
                     SingModulePage(
                         plugin = plugin,
                         toast = toast,
                         bottomPadding = bottomPadding,
                         onBack = onBack,
-                        setBackInterceptor = setBackInterceptor,
+                        modelSelection = modelSelection,
+                        onOpenModelSelection = openModelSelection,
                         onSettingsChanged = onSettingsChanged,
                     )
                 },

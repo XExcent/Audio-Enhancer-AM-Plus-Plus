@@ -8,12 +8,6 @@ package com.excent.audioenhancer
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -63,25 +57,20 @@ import kotlinx.coroutines.withContext
 
 private const val UPSTREAM_SING_GITHUB_URL = "https://github.com/22cms/sing-for-android"
 
-private enum class SingPageRoute {
-    MAIN,
-    MODEL_SELECTION,
-}
-
 @Composable
 internal fun SingModulePage(
     plugin: QualityPlugin,
     toast: SettingsToastPresenter,
     bottomPadding: Dp,
     onBack: () -> Unit,
-    setBackInterceptor: ((() -> Boolean)?) -> Unit,
+    modelSelection: Boolean,
+    onOpenModelSelection: () -> Unit,
     onSettingsChanged: () -> Unit,
 ) {
     var saved by remember { mutableStateOf(plugin.currentSettings()) }
     var moduleStatus by remember { mutableStateOf(safeModuleStatus(plugin, Settings.Feature.SING)) }
     var busy by remember { mutableStateOf(false) }
     var singState by remember { mutableStateOf(plugin.singUiState()) }
-    var route by remember { mutableStateOf(SingPageRoute.MAIN) }
 
     val singEnabled = saved.checked(Settings.Feature.SING)
     val controller = plugin.singController()
@@ -119,61 +108,32 @@ internal fun SingModulePage(
         }
     }
 
-    DisposableEffect(route) {
-        if (route == SingPageRoute.MODEL_SELECTION) {
-            setBackInterceptor {
-                route = SingPageRoute.MAIN
-                true
-            }
-        } else {
-            setBackInterceptor(null)
-        }
-        onDispose { setBackInterceptor(null) }
-    }
-
     SingM3eTheme {
-        AnimatedContent(
-            targetState = route,
-            transitionSpec = {
-                if (targetState == SingPageRoute.MODEL_SELECTION) {
-                    (slideInHorizontally(animationSpec = singSpatialSpring()) { it / 3 } +
-                        fadeIn(animationSpec = singEffectSpring())) togetherWith
-                        (slideOutHorizontally(animationSpec = singSpatialSpring()) { -it / 6 } +
-                            fadeOut(animationSpec = singEffectSpring()))
-                } else {
-                    (slideInHorizontally(animationSpec = singSpatialSpring()) { -it / 4 } +
-                        fadeIn(animationSpec = singEffectSpring())) togetherWith
-                        (slideOutHorizontally(animationSpec = singSpatialSpring()) { it / 3 } +
-                            fadeOut(animationSpec = singEffectSpring()))
-                }
-            },
-            label = "singRouteTransition",
-        ) { activeRoute ->
-            when (activeRoute) {
-                SingPageRoute.MAIN -> SingMainScreen(
-                    singState = singState,
-                    singEnabled = singEnabled,
-                    busy = busy,
-                    moduleStatus = moduleStatus,
-                    controller = controller,
-                    deviceProfile = deviceProfile,
-                    toast = toast,
-                    bottomPadding = bottomPadding,
-                    onBack = onBack,
-                    onOpenModelSelection = { route = SingPageRoute.MODEL_SELECTION },
-                    onToggleMaster = ::toggleMasterModule,
-                )
+        if (!modelSelection) {
+            SingMainScreen(
+                singState = singState,
+                singEnabled = singEnabled,
+                busy = busy,
+                moduleStatus = moduleStatus,
+                controller = controller,
+                deviceProfile = deviceProfile,
+                toast = toast,
+                bottomPadding = bottomPadding,
+                onBack = onBack,
+                onOpenModelSelection = onOpenModelSelection,
+                onToggleMaster = ::toggleMasterModule,
+            )
 
-                SingPageRoute.MODEL_SELECTION -> SingModelSelectionScreen(
-                    singState = singState,
-                    singEnabled = singEnabled,
-                    controller = controller,
-                    deviceProfile = deviceProfile,
-                    toast = toast,
-                    bottomPadding = bottomPadding,
-                    onBack = { route = SingPageRoute.MAIN },
-                )
-            }
+        } else {
+            SingModelSelectionScreen(
+                singState = singState,
+                singEnabled = singEnabled,
+                controller = controller,
+                deviceProfile = deviceProfile,
+                toast = toast,
+                bottomPadding = bottomPadding,
+                onBack = onBack,
+            )
         }
     }
 }

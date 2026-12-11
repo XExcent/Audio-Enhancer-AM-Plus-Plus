@@ -91,7 +91,7 @@ import top.yukonga.miuix.kmp.theme.ThemeController
 private const val SETTINGS_WIDE_WIDTH_DP = 600
 
 private object SettingsWindowRootKey : NavKey
-private data class SettingsWindowPageKey(val id: Long) : NavKey
+private data class SettingsWindowPageKey(val id: Long, val modelSelection: Boolean = false) : NavKey
 
 private val nextWindowPageId = AtomicLong(0L)
 
@@ -154,8 +154,7 @@ internal class SettingsPageWindow private constructor(
             context: Context,
             title: String,
             onClosed: () -> Unit,
-            customChrome: Boolean = false,
-            customContent: (@Composable (bottomPadding: Dp, onBack: () -> Unit, setBackInterceptor: ((() -> Boolean)?) -> Unit) -> Unit)? = null,
+            customContent: (@Composable (bottomPadding: Dp, onBack: () -> Unit, modelSelection: Boolean, openModelSelection: () -> Unit) -> Unit)? = null,
             content: @Composable (bottomPadding: Dp, nestedScroll: NestedScrollConnection, wide: Boolean) -> Unit = { _, _, _ -> },
         ): SettingsPageWindow? {
             val activity = PlayerBadgeResources.findActivity(context) ?: return null
@@ -184,9 +183,10 @@ internal class SettingsPageWindow private constructor(
             val pageEntered = mutableStateOf(false)
             val configuration = mutableStateOf(initialConfig)
             var windowHandle: SettingsPageWindow? = null
-            var backInterceptor: (() -> Boolean)? = null
             val requestBack: () -> Unit = {
-                if (backInterceptor?.invoke() != true) {
+                if (!popRequested.value && backStack.lastOrNull() == pageKey.copy(modelSelection = true)) {
+                    backStack.removeAt(backStack.lastIndex)
+                } else {
                     windowHandle?.requestClose()
                 }
             }
@@ -251,7 +251,9 @@ internal class SettingsPageWindow private constructor(
                                 entry<SettingsWindowRootKey> {
                                     Box(Modifier.fillMaxSize())
                                 }
-                                entry<SettingsWindowPageKey>(swipeDismiss = swipeDirection) {
+                                entry<SettingsWindowPageKey>(
+                                    swipeDismiss = if (customContent != null) NavSwipeDirection.None else swipeDirection,
+                                ) { page ->
                                     DisposableEffect(Unit) {
                                         onDispose {
                                             if (popRequested.value) {
@@ -262,7 +264,7 @@ internal class SettingsPageWindow private constructor(
                                         }
                                     }
                                     Box(Modifier.fillMaxSize()) {
-                                        if (customChrome && customContent != null) {
+                                        if (customContent != null) {
                                             val navBottom = WindowInsets.navigationBars
                                                 .asPaddingValues()
                                                 .calculateBottomPadding()
@@ -271,8 +273,10 @@ internal class SettingsPageWindow private constructor(
                                                     .fillMaxSize()
                                                     .imePadding(),
                                             ) {
-                                                customContent(navBottom, requestBack) { interceptor ->
-                                                    backInterceptor = interceptor
+                                                customContent(navBottom, { if (backStack.lastOrNull() == page) requestBack() }, page.modelSelection) {
+                                                    if (!popRequested.value && backStack.lastOrNull() == pageKey) {
+                                                        backStack.add(pageKey.copy(modelSelection = true))
+                                                    }
                                                 }
                                             }
                                         } else {

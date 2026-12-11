@@ -359,7 +359,7 @@ internal class SingController(
         audioProcessor.accompanimentVolume = config.accompanimentVolume
         separationActive = true
         audioProcessor.isEnabled = true
-        SingBadgeState.setActive(true)
+        SingBadgeState.onSingModeChanged(true)
         runtime.log(
             "Sing 实时人声分离已启动 (provider=${audioProcessor.activeProviderShort}, vocal=${config.vocalVolume}, inst=${config.accompanimentVolume})",
             null
@@ -372,11 +372,16 @@ internal class SingController(
     private fun deactivateSeparationInternal(
         reason: String,
         restoreSelection: Boolean,
-        waitReloadMs: Long = 0L
+        waitReloadMs: Long = 0L,
+        immediateBadgeRestore: Boolean = false
     ) {
         separationActive = false
         audioProcessor.isEnabled = false
-        SingBadgeState.setActive(false)
+        if (immediateBadgeRestore) {
+            SingBadgeState.resetImmediate()
+        } else {
+            SingBadgeState.onSingModeChanged(false)
+        }
         SingClockSync.reset()
         if (restoreSelection) {
             val sel = selectionSupplier()
@@ -672,7 +677,12 @@ internal class SingController(
         moduleEnabled = false
         downloadCancel.set(true)
         initGeneration.incrementAndGet()
-        deactivateSeparationInternal("Sing 模块已停用", restoreSelection = true, waitReloadMs = 600L)
+        deactivateSeparationInternal(
+            reason = "Sing 模块已停用",
+            restoreSelection = true,
+            waitReloadMs = 600L,
+            immediateBadgeRestore = true
+        )
         selectionListener?.let { try { it.close() } catch (_: Throwable) {} }
         selectionListener = null
         pipelineHooks?.let { try { it.close() } catch (_: Throwable) {} }

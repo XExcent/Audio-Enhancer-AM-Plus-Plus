@@ -275,6 +275,7 @@ internal class PlayerBadgeBinder(
         private var ownsTouch = false
         private var ownsClick = false
         private val openShortMenu = View.OnClickListener { anchor ->
+            if (SingBadgeState.isSingBadgeAvoidanceActive) return@OnClickListener
             openMenu(anchor, MenuPresentationMode.SHORT_PRESS_FULL, isTouchDrag = false)
         }
         private var lastConfig: MenuConfig? = null
@@ -282,6 +283,9 @@ internal class PlayerBadgeBinder(
         private var lastEffectiveSnapshot: MenuPlaybackSnapshot = MenuPlaybackSnapshot.empty()
         private var lastVariantApplied: Int = Int.MIN_VALUE
         private var lastSingActiveApplied: Boolean = false
+        private var lastHandledSingTransitionSeq: Long = -1L
+        private var fadingOutBadges: Boolean = false
+        private var wasSuppressedBySing: Boolean = false
 
         private val touchSlop = ViewConfiguration.get(withTextBadge.context).scaledTouchSlop.toFloat().coerceAtLeast(8f)
         private val longPressTimeoutMs = ViewConfiguration.getLongPressTimeout().toLong().coerceAtLeast(250L)
@@ -307,6 +311,8 @@ internal class PlayerBadgeBinder(
                 y0HasActiveTrack = y0HasActiveTrack,
             )
             val singActive = SingBadgeState.isSingBadgeAvoidanceActive
+            val singTransition = SingBadgeState.lastTransition
+            val singTransitionSeq = SingBadgeState.transitionSeq
             val effectiveSnapshot = withEffectiveFormat(snapshot, format)
             val unchanged = !force &&
                 !fromHostBind &&
@@ -315,6 +321,7 @@ internal class PlayerBadgeBinder(
                 effectiveSnapshot == lastEffectiveSnapshot &&
                 nativeVariant == lastVariantApplied &&
                 singActive == lastSingActiveApplied &&
+                singTransitionSeq == lastHandledSingTransitionSeq &&
                 listenersInstalled
             if (unchanged) return
 
@@ -324,7 +331,7 @@ internal class PlayerBadgeBinder(
             lastVariantApplied = nativeVariant
             lastSingActiveApplied = singActive
 
-            applyVisuals(config, format, singActive)
+            applyVisuals(config, format, singActive, singTransition, singTransitionSeq, fromHostBind)
             applyInteractionHooks(config, effectiveSnapshot)
         }
 
@@ -351,12 +358,67 @@ internal class PlayerBadgeBinder(
             }
         }
 
-        private fun applyVisuals(config: MenuConfig, format: MenuRenderedFormat, singActive: Boolean) {
+        private fun fadeOutViewForSing(view: View) {
+            if (view.visibility == View.VISIBLE && view.alpha > 0.01f) {
+                fadingOutBadges = true
+                view.animate()?.cancel()
+                view.animate()
+                    ?.alpha(0f)
+                    ?.setDuration(SingBadgeState.FADE_OUT_DURATION_MS)
+                    ?.withEndAction {
+                        fadingOutBadges = false
+                        if (SingBadgeState.isSingBadgeAvoidanceActive) {
+                            view.alpha = 0f
+                            view.visibility = View.INVISIBLE
+                        }
+                    }
+                    ?.start()
+            } else {
+                view.animate()?.cancel()
+                view.alpha = 0f
+                if (view.visibility == View.VISIBLE) {
+                    view.visibility = View.INVISIBLE
+                }
+            }
+        }
+
+        private fun finishRestoreAlpha(view: View, animateFadeIn: Boolean) {
+            view.animate()?.cancel()
+            if (animateFadeIn && view.visibility == View.VISIBLE) {
+                view.alpha = 0f
+                view.animate()
+                    ?.alpha(1f)
+                    ?.setDuration(SingBadgeState.FADE_IN_DURATION_MS)
+                    ?.start()
+            } else {
+                view.alpha = 1f
+            }
+        }
+
+        private fun applyVisuals(
+            config: MenuConfig,
+            format: MenuRenderedFormat,
+            singActive: Boolean,
+            singTransition: SingBadgeTransition,
+            singTransitionSeq: Long,
+            fromHostBind: Boolean,
+        ) {
             val mode = PlayerBadgePolicy.resolveVisualMode(config, format, singActive)
+            val exitingSing = wasSuppressedBySing && mode != PlayerBadgeVisualMode.SING_AVOIDANCE
+            val animateFadeIn = exitingSing &&
+                !fromHostBind &&
+                singTransition == SingBadgeTransition.FADE_IN &&
+                singTransitionSeq != lastHandledSingTransitionSeq
+
             if (mode == PlayerBadgeVisualMode.NATIVE_UNMODIFIED ||
                 mode == PlayerBadgeVisualMode.PRESERVE_LOSSLESS || mode == PlayerBadgeVisualMode.PRESERVE_HI_RES) {
+                if (exitingSing) {
+                    wasSuppressedBySing = false
+                    fadingOutBadges = false
+                    lastHandledSingTransitionSeq = singTransitionSeq
+                }
                 if (visualMutated) {
-                    restoreNativeVisuals()
+                    restoreNativeVisuals(animateFadeIn = animateFadeIn)
                 }
                 return
             }
@@ -364,33 +426,45 @@ internal class PlayerBadgeBinder(
             val context = withTextBadge.context
             when (mode) {
                 PlayerBadgeVisualMode.SING_AVOIDANCE -> {
-                    // Yield the badge slot to Apple Music's native "唱歌模式已开启 / Sing" pill.
-                    withTextBadge.animate()?.cancel()
-                    noTextBadge.animate()?.cancel()
-                    withTextBadge.alpha = 0f
-                    withTextBadge.visibility = View.GONE
-                    noTextBadge.alpha = 0f
-                    noTextBadge.visibility = View.GONE
-                    karaokeBadge?.let {
-                        it.animate()?.cancel()
-                        it.alpha = 1f
-                        // Undo PlayerBadgeBinder's own INVISIBLE override without forcing an unpopulated GONE pill visible.
-                        if (it.visibility == View.INVISIBLE) {
-                            it.visibility = View.VISIBLE
-                        }
+                    // Yield the badge slot smoothly to Apple Music's native "唱歌模式开 / 关" pill
+                    // without ever cancelling or overriding karaokeBadge's own fade animations.
+                    val shouldAnimateFadeOut = !fromHostBind &&
+                        singTransition == SingBadgeTransition.FADE_OUT &&
+                        singTransitionSeq != lastHandledSingTransitionSeq
+                    lastHandledSingTransitionSeq = singTransitionSeq
+                    wasSuppressedBySing = true
+                    if (shouldAnimateFadeOut) {
+                        fadeOutViewForSing(withTextBadge)
+                        fadeOutViewForSing(noTextBadge)
+                    } else if (!fadingOutBadges) {
+                        withTextBadge.animate()?.cancel()
+                        noTextBadge.animate()?.cancel()
+                        withTextBadge.alpha = 0f
+                        noTextBadge.alpha = 0f
+                        if (withTextBadge.visibility == View.VISIBLE) withTextBadge.visibility = View.INVISIBLE
+                        if (noTextBadge.visibility == View.VISIBLE) noTextBadge.visibility = View.INVISIBLE
                     }
                     visualMutated = true
                 }
                 PlayerBadgeVisualMode.EXTENDED_DOLBY -> {
-                    withTextBadge.alpha = 1f
-                    noTextBadge.alpha = 1f
+                    if (exitingSing) {
+                        wasSuppressedBySing = false
+                        fadingOutBadges = false
+                        lastHandledSingTransitionSeq = singTransitionSeq
+                    }
                     noTextBadge.visibility = View.VISIBLE
                     withTextBadge.visibility = View.GONE
-                    karaokeBadge?.visibility = View.INVISIBLE
+                    finishRestoreAlpha(noTextBadge, animateFadeIn)
+                    withTextBadge.alpha = 1f
                     visualMutated = true
                 }
                 PlayerBadgeVisualMode.EXTENDED_HIGH_QUALITY,
                 PlayerBadgeVisualMode.EXTENDED_STANDARD -> {
+                    if (exitingSing) {
+                        wasSuppressedBySing = false
+                        fadingOutBadges = false
+                        lastHandledSingTransitionSeq = singTransitionSeq
+                    }
                     val tier = if (mode == PlayerBadgeVisualMode.EXTENDED_HIGH_QUALITY) {
                         MenuQualityTier.HIGH
                     } else {
@@ -402,12 +476,11 @@ internal class PlayerBadgeBinder(
                     if (badgeText.text?.toString() != label) {
                         badgeText.text = label
                     }
-                    withTextBadge.alpha = 1f
-                    noTextBadge.alpha = 1f
                     badgeText.visibility = View.VISIBLE
                     withTextBadge.visibility = View.VISIBLE
                     noTextBadge.visibility = View.GONE
-                    karaokeBadge?.visibility = View.INVISIBLE
+                    finishRestoreAlpha(withTextBadge, animateFadeIn)
+                    noTextBadge.alpha = 1f
                     visualMutated = true
                 }
                 PlayerBadgeVisualMode.NATIVE_UNMODIFIED,
@@ -416,42 +489,46 @@ internal class PlayerBadgeBinder(
             }
         }
 
-        private fun restoreNativeVisuals() {
+        private fun restoreNativeVisuals(animateFadeIn: Boolean = false) {
             visualMutated = false
-            withTextBadge.animate()?.cancel()
-            noTextBadge.animate()?.cancel()
-            withTextBadge.alpha = 1f
-            noTextBadge.alpha = 1f
+            fadingOutBadges = false
             setBadgeTextMarginStart(originalBadgeTextMarginStart)
             badgeIcon?.visibility = originalIconVisibility
             if (originalIconDrawable != null) {
                 badgeIcon?.setImageDrawable(originalIconDrawable)
             }
             // Re-apply verified 1626 q8.W2 visibility rules for the host's actual nativeVariant (Y0.W).
+            // Never clobber karaokeBadge here so Apple Music's native Sing pill animations run smoothly.
             when (nativeVariant) {
                 2 -> {
                     badgeText.text = resources.badgeLabel(withTextBadge.context, MenuQualityTier.LOSSLESS)
                     badgeText.visibility = View.VISIBLE
                     withTextBadge.visibility = View.VISIBLE
                     noTextBadge.visibility = View.GONE
-                    karaokeBadge?.visibility = View.INVISIBLE
+                    finishRestoreAlpha(withTextBadge, animateFadeIn)
+                    noTextBadge.alpha = 1f
                 }
                 3 -> {
                     badgeText.text = resources.badgeLabel(withTextBadge.context, MenuQualityTier.HI_RES)
                     badgeText.visibility = View.VISIBLE
                     withTextBadge.visibility = View.VISIBLE
                     noTextBadge.visibility = View.GONE
-                    karaokeBadge?.visibility = View.INVISIBLE
+                    finishRestoreAlpha(withTextBadge, animateFadeIn)
+                    noTextBadge.alpha = 1f
                 }
                 4, 5 -> {
                     noTextBadge.visibility = View.VISIBLE
                     withTextBadge.visibility = View.GONE
-                    karaokeBadge?.visibility = View.INVISIBLE
+                    finishRestoreAlpha(noTextBadge, animateFadeIn)
+                    withTextBadge.alpha = 1f
                 }
                 else -> {
+                    withTextBadge.animate()?.cancel()
+                    noTextBadge.animate()?.cancel()
+                    withTextBadge.alpha = 1f
+                    noTextBadge.alpha = 1f
                     withTextBadge.visibility = View.GONE
                     noTextBadge.visibility = View.GONE
-                    karaokeBadge?.visibility = View.INVISIBLE
                 }
             }
         }
@@ -664,6 +741,9 @@ internal class PlayerBadgeBinder(
             }
 
             override fun onTouch(v: View, event: MotionEvent): Boolean {
+                if (SingBadgeState.isSingBadgeAvoidanceActive) {
+                    return false
+                }
                 val config = configSupplier()
                 if (!config.shortPressMenuEnabled && !config.longPressMenuEnabled) {
                     return false
