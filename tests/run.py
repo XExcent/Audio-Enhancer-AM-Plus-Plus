@@ -845,7 +845,31 @@ def main():
             for ampp_apk in args.ampp_apk:
                 verify_ampp_apk_abi(code_jar_bytes, ampp_apk, android)
 
+        if args.openjoc_native:
+            verify_runtime_pack(pack)
+
         print("ALL VERIFICATION CHECKS PASSED (isolated temp build clean).")
+
+
+def verify_runtime_pack(built_pack: Path):
+    """What the plugin downloads from the repository is the very pack the checks ran against."""
+    repo = Path(__file__).resolve().parent.parent
+    published = repo / "runtime" / built_pack.name
+    if not published.is_file():
+        print(f"    (no {built_pack.name} under runtime/: the download address is not checked)")
+        return
+    if published.read_bytes() != built_pack.read_bytes():
+        raise SystemExit(f"runtime/{built_pack.name} is not the pack that was checked ({built_pack}): publish that one")
+    source = (repo / "src/com/excent/audioenhancer/AtmosRuntimeManager.kt").read_text(encoding="utf8")
+    # The address is written with the Kotlin constant in it: `$RUNTIME_ASSET`.
+    asset = re.search(r'RUNTIME_ASSET\s*=\s*"([^"]+)"', source)
+    address = re.search(r'RUNTIME_URL\s*=\s*"([^"]+)"', source)
+    if not asset or not address:
+        raise SystemExit("RUNTIME_ASSET / RUNTIME_URL not found in AtmosRuntimeManager.kt")
+    resolved = address.group(1).replace("$RUNTIME_ASSET", asset.group(1))
+    if asset.group(1) != built_pack.name or not resolved.endswith("/runtime/" + built_pack.name):
+        raise SystemExit(f"the plugin does not download runtime/{built_pack.name} from the repository: {resolved}")
+    print(f"    Runtime pack verified: runtime/{built_pack.name} is the checked pack, {len(published.read_bytes())} B, at {resolved}")
 
 
 if __name__ == "__main__":

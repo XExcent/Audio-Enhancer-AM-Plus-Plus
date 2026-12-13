@@ -1,16 +1,16 @@
 # AM++ 音质增强（Audio Enhancer）
 
-为 Android 版 Apple Music 提供模块化音质与播放体验增强的 [AM++](https://github.com/Zennmn/AM-plus-plus) 插件（插件 ID：`com.excent.audioenhancer`，作者：Excent，当前版本：**1.3.0**）。
+为 Android 版 Apple Music 提供模块化音质与播放体验增强的 [AM++](https://github.com/Zennmn/AM-plus-plus) 插件（插件 ID：`com.excent.audioenhancer`，作者：Excent，当前版本：**1.3.1**）。
 
 适配 **Apple Music 7.0.x–7.1.0-beta**（通过结构化 DEX 解析与单模块平滑降级，兼容 `-repackageclasses ""` 等包结构变化版本）与 **AM++ 1.6.9–1.7.3+**。
 
-[下载 1.3.0 插件包](AudioEnhancer-1.3.0.zip?raw=true) · [更新日志](CHANGELOG.md) · [第三方许可说明](THIRD_PARTY_NOTICES.md) · [长按音质菜单选型](docs/长按音质菜单选型.md) · [USB 独占宿主方案 C 提案](docs/USB独占模式-AM++宿主方案C提案.md)
+[下载 1.3.1 插件包](AudioEnhancer-1.3.1.zip?raw=true) · [更新日志](CHANGELOG.md) · [第三方许可说明](THIRD_PARTY_NOTICES.md) · [长按音质菜单选型](docs/长按音质菜单选型.md) · [USB 独占宿主方案 C 提案](docs/USB独占模式-AM++宿主方案C提案.md)
 
 ---
 
 ## 功能概览
 
-1.3.0 测试版的插件首页包含六个独立的功能模块，**首次安装时全部默认关闭**，互不依赖，按需开启即可通过 AM++ 运行时动态挂载或撤销 Hook 即时生效：
+当前版本的插件首页包含六个独立的功能模块，**首次安装时全部默认关闭**，互不依赖，按需开启即可通过 AM++ 运行时动态挂载或撤销 Hook 即时生效：
 
 | 模块 | 核心能力 |
 | --- | --- |
@@ -76,8 +76,8 @@
 
 本节功能仅桌面验证，默认关闭，仅支持 arm64-v8a 进程；在线接管另需 Apple Music 7.1.0-beta（1629）。
 
-1. 在 AM++ 插件管理中导入 `AudioEnhancer-1.3.0.zip`，启用并按提示重启。
-2. 进入「音质增强 → 杜比全景声软件渲染」，启用模块，安装运行库：在线下载，或选择「导入本地运行库 ZIP」导入 `atmos-runtime-1-arm64-v8a.zip`。运行库含 OpenJOC 与 AMDL 两个库；在线下载依赖维护者上传 `atmos-runtime-v1` Release。
+1. 在 AM++ 插件管理中导入 `AudioEnhancer-1.3.1.zip`，启用并按提示重启。
+2. 进入「音质增强 → 杜比全景声软件渲染」，启用模块，安装运行库：在线下载，或选择「导入本地运行库 ZIP」导入 `atmos-runtime-1-arm64-v8a.zip`。运行库含 OpenJOC 与 AMDL 两个库；在线下载直接取自本仓库的 `runtime/` 目录。
 3. 插上耳机，选择自己的未加密 JOC 文件试听。原始 `.ec3` 由 OpenJOC 读取，`.m4a` 和 `.mp4` 需要 Android 系统能提取其中的 E-AC-3 音轨。
 4. 如果想用原生播放页控制本地音轨，在 Apple Music 7.1.0-beta（1629）先播放一首普通歌曲，再回到模块页点「为当前歌曲选择本地 JOC」。选择同一录音版本、可定位且未加密的 MP4 或 M4A 文件。文件与原生歌曲的时长差不能超过 2 秒，程序不做音频指纹比对。接入后返回播放页可暂停、继续、拖动进度并查看原歌曲的歌词。切歌后绑定解除，手动结束可点「切回原生音轨」。此入口不需要开启在线接管。设备上的实际效果尚待验证。
 5. 在线接管：在「接管播放」卡片打开「强开杜比全景声」（需已登录 Apple Music）。模块取回当前曲目的杜比全景声版本，边下载边解密，收到开头约 2 秒后切入，用 OpenJOC 渲染输出。队列里的下一首也按同样的方式提前接收，轮到它时从已收到的部分直接切入，不先把整首下完。默认由独立播放引擎接管：解出真实音频后暂停 Apple Music 自己的播放器，此后引擎是时钟，播放页上的播放、暂停、拖动和音量直接控制引擎，进度与逐字歌词读引擎的时间，封面、歌词文本和队列仍由 Apple Music 管理。找不到对应的播放页控制器，或宿主拒绝接管时，本曲退回「只静音原生、跟随 Apple Music 时钟」的方式。拖动到尚未下载到的位置、下载跟不上播放时交还原生播放，已收到的数据保留，攒够后再切入；下载跟不上时同样用独立引擎，每次让位后提前量加倍，两次让位之间的间隔越来越长。播到曲终时在歌曲自身时长处交还，自动切歌和循环由 Apple Music 处理。曲目没有杜比全景声版本、请求或解码失败、拔出耳机、关闭开关时都交还原生播放。音轨缓存只保存加密后的原文件，内容密钥每次播放重新申请，可在同一卡片设置上限或一键清理；卡片上实时显示取流、许可、解码与接管状态，诊断日志写入 AM++ 插件日志。
@@ -86,7 +86,7 @@
 
 ## 安装与使用
 
-1. 下载最新插件包 [AudioEnhancer-1.3.0.zip](AudioEnhancer-1.3.0.zip?raw=true) 到手机。
+1. 下载最新插件包 [AudioEnhancer-1.3.1.zip](AudioEnhancer-1.3.1.zip?raw=true) 到手机。
 2. 打开 **AM++** → 插件管理 → 导入 ZIP 并启用「音质增强」。
 3. 按宿主提示重启 Apple Music，进入 AM++ 插件设置页面，按需开启所需模块：
    - 使用自动选轨：进入「音质选择增强」，启用模块并为对应网络/下载场景勾选排序音质档位后点击「确定」。
@@ -102,12 +102,12 @@
 
 ```powershell
 python build.py --sdk <SDK目录> --gradle-cache <files-2.1目录>
-python tests/run.py --sdk <SDK目录> --gradle-cache <files-2.1目录> --plugin-zip AudioEnhancer-1.3.0.zip --ampp-apk <AM-plus-plus-v1.7.3.apk>
+python tests/run.py --sdk <SDK目录> --gradle-cache <files-2.1目录> --plugin-zip AudioEnhancer-1.3.1.zip --ampp-apk <AM-plus-plus-v1.7.3.apk>
 ```
 
-`build.py` 会编译全部 Kotlin / Compose / Java 源码，执行 R8 优化压缩（`--release --min-api 26`，规则见 `proguard-rules.pro`），并打包生成 `AudioEnhancer-1.3.0.zip`（内含 `plugin.json`、`code.jar`、`assets/licenses/LICENSE` 与 `assets/licenses/THIRD_PARTY_NOTICES.md`）。
+`build.py` 会编译全部 Kotlin / Compose / Java 源码，执行 R8 优化压缩（`--release --min-api 26`，规则见 `proguard-rules.pro`），并打包生成 `AudioEnhancer-1.3.1.zip`（内含 `plugin.json`、`code.jar`、`assets/licenses/LICENSE` 与 `assets/licenses/THIRD_PARTY_NOTICES.md`）。
 
-### 当前版本验证结果（v1.3.0，追加 `--openjoc-native build/native`）
+### 当前版本验证结果（v1.3.1，追加 `--openjoc-native build/native`）
 
 - **全量本地自动化检查（共 2,817 项全部通过）**：
   - `MenuAndPlayerBadgeTest`：170 项（快捷/更快菜单交互、原生规格排版、扩展标识、Kifranei/AM++ 液态玻璃优先级、宿主 `LiquidButton` 与 18 参数 `drawBackdrop` 签名及黑字保护）
@@ -121,7 +121,7 @@ python tests/run.py --sdk <SDK目录> --gradle-cache <files-2.1目录> --plugin-
   - `NowPlayingChecks`：59 项（本地 JOC 与在线接管对原生播放页的绑定：从原播放器定位控制器、拖动、音量、暂停中的宿主、按已听位置交还且只交还一次、不等待播放器线程的交还、宿主丢弃绑定、关闭模块时恢复歌曲）
   - `AtmosChecks --openjoc`：570 项，覆盖设置、耳机策略、ELF、双库运行库的安装与损坏修复、结构化 DEX 查找、接管状态机（含 4,000 步随机事件序列与 20,000 步带流式音轨的随机序列的不变量校验，以及播完后不重复接管）、时钟跟随、加密音轨缓存、流式音轨源、把流式音源交给独立引擎的字节流（定位、越界、断流、失败、取消）、边下载边写入的缓存，以及客户端对着慢速服务器的流式流程（提前出样本、取消、中断、长度不符、错误状态、错误密钥早退）、下一首提前接收的簿记与接收途中的交接，加上桌面 OpenJOC 桥的 PCM 对照、取消和异常恢复；真实桌面解码器下独立引擎对流式音源的播放（中途起播与整轨解码逐帧对齐、拖动越界、断流时从已听位置让位且让位前没有静音），以及独立引擎接管原生播放页的 11 个场景（整轨播完、拖动越界、断流、流失败、控制器停止、宿主切歌、路由丢失、暂停中的宿主、等待数据、宿主拒绝、不可解码）
   - `AtmosChecks` 完整模式：1,209 项，另含 AMDL 桥的许可挑战、句柄安全、64 种加密形态的样本解密、流式解密与整轨解密的逐字节等价（64 种形态 × 不规则分块，8 种分片布局 × 3 种分块大小）、端到端渲染，以及用真实流式解密器跑的客户端流式流程
-- **产物体积与 ABI 校验**：`AudioEnhancer-1.3.0.zip` 实测 `528,459 B`（`code.jar` `515,715 B`，`classes.dex` `1,049,108 B` / `1062` 类），通过 AM++ `PluginStore` `validateCode` / `validateDex` 包规则校验，对 `AM-plus-plus-v1.7.3.apk` 的 DEX ABI 校验为 **`0 missing types, 0 missing methods, 0 missing fields`**。
+- **产物体积与 ABI 校验**：`AudioEnhancer-1.3.1.zip` 实测 `528,717 B`（`code.jar` `515,697 B`，`classes.dex` `1,049,092 B` / `1062` 类），通过 AM++ `PluginStore` `validateCode` / `validateDex` 包规则校验，对 `AM-plus-plus-v1.7.3.apk` 的 DEX ABI 校验为 **`0 missing types, 0 missing methods, 0 missing fields`**。`runtime/` 目录中的运行库包与检查所用的包逐字节相同，在线安装地址指向它。
 
 ---
 

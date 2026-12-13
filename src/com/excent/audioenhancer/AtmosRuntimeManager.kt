@@ -82,8 +82,9 @@ internal object AtmosElf {
 }
 
 /**
- * Installs the runtime pack from the GitHub release `atmos-runtime-v1` (or from a ZIP the
- * user picked) into the app's cache directory and loads it. Blocking; call on a worker.
+ * Installs the runtime pack the project keeps in the `runtime/` directory of its repository
+ * on GitHub (or from a ZIP the user picked) into the app's cache directory and loads it.
+ * Blocking; call on a worker.
  *
  * The pack holds the two arm64-v8a libraries of the module. Each is checked against its
  * pinned SHA-256 the first time it is used in a process; later checks compare length and
@@ -94,8 +95,13 @@ internal class AtmosRuntimeManager(cacheBaseDir: File) {
     companion object {
         const val RUNTIME_VERSION = "1"
         const val RUNTIME_ASSET = "atmos-runtime-1-arm64-v8a.zip"
+        /**
+         * The pack under `runtime/` of the repository, at the tag that first shipped it: a tag
+         * stays where it is, the tip of a branch does not. Every version names its own file, so
+         * a later runtime never replaces what an older plugin asks for.
+         */
         const val RUNTIME_URL =
-            "https://github.com/XExcent/Audio-Enhancer-AM-Plus-Plus/releases/download/atmos-runtime-v1/$RUNTIME_ASSET"
+            "https://github.com/XExcent/Audio-Enhancer-AM-Plus-Plus/raw/v1.3.1/runtime/$RUNTIME_ASSET"
 
         /** Pinned by `native/build_android.py --pin`. */
         const val RUNTIME_SHA256 = "cc7d9451e2d3fe1b5e8d5c6f39e00b822f70fc9a8efe5cca3d719f0f2d20dc8d"

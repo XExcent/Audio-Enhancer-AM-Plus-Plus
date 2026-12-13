@@ -1,6 +1,6 @@
 # 杜比全景声运行库（OpenJOC + AMDL）
 
-1.3.0 的运行库包含两个 arm64-v8a 库。OpenJOC 0.21.1（提交 `1b5249d3fa427c788f2bda13a129cb2d3ee5512d`，C ABI 1.7，Apache-2.0）负责软件解码与渲染；取自 Kyant0/AMDL（提交 `01b373d`，GPL-3.0）的许可交换与样本解密代码经 JNI 桥编译为 `libamdl_jni.so`。运行库面向 Android API 26，包含 SADIE II D1/KU100 与 D2/KEMAR 两套 HRTF。插件 ZIP 和运行库 ZIP 分开安装。
+运行库包含两个 arm64-v8a 库。OpenJOC 0.21.1（提交 `1b5249d3fa427c788f2bda13a129cb2d3ee5512d`，C ABI 1.7，Apache-2.0）负责软件解码与渲染；取自 Kyant0/AMDL（提交 `01b373d`，GPL-3.0）的许可交换与样本解密代码经 JNI 桥编译为 `libamdl_jni.so`。运行库面向 Android API 26，包含 SADIE II D1/KU100 与 D2/KEMAR 两套 HRTF。插件 ZIP 和运行库 ZIP 分开安装。
 
 ## 包内容
 
@@ -21,7 +21,7 @@
 python -I native/build_android.py --openjoc "$OPENJOC" --ndk "$NDK_HOME" --host --pin
 ```
 
-只重新校验和打包已有的 arm64 库时，将 `--host` 换成 `--package-only`。脚本检查 ELF 架构、16 KiB 对齐、动态依赖以及 Kotlin 声明的 JNI 导出（`libopenjoc_jni.so` 12 个，`libamdl_jni.so` 17 个），随后生成运行库 ZIP。每次使用 `--pin` 更新 ZIP 大小与三个 SHA-256 后，重新执行根目录的 `build.py`，确保插件与运行库匹配。
+只重新校验和打包已有的 arm64 库时，将 `--host` 换成 `--package-only`。脚本检查 ELF 架构、16 KiB 对齐、动态依赖以及 Kotlin 声明的 JNI 导出（`libopenjoc_jni.so` 12 个，`libamdl_jni.so` 17 个），随后生成运行库 ZIP。每次使用 `--pin` 更新 ZIP 大小与三个 SHA-256 后，重新执行根目录的 `build.py`，确保插件与运行库匹配。发布用的包原样放在仓库的 `runtime/` 目录（见其中的说明），插件的在线安装从那里下载。
 
 ## 流式解密
 
@@ -41,6 +41,6 @@ python -I native/build_android.py --openjoc "$OPENJOC" --ndk "$NDK_HOME" --host 
 
 ## 本地使用
 
-先在 AM++ 插件管理导入主插件，再进入音质增强的杜比全景声软件渲染页面，开启模块并安装运行库：在线下载，或选择「导入本地运行库 ZIP」导入 `atmos-runtime-1-arm64-v8a.zip`。之后可以试听本地 JOC 文件，或在「接管播放」卡片打开「强开杜比全景声」，由模块接管 Apple Music 的在线播放。若要启用在线下载，仓库的 `atmos-runtime-v1` Release 需已有同名且哈希一致的运行库。发布由维护者决定。
+先在 AM++ 插件管理导入主插件，再进入音质增强的杜比全景声软件渲染页面，开启模块并安装运行库：在线下载从仓库的 `runtime/` 目录取运行库包，或选择「导入本地运行库 ZIP」导入 `atmos-runtime-1-arm64-v8a.zip`。之后可以试听本地 JOC 文件，或在「接管播放」卡片打开「强开杜比全景声」，由模块接管 Apple Music 的在线播放。
 
 桌面验证覆盖解密、解码到 PCM、数据层请求序列以及接管逻辑中不依赖 Android 的部分。Hook 命中、静音与恢复、凭据读取、AudioTrack 跟随和实际听感均需设备验证。
