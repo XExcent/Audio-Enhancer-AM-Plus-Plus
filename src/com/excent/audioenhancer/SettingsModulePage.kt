@@ -111,7 +111,8 @@ internal fun QualityModulePage(
     val qualityEnabled = saved.checked(Settings.Feature.QUALITY)
     val same = draft.same(scene)
     val route = draft.effective(scene)
-    val showAtmos = dolbySnapshot.isNativeDolbySupported
+    val softwareAtmos = scene != Settings.Scene.DOWNLOAD && plugin.atmosController()?.state?.config?.takeover == true
+    val showAtmos = dolbySnapshot.isNativeDolbySupported || softwareAtmos
     val visibleOrder = remember(route, showAtmos) { route.visibleOrder(showAtmos) }
     val visibleActiveCount = remember(route, showAtmos) { route.active(showAtmos).size }
     val hasChanges = !sameRoutes(draft, saved)
@@ -374,6 +375,11 @@ internal fun QualityModulePage(
                     }
                 }
             }
+            if (softwareAtmos && !dolbySnapshot.isNativeDolbySupported) {
+                item("software-atmos-notice") {
+                    SettingsNoticeText(text = "空间音频由 OpenJOC 渲染。将它排在已启用的立体声音质之前可优先使用，关闭后此网络不接管。请保留一种立体声音质用于回退。")
+                }
+            }
             if (!showAtmos) {
                 item("dolby-capability-notice") {
                     SettingsNoticeText(
@@ -599,7 +605,7 @@ internal fun ToastModulePage(
 }
 
 @Stable
-private class ModuleSwitchRunner(
+internal class ModuleSwitchRunner(
     private val plugin: QualityPlugin,
     private val mainFeature: Settings.Feature,
     private val toast: SettingsToastPresenter,
@@ -627,7 +633,7 @@ private class ModuleSwitchRunner(
 }
 
 @Composable
-private fun rememberSwitchRunner(
+internal fun rememberSwitchRunner(
     plugin: QualityPlugin,
     mainFeature: Settings.Feature,
     toast: SettingsToastPresenter,
@@ -640,7 +646,7 @@ private fun rememberSwitchRunner(
 }
 
 @Composable
-private fun ModulePageContainer(
+internal fun ModulePageContainer(
     nestedScroll: NestedScrollConnection,
     bottomPadding: Dp,
     wide: Boolean,
@@ -664,7 +670,7 @@ private fun ModulePageContainer(
 }
 
 @Composable
-private fun ModuleMasterSection(
+internal fun ModuleMasterSection(
     summary: String,
     checked: Boolean,
     enabled: Boolean,

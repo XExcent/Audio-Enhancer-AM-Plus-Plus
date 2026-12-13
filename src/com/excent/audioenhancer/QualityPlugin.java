@@ -39,9 +39,12 @@ public final class QualityPlugin extends AmppPlugin {
     private QualityTakeover quality;
     private UsbOutput usb;
     private PlaybackNotifications notifications;
-    private StreamSelection selection;
+    private volatile StreamSelection selection;
     private MenuIntegration menu;
     private SingController sing;
+    private AtmosController atmos;
+
+    synchronized AtmosController atmosController() { return atmos; }
     private boolean closed;
 
     @Override public synchronized void onLoad(PluginContext context) throws Exception {
@@ -58,7 +61,7 @@ public final class QualityPlugin extends AmppPlugin {
             runtime.log("无法读取模块配置，本次使用默认设置", problem);
         }
         context.onClose(this::close);
-        for (Settings.Feature module : new Settings.Feature[]{QUALITY, USB, MENU, TOAST, SING}) {
+        for (Settings.Feature module : new Settings.Feature[]{QUALITY, USB, MENU, TOAST, SING, ATMOS}) {
             if (!config.checked(module)) continue;
             try {
                 apply(module, config);
@@ -220,6 +223,7 @@ public final class QualityPlugin extends AmppPlugin {
                     try {
                         candidate.install();
                         notifications = candidate;
+                        candidate.setSoftwareAtmos(atmos != null && atmos.getState().getSoftwareOutput());
                     } catch (Exception | LinkageError failure) {
                         candidate.close();
                         throw failure;
@@ -231,6 +235,26 @@ public final class QualityPlugin extends AmppPlugin {
                 break;
             case MENU:
                 configureMenu(next);
+                break;
+            case ATMOS:
+                if (next.checked(ATMOS) && atmos == null) {
+                    AtmosController candidate = new AtmosController(runtime, () -> {
+                        StreamSelection current = selection;
+                        if (current != null) return current.softwareAtmosBlock();
+                        return config.enabled(QUALITY) ? "等待音质策略就绪" : null;
+                    }, this::onAtmosOutput);
+                    try {
+                        candidate.start();
+                        atmos = candidate;
+                    } catch (Exception | LinkageError failure) {
+                        candidate.close();
+                        throw failure;
+                    }
+                } else if (!next.checked(ATMOS) && atmos != null) {
+                    atmos.close();
+                    atmos = null;
+                    onAtmosOutput(false);
+                }
                 break;
             case SING:
                 configureSing(next);
@@ -292,6 +316,12 @@ public final class QualityPlugin extends AmppPlugin {
         }
     }
 
+    private synchronized void onAtmosOutput(boolean active) {
+        if (closed) return;
+        if (menu != null) menu.setSoftwareAtmos(active);
+        if (notifications != null) notifications.setSoftwareAtmos(active);
+    }
+
     private void configureMenu(Settings next) throws Exception {
         boolean active = interactive(next) || next.enabled(EXTENDED_BADGE);
         if (!active && menu != null) {
@@ -302,11 +332,14 @@ public final class QualityPlugin extends AmppPlugin {
         if (active) {
             if (menu == null) menu = new MenuIntegration(runtime, hostResolver, dolbyCapability);
             menu.configure(next, selection);
+            menu.setSoftwareAtmos(atmos != null && atmos.getState().getSoftwareOutput());
         }
     }
 
     private synchronized void close() {
         closed = true;
+        if (atmos != null) atmos.close();
+        atmos = null;
         if (sing != null) sing.close();
         if (menu != null) menu.close();
         if (quality != null) quality.close();

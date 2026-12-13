@@ -13,13 +13,21 @@ final class PlaybackNotifications implements AutoCloseable {
     private final Map<Object, String> lastShown = Collections.synchronizedMap(new WeakHashMap<>());
     private PlaybackObserver observer;
     private volatile boolean closed;
+    private volatile boolean softwareAtmos;
+
+    void setSoftwareAtmos(boolean active) {
+        if (closed || active == softwareAtmos) return;
+        softwareAtmos = active;
+        lastShown.clear();
+        if (active) toast("正在播放：Dolby Atmos · OpenJOC · 48 kHz");
+    }
 
     PlaybackNotifications(PluginContext runtime) { this.runtime = runtime; }
 
     void install() throws Exception {
         PlaybackObserver obs = new PlaybackObserver(runtime, "音轨提示", (player, queueId, pbState, ready, fmt, reset) -> {
             if (reset) lastShown.remove(player);
-            if (!ready || pbState != 3 || fmt == null) return;
+            if (softwareAtmos || !ready || pbState != 3 || fmt == null) return;
             String label = AudioFormatUtil.describeToastLabel(null, fmt.mime, fmt.codecs, null, fmt.sampleRate, fmt.bitrate);
             String detail = AudioFormatUtil.formatSpecLine(label, fmt.sampleRate, fmt.bitDepth, fmt.bitrate);
             String key = queueId + "/" + detail;

@@ -317,6 +317,39 @@ final class StreamSelection implements AutoCloseable {
         return current != null ? current : Settings.defaults();
     }
 
+    /** Keep manual choices and higher-ranked available stereo formats ahead of software Atmos. */
+    String softwareAtmosBlock() {
+        if (session.isSingStereoOnly()) return "唱歌模式使用原生音轨";
+        PlaybackSession.Snapshot current = session.snapshot();
+        Settings.Route route = null;
+        if (automaticEnabled) {
+            WeakReference<Object> ref = lastPlayerContextRef.get();
+            Object pc = ref == null ? null : ref.get();
+            try {
+                if (pc == null || targets == null) return "等待确认当前网络音质策略";
+                route = streamingRoute(pc);
+            } catch (Exception ignored) {
+                return "无法确认当前网络音质策略";
+            }
+        }
+        return softwareAtmosBlock(current, route);
+    }
+
+    static String softwareAtmosBlock(PlaybackSession.Snapshot current, Settings.Route route) {
+        if (current.singStereoOnly) return "唱歌模式使用原生音轨";
+        if (current.nativeBypassed || current.controlMode == PlaybackSession.ControlMode.NATIVE_BYPASS)
+            return "本次已停止接管";
+        if (current.controlMode == PlaybackSession.ControlMode.MANUAL)
+            return current.manualMode == Mode.ATMOS ? null : "本次手动选择了其他音质";
+        if (route == null) return null;
+        for (Mode tier : route.active()) {
+            if (tier == Mode.ATMOS) return null;
+            if (current.availableModes.contains(tier) || (current.actualFormat != null && current.actualFormat.mode == tier))
+                return "当前网络优先播放" + tier.label;
+        }
+        return "当前网络未启用空间音频";
+    }
+
     private Settings.Route streamingRoute(Object playerContext) throws Exception {
         Settings snapshot = safeSettings();
         boolean wifi = (boolean) targets.isConnectedToWifi.invoke(playerContext);

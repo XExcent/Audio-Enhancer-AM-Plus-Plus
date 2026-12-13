@@ -33,6 +33,7 @@ public final class MenuIntegration implements AutoCloseable {
     private volatile MenuConfig config = MenuConfig.defaults();
     private volatile MenuPlaybackSnapshot snapshot = MenuPlaybackSnapshot.empty();
     private volatile boolean installed;
+    private volatile boolean softwareAtmos;
     private volatile boolean closed;
 
     private MenuOverlayHost overlayHost;
@@ -110,7 +111,7 @@ public final class MenuIntegration implements AutoCloseable {
                 resources,
                 overlayHost,
                 () -> this.config,
-                () -> this.snapshot,
+                this::getSnapshot,
                 this::pullAndStoreSnapshot);
     }
 
@@ -145,7 +146,7 @@ public final class MenuIntegration implements AutoCloseable {
             if (selection != null) {
                 MenuPlaybackSnapshot adapted = adaptSessionSnapshot(selection.snapshot(), isNativeDolbyAllowed());
                 this.snapshot = adapted;
-                overlayHost.updateSnapshot(adapted);
+                overlayHost.updateSnapshot(getSnapshot());
             }
             ensureDolbyObserverLocked();
             badgeBinder.refreshAll();
@@ -181,7 +182,7 @@ public final class MenuIntegration implements AutoCloseable {
         if (closed) return;
         MenuPlaybackSnapshot resolved = next != null ? next : MenuPlaybackSnapshot.empty();
         this.snapshot = resolved;
-        overlayHost.updateSnapshot(resolved);
+        overlayHost.updateSnapshot(getSnapshot());
         refreshBinderIfReady();
     }
 
@@ -199,8 +200,30 @@ public final class MenuIntegration implements AutoCloseable {
         return config;
     }
 
+    void setSoftwareAtmos(boolean active) {
+        if (closed || softwareAtmos == active) return;
+        softwareAtmos = active;
+        overlayHost.updateSnapshot(getSnapshot());
+        refreshBinderIfReady();
+    }
+
+    // Decorate at read time so the latest native format survives fallback.
+    static MenuPlaybackSnapshot displayFormat(MenuPlaybackSnapshot source, boolean active) {
+        if (!active) return source;
+        MenuRenderedFormat rendered = new MenuRenderedFormat(MenuQualityTier.ATMOS, "E-AC-3 JOC",
+                48000, 0, 0, "Dolby Atmos", "OpenJOC · 48 kHz", "软件渲染",
+                source.renderedFormat.playbackQueueId, true);
+        List<MenuTrackCandidate> candidates = new ArrayList<>();
+        for (MenuTrackCandidate c : source.orderedCandidates) {
+            candidates.add(new MenuTrackCandidate(c.id, c.tier, c.title, c.subtitle, c.sampleRateHz,
+                    c.bitDepth, c.bitrateBps, c.codec, false, c.available, "当前".equals(c.badgeTag) ? null : c.badgeTag));
+        }
+        return new MenuPlaybackSnapshot(rendered, candidates, source.takeoverState, source.canSwitchTrack,
+                source.switchUnavailableReason, source.sessionId);
+    }
+
     public MenuPlaybackSnapshot getSnapshot() {
-        return snapshot;
+        return displayFormat(snapshot, softwareAtmos);
     }
 
     public MenuMaterialTier getLastResolvedMaterialTier() {
@@ -251,7 +274,7 @@ public final class MenuIntegration implements AutoCloseable {
                     if (closed) return;
                     MenuPlaybackSnapshot adapted = adaptSessionSnapshot(sessionSnap, isNativeDolbyAllowed());
                     this.snapshot = adapted;
-                    overlayHost.updateSnapshot(adapted);
+                    overlayHost.updateSnapshot(getSnapshot());
                     refreshBinderIfReady();
                 });
             } else {
@@ -286,7 +309,7 @@ public final class MenuIntegration implements AutoCloseable {
                 MenuPlaybackSnapshot adapted = adaptSessionSnapshot(
                         sel.snapshot(), capSnap != null && capSnap.isNativeDolbySupported());
                 this.snapshot = adapted;
-                overlayHost.updateSnapshot(adapted);
+                overlayHost.updateSnapshot(getSnapshot());
                 refreshBinderIfReady();
             }
         });
@@ -331,7 +354,7 @@ public final class MenuIntegration implements AutoCloseable {
                     false,
                     "快捷选轨未开启");
             snapshot = next;
-            overlayHost.updateSnapshot(next);
+            overlayHost.updateSnapshot(getSnapshot());
             refreshBinderIfReady();
         });
         observer.install();
@@ -447,7 +470,7 @@ public final class MenuIntegration implements AutoCloseable {
         if (pulled != null) {
             this.snapshot = pulled;
         }
-        return this.snapshot;
+        return getSnapshot();
     }
 
     private static MenuPlaybackSnapshot safePullSnapshot(MenuDataProvider provider) {

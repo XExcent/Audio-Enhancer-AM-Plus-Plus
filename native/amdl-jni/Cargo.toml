@@ -1,0 +1,23 @@
+[package]
+name = "amdl-jni"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+description = "Widevine license and sample decryption bridge for the AM++ Audio Enhancer Atmos module, derived from Kyant0/AMDL"
+
+[lib]
+name = "amdl_jni"
+crate-type = ["cdylib"]
+
+[dependencies]
+aes = "0.9"
+cbc = "0.2"
+ctr = "0.10"
+jni = "0.22"
+widevine = "0.1"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

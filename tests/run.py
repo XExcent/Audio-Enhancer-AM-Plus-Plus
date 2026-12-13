@@ -599,6 +599,7 @@ def main():
     parser.add_argument("--apk", type=Path, default=None)
     parser.add_argument("--backdrop-host-jar", type=Path, default=None)
     parser.add_argument("--plugin-zip", type=Path, default=None)
+    parser.add_argument("--openjoc-native", type=Path, help="native build directory containing host, testdata and out")
     parser.add_argument("--ampp-apk", action="append", type=Path, default=[])
     args = parser.parse_args()
 
@@ -727,6 +728,8 @@ def main():
             str(repo / "tests/NativeQualityPageChecks.java"),
             str(repo / "tests/UsbOutputChecks.java"),
             str(repo / "tests/SingChecks.java"),
+            str(repo / "tests/AtmosChecks.java"),
+            str(repo / "tests/NowPlayingChecks.java"),
             str(repo / "tests/DolbyCapabilityChecks.java"),
             str(repo / "tests/HostCompatibilityChecks.java"),
         ]
@@ -749,7 +752,35 @@ def main():
             encoding="utf8",
         )
         (shim_dir / "android/os/Handler.java").write_text(
-            "package android.os;\npublic class Handler { public Handler(Looper l) {} public boolean post(Runnable r) { r.run(); return true; } public boolean postDelayed(Runnable r, long ms) { return true; } public void removeCallbacks(Runnable r) {} }\n",
+            (
+                "package android.os;\n"
+                "public class Handler {\n"
+                "    /** Tests run posted work inline, or queue it to check that a caller does not wait. */\n"
+                "    public static volatile boolean inline = true;\n"
+                "    public static volatile boolean refuse = false;\n"
+                "    private static final java.util.ArrayDeque<Runnable> queued = new java.util.ArrayDeque<>();\n"
+                "    public Handler(Looper l) {}\n"
+                "    public boolean post(Runnable r) {\n"
+                "        if (refuse) return false;\n"
+                "        if (inline) { r.run(); return true; }\n"
+                "        synchronized (queued) { queued.add(r); }\n"
+                "        return true;\n"
+                "    }\n"
+                "    public boolean postDelayed(Runnable r, long ms) { return true; }\n"
+                "    public void removeCallbacks(Runnable r) {}\n"
+                "    /** Runs what was queued and returns how many jobs that was. */\n"
+                "    public static int drain() {\n"
+                "        int run = 0;\n"
+                "        while (true) {\n"
+                "            Runnable job;\n"
+                "            synchronized (queued) { job = queued.poll(); }\n"
+                "            if (job == null) return run;\n"
+                "            job.run();\n"
+                "            run++;\n"
+                "        }\n"
+                "    }\n"
+                "}\n"
+            ),
             encoding="utf8",
         )
         shim_classes = out / "shim-classes"
@@ -765,8 +796,25 @@ def main():
         if args.backdrop_host_jar:
             test_cmd.append(str(args.backdrop_host_jar))
         run_java(test_cmd[1:], "menu-test")
-        for suite in ("SettingsChecks", "StreamSelectionChecks", "NativeQualityPageChecks", "UsbOutputChecks", "SingChecks", "DolbyCapabilityChecks"):
+        for suite in ("SettingsChecks", "StreamSelectionChecks", "NativeQualityPageChecks", "UsbOutputChecks", "SingChecks", "DolbyCapabilityChecks", "NowPlayingChecks"):
             run_java(["-cp", run_cp, "com.excent.audioenhancer." + suite], suite)
+
+        fixtures = "-Datmos.fixtures=" + str(repo / "tests/fixtures")
+        openjoc_args = [fixtures, "-cp", run_cp, "com.excent.audioenhancer.AtmosChecks", "--openjoc"]
+        if args.openjoc_native:
+            native = args.openjoc_native.resolve()
+            pack = native / "out/atmos-runtime-1-arm64-v8a.zip"
+            openjoc_args.extend([str(native / "host"), str(native / "testdata"), str(pack)])
+        run_java(openjoc_args, "OpenJocChecks")
+
+        if args.openjoc_native:
+            # The complete Atmos suite: host-independent checks, the native OpenJOC and AMDL
+            # bridges (64 protection shapes), and the two-library runtime pack.
+            run_java(
+                [fixtures, "-Xmx768m", "-cp", run_cp, "com.excent.audioenhancer.AtmosChecks",
+                 str(native / "host"), str(native / "testdata"), str(pack)],
+                "AtmosChecks",
+            )
 
         d8_jar = args.sdk / "build-tools/37.0.0/lib/d8.jar"
         kotlin_jars = [f for f in refs if "kotlin-stdlib" in f.name]

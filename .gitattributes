@@ -1,0 +1,2 @@
+# Shell scripts must stay LF: Git Bash and other shells trip over CRLF on a Windows checkout.
+*.sh text eol=lf

@@ -37,6 +37,7 @@ internal enum class SettingsModuleDestination(
     MENU(Settings.Feature.MENU, "音质选择菜单"),
     TOAST(Settings.Feature.TOAST, "音轨提示"),
     SING(Settings.Feature.SING, "人声分离"),
+    ATMOS(Settings.Feature.ATMOS, "杜比全景声软件渲染"),
 }
 
 internal class SettingsToastPresenter(private val context: Context) {
@@ -158,6 +159,9 @@ internal class QualitySettings(
                         nestedScroll = nestedScroll,
                         wide = wide,
                         onSettingsChanged = onSettingsChanged,
+                    )
+                    SettingsModuleDestination.ATMOS -> AtmosModulePage(
+                        plugin, toast, bottomPadding, nestedScroll, wide, onSettingsChanged,
                     )
                     SettingsModuleDestination.SING -> Unit
                 }

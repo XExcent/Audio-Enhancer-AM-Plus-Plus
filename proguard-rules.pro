@@ -19,6 +19,10 @@
 # and reflective OnnxRuntime.initialiseAPIBase(23) initialization.
 -keep class ai.onnxruntime.** { *; }
 
+# OpenJOC resolves these names through exported JNI symbols.
+-keep class com.excent.audioenhancer.atmos.OpenJocNative { *; }
+-keep class com.excent.audioenhancer.atmos.AmdlNative { *; }
+
 -allowaccessmodification
 -repackageclasses 'c'
 
