@@ -191,13 +191,68 @@ internal class SingPipelineHooks(
             }
             return null
         }
+        @JvmStatic
+        fun isAutoMixEqualizer(proc: Any?): Boolean =
+            proc != null && runCatching { proc.toString() }.getOrDefault("").contains("AutoMix", ignoreCase = true)
+
+        @JvmStatic
+        fun findConfigureMethods(sinkCls: Class<*>, formatCls: Class<*>?): List<Method> =
+            sinkCls.declaredMethods.filter { m ->
+                m.name == "configure" && m.parameterTypes.isNotEmpty() && (
+                    (formatCls != null && m.parameterTypes[0] == formatCls) ||
+                        (m.parameterTypes.size >= 3 &&
+                            m.parameterTypes[0] == Int::class.javaPrimitiveType &&
+                            m.parameterTypes[1] == Int::class.javaPrimitiveType &&
+                            m.parameterTypes[2] == Int::class.javaPrimitiveType)
+                    )
+            }
+
         @Suppress("UNCHECKED_CAST")
         private fun withProcessor(type: Class<*>, array: Array<*>, element: Any): Array<Any?> {
-            val slot = array.indexOfFirst { SingProxyAudioProcessor.retired(it) }
-            val size = if (slot < 0) array.size + 1 else array.size
-            val result = java.lang.reflect.Array.newInstance(type, size) as Array<Any?>
-            System.arraycopy(array, 0, result, 0, array.size)
-            result[if (slot < 0) array.size else slot] = element
+            val kept = ArrayList<Any?>(array.size)
+            for (p in array) {
+                if (SingProxyAudioProcessor.retired(p) || p === element) continue
+                kept.add(p)
+            }
+            val eqIdx = kept.indexOfFirst { isAutoMixEqualizer(it) }
+            val insertIdx = if (eqIdx < 0) kept.size else eqIdx
+            val result = java.lang.reflect.Array.newInstance(type, kept.size + 1) as Array<Any?>
+            var out = 0
+            for (i in 0 until insertIdx) result[out++] = kept[i]
+            result[out++] = element
+            for (i in insertIdx until kept.size) result[out++] = kept[i]
+            return result
+        }
+
+        @JvmStatic
+        @Suppress("UNCHECKED_CAST")
+        fun ensureBeforeAutoMix(
+            type: Class<*>,
+            array: Array<*>,
+            predicate: (Any) -> Boolean
+        ): Array<Any?>? {
+            val eqIdx = array.indexOfFirst { isAutoMixEqualizer(it) }
+            if (eqIdx < 0) return null
+            val needsMove = (eqIdx + 1 until array.size).any { i ->
+                val p = array[i]
+                p != null && predicate(p)
+            }
+            if (!needsMove) return null
+            val moving = ArrayList<Any?>()
+            val rest = ArrayList<Any?>(array.size)
+            for (p in array) {
+                if (p != null && predicate(p)) {
+                    moving.add(p)
+                } else {
+                    rest.add(p)
+                }
+            }
+            val targetEq = rest.indexOfFirst { isAutoMixEqualizer(it) }.let { if (it < 0) rest.size else it }
+            val result = java.lang.reflect.Array.newInstance(type, moving.size + rest.size) as Array<Any?>
+            var out = 0
+            for (i in 0 until targetEq) result[out++] = rest[i]
+            for (m in moving) result[out++] = m
+            for (i in targetEq until rest.size) result[out++] = rest[i]
             return result
         }
 
@@ -218,6 +273,10 @@ internal class SingPipelineHooks(
                         f.isAccessible = true
                         val arr = f.get(container) as? Array<*> ?: continue
                         if (arr.any { it === element }) {
+                            val reordered = ensureBeforeAutoMix(audioProcessorClass, arr) { it === element }
+                            if (reordered != null) {
+                                f.set(container, reordered)
+                            }
                             injected = true
                             continue
                         }
@@ -255,10 +314,25 @@ internal class SingPipelineHooks(
 
     private var fade: SingFadeObserver? = null
     private val hooks = HookGroup()
-    private val mainHandler = Handler(Looper.getMainLooper())
+    private val mainHandler: Handler? by lazy {
+        try {
+            Looper.getMainLooper()?.let { Handler(it) }
+        } catch (_: Throwable) {
+            null
+        }
+    }
     private val sinkSingState = Collections.synchronizedMap(WeakHashMap<Any, Boolean>())
     private val sinkFormats = Collections.synchronizedMap(WeakHashMap<Any, SinkAudioSpec>())
     private val trackedBadges = Collections.synchronizedMap(WeakHashMap<View, TrackedBadgeViews>())
+    private val rendererVocals = Collections.synchronizedMap(WeakHashMap<Any, Any>())
+    private val vocalsToRenderer = Collections.synchronizedMap(WeakHashMap<Any, Any>())
+    private val sinkToRenderer = Collections.synchronizedMap(WeakHashMap<Any, Any>())
+    private val rendererToSink = Collections.synchronizedMap(WeakHashMap<Any, Any>())
+    private val sinkVocalsProcessors = Collections.synchronizedMap(WeakHashMap<Any, Any>())
+    private val sinkHasNativeVocals = Collections.synchronizedMap(WeakHashMap<Any, Boolean>())
+    private val sinkProxies = Collections.synchronizedMap(WeakHashMap<Any, SingProxyAudioProcessor>())
+    private val allProxyHolders = Collections.synchronizedList(ArrayList<WeakReference<SingProxyAudioProcessor>>())
+    private val suppressingSyntheticFlush = ThreadLocal<Boolean>()
     private var loggedSinkMount = false
 
     @Volatile private var installed = false
@@ -271,13 +345,41 @@ internal class SingPipelineHooks(
         onNativeSliderLevel(it)
     }
     @Volatile private var controllerRef: WeakReference<Any>? = null
-    @Volatile private var knownVocalsProcessorRef: WeakReference<Any>? = null
     @Volatile private var nativeVocalsInActiveSink: Boolean = false
     @Volatile private var vocalsProcessorClass: Class<*>? = null
     @Volatile private var audioProcessorClass: Class<*>? = null
     @Volatile private var audioFormatClass: Class<*>? = null
     @Volatile private var proxyAudioProcessor: SingProxyAudioProcessor? = null
     @Volatile private var badgeStateSub: AutoCloseable? = null
+
+    private fun createProxyHolder(ownerSink: Any? = null): SingProxyAudioProcessor? {
+        val apCls = audioProcessorClass ?: return null
+        val afCls = audioFormatClass ?: return null
+        return try {
+            SingProxyAudioProcessor(
+                processor = processor,
+                audioProcessorInterface = apCls,
+                audioFormatClass = afCls,
+                isNativeVocalsActive = {
+                    if (ownerSink != null) sinkHasNativeVocals[ownerSink] == true
+                    else nativeVocalsInActiveSink
+                }
+            ).also { holder ->
+                allProxyHolders.add(WeakReference(holder))
+            }
+        } catch (t: Throwable) {
+            runtime.log("Sing 创建代理 AudioProcessor 失败", t)
+            null
+        }
+    }
+
+    private fun proxyHolderForSink(sink: Any): SingProxyAudioProcessor? {
+        sinkProxies[sink]?.let { return it }
+        return synchronized(this) {
+            sinkProxies[sink]?.let { return@synchronized it }
+            createProxyHolder(sink)?.also { sinkProxies[sink] = it }
+        }
+    }
 
     @Synchronized
     fun install() {
@@ -286,21 +388,7 @@ internal class SingPipelineHooks(
         vocalsProcessorClass = findClass(VOCALS_PROCESSOR, cl)
         audioProcessorClass = findClass(AUDIO_PROCESSOR, cl)
         audioFormatClass = findClass(AUDIO_FORMAT, cl)
-
-        val apCls = audioProcessorClass
-        val afCls = audioFormatClass
-        if (apCls != null && afCls != null) {
-            try {
-                proxyAudioProcessor = SingProxyAudioProcessor(
-                    processor = processor,
-                    audioProcessorInterface = apCls,
-                    audioFormatClass = afCls,
-                    isNativeVocalsActive = { nativeVocalsInActiveSink }
-                )
-            } catch (t: Throwable) {
-                runtime.log("Sing 创建代理 AudioProcessor 失败", t)
-            }
-        }
+        proxyAudioProcessor = createProxyHolder()
 
         try {
             installVocalStateHooks(cl)
@@ -318,10 +406,10 @@ internal class SingPipelineHooks(
                 val active = SingBadgeState.isSingBadgeAvoidanceActive
                 val transition = SingBadgeState.lastTransition
                 val seq = SingBadgeState.transitionSeq
-                mainHandler.post { applyBadgeAvoidanceToTrackedViews(active, transition, seq, fromHostBind = false) }
+                mainHandler?.post { applyBadgeAvoidanceToTrackedViews(active, transition, seq, fromHostBind = false) }
             })
             installed = true
-            mainHandler.post { if (installed) controls.keys.toList().forEach(::bindControl) }
+            mainHandler?.post { if (installed) controls.keys.toList().forEach(::bindControl) }
         } catch (t: Throwable) {
             badgeStateSub?.let { try { it.close() } catch (_: Throwable) {} }
             badgeStateSub = null
@@ -333,9 +421,16 @@ internal class SingPipelineHooks(
     override fun close() {
         synchronized(this) {
             installed = false
-            mainHandler.removeCallbacksAndMessages(null)
+            mainHandler?.removeCallbacksAndMessages(null)
             proxyAudioProcessor?.detach()
-            mainHandler.post {
+            proxyAudioProcessor = null
+            synchronized(allProxyHolders) {
+                for (ref in allProxyHolders) {
+                    ref.get()?.detach()
+                }
+                allProxyHolders.clear()
+            }
+            mainHandler?.post {
                 for ((view, state) in controls.entries.toList()) {
                     if (state.binding !== this) continue
                     updateControl(view, state, false)
@@ -345,14 +440,20 @@ internal class SingPipelineHooks(
                 }
             }
             controllerRef = null
-            knownVocalsProcessorRef = null
             nativeVocalsInActiveSink = false
             sinkSingState.clear()
             sinkFormats.clear()
+            rendererVocals.clear()
+            vocalsToRenderer.clear()
+            sinkToRenderer.clear()
+            rendererToSink.clear()
+            sinkVocalsProcessors.clear()
+            sinkHasNativeVocals.clear()
+            sinkProxies.clear()
             badgeStateSub?.let { try { it.close() } catch (_: Throwable) {} }
             badgeStateSub = null
             SingBadgeState.resetImmediate()
-            mainHandler.post {
+            mainHandler?.post {
                 applyBadgeAvoidanceToTrackedViews(
                     active = false,
                     transition = SingBadgeTransition.RESTORE_IMMEDIATE,
@@ -371,7 +472,7 @@ internal class SingPipelineHooks(
         if (active) {
             suppressHostInitLevelUntilMs = System.currentTimeMillis() + 800L
         }
-        mainHandler.post {
+        mainHandler?.post {
             if (!installed || active != processor.isEnabled) return@post
             syncingHostState = true
             try {
@@ -388,28 +489,23 @@ internal class SingPipelineHooks(
         }
     }
 
-    private fun obtainOrCreateVocalsProcessor(): Any? {
-        knownVocalsProcessorRef?.get()?.let { return it }
+    private fun createFreshVocalsProcessor(): Any? {
         val cls = vocalsProcessorClass ?: return null
-        return synchronized(this) {
-            knownVocalsProcessorRef?.get()?.let { return@synchronized it }
-            try {
-                clearStaticForceDisable(cls)
-                val zeroArg = cls.declaredConstructors.firstOrNull { it.parameterTypes.isEmpty() }
-                val instance = if (zeroArg != null) {
-                    zeroArg.isAccessible = true
-                    zeroArg.newInstance()
-                } else {
-                    null
-                }
-                if (instance != null) {
-                    try { setField(instance, "FORCE_DISABLE", false) } catch (_: Throwable) {}
-                    knownVocalsProcessorRef = WeakReference(instance)
-                }
-                instance
-            } catch (_: Throwable) {
+        return try {
+            clearStaticForceDisable(cls)
+            val zeroArg = cls.declaredConstructors.firstOrNull { it.parameterTypes.isEmpty() }
+            val instance = if (zeroArg != null) {
+                zeroArg.isAccessible = true
+                zeroArg.newInstance()
+            } else {
                 null
             }
+            if (instance != null) {
+                try { setField(instance, "FORCE_DISABLE", false) } catch (_: Throwable) {}
+            }
+            instance
+        } catch (_: Throwable) {
+            null
         }
     }
 
@@ -478,45 +574,86 @@ internal class SingPipelineHooks(
         val configure = findMethod(resampleCls, "configure", formatCls) ?: return
         hooks.add(runtime.hooks.hook(configure, false, object : PluginHook {
             override fun before(call: PluginCall) {
-                if (processor.isEnabled) {
-                    call.returnResult(notSet)
-                }
+                call.returnResult(notSet)
             }
         }))
     }
 
+    private fun resolveSinkForRenderer(renderer: Any): Any? {
+        rendererToSink[renderer]?.let { return it }
+        val sink = runCatching { getField(renderer, "audioSink") }.getOrNull()
+            ?: findFieldByTypeName(renderer, DEFAULT_AUDIO_SINK)
+            ?: return null
+        rendererToSink[renderer] = sink
+        sinkToRenderer[sink] = renderer
+        return sink
+    }
+
+    private fun resolveOwnerForRenderer(renderer: Any): Any? {
+        rendererVocals[renderer]?.let { return it }
+        val sink = resolveSinkForRenderer(renderer) ?: return null
+        sinkVocalsProcessors[sink]?.let { return it }
+        sinkProxies[sink]?.let { return it.proxyInstance }
+        return null
+    }
+
+    private fun isRendererActiveOwner(renderer: Any): Boolean {
+        val active = processor.activeOwner() ?: return true
+        if (rendererVocals[renderer] === active || vocalsToRenderer[active] === renderer) return true
+        val sink = resolveSinkForRenderer(renderer) ?: return false
+        return sinkVocalsProcessors[sink] === active || sinkProxies[sink]?.proxyInstance === active
+    }
+
     private fun installRendererHooks(cl: ClassLoader) {
         val rendererCls = findClass(SV_AUDIO_RENDERER, cl) ?: return
-        val apCls = audioProcessorClass
 
-        // Non-destructive SVAudioRendererV2.createAudioProcessors(): keep all existing processors,
-        // and append VocalsAudioProcessor or our SingProxyAudioProcessor if absent.
-        if (apCls != null) {
-            findMethod(rendererCls, "createAudioProcessors")?.let { m ->
-                // LOW after runs before AutoMix appends its EQ, matching the float path
-                // where AutoMix appends at the end of renderer construction.
-                hooks.add(runtime.hooks.hook(m, PluginHooks.PRIORITY_LOW, false, object : PluginHook {
-                    override fun after(call: PluginCall) {
-                        if (call.throwable != null) return
-                        val arr = call.result as? Array<*> ?: return
-                        val existingVocals = arr.firstOrNull { it != null && it.javaClass.name.contains("VocalsAudioProcessor") }
-                        if (existingVocals != null) {
-                            knownVocalsProcessorRef = WeakReference(existingVocals)
-                            return
-                        }
-                        val proxyInst = proxyAudioProcessor?.proxyInstance
-                        if (proxyInst != null && arr.any { it === proxyInst }) return
-                        val addition = obtainOrCreateVocalsProcessor() ?: proxyInst ?: return
-                        call.returnResult(withProcessor(apCls, arr, addition))
+        // Non-conflicting observation on SVAudioRendererV2.createAudioProcessors() so
+        // AM++ AutoMixPlayback never reports a MODIFY conflict; actual chain placement &
+        // ordering before AM++ AutoMix EQ runs on DefaultAudioSink and renderer ctors.
+        findMethod(rendererCls, "createAudioProcessors")?.let { m ->
+            hooks.add(runtime.hooks.observe(m, PluginHooks.PRIORITY_LOW, object : PluginObserver {
+                override fun after(call: PluginObservation) {
+                    if (call.throwable != null) return
+                    val renderer = call.receiver ?: return
+                    val arr = call.result as? Array<*> ?: return
+                    val existingVocals = arr.firstOrNull { it != null && it.javaClass.name.contains("VocalsAudioProcessor") }
+                    if (existingVocals != null) {
+                        rendererVocals[renderer] = existingVocals
+                        vocalsToRenderer[existingVocals] = renderer
                     }
-                }))
-            }
+                }
+            }))
+        }
+
+        // PRIORITY_LOW ensures this runs AFTER AutoMixPlayback's renderer ctor hook has
+        // appended AM++ AutoMix EQ to toFloatPcmAvailableAudioProcessors.
+        for (ctor in rendererCls.declaredConstructors) {
+            ctor.isAccessible = true
+            hooks.add(runtime.hooks.observe(ctor, PluginHooks.PRIORITY_LOW, object : PluginObserver {
+                override fun after(call: PluginObservation) {
+                    if (call.throwable != null) return
+                    val renderer = call.receiver ?: return
+                    val sink = resolveSinkForRenderer(renderer) ?: return
+                    ensureSinkHasSingProcessor(sink)
+                }
+            }))
         }
 
         findMethod(rendererCls, "onPositionReset", Long::class.javaPrimitiveType!!, Boolean::class.javaPrimitiveType!!)?.let { m ->
             hooks.add(runtime.hooks.observe(m, object : PluginObserver {
                 override fun after(call: PluginObservation) {
-                    if (processor.isEnabled) processor.reset()
+                    if (!processor.isEnabled) return
+                    val renderer = call.receiver
+                    if (renderer == null) {
+                        processor.reset()
+                        return
+                    }
+                    val owner = resolveOwnerForRenderer(renderer)
+                    if (owner != null) {
+                        processor.resetForOwner(owner)
+                    } else if (processor.activeOwner() == null) {
+                        processor.reset()
+                    }
                 }
             }))
         }
@@ -524,8 +661,9 @@ internal class SingPipelineHooks(
         findMethod(rendererCls, "render", Long::class.javaPrimitiveType!!, Long::class.javaPrimitiveType!!)?.let { m ->
             hooks.add(runtime.hooks.observe(m, object : PluginObserver {
                 override fun after(call: PluginObservation) {
-                    if (processor.needsBurst && call.receiver != null) {
-                        processor.maybeBurstDecode(call.receiver)
+                    val renderer = call.receiver ?: return
+                    if (processor.needsBurst && isRendererActiveOwner(renderer)) {
+                        processor.maybeBurstDecode(renderer)
                     }
                 }
             }))
@@ -546,11 +684,19 @@ internal class SingPipelineHooks(
     }
 
     private fun extractFormatSpecFromSink(sink: Any): SinkAudioSpec? {
-        // Always prefer live DefaultAudioSink$Configuration's post-resampler output fields
-        // (outputSampleRate, outputEncoding, outputPcmFrameSize) so 24-bit/32-bit Lossless
-        // tracks converted by FloatResamplingAudioProcessor report ENCODING_PCM_FLOAT (4 bytes)
-        // instead of raw 24-bit inputFormat.pcmEncoding (3 bytes).
+        // Prefer pendingConfiguration (when DefaultAudioSink.configure() queued a track change)
+        // before configuration so format reads stay aligned with incoming tracks.
         try {
+            for (fieldName in listOf("pendingConfiguration", "configuration")) {
+                val cfg = runCatching { getField(sink, fieldName) }.getOrNull() ?: continue
+                if (!cfg.javaClass.name.contains("Configuration")) continue
+                val parsed = extractFormatSpecFromConfiguration(cfg)
+                if (parsed != null) {
+                    return SinkAudioSpec(parsed[0], parsed[1], parsed[2]).also {
+                        sinkFormats[sink] = it
+                    }
+                }
+            }
             var c: Class<*>? = sink.javaClass
             while (c != null && c != Any::class.java) {
                 for (f in c.declaredFields) {
@@ -569,6 +715,53 @@ internal class SingPipelineHooks(
             }
         } catch (_: Throwable) {}
         return sinkFormats[sink]
+    }
+
+    private fun extractFormatSpecFromConfigureArgs(args: Array<Any?>?): SinkAudioSpec? {
+        if (args == null || args.size < 3) return null
+        val enc = (args[0] as? Number)?.toInt() ?: return null
+        val ch = (args[1] as? Number)?.toInt() ?: return null
+        val sr = (args[2] as? Number)?.toInt() ?: return null
+        return if (sr in 8000..384000 && ch > 0 && PcmOutput.isSupportedEncoding(enc)) {
+            SinkAudioSpec(sr, ch, enc)
+        } else {
+            null
+        }
+    }
+
+    private fun formatMatchesSpec(fmt: Any?, spec: SinkAudioSpec): Boolean {
+        if (fmt == null) return false
+        return try {
+            readIntField(fmt, "sampleRate", -1) == spec.sampleRate &&
+                readIntField(fmt, "channelCount", -1) == spec.channelCount &&
+                readIntField(fmt, "encoding", -1) == spec.encoding
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun syncVocalsProcessorFormat(vocalsProc: Any, spec: SinkAudioSpec) {
+        val afCls = audioFormatClass ?: return
+        try {
+            val activeFmt = runCatching { getField(vocalsProc, "inputAudioFormat") }.getOrNull()
+            val pendingFmt = runCatching { getField(vocalsProc, "pendingInputAudioFormat") }.getOrNull()
+            if (formatMatchesSpec(activeFmt, spec) || formatMatchesSpec(pendingFmt, spec)) return
+            val ctor = afCls.getConstructor(
+                Int::class.javaPrimitiveType!!,
+                Int::class.javaPrimitiveType!!,
+                Int::class.javaPrimitiveType!!
+            )
+            val newFmt = ctor.newInstance(spec.sampleRate, spec.channelCount, spec.encoding)
+            findMethod(vocalsProc.javaClass, "configure", afCls)?.invoke(vocalsProc, newFmt)
+            suppressingSyntheticFlush.set(true)
+            try {
+                findMethod(vocalsProc.javaClass, "flush")?.invoke(vocalsProc)
+            } finally {
+                suppressingSyntheticFlush.remove()
+            }
+        } catch (t: Throwable) {
+            runtime.log("Sing 同步 VocalsAudioProcessor 格式失败", t)
+        }
     }
 
     private fun hasLiveConfiguration(sink: Any): Boolean {
@@ -592,32 +785,58 @@ internal class SingPipelineHooks(
         try {
             val toInt = getField(sink, "toIntPcmAvailableAudioProcessors") as? Array<*>
             val toFloat = getField(sink, "toFloatPcmAvailableAudioProcessors") as? Array<*>
-            val existingVocals = toInt?.firstOrNull { it != null && it.javaClass.name.contains("VocalsAudioProcessor") }
+            val sinkExistingVocals = toInt?.firstOrNull { it != null && it.javaClass.name.contains("VocalsAudioProcessor") }
                 ?: toFloat?.firstOrNull { it != null && it.javaClass.name.contains("VocalsAudioProcessor") }
+                ?: sinkVocalsProcessors[sink]
+
+            if (sinkExistingVocals != null) {
+                sinkVocalsProcessors[sink] = sinkExistingVocals
+                sinkToRenderer[sink]?.let { r ->
+                    rendererVocals[r] = sinkExistingVocals
+                    vocalsToRenderer[sinkExistingVocals] = r
+                }
+            }
 
             // If DefaultAudioSink was already configured before AM++ loaded our plugin and has no
-            // existing VocalsAudioProcessor, prefer SingProxyAudioProcessor directly (an unconfigured
-            // zero-arg VocalsAudioProcessor would return isActive()==false until next configure()).
+            // existing VocalsAudioProcessor on this sink, use a per-sink SingProxyAudioProcessor.
             val alreadyConfigured = hasLiveConfiguration(sink)
+            val proxyHolder = if (sinkExistingVocals == null && (alreadyConfigured || vocalsProcessorClass == null)) {
+                proxyHolderForSink(sink) ?: proxyAudioProcessor
+            } else null
+
             val targetProcessor: Any? = when {
-                existingVocals != null -> {
-                    knownVocalsProcessorRef = WeakReference(existingVocals)
-                    existingVocals
-                }
-                alreadyConfigured && proxyAudioProcessor != null -> proxyAudioProcessor?.proxyInstance
-                else -> obtainOrCreateVocalsProcessor() ?: proxyAudioProcessor?.proxyInstance
+                sinkExistingVocals != null -> sinkExistingVocals
+                alreadyConfigured && proxyHolder != null -> proxyHolder.proxyInstance
+                else -> createFreshVocalsProcessor()?.also { created ->
+                    sinkVocalsProcessors[sink] = created
+                    sinkToRenderer[sink]?.let { r ->
+                        rendererVocals[r] = created
+                        vocalsToRenderer[created] = r
+                    }
+                } ?: (proxyHolderForSink(sink) ?: proxyAudioProcessor)?.proxyInstance
             }
             if (targetProcessor == null) return
 
-            val isProxy = targetProcessor === proxyAudioProcessor?.proxyInstance
-            fun hasSameProcessor(arr: Array<*>): Boolean =
-                arr.any { it === targetProcessor || (!isProxy && it != null && it.javaClass.name.contains("VocalsAudioProcessor")) }
+            val ownedProxy = sinkProxies[sink]?.proxyInstance ?: proxyAudioProcessor?.proxyInstance
+            val isProxy = ownedProxy != null && targetProcessor === ownedProxy
+            fun sameOrOwned(p: Any?): Boolean =
+                p === targetProcessor || (!isProxy && p != null && p.javaClass.name.contains("VocalsAudioProcessor"))
 
-            if (toInt != null && !hasSameProcessor(toInt)) {
-                setField(sink, "toIntPcmAvailableAudioProcessors", withProcessor(apCls, toInt, targetProcessor))
+            if (toInt != null) {
+                val nextInt = if (!toInt.any(::sameOrOwned)) {
+                    withProcessor(apCls, toInt, targetProcessor)
+                } else {
+                    ensureBeforeAutoMix(apCls, toInt, ::sameOrOwned)
+                }
+                if (nextInt != null) setField(sink, "toIntPcmAvailableAudioProcessors", nextInt)
             }
-            if (toFloat != null && !hasSameProcessor(toFloat)) {
-                setField(sink, "toFloatPcmAvailableAudioProcessors", withProcessor(apCls, toFloat, targetProcessor))
+            if (toFloat != null) {
+                val nextFloat = if (!toFloat.any(::sameOrOwned)) {
+                    withProcessor(apCls, toFloat, targetProcessor)
+                } else {
+                    ensureBeforeAutoMix(apCls, toFloat, ::sameOrOwned)
+                }
+                if (nextFloat != null) setField(sink, "toFloatPcmAvailableAudioProcessors", nextFloat)
             }
 
             // CRITICAL: ExoPlayer's setupAudioProcessors() reads configuration.availableAudioProcessors
@@ -635,12 +854,12 @@ internal class SingPipelineHooks(
                 c = c.superclass
             }
 
-            // If injecting SingProxyAudioProcessor mid-track, configure it with the sink's LIVE post-resampler PCM format!
-            if (isProxy && processor.isEnabled) {
-                val proxy = proxyAudioProcessor
-                if (proxy != null) {
-                    extractFormatSpecFromSink(sink)?.let { spec ->
-                        proxy.configureRaw(spec.sampleRate, spec.channelCount, spec.encoding)
+            if (alreadyConfigured && processor.isEnabled) {
+                extractFormatSpecFromSink(sink)?.let { spec ->
+                    if (isProxy) {
+                        (sinkProxies[sink] ?: proxyAudioProcessor)?.configureRaw(spec.sampleRate, spec.channelCount, spec.encoding)
+                    } else if (targetProcessor.javaClass.name.contains("VocalsAudioProcessor")) {
+                        syncVocalsProcessorFormat(targetProcessor, spec)
                     }
                 }
             }
@@ -664,31 +883,29 @@ internal class SingPipelineHooks(
             }))
         }
 
-        // Observe DefaultAudioSink.configure(Format, ...):
-        // - before: ensure our processor is in toInt/toFloat BEFORE Configuration snapshots & configures the chain;
-        // - after: read post-resampler Configuration.outputSampleRate/outputEncoding (e.g. PCM_FLOAT on 24-bit Lossless).
-        if (formatCls != null) {
-            val configureMethods = sinkCls.declaredMethods.filter { m ->
-                m.name == "configure" && m.parameterTypes.isNotEmpty() && m.parameterTypes[0] == formatCls
-            }
-            for (m in configureMethods) {
-                m.isAccessible = true
-                hooks.add(runtime.hooks.observe(m, object : PluginObserver {
-                    override fun before(call: PluginObservation) {
-                        val sink = call.receiver ?: return
-                        ensureSinkHasSingProcessor(sink)
-                    }
+        // Observe DefaultAudioSink.configure(...): matches BOTH Apple Music's
+        // configure(int encoding, int channels, int sampleRate, ...) and any configure(Format, ...) overload.
+        val configureMethods = findConfigureMethods(sinkCls, formatCls)
+        for (m in configureMethods) {
+            m.isAccessible = true
+            hooks.add(runtime.hooks.observe(m, PluginHooks.PRIORITY_HIGH, object : PluginObserver {
+                override fun before(call: PluginObservation) {
+                    val sink = call.receiver ?: return
+                    ensureSinkHasSingProcessor(sink)
+                }
 
-                    override fun after(call: PluginObservation) {
-                        if (call.throwable != null) return
-                        val sink = call.receiver ?: return
-                        val spec = extractFormatSpecFromSink(sink)
-                        if (spec != null) {
-                            proxyAudioProcessor?.configureRaw(spec.sampleRate, spec.channelCount, spec.encoding)
-                        }
+                override fun after(call: PluginObservation) {
+                    if (call.throwable != null) return
+                    val sink = call.receiver ?: return
+                    val spec = extractFormatSpecFromSink(sink)
+                        ?: extractFormatSpecFromConfigureArgs(call.arguments)
+                    if (spec != null) {
+                        (sinkProxies[sink] ?: proxyAudioProcessor)?.configureRaw(
+                            spec.sampleRate, spec.channelCount, spec.encoding
+                        )
                     }
-                }))
-            }
+                }
+            }))
         }
 
         findMethod(sinkCls, "setupAudioProcessors")?.let { m ->
@@ -697,6 +914,7 @@ internal class SingPipelineHooks(
                     val sink = call.receiver ?: return
                     // Reset stale cross-call flag before ExoPlayer queries each processor's isActive().
                     nativeVocalsInActiveSink = false
+                    sinkHasNativeVocals[sink] = false
                     if (processor.isEnabled) {
                         ensureSinkHasSingProcessor(sink)
                     }
@@ -708,10 +926,12 @@ internal class SingPipelineHooks(
                     sinkSingState[sink] = active
                     try {
                         val current = getField(sink, "activeAudioProcessors") as? Array<*> ?: return
-                        val proxyInst = proxyAudioProcessor?.proxyInstance
+                        val sinkProxyHolder = sinkProxies[sink] ?: proxyAudioProcessor
+                        val proxyInst = sinkProxyHolder?.proxyInstance
                         val hasNativeVocals = current.any { it != null && it.javaClass.name.contains("VocalsAudioProcessor") }
                         val hasProxy = proxyInst != null && current.any { it === proxyInst }
                         nativeVocalsInActiveSink = active && hasNativeVocals
+                        sinkHasNativeVocals[sink] = active && hasNativeVocals
 
                         if (!active && (hasNativeVocals || hasProxy)) {
                             val kept = current.filter { p ->
@@ -727,8 +947,14 @@ internal class SingPipelineHooks(
                             kept.forEachIndexed { i, p -> newActive[i] = p }
                             setField(sink, "activeAudioProcessors", newActive)
                             setField(sink, "outputBuffers", arrayOfNulls<ByteBuffer>(kept.size))
-                            findMethod(sink.javaClass, "flushAudioProcessors")?.invoke(sink)
+                            suppressingSyntheticFlush.set(true)
+                            try {
+                                findMethod(sink.javaClass, "flushAudioProcessors")?.invoke(sink)
+                            } finally {
+                                suppressingSyntheticFlush.remove()
+                            }
                             nativeVocalsInActiveSink = false
+                            sinkHasNativeVocals[sink] = false
                         } else if (active && hasNativeVocals && hasProxy) {
                             // If both native VocalsAudioProcessor and proxy became active simultaneously, drop proxy to guarantee zero double processing.
                             val kept = current.filter { p -> p != null && p !== proxyInst }
@@ -738,17 +964,22 @@ internal class SingPipelineHooks(
                             kept.forEachIndexed { i, p -> newActive[i] = p }
                             setField(sink, "activeAudioProcessors", newActive)
                             setField(sink, "outputBuffers", arrayOfNulls<ByteBuffer>(kept.size))
-                            findMethod(sink.javaClass, "flushAudioProcessors")?.invoke(sink)
-                        } else if (active && !hasNativeVocals && !hasProxy && proxyInst != null) {
+                            suppressingSyntheticFlush.set(true)
+                            try {
+                                findMethod(sink.javaClass, "flushAudioProcessors")?.invoke(sink)
+                            } finally {
+                                suppressingSyntheticFlush.remove()
+                            }
+                        } else if (active && !hasNativeVocals && !hasProxy) {
                             // Direct fallback: if setupAudioProcessors still didn't pick up our proxy,
-                            // configure it with live post-resampler output format and append to activeAudioProcessors!
-                            val proxy = proxyAudioProcessor
-                            if (proxy != null) {
+                            // configure it with live post-resampler output format and insert before AM++ AutoMix EQ!
+                            val holder = sinkProxies[sink] ?: proxyHolderForSink(sink) ?: proxyAudioProcessor
+                            if (holder != null) {
                                 extractFormatSpecFromSink(sink)?.let { spec ->
-                                    proxy.configureRaw(spec.sampleRate, spec.channelCount, spec.encoding)
+                                    holder.configureRaw(spec.sampleRate, spec.channelCount, spec.encoding)
                                 }
-                                if (proxy.isActiveNow()) {
-                                    val newActive = withProcessor(apCls, current, proxyInst)
+                                if (holder.isActiveNow()) {
+                                    val newActive = withProcessor(apCls, current, holder.proxyInstance)
                                     setField(sink, "activeAudioProcessors", newActive)
                                     setField(sink, "outputBuffers", arrayOfNulls<ByteBuffer>(newActive.size))
                                     findMethod(sink.javaClass, "flushAudioProcessors")?.invoke(sink)
@@ -758,10 +989,25 @@ internal class SingPipelineHooks(
                                     }
                                 }
                             }
-                        } else if (active && (hasNativeVocals || hasProxy) && !loggedSinkMount) {
-                            loggedSinkMount = true
-                            val via = if (hasNativeVocals) "VocalsAudioProcessor" else "DirectAudioSink"
-                            runtime.log("Sing 音频处理链已激活 ($via)", null)
+                        } else if (active && (hasNativeVocals || hasProxy)) {
+                            val reordered = ensureBeforeAutoMix(apCls, current) { p ->
+                                p === proxyInst || p.javaClass.name.contains("VocalsAudioProcessor")
+                            }
+                            if (reordered != null) {
+                                suppressingSyntheticFlush.set(true)
+                                try {
+                                    setField(sink, "activeAudioProcessors", reordered)
+                                    setField(sink, "outputBuffers", arrayOfNulls<ByteBuffer>(reordered.size))
+                                    findMethod(sink.javaClass, "flushAudioProcessors")?.invoke(sink)
+                                } finally {
+                                    suppressingSyntheticFlush.remove()
+                                }
+                            }
+                            if (!loggedSinkMount) {
+                                loggedSinkMount = true
+                                val via = if (hasNativeVocals) "VocalsAudioProcessor" else "DirectAudioSink"
+                                runtime.log("Sing 音频处理链已激活 ($via)", null)
+                            }
                         }
                     } catch (t: Throwable) {
                         runtime.log("Sing 同步 DefaultAudioSink.activeAudioProcessors 失败", t)
@@ -848,7 +1094,6 @@ internal class SingPipelineHooks(
             hooks.add(runtime.hooks.observe(ctor, object : PluginObserver {
                 override fun after(call: PluginObservation) {
                     val target = call.receiver ?: return
-                    knownVocalsProcessorRef = WeakReference(target)
                     try {
                         setField(target, "FORCE_DISABLE", false)
                     } catch (_: Throwable) {}
@@ -870,7 +1115,10 @@ internal class SingPipelineHooks(
         findMethod(procCls, "onFlush")?.let { m ->
             hooks.add(runtime.hooks.observe(m, object : PluginObserver {
                 override fun after(call: PluginObservation) {
-                    if (processor.isEnabled) processor.reset()
+                    if (suppressingSyntheticFlush.get() == true) return
+                    if (processor.isEnabled) {
+                        processor.resetForOwner(call.receiver)
+                    }
                 }
             }))
         }
@@ -878,7 +1126,9 @@ internal class SingPipelineHooks(
         findMethod(procCls, "onQueueEndOfStream")?.let { m ->
             hooks.add(runtime.hooks.observe(m, object : PluginObserver {
                 override fun after(call: PluginObservation) {
-                    if (processor.isEnabled) processor.onEndOfStream()
+                    if (processor.isEnabled && processor.isCurrentOwner(call.receiver)) {
+                        processor.onEndOfStream()
+                    }
                 }
             }))
         }
@@ -888,6 +1138,8 @@ internal class SingPipelineHooks(
                 override fun before(call: PluginCall) {
                     val target = call.receiver ?: return
                     if (!processor.isEnabled) return
+                    if (!target.javaClass.name.contains("VocalsAudioProcessor")) return
+                    if (!processor.isCurrentOwner(target)) return
                     val currentOut = try {
                         getField(target, "outputBuffer") as? ByteBuffer
                     } catch (_: Throwable) {
@@ -903,7 +1155,9 @@ internal class SingPipelineHooks(
         findMethod(procCls, "isEnded")?.let { m ->
             hooks.add(runtime.hooks.hook(m, false, object : PluginHook {
                 override fun after(call: PluginCall) {
-                    if (processor.isEnabled && call.result == true) {
+                    val target = call.receiver ?: return
+                    if (!target.javaClass.name.contains("VocalsAudioProcessor")) return
+                    if (processor.isEnabled && processor.isCurrentOwner(target) && call.result == true) {
                         call.returnResult(processor.isEnded())
                     }
                 }
@@ -940,7 +1194,7 @@ internal class SingPipelineHooks(
                             return
                         }
                         val hasProcessor = vocalsCls != null &&
-                            ensureVocalsProcessorOnHost(player, vocalsCls) { obtainOrCreateVocalsProcessor() }
+                            ensureVocalsProcessorOnHost(player, vocalsCls) { createFreshVocalsProcessor() }
                         if (!hasProcessor) {
                             call.returnResult(null)
                         }
@@ -961,7 +1215,7 @@ internal class SingPipelineHooks(
                     override fun before(call: PluginCall) {
                         val player = call.receiver ?: return
                         val hasProcessor = vocalsCls != null &&
-                            ensureVocalsProcessorOnHost(player, vocalsCls) { obtainOrCreateVocalsProcessor() }
+                            ensureVocalsProcessorOnHost(player, vocalsCls) { createFreshVocalsProcessor() }
                         if (!hasProcessor) {
                             call.returnResult(null)
                         }
@@ -1008,7 +1262,7 @@ internal class SingPipelineHooks(
             val observer = SingFadeObserver(type) { active ->
                 if (installed) {
                     onTransition(active)
-                    mainHandler.post {
+                    mainHandler?.post {
                         if (installed) controls.forEach { (view, state) ->
                             if (state.binding === this) updateControl(view, state, fade?.active() == true)
                         }
@@ -1126,7 +1380,7 @@ internal class SingPipelineHooks(
                     if (wasActive && !wantEnable && posBefore >= 0L && cushionMs > 240L) {
                         val delayMs = cushionMs - 240L
                         val generation = fade?.generation()
-                        mainHandler.postDelayed({
+                        mainHandler?.postDelayed({
                             if (!installed || processor.isEnabled || fade?.active() == true ||
                                 generation != fade?.generation()) return@postDelayed
                             try {

@@ -153,19 +153,20 @@ internal class SingProxyAudioProcessor(
                     sampleRate = configuredSampleRate,
                     channelCount = configuredChannelCount,
                     encoding = configuredEncoding,
-                    allocator = allocator
+                    allocator = allocator,
+                    owner = proxy
                 )
                 null
             }
             "queueEndOfStream" -> {
                 inputEnded = true
-                if (isActiveNow()) {
+                if (isActiveNow() && processor?.isCurrentOwner(proxy) == true) {
                     processor?.onEndOfStream()
                 }
                 null
             }
             "getOutput" -> {
-                if (isActiveNow() && !outputBuffer.hasRemaining()) {
+                if (isActiveNow() && !outputBuffer.hasRemaining() && processor?.isCurrentOwner(proxy) == true) {
                     processor?.drainPendingDirect(
                         sampleRate = configuredSampleRate,
                         channelCount = configuredChannelCount,
@@ -180,7 +181,7 @@ internal class SingProxyAudioProcessor(
             "isEnded" -> {
                 if (!inputEnded) {
                     false
-                } else if (!isActiveNow()) {
+                } else if (!isActiveNow() || processor?.isCurrentOwner(proxy) != true) {
                     !outputBuffer.hasRemaining()
                 } else {
                     !outputBuffer.hasRemaining() && processor?.isEnded() != false
@@ -190,7 +191,7 @@ internal class SingProxyAudioProcessor(
                 outputBuffer = emptyBuffer
                 inputEnded = false
                 if (isActiveNow()) {
-                    processor?.reset()
+                    processor?.resetForOwner(proxy)
                 }
                 null
             }
@@ -202,7 +203,7 @@ internal class SingProxyAudioProcessor(
                 configuredChannelCount = -1
                 configuredEncoding = -1
                 if (processor?.isEnabled == true && !isNativeVocalsActive()) {
-                    processor?.reset()
+                    processor?.resetForOwner(proxy)
                 }
                 null
             }

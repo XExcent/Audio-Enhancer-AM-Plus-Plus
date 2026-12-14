@@ -1,5 +1,22 @@
 # 更新日志
 
+## 1.5.1 · 2026-12-14
+
+**修复人声分离开启后的前后重叠/乱唱错拍及与 AM++ `AutoMixPlayback` 的 `SVAudioRendererV2.createAudioProcessors()` Hook 冲突。**
+
+### 修复与改进
+
+- **消除与 AM++ AutoMix 的 Hook 冲突及处理器链顺序错乱**：
+  - 将 `SVAudioRendererV2.createAudioProcessors()` 从 `MODIFY`（`hook`）改为非侵入式 `OBSERVE`（`observe`），彻底消除与 `AM++ AutoMixPlayback$hook$1` 的冲突告警。
+  - 在 `toIntPcmAvailableAudioProcessors`、`toFloatPcmAvailableAudioProcessors`、`Configuration.availableAudioProcessors` 与 `activeAudioProcessors` 中强制将人声分离处理器（原生 `VocalsAudioProcessor` 与 `SingProxyAudioProcessor`）插入/重排在 `AM++ AutoMix EQ` 之前，避免异步加载后落在末尾破坏 `AutoMixPcmEqualizer` 零拷贝直通缓冲契约。
+- **修复多 Deck 串扰、音频帧时长漂移与卡顿重叠**：
+  - 为每个 `DefaultAudioSink` / `SVAudioRendererV2` 分配独立 `VocalsAudioProcessor` / `SingProxyAudioProcessor` 实例及原生轨道标记，并在 `SingAudioProcessor` 与 `SingPipelineHooks` 中加入严格的活动流 Owner 隔离与 `450 ms` 空闲交接窗口，阻止后台预加载 Deck B 的 `onPositionReset`、`onFlush`、`render` burst 或 48k/16bit 格式配置在播放中清空或改写正在演唱的主 Deck A 缓冲与采样率。
+  - 补全 `DefaultAudioSink.configure(int, int, int, int, int[], int, int)` 重载匹配，优先读取 `pendingConfiguration`，并在动态挂载已配置 Sink 时同步 `VocalsAudioProcessor` 格式（仅在格式未对齐时轻量刷新且屏蔽合成 flush 误伤）。
+  - 将 `SingSeparationEngine.reset()` 与 `activate()` 的模型/DSP 复位延后到后台推理工作线程执行，不再在音频播放线程竞争推理锁引发数秒卡死与时间戳/歌词漂移；对齐上游 `250 ms` 饥饿暂停窗口，防止单次缓冲滞后立刻退回未分离人声导致重唱感；同时补全 `BaseAudioProcessor.getOutput()` / `isEnded()` 类过滤、无条件禁用 `PremResampleAudioProcessor`、清理切换回 44.1 kHz 时的残留重采样器，以及修正 `MnnInferenceBackend` 的 `isFp32` 极性。
+- **构建与校验**：
+  - `tests/run.py` 全量本地检查通过，合计 `1175` 项检查（`MenuAndPlayerBadgeTest` `170`、`SettingsChecks` `98`、`StreamSelectionChecks` `218`、`NativeQualityPageChecks` `57`、`UsbOutputChecks` `124`、`SingChecks` `400`、`DolbyCapabilityChecks` `54`、`HostCompatibilityChecks` `54`，未传入 `--apk` / `--apk-1631` / `--ampp-apk` 实包参数，**尚未完成 Android 真机联测**）；
+  - 产物体积：`AudioEnhancer-1.5.1.zip` `505,434` B（`code.jar` `471,956` B、`classes.dex` `966,540` B / `930` classes / `5,396` methods / `6,471` strings、`lib/arm64-v8a/libaudioenhancer_usb.so` `21,272` B、`lib/armeabi-v7a/libaudioenhancer_usb.so` `20,480` B，已通过 `PluginStore.validateCode/validateDex` 规则校验）。
+
 ## 1.5.0 · 2026-12-14
 
 **基于 AM++ SDK v2（`2/2` 清单）新增用户态 USB 独占直出模式（UAC 1.0 / 2.0，绕过 Android SRC）**，并将原设置入口「USB 音频输出」整合更名为「音频输出」，原 Android 14+ 逐比特混音器开关继续标注为实验性功能。

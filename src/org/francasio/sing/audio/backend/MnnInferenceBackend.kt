@@ -38,6 +38,12 @@ class MnnInferenceBackend(
             "CPU" -> BACKEND_CPU
             else -> BACKEND_AUTO
         }
+
+        @JvmStatic
+        fun resolveNativeIsFp32(lowPrecision: Boolean, modelSpec: SingModelSpec, fileName: String): Boolean =
+            !lowPrecision ||
+                modelSpec.precision.equals("fp32", ignoreCase = true) ||
+                fileName.contains("fp32", ignoreCase = true)
     }
 
     override val providerName: String
@@ -51,7 +57,8 @@ class MnnInferenceBackend(
         if (!NativeEnv.ensureDspLoaded()) {
             throw UnsatisfiedLinkError("libsing_dsp.so is not loaded")
         }
-        handle = nativeCreate(modelFile.absolutePath, threads, backendPreference, lowPrecision)
+        val nativeIsFp32 = resolveNativeIsFp32(lowPrecision, modelSpec, modelFile.name)
+        handle = nativeCreate(modelFile.absolutePath, threads, backendPreference, nativeIsFp32)
         if (handle == 0L) {
             throw IllegalStateException("MNN failed to load ${modelFile.absolutePath}")
         }

@@ -2,7 +2,7 @@
 
 为 Android 版 Apple Music 设置播放和下载的音质优先级，在播放器中临时切换音轨，或在歌词页单独调节人声与伴奏。
 
-**[下载 AudioEnhancer-1.5.0.zip](https://github.com/XExcent/Audio-Enhancer-AM-Plus-Plus/releases/download/v1.5.0/AudioEnhancer-1.5.0.zip)** · [更新日志](CHANGELOG.md) · [AM++ 宿主](https://github.com/Zennmn/AM-plus-plus/releases) · [反馈问题](https://github.com/XExcent/Audio-Enhancer-AM-Plus-Plus/issues)
+**[下载 AudioEnhancer-1.5.1.zip](https://github.com/XExcent/Audio-Enhancer-AM-Plus-Plus/releases/download/v1.5.1/AudioEnhancer-1.5.1.zip)** · [更新日志](CHANGELOG.md) · [AM++ 宿主](https://github.com/Zennmn/AM-plus-plus/releases) · [反馈问题](https://github.com/XExcent/Audio-Enhancer-AM-Plus-Plus/issues)
 
 > **需要 AM++ 1.7.4 或支持插件 SDK v2（`2/2` 与 Native `.so`）的更新版本。** 从 1.4.0 升级可直接覆盖导入，既有音质排序与功能开关继续生效；原「USB 音频输出」已调整为「音频输出」。
 
@@ -68,7 +68,7 @@
 | Apple Music 7.1.0-beta（1629） | 使用模拟宿主测试混淆类名及结构变化 |
 | AM++ 1.7.4 独立版、嵌入版 | 核对插件引用的类型、方法和字段 |
 
-1.5.0 本轮已完成 1,145 项本地自动化检查及插件包校验（`AudioEnhancer-1.5.0.zip` 501,181 B，`code.jar` 467,927 B，`lib/arm64-v8a/libaudioenhancer_usb.so` 21,272 B，`lib/armeabi-v7a/libaudioenhancer_usb.so` 20,480 B），测试命令未传入 `--apk` / `--apk-1631` / `--ampp-apk` 实包参数，**尚未完成 1.5.0 实包复核与 Android 真机联测**（上表实包范围源自 1.4.0 基线验证）。反馈问题时，请附上 Apple Music 构建号、AM++ 版本、Android 版本、设备型号和复现步骤。涉及音频时请注明输出设备。涉及 Sing 时请附上模型版本和实际引擎。
+1.5.1 本地 `build.py` 产物 `AudioEnhancer-1.5.1.zip`（`505,434` B，`code.jar` `471,956` B，`classes.dex` `966,540` B / `930` classes，`lib/arm64-v8a/libaudioenhancer_usb.so` `21,272` B，`lib/armeabi-v7a/libaudioenhancer_usb.so` `20,480` B）与 `tests/run.py` 全量 `1175` 项本地校验（`MenuAndPlayerBadgeTest` `170`、`SettingsChecks` `98`、`StreamSelectionChecks` `218`、`NativeQualityPageChecks` `57`、`UsbOutputChecks` `124`、`SingChecks` `400`、`DolbyCapabilityChecks` `54`、`HostCompatibilityChecks` `54`）已全部通过；本轮未传入 `--apk` / `--apk-1631` / `--ampp-apk` 实包参数，**尚未完成 1.5.1 实包复核与 Android 真机联测**（上表实包范围源自 1.4.0 基线验证）。反馈问题时，请附上 Apple Music 构建号、AM++ 版本、Android 版本、设备型号和复现步骤。涉及音频时请注明输出设备。涉及 Sing 时请附上模型版本和实际引擎。
 
 ## 本地构建与验证
 
@@ -77,7 +77,7 @@ Windows 环境需要 JDK 21、Python 3、Android SDK 的 `platforms/android-37.0
 ```powershell
 $cache = Join-Path $HOME '.gradle/caches/modules-2/files-2.1'
 python build.py --sdk $env:ANDROID_HOME --gradle-cache $cache --output-dir build/dist
-python tests/run.py --sdk $env:ANDROID_HOME --gradle-cache $cache --plugin-zip build/dist/AudioEnhancer-1.5.0.zip
+python tests/run.py --sdk $env:ANDROID_HOME --gradle-cache $cache --plugin-zip build/dist/AudioEnhancer-1.5.1.zip
 ```
 
 可向测试命令追加以下参数。未提供 APK 时会跳过对应的实包检查。

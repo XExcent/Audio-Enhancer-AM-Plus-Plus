@@ -114,6 +114,7 @@ class SingSeparationEngine(
         private const val RING_SIZE = 1 shl 20                        // 1,048,576 frames (~23.7s)
         private const val RING_MASK = RING_SIZE - 1
         private const val VINET_LOOKAHEAD = 16384
+        private const val STARVE_FALLBACK_MS = 250L
     }
 
     private val stftEngine = StftEngine()
@@ -165,7 +166,9 @@ class SingSeparationEngine(
     private val seekGeneration = AtomicLong(0L)
 
     @Volatile var active: Boolean = false
+    @Volatile private var pendingPipelineReset = false
     private var isBufferingInitialChunk = false
+    private var starveSinceMs = 0L
     @Volatile private var endOfStreamSignaled = false
 
     @Volatile var preserveSide: Boolean = false
@@ -231,10 +234,7 @@ class SingSeparationEngine(
     private fun <T> withPipelineState(action: () -> T): T =
         processingLock.withLock { lock.withLock(action) }
 
-    private fun flushBuffersLocked() {
-        Arrays.fill(inRing, 0.0f)
-        Arrays.fill(vocalRing, 0.0f)
-        Arrays.fill(centerRing, 0.0f)
+    private fun flushWorkerScratchLocked() {
         Arrays.fill(chunkInPcm, 0.0f)
         Arrays.fill(chunkStftTensor, 0.0f)
         Arrays.fill(chunkVocalTensor, 0.0f)
@@ -258,6 +258,32 @@ class SingSeparationEngine(
         hasPreviousVocal = false
     }
 
+    private fun flushAllBuffersLocked() {
+        Arrays.fill(inRing, 0.0f)
+        Arrays.fill(vocalRing, 0.0f)
+        Arrays.fill(centerRing, 0.0f)
+        flushWorkerScratchLocked()
+    }
+
+    private fun applyPendingPipelineResetIfNeeded() {
+        if (!pendingPipelineReset) return
+        processingLock.withLock {
+            val shouldReset = lock.withLock {
+                if (pendingPipelineReset) {
+                    pendingPipelineReset = false
+                    true
+                } else {
+                    false
+                }
+            }
+            if (shouldReset) {
+                currentBackend.resetStates()
+                vrDspEngine.reset()
+                flushWorkerScratchLocked()
+            }
+        }
+    }
+
     fun updateBackend(newBackend: InferenceBackend) {
         if (currentBackend === newBackend) return
         withPipelineState {
@@ -276,31 +302,32 @@ class SingSeparationEngine(
             centerStartFrame = 0L
             centerEndFrame = 0L
             endOfStreamSignaled = false
+            pendingPipelineReset = false
+            starveSinceMs = 0L
             isBufferingInitialChunk = active
             newBackend.resetStates()
             vrDspEngine.reset()
-            flushBuffersLocked()
+            flushAllBuffersLocked()
             workCond.signalAll()
             pacingCond.signalAll()
         }
     }
 
     fun activate() {
-        withPipelineState {
+        lock.withLock {
             if (running && !active) {
                 active = true
                 seekGeneration.incrementAndGet()
                 isBufferingInitialChunk = true
                 endOfStreamSignaled = false
+                starveSinceMs = 0L
                 inWriteFrames = 0L
                 inProcessedFrames = 0L
                 vocalWriteFrames = 0L
                 vocalReadFrames = 0L
                 centerStartFrame = 0L
                 centerEndFrame = 0L
-                currentBackend.resetStates()
-                vrDspEngine.reset()
-                flushBuffersLocked()
+                pendingPipelineReset = true
                 workCond.signalAll()
                 pacingCond.signalAll()
             }
@@ -314,6 +341,7 @@ class SingSeparationEngine(
                 seekGeneration.incrementAndGet()
                 isBufferingInitialChunk = false
                 endOfStreamSignaled = false
+                starveSinceMs = 0L
                 workCond.signalAll()
                 pacingCond.signalAll()
             }
@@ -391,6 +419,19 @@ class SingSeparationEngine(
         val framesToOutput = minOf(frameCount, maxOf(0L, inWriteFrames - vocalReadFrames).toInt())
         if (framesToOutput <= 0) return@withLock 0
         val toBlend = minOf(framesToOutput, maxOf(0, availableVocal))
+        val isEosDrain = endOfStreamSignaled &&
+            vocalWriteFrames >= inWriteFrames &&
+            (vocalReadFrames + framesToOutput >= inWriteFrames)
+        val missing = framesToOutput - toBlend
+        if (missing > 0 && !isEosDrain) {
+            val now = maxOf(1L, System.nanoTime() / 1_000_000L)
+            if (starveSinceMs == 0L) starveSinceMs = now
+            if (now - starveSinceMs < STARVE_FALLBACK_MS) {
+                return@withLock 0
+            }
+        } else if (missing == 0) {
+            starveSinceMs = 0L
+        }
         var rp = vocalReadFrames
 
         val isInst = isInstrumental
@@ -436,7 +477,7 @@ class SingSeparationEngine(
     }
 
     fun reset() {
-        withPipelineState {
+        lock.withLock {
             seekGeneration.incrementAndGet()
             inWriteFrames = 0L
             inProcessedFrames = 0L
@@ -445,10 +486,9 @@ class SingSeparationEngine(
             centerStartFrame = 0L
             centerEndFrame = 0L
             endOfStreamSignaled = false
+            starveSinceMs = 0L
             isBufferingInitialChunk = active
-            currentBackend.resetStates()
-            vrDspEngine.reset()
-            flushBuffersLocked()
+            pendingPipelineReset = true
             workCond.signalAll()
             pacingCond.signalAll()
         }
@@ -457,6 +497,8 @@ class SingSeparationEngine(
 
     private fun workerLoop() {
         while (running) {
+            applyPendingPipelineResetIfNeeded()
+            if (!running) break
             when {
                 isTimeDomain -> runTimeDomainIteration()
                 isVr3Band -> runVrIteration()
@@ -473,7 +515,7 @@ class SingSeparationEngine(
         var isFlushingDelay = false
 
         lock.withLock {
-            while (running && (!active || (
+            while (running && !pendingPipelineReset && (!active || (
                 if (endOfStreamSignaled) vocalWriteFrames >= inWriteFrames
                 else (inWriteFrames - inProcessedFrames) < currentBackend.modelSpec.blockSize.coerceAtLeast(1)
             ))) {
@@ -483,9 +525,9 @@ class SingSeparationEngine(
                 } catch (_: InterruptedException) {
                     return
                 }
-                if (seekGeneration.get() != genBefore || !isTimeDomain) return@withLock
+                if (seekGeneration.get() != genBefore || pendingPipelineReset || !isTimeDomain) return@withLock
             }
-            if (!running || !active || !isTimeDomain) return@withLock
+            if (!running || !active || pendingPipelineReset || !isTimeDomain) return@withLock
             localBackend = currentBackend
             blockSize = currentBackend.modelSpec.blockSize.coerceAtLeast(1)
             myGen = seekGeneration.get()
@@ -606,7 +648,7 @@ class SingSeparationEngine(
         val minInputNeeded = chunkSamples - offsetSamples
 
         lock.withLock {
-            while (running && (!active || (
+            while (running && !pendingPipelineReset && (!active || (
                 if (endOfStreamSignaled) inProcessedFrames >= inWriteFrames
                 else (inWriteFrames - inProcessedFrames) < minInputNeeded
             ))) {
@@ -616,9 +658,9 @@ class SingSeparationEngine(
                 } catch (_: InterruptedException) {
                     return
                 }
-                if (seekGeneration.get() != genBefore || !isVr3Band) return@withLock
+                if (seekGeneration.get() != genBefore || pendingPipelineReset || !isVr3Band) return@withLock
             }
-            if (!running || !active || !isVr3Band) return@withLock
+            if (!running || !active || pendingPipelineReset || !isVr3Band) return@withLock
             if (endOfStreamSignaled && inProcessedFrames >= inWriteFrames) return@withLock
 
             localBackend = currentBackend
@@ -684,7 +726,7 @@ class SingSeparationEngine(
         var startFrame = 0L
 
         lock.withLock {
-            while (running && (!active || (
+            while (running && !pendingPipelineReset && (!active || (
                 if (endOfStreamSignaled) inProcessedFrames >= inWriteFrames
                 else (inWriteFrames - inProcessedFrames) < CHUNK_SAMPLES
             ))) {
@@ -694,9 +736,9 @@ class SingSeparationEngine(
                 } catch (_: InterruptedException) {
                     return
                 }
-                if (seekGeneration.get() != genBefore || isTimeDomain || isVr3Band) return@withLock
+                if (seekGeneration.get() != genBefore || pendingPipelineReset || isTimeDomain || isVr3Band) return@withLock
             }
-            if (!running || !active || isTimeDomain || isVr3Band) return@withLock
+            if (!running || !active || pendingPipelineReset || isTimeDomain || isVr3Band) return@withLock
 
             localBackend = currentBackend
             myGen = seekGeneration.get()

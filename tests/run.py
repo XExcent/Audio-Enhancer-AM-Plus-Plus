@@ -899,7 +899,7 @@ def main():
             encoding="utf8",
         )
         (shim_dir / "android/os/Handler.java").write_text(
-            "package android.os;\npublic class Handler { public Handler(Looper l) {} public boolean post(Runnable r) { r.run(); return true; } public boolean postDelayed(Runnable r, long ms) { return true; } public void removeCallbacks(Runnable r) {} }\n",
+            "package android.os;\npublic class Handler { public Handler(Looper l) {} public boolean post(Runnable r) { r.run(); return true; } public boolean postDelayed(Runnable r, long ms) { return true; } public void removeCallbacks(Runnable r) {} public void removeCallbacksAndMessages(Object token) {} }\n",
             encoding="utf8",
         )
         shim_classes = out / "shim-classes"

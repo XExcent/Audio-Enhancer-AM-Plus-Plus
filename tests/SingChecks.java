@@ -2,13 +2,25 @@ package com.excent.audioenhancer;
 
 import org.francasio.sing.audio.PcmOutput;
 import org.francasio.sing.audio.VrChunking;
+import org.francasio.sing.audio.backend.MnnInferenceBackend;
+import org.francasio.sing.audio.backend.SingModelSpec;
+import android.content.Context;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.IOException;
+import java.io.OutputStream;
 import dev.amenhancer.plugin.api.*;
+import java.lang.reflect.Array;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Executable;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.util.*;
+import javax.tools.*;
 
 /**
  * Pure-JVM verification suite for AM++ Sing vocal separation integration:
@@ -54,6 +66,10 @@ public final class SingChecks {
         testHookRelease();
         testSingBadgeAvoidanceModes();
         testModelCatalogUiMetadata();
+        testAutoMixProcessorOrdering();
+        testMultiDeckOwnerIsolation();
+        testMnnPrecisionFlagResolution();
+        testConfigureAndCreateAudioProcessorsHooks();
         System.out.println(checks + " Sing integration checks passed");
     }
 
@@ -1039,6 +1055,464 @@ public final class SingChecks {
             "MNN FP16 version display metadata");
         check(vinetVer != null && "native".equals(vinetVer.getEngineKey()) && "Native".equals(vinetVer.getEngineBadge()),
             "Vi-NNet Native version display metadata");
+    }
+
+    static final class FakeAutoMixEqProcessor implements FakeExoAudioProcessor {
+        @Override public FakeAudioFormat configure(FakeAudioFormat inputAudioFormat) { return inputAudioFormat; }
+        @Override public boolean isActive() { return true; }
+        @Override public void queueInput(ByteBuffer inputBuffer) {}
+        @Override public void queueEndOfStream() {}
+        @Override public ByteBuffer getOutput() { return ByteBuffer.allocate(0); }
+        @Override public boolean isEnded() { return false; }
+        @Override public void flush() {}
+        @Override public void reset() {}
+        @Override public String toString() { return "AM++ AutoMix EQ"; }
+    }
+
+    static final class FakeOtherAudioProcessor implements FakeExoAudioProcessor {
+        @Override public FakeAudioFormat configure(FakeAudioFormat inputAudioFormat) { return inputAudioFormat; }
+        @Override public boolean isActive() { return true; }
+        @Override public void queueInput(ByteBuffer inputBuffer) {}
+        @Override public void queueEndOfStream() {}
+        @Override public ByteBuffer getOutput() { return ByteBuffer.allocate(0); }
+        @Override public boolean isEnded() { return false; }
+        @Override public void flush() {}
+        @Override public void reset() {}
+    }
+
+    static final class FakeDefaultAudioSinkWithIntConfigure {
+        FakeExoAudioProcessor[] toIntPcmAvailableAudioProcessors = new FakeExoAudioProcessor[0];
+        FakeExoAudioProcessor[] toFloatPcmAvailableAudioProcessors = new FakeExoAudioProcessor[0];
+        FakeExoAudioProcessor[] activeAudioProcessors = new FakeExoAudioProcessor[0];
+        ByteBuffer[] outputBuffers = new ByteBuffer[0];
+        FakeSinkConfiguration configuration;
+        FakeSinkConfiguration pendingConfiguration;
+
+        FakeDefaultAudioSinkWithIntConfigure(FakeExoAudioProcessor... initial) {
+            this.toIntPcmAvailableAudioProcessors = initial;
+        }
+
+        void configure(int enc, int ch, int sr, int bufSize, int[] chMap, int trimStart, int trimEnd) {}
+        void configure(FakeAudioFormat format) {}
+        void setupAudioProcessors() {}
+        void flushAudioProcessors() {}
+        boolean handleBuffer(ByteBuffer buf, long ptsUs) { return true; }
+    }
+
+    static final class FakeRendererHost {
+        final FakeDefaultAudioSinkWithIntConfigure audioSink;
+
+        FakeRendererHost(FakeDefaultAudioSinkWithIntConfigure sink) {
+            this.audioSink = sink;
+        }
+
+        FakeExoAudioProcessor[] createAudioProcessors() {
+            return audioSink.toIntPcmAvailableAudioProcessors;
+        }
+
+        void onPositionReset(long positionUs, boolean joining) {}
+        void render(long positionUs, long elapsedRealtimeUs) {}
+        long getPositionUs() { return 0L; }
+    }
+
+    private static void testAutoMixProcessorOrdering() {
+        SingAudioProcessor core = new SingAudioProcessor();
+        SingProxyAudioProcessor holder1 = new SingProxyAudioProcessor(
+            core, FakeExoAudioProcessor.class, FakeAudioFormat.class, () -> false
+        );
+        FakeExoAudioProcessor proxy1 = (FakeExoAudioProcessor) holder1.getProxyInstance();
+        FakeAutoMixEqProcessor autoMixEq = new FakeAutoMixEqProcessor();
+        FakeOtherAudioProcessor other = new FakeOtherAudioProcessor();
+
+        // 1. Appending into a Configuration that already ends with AutoMix EQ inserts Sing BEFORE AutoMix EQ
+        FakeSinkConfiguration cfg = new FakeSinkConfiguration();
+        cfg.availableAudioProcessors = new FakeExoAudioProcessor[]{other, autoMixEq};
+        boolean injected = SingPipelineHooks.appendProcessorToConfigObject(cfg, FakeExoAudioProcessor.class, proxy1);
+        check(injected && cfg.availableAudioProcessors.length == 3
+                && cfg.availableAudioProcessors[0] == other
+                && cfg.availableAudioProcessors[1] == proxy1
+                && cfg.availableAudioProcessors[2] == autoMixEq,
+            "Sing proxy inserted strictly before AM++ AutoMix EQ");
+
+        // 2. If Sing somehow sits AFTER AutoMix EQ, repeated injection reorders Sing BEFORE AutoMix EQ
+        cfg.availableAudioProcessors = new FakeExoAudioProcessor[]{other, autoMixEq, proxy1};
+        SingPipelineHooks.appendProcessorToConfigObject(cfg, FakeExoAudioProcessor.class, proxy1);
+        check(cfg.availableAudioProcessors.length == 3
+                && cfg.availableAudioProcessors[0] == other
+                && cfg.availableAudioProcessors[1] == proxy1
+                && cfg.availableAudioProcessors[2] == autoMixEq,
+            "existing Sing proxy placed after AutoMix EQ is moved before AutoMix EQ");
+
+        // 3. Replacing a retired proxy inserts the replacement BEFORE AutoMix EQ
+        holder1.detach();
+        SingProxyAudioProcessor holder2 = new SingProxyAudioProcessor(
+            core, FakeExoAudioProcessor.class, FakeAudioFormat.class, () -> false
+        );
+        FakeExoAudioProcessor proxy2 = (FakeExoAudioProcessor) holder2.getProxyInstance();
+        cfg.availableAudioProcessors = new FakeExoAudioProcessor[]{proxy1, autoMixEq};
+        SingPipelineHooks.appendProcessorToConfigObject(cfg, FakeExoAudioProcessor.class, proxy2);
+        check(cfg.availableAudioProcessors.length == 2
+                && cfg.availableAudioProcessors[0] == proxy2
+                && cfg.availableAudioProcessors[1] == autoMixEq,
+            "retired proxy replaced cleanly before AM++ AutoMix EQ");
+
+        // 4. ensureBeforeAutoMix returns null when already before AutoMix and reorders otherwise
+        FakeExoAudioProcessor[] alreadyOk = new FakeExoAudioProcessor[]{proxy2, autoMixEq};
+        check(SingPipelineHooks.ensureBeforeAutoMix(
+                FakeExoAudioProcessor.class, alreadyOk, p -> p == proxy2) == null,
+            "ensureBeforeAutoMix returns null when ordering is already valid");
+        Object[] fixed = SingPipelineHooks.ensureBeforeAutoMix(
+                FakeExoAudioProcessor.class,
+                new FakeExoAudioProcessor[]{other, autoMixEq, proxy2},
+                p -> p == proxy2);
+        check(fixed != null && fixed.length == 3 && fixed[1] == proxy2 && fixed[2] == autoMixEq,
+            "ensureBeforeAutoMix moves late Sing processor before AutoMix EQ");
+    }
+
+    private static void testMultiDeckOwnerIsolation() {
+        SingAudioProcessor proc = new SingAudioProcessor();
+        Object deckA = new Object();
+        Object deckB = new Object();
+
+        check(proc.tryAcquireStreamOwner(deckA, 1000L), "deck A acquires initial stream ownership");
+        check(proc.activeOwner() == deckA, "deck A recorded as active owner");
+        check(proc.isCurrentOwner(deckA) && !proc.isCurrentOwner(deckB), "ownership distinguishes deck A vs deck B");
+
+        // Deck B reset/flush mid-song (AutoMix invalidateNext/preload) must NEVER wipe Deck A!
+        check(!proc.resetForOwner(deckB), "deck B resetForOwner rejected while deck A active");
+        check(proc.activeOwner() == deckA, "deck B resetForOwner preserves deck A ownership");
+
+        // Concurrent deck B feed within 450ms handoff window must passthrough rather than interleave
+        check(!proc.tryAcquireStreamOwner(deckB, 1050L), "concurrent deck B rejected within handoff idle window");
+        check(proc.activeOwner() == deckA, "failed handoff leaves deck A intact");
+
+        // Handoff succeeds once Deck A has been idle >= 450ms
+        check(proc.tryAcquireStreamOwner(deckB, 1500L), "deck B acquires ownership after idle handoff timeout");
+        check(proc.activeOwner() == deckB, "deck B becomes active owner after handoff");
+
+        // Explicit reset from active owner clears ownership so Deck A can immediately reclaim
+        check(proc.resetForOwner(deckB) && proc.activeOwner() == null,
+            "resetForOwner succeeds for active owner and clears activeOwner");
+        check(proc.tryAcquireStreamOwner(deckA, 1510L), "deck A re-acquires immediately after explicit reset");
+    }
+
+    private static void testMnnPrecisionFlagResolution() {
+        SingCatalogSnapshot cat = SingModelCatalog.builtInCatalog();
+        SingModelEntry mdx = cat.findModel("uvr_mdxnet_1");
+        SingModelVersion fp16Mnn = cat.findVersion("uvr_mdxnet_1", "UVR_MDXNET_1_9703_fp16.mnn");
+        SingModelVersion fp32Mnn = cat.findVersion("uvr_mdxnet_1", "UVR_MDXNET_1_9703_fp32.mnn");
+        check(mdx != null && fp16Mnn != null && fp32Mnn != null, "MNN catalog entries resolved");
+
+        SingModelSpec fp16Spec = mdx.toModelSpec(fp16Mnn);
+        SingModelSpec fp32Spec = mdx.toModelSpec(fp32Mnn);
+
+        check(!MnnInferenceBackend.resolveNativeIsFp32(true, fp16Spec, fp16Mnn.getFileName()),
+            "MNN FP16 with lowPrecision=true resolves isFp32=false (Precision_Low)");
+        check(MnnInferenceBackend.resolveNativeIsFp32(false, fp16Spec, fp16Mnn.getFileName()),
+            "MNN FP16 with lowPrecision=false resolves isFp32=true (Precision_Normal)");
+        check(MnnInferenceBackend.resolveNativeIsFp32(true, fp32Spec, fp32Mnn.getFileName()),
+            "MNN FP32 resolves isFp32=true even when lowPrecision=true");
+    }
+
+    private static void testConfigureAndCreateAudioProcessorsHooks() throws Throwable {
+        var found = SingPipelineHooks.findConfigureMethods(
+            FakeDefaultAudioSinkWithIntConfigure.class, FakeAudioFormat.class
+        );
+        check(found.size() == 2, "findConfigureMethods matches both (int,int,int,...) and (AudioFormat) overloads");
+
+        Map<String, String> sources = new LinkedHashMap<>();
+        sources.put("com.google.android.exoplayer2.Format",
+            "package com.google.android.exoplayer2;\npublic final class Format {}\n");
+        sources.put("com.google.android.exoplayer2.audio.AudioProcessor",
+            "package com.google.android.exoplayer2.audio;\n"
+          + "import java.nio.ByteBuffer;\n"
+          + "public interface AudioProcessor {\n"
+          + "  final class AudioFormat {\n"
+          + "    public static final AudioFormat NOT_SET = new AudioFormat(-1, -1, -1);\n"
+          + "    public final int sampleRate;\n"
+          + "    public final int channelCount;\n"
+          + "    public final int encoding;\n"
+          + "    public final int bytesPerFrame;\n"
+          + "    public AudioFormat(int sr, int ch, int enc) {\n"
+          + "      this.sampleRate = sr;\n"
+          + "      this.channelCount = ch;\n"
+          + "      this.encoding = enc;\n"
+          + "      this.bytesPerFrame = Math.max(1, ch) * 4;\n"
+          + "    }\n"
+          + "  }\n"
+          + "  AudioFormat configure(AudioFormat inputAudioFormat);\n"
+          + "  boolean isActive();\n"
+          + "  void queueInput(ByteBuffer inputBuffer);\n"
+          + "  void queueEndOfStream();\n"
+          + "  ByteBuffer getOutput();\n"
+          + "  boolean isEnded();\n"
+          + "  void flush();\n"
+          + "  void reset();\n"
+          + "}\n");
+        sources.put("com.google.android.exoplayer2.audio.DefaultAudioSink",
+            "package com.google.android.exoplayer2.audio;\n"
+          + "import java.nio.ByteBuffer;\n"
+          + "public class DefaultAudioSink {\n"
+          + "  public static final class Configuration {\n"
+          + "    public AudioProcessor[] availableAudioProcessors = new AudioProcessor[0];\n"
+          + "    public int inputSampleRate = 48000;\n"
+          + "    public int outputSampleRate = 48000;\n"
+          + "    public int outputChannelConfig = 12;\n"
+          + "    public int outputEncoding = 4;\n"
+          + "    public int outputPcmFrameSize = 8;\n"
+          + "    public int inputPcmFrameSize = 8;\n"
+          + "    public int outputMode = 0;\n"
+          + "  }\n"
+          + "  public AudioProcessor[] toIntPcmAvailableAudioProcessors;\n"
+          + "  public AudioProcessor[] toFloatPcmAvailableAudioProcessors = new AudioProcessor[0];\n"
+          + "  public AudioProcessor[] activeAudioProcessors = new AudioProcessor[0];\n"
+          + "  public ByteBuffer[] outputBuffers = new ByteBuffer[0];\n"
+          + "  public Configuration configuration;\n"
+          + "  public Configuration pendingConfiguration;\n"
+          + "  public DefaultAudioSink(AudioProcessor... initial) {\n"
+          + "    this.toIntPcmAvailableAudioProcessors = initial;\n"
+          + "  }\n"
+          + "  public void configure(int enc, int ch, int sr, int bufSize, int[] chMap, int trimStart, int trimEnd) {}\n"
+          + "  public void configure(com.google.android.exoplayer2.Format fmt, int bufSize, int[] chMap) {}\n"
+          + "  public void setupAudioProcessors() {}\n"
+          + "  public void flushAudioProcessors() {}\n"
+          + "  public boolean handleBuffer(ByteBuffer buf, long ptsUs) { return true; }\n"
+          + "}\n");
+        sources.put("com.apple.android.music.playback.renderer.SVAudioRendererV2",
+            "package com.apple.android.music.playback.renderer;\n"
+          + "import com.google.android.exoplayer2.audio.AudioProcessor;\n"
+          + "import com.google.android.exoplayer2.audio.DefaultAudioSink;\n"
+          + "public class SVAudioRendererV2 {\n"
+          + "  public final DefaultAudioSink audioSink;\n"
+          + "  public SVAudioRendererV2(DefaultAudioSink sink) { this.audioSink = sink; }\n"
+          + "  public AudioProcessor[] createAudioProcessors() { return audioSink.toIntPcmAvailableAudioProcessors; }\n"
+          + "  public void onPositionReset(long positionUs, boolean joining) {}\n"
+          + "  public void render(long positionUs, long elapsedRealtimeUs) {}\n"
+          + "  public long getPositionUs() { return 0L; }\n"
+          + "}\n");
+        sources.put("dev.amenhancer.module.hook.AutoMixPcmEqualizer",
+            "package dev.amenhancer.module.hook;\n"
+          + "import com.google.android.exoplayer2.audio.AudioProcessor;\n"
+          + "import java.nio.ByteBuffer;\n"
+          + "public final class AutoMixPcmEqualizer implements AudioProcessor {\n"
+          + "  @Override public AudioFormat configure(AudioFormat f) { return f; }\n"
+          + "  @Override public boolean isActive() { return false; }\n"
+          + "  @Override public void queueInput(ByteBuffer b) {}\n"
+          + "  @Override public void queueEndOfStream() {}\n"
+          + "  @Override public ByteBuffer getOutput() { return ByteBuffer.allocate(0); }\n"
+          + "  @Override public boolean isEnded() { return false; }\n"
+          + "  @Override public void flush() {}\n"
+          + "  @Override public void reset() {}\n"
+          + "  @Override public String toString() { return \"AM++ AutoMix EQ\"; }\n"
+          + "}\n");
+
+        Map<String, byte[]> compiled = compileInMemory(sources);
+        Map<String, Class<?>> loadedClasses = new HashMap<>();
+        ClassLoader testLoader = new ClassLoader(SingChecks.class.getClassLoader()) {
+            @Override protected synchronized Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                Class<?> existing = loadedClasses.get(name);
+                if (existing != null) {
+                    if (resolve) resolveClass(existing);
+                    return existing;
+                }
+                byte[] bytes = compiled.get(name);
+                if (bytes != null) {
+                    Class<?> cls = defineClass(name, bytes, 0, bytes.length);
+                    loadedClasses.put(name, cls);
+                    if (resolve) resolveClass(cls);
+                    return cls;
+                }
+                if (name.startsWith("com.apple.android.music.") || name.startsWith("com.google.android.exoplayer2.")
+                        || name.startsWith("q8.")) {
+                    throw new ClassNotFoundException(name);
+                }
+                return super.loadClass(name, resolve);
+            }
+        };
+
+        Class<?> rendererCls = testLoader.loadClass("com.apple.android.music.playback.renderer.SVAudioRendererV2");
+        Class<?> sinkCls = testLoader.loadClass("com.google.android.exoplayer2.audio.DefaultAudioSink");
+        Class<?> cfgCls = testLoader.loadClass("com.google.android.exoplayer2.audio.DefaultAudioSink$Configuration");
+        Class<?> apCls = testLoader.loadClass("com.google.android.exoplayer2.audio.AudioProcessor");
+        Class<?> eqCls = testLoader.loadClass("dev.amenhancer.module.hook.AutoMixPcmEqualizer");
+
+        List<String> modifyTargets = new ArrayList<>();
+        Map<Executable, PluginObserver> observers = new LinkedHashMap<>();
+        TestPluginHooks recordingHooks = new TestPluginHooks() {
+            @Override public PluginRegistration observe(Executable target, PluginObserver callback) {
+                observers.put(target, callback);
+                return () -> observers.remove(target);
+            }
+            @Override public PluginRegistration observe(Executable target, int priority, PluginObserver callback) {
+                observers.put(target, callback);
+                return () -> observers.remove(target);
+            }
+            @Override public PluginRegistration hook(Executable target, boolean exclusive, PluginHook callback) {
+                modifyTargets.add(target.toString());
+                return () -> {};
+            }
+            @Override public PluginRegistration hook(Executable target, int priority, boolean exclusive, PluginHook callback) {
+                modifyTargets.add(target.toString());
+                return () -> {};
+            }
+            @Override public PluginRegistration intercept(Executable target, int priority, boolean exclusive, PluginInterceptor callback) {
+                modifyTargets.add(target.toString());
+                return () -> {};
+            }
+        };
+
+        File tmpDir = Files.createTempDirectory("sing-hooks-test").toFile();
+        try {
+            PluginContext fakeContext = (PluginContext) Proxy.newProxyInstance(
+                SingChecks.class.getClassLoader(),
+                new Class<?>[]{PluginContext.class},
+                (proxy, method, args) -> {
+                    switch (method.getName()) {
+                        case "getPluginId": return "com.excent.audioenhancer";
+                        case "getHostPackageName": return "com.apple.android.music";
+                        case "getHostVersionCode": return 1631L;
+                        case "getHostClassLoader": return testLoader;
+                        case "getHooks": return recordingHooks;
+                        case "getDataDirectory":
+                        case "getCacheDirectory": return tmpDir;
+                        case "getApplication":
+                        case "log": return null;
+                        default:
+                            Class<?> rt = method.getReturnType();
+                            if (rt == boolean.class) return Boolean.FALSE;
+                            if (rt == long.class) return 0L;
+                            if (rt == int.class) return 0;
+                            return null;
+                    }
+                }
+            );
+            SingAudioProcessor proc = new SingAudioProcessor();
+            proc.setEnabled(true);
+            HostResolver resolver = new HostResolver(testLoader, Collections.emptyList(), tmpDir, 1631L);
+            SingPipelineHooks hooks = new SingPipelineHooks(
+                fakeContext, resolver, proc,
+                t -> kotlin.Unit.INSTANCE,
+                e -> true,
+                lvl -> kotlin.Unit.INSTANCE,
+                v -> kotlin.Unit.INSTANCE,
+                () -> true,
+                SingConfig::defaults
+            );
+            hooks.install();
+            try {
+                boolean hasCreateObserve = observers.keySet().stream()
+                    .anyMatch(e -> e instanceof Method && e.getName().equals("createAudioProcessors"));
+                boolean hasCreateModify = modifyTargets.stream()
+                    .anyMatch(s -> s.contains("createAudioProcessors"));
+                check(hasCreateObserve && !hasCreateModify,
+                    "SVAudioRendererV2.createAudioProcessors registered as OBSERVE only (zero AutoMix conflict)");
+
+                long configureObserverCount = observers.keySet().stream()
+                    .filter(e -> e instanceof Method && e.getDeclaringClass() == sinkCls && e.getName().equals("configure"))
+                    .count();
+                check(configureObserverCount == 2L,
+                    "DefaultAudioSink.configure observes both (int,int,int,...) and (Format,...) overloads");
+
+                // Simulate AutoMix having placed AutoMixPcmEqualizer at tail of toInt, toFloat, and Configuration
+                Object eq = eqCls.getConstructor().newInstance();
+                Object initArr = Array.newInstance(apCls, 1);
+                Array.set(initArr, 0, eq);
+                Object floatArr = Array.newInstance(apCls, 1);
+                Array.set(floatArr, 0, eq);
+                Object cfgArrInit = Array.newInstance(apCls, 1);
+                Array.set(cfgArrInit, 0, eq);
+
+                Object sink = sinkCls.getConstructor(initArr.getClass()).newInstance(initArr);
+                sinkCls.getField("toFloatPcmAvailableAudioProcessors").set(sink, floatArr);
+                Object cfg = cfgCls.getConstructor().newInstance();
+                cfgCls.getField("availableAudioProcessors").set(cfg, cfgArrInit);
+                sinkCls.getField("configuration").set(sink, cfg);
+                Object renderer = rendererCls.getConstructor(sinkCls).newInstance(sink);
+
+                for (var entry : observers.entrySet()) {
+                    if (entry.getKey() instanceof Constructor<?>
+                            && entry.getKey().getDeclaringClass() == rendererCls) {
+                        entry.getValue().after(new PluginObservation(entry.getKey(), renderer, new Object[]{sink}, null, null));
+                    }
+                }
+                Object[] toIntAfter = (Object[]) sinkCls.getField("toIntPcmAvailableAudioProcessors").get(sink);
+                Object[] toFloatAfter = (Object[]) sinkCls.getField("toFloatPcmAvailableAudioProcessors").get(sink);
+                Object[] cfgAfter = (Object[]) cfgCls.getField("availableAudioProcessors").get(cfg);
+                check(toIntAfter.length == 2 && toIntAfter[1] == eq,
+                    "Sing proxy inserted before AM++ AutoMix EQ in toInt path");
+                check(toFloatAfter.length == 2 && toFloatAfter[1] == eq,
+                    "Sing proxy inserted before AM++ AutoMix EQ in toFloat path");
+                check(cfgAfter.length == 2 && cfgAfter[1] == eq,
+                    "Sing proxy inserted before AM++ AutoMix EQ in Configuration path");
+
+                // Simulate Deck A acquiring ownership via its sink proxy, then Deck B ctor + onPositionReset must NOT clear Deck A
+                Object deckAProxy = toFloatAfter[0];
+                check(proc.tryAcquireStreamOwner(deckAProxy, 1000L), "Deck A proxy acquires stream ownership");
+
+                Object eqB = eqCls.getConstructor().newInstance();
+                Object initArrB = Array.newInstance(apCls, 1);
+                Array.set(initArrB, 0, eqB);
+                Object sinkB = sinkCls.getConstructor(initArrB.getClass()).newInstance(initArrB);
+                Object cfgB = cfgCls.getConstructor().newInstance();
+                sinkCls.getField("configuration").set(sinkB, cfgB);
+                Object rendererB = rendererCls.getConstructor(sinkCls).newInstance(sinkB);
+                for (var entry : observers.entrySet()) {
+                    if (entry.getKey() instanceof Constructor<?>
+                            && entry.getKey().getDeclaringClass() == rendererCls) {
+                        entry.getValue().after(new PluginObservation(entry.getKey(), rendererB, new Object[]{sinkB}, null, null));
+                    }
+                }
+                Object[] sinkBToFloat = (Object[]) sinkCls.getField("toFloatPcmAvailableAudioProcessors").get(sinkB);
+                check(sinkBToFloat.length == 1 && sinkBToFloat[0] != deckAProxy,
+                    "Deck B sink receives its own isolated Sing proxy instance");
+                for (var entry : observers.entrySet()) {
+                    if (entry.getKey() instanceof Method
+                            && entry.getKey().getDeclaringClass() == rendererCls
+                            && "onPositionReset".equals(entry.getKey().getName())) {
+                        entry.getValue().after(new PluginObservation(entry.getKey(), rendererB, new Object[]{0L, false}, null, null));
+                    }
+                }
+                check(proc.activeOwner() == deckAProxy,
+                    "Deck B onPositionReset via SingPipelineHooks preserves Deck A ownership");
+            } finally {
+                hooks.close();
+            }
+            check(observers.isEmpty(), "SingPipelineHooks.close unregisters all recorded observers");
+        } finally {
+            deleteRecursively(tmpDir);
+        }
+    }
+
+    private static Map<String, byte[]> compileInMemory(Map<String, String> sources) throws Exception {
+        JavaCompiler jc = ToolProvider.getSystemJavaCompiler();
+        Map<String, byte[]> out = new HashMap<>();
+        List<JavaFileObject> units = new ArrayList<>();
+        for (Map.Entry<String, String> e : sources.entrySet()) {
+            units.add(new SimpleJavaFileObject(
+                    URI.create("string:///" + e.getKey().replace('.', '/') + ".java"),
+                    JavaFileObject.Kind.SOURCE) {
+                @Override public CharSequence getCharContent(boolean ignoreEncodingErrors) { return e.getValue(); }
+            });
+        }
+        try (StandardJavaFileManager std = jc.getStandardFileManager(null, null, null);
+             JavaFileManager fm = new ForwardingJavaFileManager<>(std) {
+                 @Override public JavaFileObject getJavaFileForOutput(
+                         Location loc, String clsName, JavaFileObject.Kind kind, FileObject sibling) {
+                     return new SimpleJavaFileObject(
+                             URI.create("mem:///" + clsName.replace('.', '/') + ".class"), kind) {
+                         @Override public OutputStream openOutputStream() {
+                             return new ByteArrayOutputStream() {
+                                 @Override public void close() throws IOException { out.put(clsName, toByteArray()); }
+                             };
+                         }
+                     };
+                 }
+             }) {
+            if (!Boolean.TRUE.equals(jc.getTask(null, fm, null, List.of("--release", "21"), null, units).call())) {
+                throw new AssertionError("In-memory compilation failed");
+            }
+        }
+        return out;
     }
 
     private static void deleteRecursively(File f) {
