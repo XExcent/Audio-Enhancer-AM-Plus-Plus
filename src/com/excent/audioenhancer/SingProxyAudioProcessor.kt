@@ -13,14 +13,7 @@ import java.nio.ByteOrder
  * Dynamic ExoPlayer `com.google.android.exoplayer2.audio.AudioProcessor` proxy backed by
  * [SingAudioProcessor].
  *
- * Why this exists:
- * AM++ loads plugins asynchronously on `ampp-plugin-onload` AFTER Apple Music has often already
- * constructed `ExoMediaPlayer` / `SVAudioRendererV2` / `DefaultAudioSink` with
- * `VocalsAudioProcessor == null`. By injecting this standards-compliant `AudioProcessor` proxy
- * directly into `DefaultAudioSink` (including its live `Configuration.availableAudioProcessors`
- * array), real-time vocal separation works reliably even when Apple Music never created a native
- * `VocalsAudioProcessor`, while yielding automatically if a native `VocalsAudioProcessor` is
- * already active to guarantee zero double processing.
+ * Attached to a single sink after host setup, using the committed stereo output format.
  */
 internal class SingProxyAudioProcessor(
     processor: SingAudioProcessor,
@@ -89,6 +82,17 @@ internal class SingProxyAudioProcessor(
         this
     )
 
+    fun emptyOutput(): ByteBuffer = emptyBuffer
+
+    fun flushStream() {
+        outputBuffer = emptyBuffer
+        inputEnded = false
+        val core = processor ?: return
+        if (core.activeOwner() === proxyInstance) core.resetForOwner(proxyInstance)
+    }
+
+    private fun ownsStream(): Boolean = processor?.activeOwner() === proxyInstance
+
     fun configureRaw(sampleRate: Int, channelCount: Int, encoding: Int): Boolean {
         if (channelCount == 2 && sampleRate in 8000..384000 && PcmOutput.isSupportedEncoding(encoding)) {
             configuredSampleRate = sampleRate
@@ -138,7 +142,7 @@ internal class SingProxyAudioProcessor(
             "queueInput" -> {
                 val buf = args?.firstOrNull() as? ByteBuffer ?: return null
                 if (!buf.hasRemaining()) return null
-                if (!isActiveNow()) {
+                if (!isActiveNow() && !ownsStream()) {
                     val bytes = buf.remaining()
                     val out = allocator.allocate(bytes)
                     out.clear()
@@ -160,13 +164,13 @@ internal class SingProxyAudioProcessor(
             }
             "queueEndOfStream" -> {
                 inputEnded = true
-                if (isActiveNow() && processor?.isCurrentOwner(proxy) == true) {
+                if (ownsStream()) {
                     processor?.onEndOfStream()
                 }
                 null
             }
             "getOutput" -> {
-                if (isActiveNow() && !outputBuffer.hasRemaining() && processor?.isCurrentOwner(proxy) == true) {
+                if (inputEnded && !outputBuffer.hasRemaining() && ownsStream()) {
                     processor?.drainPendingDirect(
                         sampleRate = configuredSampleRate,
                         channelCount = configuredChannelCount,
@@ -181,29 +185,17 @@ internal class SingProxyAudioProcessor(
             "isEnded" -> {
                 if (!inputEnded) {
                     false
-                } else if (!isActiveNow() || processor?.isCurrentOwner(proxy) != true) {
+                } else if (!ownsStream()) {
                     !outputBuffer.hasRemaining()
                 } else {
                     !outputBuffer.hasRemaining() && processor?.isEnded() != false
                 }
             }
-            "flush" -> {
-                outputBuffer = emptyBuffer
-                inputEnded = false
-                if (isActiveNow()) {
-                    processor?.resetForOwner(proxy)
-                }
-                null
-            }
-            "reset" -> {
-                outputBuffer = emptyBuffer
-                backingBuffer = emptyBuffer
-                inputEnded = false
-                configuredSampleRate = -1
-                configuredChannelCount = -1
-                configuredEncoding = -1
-                if (processor?.isEnabled == true && !isNativeVocalsActive()) {
-                    processor?.resetForOwner(proxy)
+            "flush", "reset" -> {
+                flushStream()
+                if (method.name == "reset") {
+                    backingBuffer = emptyBuffer
+                    configureRaw(-1, -1, -1)
                 }
                 null
             }

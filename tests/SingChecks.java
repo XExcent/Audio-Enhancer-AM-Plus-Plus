@@ -20,6 +20,8 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.util.*;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import javax.tools.*;
 
 /**
@@ -56,9 +58,9 @@ public final class SingChecks {
         testConfigAndSettingsCompatibility();
         testClockSync();
         testDolbyAtmosTemporarySwitchLifecycle();
-        testExoPlayerVocalsProcessorSelfHealing();
+        testHostVocalsGuard();
         testSingProxyAudioProcessor();
-        testConfigurationProcessorInjection();
+        testPcmTimeline();
         testLosslessFloatConfigurationExtraction();
         testRuntimeArtifactDigests();
         testRuntimeCache();
@@ -633,25 +635,21 @@ public final class SingChecks {
         Object[] renderers;
     }
 
-    private static void testExoPlayerVocalsProcessorSelfHealing() {
+    private static void testHostVocalsGuard() {
         FakeVocalsProcessor created = new FakeVocalsProcessor();
 
-        // 1. Direct field null -> injected with created instance
-        FakeExoPlayerDirect p1 = new FakeExoPlayerDirect();
-        boolean ok1 = SingPipelineHooks.ensureVocalsProcessorOnHost(p1, FakeVocalsProcessor.class, () -> created);
-        check(ok1 && p1.vocalsAudioProcessor == created, "null direct VocalsAudioProcessor field self-healed");
-
-        // 2. Direct field null and supplier returns null -> returns false so hook short-circuits instead of NPE
-        FakeExoPlayerDirect p2 = new FakeExoPlayerDirect();
-        boolean ok2 = SingPipelineHooks.ensureVocalsProcessorOnHost(p2, FakeVocalsProcessor.class, () -> null);
-        check(!ok2 && p2.vocalsAudioProcessor == null, "uninjectable null field signals short-circuit guard");
-
-        // 3. Renderer array holding SVAudioRendererV2 with null vocals field -> injected cleanly
-        FakeSVAudioRendererV2 renderer = new FakeSVAudioRendererV2();
-        FakeExoPlayerWithRenderer p3 = new FakeExoPlayerWithRenderer();
-        p3.renderers = new Object[]{renderer};
-        boolean ok3 = SingPipelineHooks.ensureVocalsProcessorOnHost(p3, FakeVocalsProcessor.class, () -> created);
-        check(ok3 && renderer.vocals == created, "nested SVAudioRendererV2 null vocals field self-healed");
+        var player = new FakeExoPlayerDirect();
+        check(!SingPipelineHooks.hasHostVocalsProcessor(player, FakeVocalsProcessor.class)
+            && player.vocalsAudioProcessor == null, "do not fabricate an uninitialized processor");
+        player.vocalsAudioProcessor = created;
+        check(SingPipelineHooks.hasHostVocalsProcessor(player, FakeVocalsProcessor.class), "detect existing processor");
+        var renderer = new FakeSVAudioRendererV2();
+        var nested = new FakeExoPlayerWithRenderer();
+        nested.renderers = new Object[]{renderer};
+        check(!SingPipelineHooks.hasHostVocalsProcessor(nested, FakeVocalsProcessor.class)
+            && renderer.vocals == null, "do not modify renderer state");
+        renderer.vocals = created;
+        check(SingPipelineHooks.hasHostVocalsProcessor(nested, FakeVocalsProcessor.class), "detect nested processor");
     }
 
     public static final class FakeAudioFormat {
@@ -678,8 +676,115 @@ public final class SingChecks {
         void reset();
     }
 
-    static final class FakeSinkConfiguration {
-        FakeExoAudioProcessor[] availableAudioProcessors;
+    private static class TestBackend implements org.francasio.sing.audio.backend.InferenceBackend {
+        final boolean fail;
+        TestBackend(boolean fail) { this.fail = fail; }
+        final SingModelSpec spec = new SingModelSpec("test", "test", "", "", 0, 0, 1f,
+            false, true, false, false, false, 4096, 44100);
+        public String getProviderName() { return "test"; }
+        public String getShortProviderName() { return "test"; }
+        public SingModelSpec getModelSpec() { return spec; }
+        public int getNumBins() { return 0; }
+        public void run(float[] a, float[] b) { throw new AssertionError(); }
+        public void resetStates() {}
+        public void close() {}
+        public void runTimeDomain(float[] input, float[] output, int frames) {
+            if (fail) throw new IllegalStateException("synthetic inference failure");
+            Arrays.fill(output, 0.125f);
+        }
+    }
+
+    private static void testPcmTimeline() throws Exception {
+        for (int mode = 0; mode < 3; mode++) {
+            SingAudioProcessor core = new SingAudioProcessor();
+            int[] notifications = {0};
+            core.setOnFallback(() -> { notifications[0]++; return kotlin.Unit.INSTANCE; });
+            core.attachBackend(new TestBackend(mode == 1));
+            core.setSmoothRamp(false);
+            core.setVocalVolume(0f);
+            core.setEnabled(true);
+            var holder = new SingProxyAudioProcessor(core, FakeExoAudioProcessor.class, FakeAudioFormat.class, () -> false);
+            var proxy = (FakeExoAudioProcessor) holder.getProxyInstance();
+            proxy.configure(new FakeAudioFormat(44100, 2, PcmOutput.ENCODING_PCM_16BIT));
+            try {
+                int frames = 117317;
+                ByteBuffer input = ByteBuffer.allocateDirect(frames * 4).order(ByteOrder.LITTLE_ENDIAN);
+                for (int i = 0; i < frames; i++) input.putShort((short)(i % 22001)).putShort((short)-(i % 22001));
+                input.flip();
+                int count = 0;
+                boolean signalled = false;
+                long deadline = System.nanoTime() + 8_000_000_000L;
+                while (!proxy.isEnded() && System.nanoTime() < deadline) {
+                    if (input.hasRemaining()) {
+                        proxy.queueInput(input);
+                        if (mode == 2) core.setEnabled(false);
+                    } else if (!signalled) {
+                        proxy.queueEndOfStream();
+                        signalled = true;
+                    }
+                    ByteBuffer out = proxy.getOutput().order(ByteOrder.LITTLE_ENDIAN);
+                    if (!out.hasRemaining()) Thread.sleep(1);
+                    while (out.hasRemaining()) {
+                        int sample = count % 22001, shift = mode == 0 ? 4096 : 0;
+                        if (out.getShort() != sample - shift || out.getShort() != -sample - shift)
+                            throw new AssertionError("PCM mismatch at frame " + count + " mode " + mode);
+                        count++;
+                    }
+                }
+                check(notifications[0] == (mode == 1 ? 1 : 0), "fallback notice only on failure");
+                check(proxy.isEnded() && count == frames, "all frames once, in order, mode " + mode);
+                proxy.flush();
+                check(core.activeOwner() == null, "flush retires stream after mode " + mode);
+            } finally {
+                core.release();
+            }
+        }
+        var engine = new SingSeparationEngine(new TestBackend(false));
+        try {
+            engine.activate();
+            engine.pushInput(new float[]{0.25f, -0.25f}, 1);
+            engine.checkStall(100L);
+            engine.checkStall(4100L);
+            float[] output = new float[4];
+            check(engine.popAndBlend(output, 2, 0f, 0f) == 1 && output[0] == 0.25f && output[1] == -0.25f,
+                "stalled first block drains partial original PCM");
+            engine.reset();
+            check(!engine.getBypass() && engine.popAndBlend(output, 1, 1f, 1f) == 0, "seek discards bypass frames");
+        } finally { engine.release(); }
+
+        // Hold the first publishable block across a seek. Its late result must
+        // never overwrite frame zero of the newly queued stream.
+        var entered = new CountDownLatch(1);
+        var resume = new CountDownLatch(1);
+        var delayed = new SingSeparationEngine(new TestBackend(false) {
+            int calls;
+            @Override public void runTimeDomain(float[] input, float[] output, int frames) {
+                if (++calls == 5) {
+                    entered.countDown();
+                    try { resume.await(3, TimeUnit.SECONDS); }
+                    catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                    Arrays.fill(output, 0.75f);
+                } else Arrays.fill(output, 0.125f);
+            }
+        });
+        try {
+            delayed.activate();
+            delayed.pushInput(new float[40960], 20480);
+            check(entered.await(2, TimeUnit.SECONDS), "worker reached first publishable block");
+            delayed.reset();
+            delayed.pushInput(new float[]{0.5f, -0.5f}, 1);
+            delayed.onEndOfStream();
+            resume.countDown();
+            long until = System.nanoTime() + 2_000_000_000L;
+            while (delayed.getAvailableVocalFrames() == 0 && System.nanoTime() < until) Thread.sleep(1);
+            float[] fresh = new float[2];
+            check(delayed.popAndBlend(fresh, 1, 0f, 1f) == 1 && fresh[0] == 0.375f && fresh[1] == -0.625f,
+                "late inference discarded across seek");
+            check(delayed.isEnded(), "new one-frame stream drains exactly once");
+        } finally {
+            resume.countDown();
+            delayed.release();
+        }
     }
 
     private static void testSingProxyAudioProcessor() {
@@ -729,37 +834,6 @@ public final class SingChecks {
         check(!proxy.isEnded(), "flush clears ended state");
         proxy.reset();
         check(!holder.isConfiguredStereo(), "reset clears configured stereo state");
-    }
-
-    private static void testConfigurationProcessorInjection() {
-        SingAudioProcessor core = new SingAudioProcessor();
-        SingProxyAudioProcessor holder = new SingProxyAudioProcessor(
-            core,
-            FakeExoAudioProcessor.class,
-            FakeAudioFormat.class,
-            () -> false
-        );
-        FakeExoAudioProcessor proxy = (FakeExoAudioProcessor) holder.getProxyInstance();
-
-        FakeSinkConfiguration cfg = new FakeSinkConfiguration();
-        cfg.availableAudioProcessors = new FakeExoAudioProcessor[0];
-
-        boolean first = SingPipelineHooks.appendProcessorToConfigObject(cfg, FakeExoAudioProcessor.class, proxy);
-        check(first && cfg.availableAudioProcessors.length == 1 && cfg.availableAudioProcessors[0] == proxy,
-            "proxy injected into live DefaultAudioSink$Configuration array");
-
-        // Idempotent second call must not duplicate
-        boolean second = SingPipelineHooks.appendProcessorToConfigObject(cfg, FakeExoAudioProcessor.class, proxy);
-        check(second && cfg.availableAudioProcessors.length == 1,
-            "repeated Configuration injection does not duplicate proxy");
-        holder.detach();
-        core.setEnabled(true);
-        check(!proxy.isActive(), "disabled module leaves a pass-through");
-        SingProxyAudioProcessor replacement = new SingProxyAudioProcessor(new SingAudioProcessor(),
-                FakeExoAudioProcessor.class, FakeAudioFormat.class, () -> false);
-        SingPipelineHooks.appendProcessorToConfigObject(cfg, FakeExoAudioProcessor.class, replacement.getProxyInstance());
-        check(cfg.availableAudioProcessors.length == 1 &&
-                cfg.availableAudioProcessors[0] == replacement.getProxyInstance(), "re-enable replaces detached proxy");
     }
 
     static final class FakeInputFormat24 {
@@ -1080,41 +1154,6 @@ public final class SingChecks {
         @Override public void reset() {}
     }
 
-    static final class FakeDefaultAudioSinkWithIntConfigure {
-        FakeExoAudioProcessor[] toIntPcmAvailableAudioProcessors = new FakeExoAudioProcessor[0];
-        FakeExoAudioProcessor[] toFloatPcmAvailableAudioProcessors = new FakeExoAudioProcessor[0];
-        FakeExoAudioProcessor[] activeAudioProcessors = new FakeExoAudioProcessor[0];
-        ByteBuffer[] outputBuffers = new ByteBuffer[0];
-        FakeSinkConfiguration configuration;
-        FakeSinkConfiguration pendingConfiguration;
-
-        FakeDefaultAudioSinkWithIntConfigure(FakeExoAudioProcessor... initial) {
-            this.toIntPcmAvailableAudioProcessors = initial;
-        }
-
-        void configure(int enc, int ch, int sr, int bufSize, int[] chMap, int trimStart, int trimEnd) {}
-        void configure(FakeAudioFormat format) {}
-        void setupAudioProcessors() {}
-        void flushAudioProcessors() {}
-        boolean handleBuffer(ByteBuffer buf, long ptsUs) { return true; }
-    }
-
-    static final class FakeRendererHost {
-        final FakeDefaultAudioSinkWithIntConfigure audioSink;
-
-        FakeRendererHost(FakeDefaultAudioSinkWithIntConfigure sink) {
-            this.audioSink = sink;
-        }
-
-        FakeExoAudioProcessor[] createAudioProcessors() {
-            return audioSink.toIntPcmAvailableAudioProcessors;
-        }
-
-        void onPositionReset(long positionUs, boolean joining) {}
-        void render(long positionUs, long elapsedRealtimeUs) {}
-        long getPositionUs() { return 0L; }
-    }
-
     private static void testAutoMixProcessorOrdering() {
         SingAudioProcessor core = new SingAudioProcessor();
         SingProxyAudioProcessor holder1 = new SingProxyAudioProcessor(
@@ -1124,49 +1163,17 @@ public final class SingChecks {
         FakeAutoMixEqProcessor autoMixEq = new FakeAutoMixEqProcessor();
         FakeOtherAudioProcessor other = new FakeOtherAudioProcessor();
 
-        // 1. Appending into a Configuration that already ends with AutoMix EQ inserts Sing BEFORE AutoMix EQ
-        FakeSinkConfiguration cfg = new FakeSinkConfiguration();
-        cfg.availableAudioProcessors = new FakeExoAudioProcessor[]{other, autoMixEq};
-        boolean injected = SingPipelineHooks.appendProcessorToConfigObject(cfg, FakeExoAudioProcessor.class, proxy1);
-        check(injected && cfg.availableAudioProcessors.length == 3
-                && cfg.availableAudioProcessors[0] == other
-                && cfg.availableAudioProcessors[1] == proxy1
-                && cfg.availableAudioProcessors[2] == autoMixEq,
-            "Sing proxy inserted strictly before AM++ AutoMix EQ");
-
-        // 2. If Sing somehow sits AFTER AutoMix EQ, repeated injection reorders Sing BEFORE AutoMix EQ
-        cfg.availableAudioProcessors = new FakeExoAudioProcessor[]{other, autoMixEq, proxy1};
-        SingPipelineHooks.appendProcessorToConfigObject(cfg, FakeExoAudioProcessor.class, proxy1);
-        check(cfg.availableAudioProcessors.length == 3
-                && cfg.availableAudioProcessors[0] == other
-                && cfg.availableAudioProcessors[1] == proxy1
-                && cfg.availableAudioProcessors[2] == autoMixEq,
-            "existing Sing proxy placed after AutoMix EQ is moved before AutoMix EQ");
-
-        // 3. Replacing a retired proxy inserts the replacement BEFORE AutoMix EQ
+        var type = FakeExoAudioProcessor.class;
+        Object[] ordered = SingPipelineHooks.withProcessor(type, new Object[]{other, autoMixEq}, proxy1);
+        check(Arrays.equals(ordered, new Object[]{other, proxy1, autoMixEq}), "keep AutoMix last");
+        check(Arrays.equals(ordered, SingPipelineHooks.withProcessor(type, ordered, proxy1)), "no duplicate");
+        check(Arrays.equals(ordered, SingPipelineHooks.withProcessor(type, new Object[]{other, autoMixEq, proxy1}, proxy1)),
+            "move misplaced proxy");
         holder1.detach();
-        SingProxyAudioProcessor holder2 = new SingProxyAudioProcessor(
-            core, FakeExoAudioProcessor.class, FakeAudioFormat.class, () -> false
-        );
-        FakeExoAudioProcessor proxy2 = (FakeExoAudioProcessor) holder2.getProxyInstance();
-        cfg.availableAudioProcessors = new FakeExoAudioProcessor[]{proxy1, autoMixEq};
-        SingPipelineHooks.appendProcessorToConfigObject(cfg, FakeExoAudioProcessor.class, proxy2);
-        check(cfg.availableAudioProcessors.length == 2
-                && cfg.availableAudioProcessors[0] == proxy2
-                && cfg.availableAudioProcessors[1] == autoMixEq,
-            "retired proxy replaced cleanly before AM++ AutoMix EQ");
-
-        // 4. ensureBeforeAutoMix returns null when already before AutoMix and reorders otherwise
-        FakeExoAudioProcessor[] alreadyOk = new FakeExoAudioProcessor[]{proxy2, autoMixEq};
-        check(SingPipelineHooks.ensureBeforeAutoMix(
-                FakeExoAudioProcessor.class, alreadyOk, p -> p == proxy2) == null,
-            "ensureBeforeAutoMix returns null when ordering is already valid");
-        Object[] fixed = SingPipelineHooks.ensureBeforeAutoMix(
-                FakeExoAudioProcessor.class,
-                new FakeExoAudioProcessor[]{other, autoMixEq, proxy2},
-                p -> p == proxy2);
-        check(fixed != null && fixed.length == 3 && fixed[1] == proxy2 && fixed[2] == autoMixEq,
-            "ensureBeforeAutoMix moves late Sing processor before AutoMix EQ");
+        check(!proxy1.isActive(), "detached proxy inactive");
+        var holder2 = new SingProxyAudioProcessor(core, type, FakeAudioFormat.class, () -> false);
+        var replaced = SingPipelineHooks.withProcessor(type, ordered, holder2.getProxyInstance());
+        check(Arrays.equals(replaced, new Object[]{other, holder2.getProxyInstance(), autoMixEq}), "replace retired proxy");
     }
 
     private static void testMultiDeckOwnerIsolation() {
@@ -1215,11 +1222,6 @@ public final class SingChecks {
     }
 
     private static void testConfigureAndCreateAudioProcessorsHooks() throws Throwable {
-        var found = SingPipelineHooks.findConfigureMethods(
-            FakeDefaultAudioSinkWithIntConfigure.class, FakeAudioFormat.class
-        );
-        check(found.size() == 2, "findConfigureMethods matches both (int,int,int,...) and (AudioFormat) overloads");
-
         Map<String, String> sources = new LinkedHashMap<>();
         sources.put("com.google.android.exoplayer2.Format",
             "package com.google.android.exoplayer2;\npublic final class Format {}\n");
@@ -1404,14 +1406,9 @@ public final class SingChecks {
                     .anyMatch(e -> e instanceof Method && e.getName().equals("createAudioProcessors"));
                 boolean hasCreateModify = modifyTargets.stream()
                     .anyMatch(s -> s.contains("createAudioProcessors"));
-                check(hasCreateObserve && !hasCreateModify,
-                    "SVAudioRendererV2.createAudioProcessors registered as OBSERVE only (zero AutoMix conflict)");
-
-                long configureObserverCount = observers.keySet().stream()
-                    .filter(e -> e instanceof Method && e.getDeclaringClass() == sinkCls && e.getName().equals("configure"))
-                    .count();
-                check(configureObserverCount == 2L,
-                    "DefaultAudioSink.configure observes both (int,int,int,...) and (Format,...) overloads");
+                check(!hasCreateObserve && !hasCreateModify, "leave AutoMix renderer hooks untouched");
+                check(observers.keySet().stream().noneMatch(e -> e.getName().equals("configure")),
+                    "no modifications during pending track configuration");
 
                 // Simulate AutoMix having placed AutoMixPcmEqualizer at tail of toInt, toFloat, and Configuration
                 Object eq = eqCls.getConstructor().newInstance();
@@ -1427,53 +1424,44 @@ public final class SingChecks {
                 Object cfg = cfgCls.getConstructor().newInstance();
                 cfgCls.getField("availableAudioProcessors").set(cfg, cfgArrInit);
                 sinkCls.getField("configuration").set(sink, cfg);
-                Object renderer = rendererCls.getConstructor(sinkCls).newInstance(sink);
-
-                for (var entry : observers.entrySet()) {
-                    if (entry.getKey() instanceof Constructor<?>
-                            && entry.getKey().getDeclaringClass() == rendererCls) {
-                        entry.getValue().after(new PluginObservation(entry.getKey(), renderer, new Object[]{sink}, null, null));
-                    }
-                }
-                Object[] toIntAfter = (Object[]) sinkCls.getField("toIntPcmAvailableAudioProcessors").get(sink);
-                Object[] toFloatAfter = (Object[]) sinkCls.getField("toFloatPcmAvailableAudioProcessors").get(sink);
-                Object[] cfgAfter = (Object[]) cfgCls.getField("availableAudioProcessors").get(cfg);
-                check(toIntAfter.length == 2 && toIntAfter[1] == eq,
-                    "Sing proxy inserted before AM++ AutoMix EQ in toInt path");
-                check(toFloatAfter.length == 2 && toFloatAfter[1] == eq,
-                    "Sing proxy inserted before AM++ AutoMix EQ in toFloat path");
-                check(cfgAfter.length == 2 && cfgAfter[1] == eq,
-                    "Sing proxy inserted before AM++ AutoMix EQ in Configuration path");
-
-                // Simulate Deck A acquiring ownership via its sink proxy, then Deck B ctor + onPositionReset must NOT clear Deck A
-                Object deckAProxy = toFloatAfter[0];
-                check(proc.tryAcquireStreamOwner(deckAProxy, 1000L), "Deck A proxy acquires stream ownership");
-
-                Object eqB = eqCls.getConstructor().newInstance();
-                Object initArrB = Array.newInstance(apCls, 1);
-                Array.set(initArrB, 0, eqB);
-                Object sinkB = sinkCls.getConstructor(initArrB.getClass()).newInstance(initArrB);
-                Object cfgB = cfgCls.getConstructor().newInstance();
-                sinkCls.getField("configuration").set(sinkB, cfgB);
-                Object rendererB = rendererCls.getConstructor(sinkCls).newInstance(sinkB);
-                for (var entry : observers.entrySet()) {
-                    if (entry.getKey() instanceof Constructor<?>
-                            && entry.getKey().getDeclaringClass() == rendererCls) {
-                        entry.getValue().after(new PluginObservation(entry.getKey(), rendererB, new Object[]{sinkB}, null, null));
-                    }
-                }
-                Object[] sinkBToFloat = (Object[]) sinkCls.getField("toFloatPcmAvailableAudioProcessors").get(sinkB);
-                check(sinkBToFloat.length == 1 && sinkBToFloat[0] != deckAProxy,
-                    "Deck B sink receives its own isolated Sing proxy instance");
-                for (var entry : observers.entrySet()) {
-                    if (entry.getKey() instanceof Method
-                            && entry.getKey().getDeclaringClass() == rendererCls
-                            && "onPositionReset".equals(entry.getKey().getName())) {
-                        entry.getValue().after(new PluginObservation(entry.getKey(), rendererB, new Object[]{0L, false}, null, null));
-                    }
-                }
-                check(proc.activeOwner() == deckAProxy,
-                    "Deck B onPositionReset via SingPipelineHooks preserves Deck A ownership");
+                Method setup = sinkCls.getMethod("setupAudioProcessors");
+                Method handle = sinkCls.getMethod("handleBuffer", ByteBuffer.class, long.class);
+                var setupCall = new PluginObservation(setup, sink, new Object[0], null, null);
+                var feed = new PluginObservation(handle, sink, new Object[]{ByteBuffer.allocate(4), 0L}, null, null);
+                Object pending = cfgCls.getConstructor().newInstance();
+                cfgCls.getField("outputSampleRate").setInt(pending, 96000);
+                sinkCls.getField("pendingConfiguration").set(sink, pending);
+                sinkCls.getField("activeAudioProcessors").set(sink, initArr);
+                ByteBuffer outstanding = ByteBuffer.allocate(16);
+                sinkCls.getField("outputBuffers").set(sink, new ByteBuffer[]{outstanding});
+                proc.setEnabled(false);
+                observers.get(setup).after(setupCall);
+                check(sinkCls.getField("activeAudioProcessors").get(sink) == initArr, "disabled leaves sink untouched");
+                proc.setEnabled(true);
+                observers.get(handle).before(feed);
+                check(sinkCls.getField("activeAudioProcessors").get(sink) == initArr, "wait for outstanding writes");
+                outstanding.position(outstanding.limit());
+                observers.get(handle).before(feed);
+                Object[] mounted = (Object[]) sinkCls.getField("activeAudioProcessors").get(sink);
+                check(mounted.length == 2 && mounted[1] == eq, "proxy mounted before AutoMix");
+                check(mounted[0].toString().contains("sr=48000"), "pending rate ignored until commit");
+                ByteBuffer[] outputs = (ByteBuffer[]) sinkCls.getField("outputBuffers").get(sink);
+                check(!outputs[0].hasRemaining() && outputs[1] == outstanding, "output association preserved");
+                check(sinkCls.getField("toIntPcmAvailableAudioProcessors").get(sink) == initArr &&
+                      sinkCls.getField("toFloatPcmAvailableAudioProcessors").get(sink) == floatArr &&
+                      cfgCls.getField("availableAudioProcessors").get(cfg) == cfgArrInit,
+                      "host processor arrays unchanged");
+                observers.get(handle).before(feed);
+                check(sinkCls.getField("activeAudioProcessors").get(sink) == mounted, "mount only once");
+                check(proc.tryAcquireStreamOwner(mounted[0], 1000L), "first deck owns stream");
+                Object other = sinkCls.getConstructor(initArr.getClass()).newInstance(initArr);
+                sinkCls.getField("configuration").set(other, pending);
+                var otherSetup = new PluginObservation(setup, other, new Object[0], null, null);
+                observers.get(setup).after(otherSetup);
+                Object[] second = (Object[]) sinkCls.getField("activeAudioProcessors").get(other);
+                check(second.length == 1 && second[0] != mounted[0], "distinct proxy per sink");
+                observers.get(setup).after(otherSetup);
+                check(proc.activeOwner() == mounted[0], "preload flush preserves stream owner");
             } finally {
                 hooks.close();
             }

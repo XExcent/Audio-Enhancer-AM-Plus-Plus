@@ -902,10 +902,19 @@ def main():
             "package android.os;\npublic class Handler { public Handler(Looper l) {} public boolean post(Runnable r) { r.run(); return true; } public boolean postDelayed(Runnable r, long ms) { return true; } public void removeCallbacks(Runnable r) {} public void removeCallbacksAndMessages(Object token) {} }\n",
             encoding="utf8",
         )
+        (shim_dir / "android/util").mkdir()
+        (shim_dir / "android/util/Log.java").write_text(
+            "package android.util; public final class Log {"
+            "public static int i(String tag, String msg){return 0;}"
+            "public static int w(String tag, String msg){return 0;}"
+            "public static int e(String tag, String msg, Throwable t){return 0;} }",
+            encoding="utf8",
+        )
         shim_classes = out / "shim-classes"
         shim_classes.mkdir()
         subprocess.run([
             javac_exe, "--release", "21", "-d", str(shim_classes),
+            str(shim_dir / "android/util/Log.java"),
             str(shim_dir / "android/os/Looper.java"),
             str(shim_dir / "android/os/Handler.java"),
         ], check=True)

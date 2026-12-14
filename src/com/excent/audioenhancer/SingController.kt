@@ -122,6 +122,15 @@ internal class SingController(
             isSingReadyForUi = { moduleEnabled && runtimeReady && audioProcessor.isEngineReady },
             sliderConfig = { config }
         )
+        audioProcessor.onFallback = {
+            mainHandler.post {
+                if (!closed && separationActive) {
+                    lastError = "人声分离推理失败或超时，已恢复原声。可关闭后重新开启。"
+                    showToast(lastError)
+                    publishState()
+                }
+            }
+        }
         hooks.install()
         pipelineHooks = hooks
         moduleEnabled = true
@@ -780,6 +789,7 @@ internal class SingController(
         if (closed) return
         closed = true
         moduleEnabled = false
+        audioProcessor.onFallback = null
         shutdown.set(true)
         mainHandler.removeCallbacksAndMessages(null)
         downloadCancel.set(true)

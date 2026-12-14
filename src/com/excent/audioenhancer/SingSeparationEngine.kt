@@ -114,11 +114,13 @@ class SingSeparationEngine(
         private const val RING_SIZE = 1 shl 20                        // 1,048,576 frames (~23.7s)
         private const val RING_MASK = RING_SIZE - 1
         private const val VINET_LOOKAHEAD = 16384
-        private const val STARVE_FALLBACK_MS = 250L
+        private const val STALL_MS = 4000L
     }
 
-    private val stftEngine = StftEngine()
-    private val vrDspEngine = VrDspEngine()
+    private val stft = lazy { StftEngine() }
+    private val stftEngine by stft
+    private val vr = lazy { VrDspEngine() }
+    private val vrDspEngine by vr
 
     private val inRing = FloatArray(RING_SIZE * 2)
     @Volatile private var inWriteFrames = 0L
@@ -169,6 +171,8 @@ class SingSeparationEngine(
     @Volatile private var pendingPipelineReset = false
     private var isBufferingInitialChunk = false
     private var starveSinceMs = 0L
+    @Volatile var bypass = false
+        private set
     @Volatile private var endOfStreamSignaled = false
 
     @Volatile var preserveSide: Boolean = false
@@ -199,11 +203,12 @@ class SingSeparationEngine(
     }, "AM++_SingWorker").apply { isDaemon = true }
 
     init {
-        stftEngine.configure(
+        if (!initialBackend.modelSpec.isTimeDomain) stftEngine.configure(
             initialBackend.modelSpec.fftSize.takeIf { it > 0 } ?: StftEngine.N_FFT,
             initialBackend.modelSpec.compensation,
             initialBackend.modelSpec.isInstrumental
         )
+        if (initialBackend.modelSpec.isVrModel) vrDspEngine.reset()
         workerThread.start()
     }
 
@@ -228,8 +233,47 @@ class SingSeparationEngine(
             else -> PRE_ROLL_FRAMES.toLong()
         }
 
-    val needsBurst: Boolean
-        get() = active && !endOfStreamSignaled && cushionFrames < targetCushionFrames
+    // Retire the worker generation before exposing the unread original PCM. A late
+    // result must never re-enter the stream after fallback, seek or disable.
+    fun bypassRemaining() = lock.withLock {
+        if (!active || bypass) return@withLock
+        seekGeneration.incrementAndGet()
+        bypass = true
+        pendingPipelineReset = false
+        inProcessedFrames = inWriteFrames
+        vocalWriteFrames = inWriteFrames
+        workCond.signalAll()
+        pacingCond.signalAll()
+    }
+
+    // Start the deadline once the model has enough context, even if the input
+    // ring has not yet hit its limit. A short final block is runnable at EOS.
+    fun checkProgress() {
+        val needed = when {
+            isTimeDomain -> VINET_LOOKAHEAD + currentBackend.modelSpec.blockSize * (if (preserveSide) 2 else 1)
+            isVr3Band -> vrDspEngine.chunkSamples
+            else -> CHUNK_SAMPLES
+        }
+        if (cushionFrames >= needed) checkStall()
+    }
+
+    fun checkStall(nowMs: Long = System.nanoTime() / 1_000_000L) = lock.withLock {
+        if (!active || bypass || vocalWriteFrames > vocalReadFrames || vocalReadFrames >= inWriteFrames) {
+            starveSinceMs = 0L
+        } else if (starveSinceMs == 0L) {
+            starveSinceMs = nowMs
+        } else if (nowMs - starveSinceMs >= STALL_MS) {
+            bypassRemaining()
+            Log.w(TAG, "Sing stalled, draining original PCM")
+        }
+    }
+
+    private fun failGeneration(gen: Long, error: Throwable) {
+        lock.withLock {
+            if (gen == seekGeneration.get()) bypassRemaining()
+        }
+        Log.e(TAG, "Sing inference failed: ${error.message}", error)
+    }
 
     private fun <T> withPipelineState(action: () -> T): T =
         processingLock.withLock { lock.withLock(action) }
@@ -278,7 +322,7 @@ class SingSeparationEngine(
             }
             if (shouldReset) {
                 currentBackend.resetStates()
-                vrDspEngine.reset()
+                if (vr.isInitialized()) vrDspEngine.reset()
                 flushWorkerScratchLocked()
             }
         }
@@ -289,7 +333,7 @@ class SingSeparationEngine(
         withPipelineState {
             if (!running || currentBackend === newBackend) return@withPipelineState
             currentBackend = newBackend
-            stftEngine.configure(
+            if (!newBackend.modelSpec.isTimeDomain) stftEngine.configure(
                 newBackend.modelSpec.fftSize.takeIf { it > 0 } ?: StftEngine.N_FFT,
                 newBackend.modelSpec.compensation,
                 newBackend.modelSpec.isInstrumental
@@ -303,10 +347,11 @@ class SingSeparationEngine(
             centerEndFrame = 0L
             endOfStreamSignaled = false
             pendingPipelineReset = false
+            bypass = false
             starveSinceMs = 0L
             isBufferingInitialChunk = active
             newBackend.resetStates()
-            vrDspEngine.reset()
+            if (newBackend.modelSpec.isVrModel) vrDspEngine.reset()
             flushAllBuffersLocked()
             workCond.signalAll()
             pacingCond.signalAll()
@@ -320,6 +365,7 @@ class SingSeparationEngine(
                 seekGeneration.incrementAndGet()
                 isBufferingInitialChunk = true
                 endOfStreamSignaled = false
+                bypass = false
                 starveSinceMs = 0L
                 inWriteFrames = 0L
                 inProcessedFrames = 0L
@@ -341,6 +387,7 @@ class SingSeparationEngine(
                 seekGeneration.incrementAndGet()
                 isBufferingInitialChunk = false
                 endOfStreamSignaled = false
+                bypass = false
                 starveSinceMs = 0L
                 workCond.signalAll()
                 pacingCond.signalAll()
@@ -362,6 +409,10 @@ class SingSeparationEngine(
             inRing[idx] = samples[i]
         }
         inWriteFrames = wp + frameCount
+        if (bypass) {
+            inProcessedFrames = inWriteFrames
+            vocalWriteFrames = inWriteFrames
+        }
         workCond.signal()
     }
 
@@ -372,14 +423,6 @@ class SingSeparationEngine(
         }
         val cushion = inWriteFrames - minOf(vocalReadFrames, inProcessedFrames)
         return (cushion + frameCount) < MAX_CUSHION_FRAMES
-    }
-
-    fun awaitProgress(timeoutMs: Long) {
-        lock.withLock {
-            try {
-                workCond.await(timeoutMs, TimeUnit.MILLISECONDS)
-            } catch (_: InterruptedException) {}
-        }
     }
 
     fun onEndOfStream() {
@@ -415,32 +458,24 @@ class SingSeparationEngine(
             Log.i(TAG, "Sing pipeline primed and synchronized")
         }
 
-        val availableVocal = (vocalWriteFrames - vocalReadFrames).toInt()
-        val framesToOutput = minOf(frameCount, maxOf(0L, inWriteFrames - vocalReadFrames).toInt())
+        val framesToOutput = minOf(frameCount.toLong(), vocalWriteFrames - vocalReadFrames).toInt()
         if (framesToOutput <= 0) return@withLock 0
-        val toBlend = minOf(framesToOutput, maxOf(0, availableVocal))
-        val isEosDrain = endOfStreamSignaled &&
-            vocalWriteFrames >= inWriteFrames &&
-            (vocalReadFrames + framesToOutput >= inWriteFrames)
-        val missing = framesToOutput - toBlend
-        if (missing > 0 && !isEosDrain) {
-            val now = maxOf(1L, System.nanoTime() / 1_000_000L)
-            if (starveSinceMs == 0L) starveSinceMs = now
-            if (now - starveSinceMs < STARVE_FALLBACK_MS) {
-                return@withLock 0
-            }
-        } else if (missing == 0) {
-            starveSinceMs = 0L
-        }
+        starveSinceMs = 0L
         var rp = vocalReadFrames
 
         val isInst = isInstrumental
         val useCenter = preserveSide
 
-        for (i in 0 until toBlend) {
+        for (i in 0 until framesToOutput) {
             val idx = ((rp * 2) and (RING_MASK * 2 + 1).toLong()).toInt()
             val inL = inRing[idx]
             val inR = inRing[idx + 1]
+            if (bypass) {
+                outSamples[i * 2] = inL
+                outSamples[i * 2 + 1] = inR
+                rp++
+                continue
+            }
             val stemL = vocalRing[idx]
             val stemR = vocalRing[idx + 1]
             val hasCenter = useCenter && rp >= centerStartFrame && rp < centerEndFrame
@@ -454,21 +489,6 @@ class SingSeparationEngine(
                 inR, stemR, isInst, hasCenter, centerR, vocalGain, accompanimentGain
             )
             rp++
-        }
-
-        // Smooth underrun protection: linearly crossfade to raw input if worker lags behind.
-        if (toBlend < framesToOutput) {
-            val missing = framesToOutput - toBlend
-            val invMissing = 1.0f / missing.toFloat()
-            val lastOutL = if (toBlend > 0) outSamples[(toBlend - 1) * 2] else inRing[((rp * 2) and (RING_MASK * 2 + 1).toLong()).toInt()]
-            val lastOutR = if (toBlend > 0) outSamples[(toBlend - 1) * 2 + 1] else inRing[((rp * 2) and (RING_MASK * 2 + 1).toLong()).toInt() + 1]
-            for (i in toBlend until framesToOutput) {
-                val idx = ((rp * 2) and (RING_MASK * 2 + 1).toLong()).toInt()
-                val ramp = (i - toBlend) * invMissing
-                outSamples[i * 2] = (1.0f - ramp) * lastOutL + ramp * inRing[idx]
-                outSamples[i * 2 + 1] = (1.0f - ramp) * lastOutR + ramp * inRing[idx + 1]
-                rp++
-            }
         }
 
         vocalReadFrames = rp
@@ -486,6 +506,7 @@ class SingSeparationEngine(
             centerStartFrame = 0L
             centerEndFrame = 0L
             endOfStreamSignaled = false
+            bypass = false
             starveSinceMs = 0L
             isBufferingInitialChunk = active
             pendingPipelineReset = true
@@ -497,7 +518,13 @@ class SingSeparationEngine(
 
     private fun workerLoop() {
         while (running) {
-            applyPendingPipelineResetIfNeeded()
+            val generation = seekGeneration.get()
+            try {
+                applyPendingPipelineResetIfNeeded()
+            } catch (t: Throwable) {
+                failGeneration(generation, t)
+                continue
+            }
             if (!running) break
             when {
                 isTimeDomain -> runTimeDomainIteration()
@@ -515,7 +542,7 @@ class SingSeparationEngine(
         var isFlushingDelay = false
 
         lock.withLock {
-            while (running && !pendingPipelineReset && (!active || (
+            while (running && !pendingPipelineReset && (!active || bypass || (
                 if (endOfStreamSignaled) vocalWriteFrames >= inWriteFrames
                 else (inWriteFrames - inProcessedFrames) < currentBackend.modelSpec.blockSize.coerceAtLeast(1)
             ))) {
@@ -630,7 +657,7 @@ class SingSeparationEngine(
                 workCond.signalAll()
             }
         } catch (t: Throwable) {
-            Log.e(TAG, "Time-domain separation error: ${t.message}", t)
+            failGeneration(myGen, t)
         } finally {
             processingLock.unlock()
         }
@@ -648,7 +675,7 @@ class SingSeparationEngine(
         val minInputNeeded = chunkSamples - offsetSamples
 
         lock.withLock {
-            while (running && !pendingPipelineReset && (!active || (
+            while (running && !pendingPipelineReset && (!active || bypass || (
                 if (endOfStreamSignaled) inProcessedFrames >= inWriteFrames
                 else (inWriteFrames - inProcessedFrames) < minInputNeeded
             ))) {
@@ -713,7 +740,7 @@ class SingSeparationEngine(
                 workCond.signalAll()
             }
         } catch (t: Throwable) {
-            Log.e(TAG, "VR 3-band separation error: ${t.message}", t)
+            failGeneration(myGen, t)
         } finally {
             processingLock.unlock()
         }
@@ -726,7 +753,7 @@ class SingSeparationEngine(
         var startFrame = 0L
 
         lock.withLock {
-            while (running && !pendingPipelineReset && (!active || (
+            while (running && !pendingPipelineReset && (!active || bypass || (
                 if (endOfStreamSignaled) inProcessedFrames >= inWriteFrames
                 else (inWriteFrames - inProcessedFrames) < CHUNK_SAMPLES
             ))) {
@@ -796,7 +823,7 @@ class SingSeparationEngine(
                 workCond.signalAll()
             }
         } catch (t: Throwable) {
-            Log.e(TAG, "STFT separation error: ${t.message}", t)
+            failGeneration(myGen, t)
         } finally {
             processingLock.unlock()
         }
@@ -935,8 +962,8 @@ class SingSeparationEngine(
             }
         }
         withPipelineState {
-            stftEngine.close()
-            vrDspEngine.close()
+            if (stft.isInitialized()) stftEngine.close()
+            if (vr.isInitialized()) vrDspEngine.close()
         }
         if (interrupted) Thread.currentThread().interrupt()
     }
