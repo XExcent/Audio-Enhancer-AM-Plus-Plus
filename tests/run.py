@@ -6,8 +6,8 @@ import argparse, hashlib, json, os, re, shutil, struct, subprocess, sys, tempfil
 from collections import defaultdict
 
 
-def verify_apk_contract(apk_path: Path, aapt2_path: Path):
-    print("==> Verifying Apple Music 1626 APK contract...")
+def verify_apk_contract(apk_path: Path, aapt2_path: Path, build=1626):
+    print(f"==> Verifying Apple Music {build} APK contract...")
     required_resources = [
         "id/audio_badge_icon",
         "id/audio_badge_no_text",
@@ -28,6 +28,11 @@ def verify_apk_contract(apk_path: Path, aapt2_path: Path):
         "color/translucent_separator_color",
         "color/track_highlight_color",
         "color/selector_audio_badge",
+        "id/message_start_player_controls_fade_timer",
+        "id/translations_button",
+        "id/translations_popup_menu",
+        "dimen/lyrics_vocal_attenuation_drag_value_min",
+        "dimen/lyrics_vocal_attenuation_height_dragging",
         "dimen/corner_radius_xl",
         "dimen/lossless_badge_horiz_margin",
         "dimen/lossless_badge_vert_margin",
@@ -50,7 +55,15 @@ def verify_apk_contract(apk_path: Path, aapt2_path: Path):
     res_dump = subprocess.check_output([str(aapt2_path), "dump", "resources", str(apk_path)], text=True, encoding="utf8", errors="replace")
     missing_res = [r for r in required_resources if f" {r}\n" not in res_dump and f" {r}\r\n" not in res_dump]
     if missing_res:
-        raise AssertionError(f"Missing 1626 APK resources: {missing_res}")
+        raise AssertionError(f"Missing {build} APK resources: {missing_res}")
+    if build == 1631:
+        badging = subprocess.check_output([str(aapt2_path), "dump", "badging", str(apk_path)],
+                                          text=True, encoding="utf8", errors="replace")
+        if "package: name='com.apple.android.music' versionCode='1631'" not in badging:
+            raise AssertionError("Expected Apple Music 1631 base APK")
+        verify_1631_members(apk_path)
+        print(f"    {len(required_resources)} Apple Music 1631 resources verified.")
+        return
 
     # Verify DEX class & member contracts directly in apple-music-1626-base.apk
     def read_uleb128(d, o):
@@ -84,6 +97,8 @@ def verify_apk_contract(apk_path: Path, aapt2_path: Path):
             def get_type(i):
                 return get_str(struct.unpack_from("<I", d, t_off + i * 4)[0])
             target_classes = {
+                "Lcom/apple/android/music/common/views/VocalAttenuationControl;",
+                "Lcom/apple/android/music/common/views/VocalAttenuationControl$e;",
                 "Lq8/qb;", "Lq8/pb;", "Lcom/apple/android/music/player/Y0;",
                 "Lcom/apple/android/music/player/e1;", "Lcom/apple/android/music/common/R0;",
                 "Lcom/apple/android/music/common/r;", "LM9/p;",
@@ -115,6 +130,8 @@ def verify_apk_contract(apk_path: Path, aapt2_path: Path):
                     found_fields.add((cn, get_str(ni)))
 
     expected_classes = {
+        "Lcom/apple/android/music/common/views/VocalAttenuationControl;",
+        "Lcom/apple/android/music/common/views/VocalAttenuationControl$e;",
         "Lq8/qb;", "Lq8/pb;", "Lcom/apple/android/music/player/Y0;",
         "Lcom/apple/android/music/player/e1;", "LM9/p;",
         "Lcom/apple/android/music/settings2/model/SettingsViewModel;",
@@ -128,6 +145,8 @@ def verify_apk_contract(apk_path: Path, aapt2_path: Path):
         "Lcom/apple/android/music/playback/player/ExoMediaPlayer;",
     }
     expected_methods = {
+        ("Lcom/apple/android/music/common/views/VocalAttenuationControl;", "setSliderFraction"),
+        ("Lcom/apple/android/music/common/views/VocalAttenuationControl$e;", "onScroll"),
         ("Lq8/qb;", "l"), ("LM9/p;", "a"),
         ("Lcom/apple/android/music/settings2/model/SettingsViewModel;", "getAudioCategory"),
         ("Lcom/apple/android/music/settings2/model/SettingsViewModel;", "getDownloadsCategory"),
@@ -184,6 +203,67 @@ def verify_apk_contract(apk_path: Path, aapt2_path: Path):
     if not expected_fields.issubset(found_fields):
         raise AssertionError(f"Missing 1626 fields: {expected_fields - found_fields}")
     print(f"    1626 APK contract verified: {len(required_resources)} resources, {len(expected_classes)} classes, {len(expected_methods)} methods, {len(expected_fields)} fields.")
+
+
+def verify_1631_members(apk_path: Path):
+    app = "Lcom/apple/android/music/"
+    play = app + "playback/"
+    exo = "Lcom/google/android/exoplayer2/"
+    control = app + "common/views/VocalAttenuationControl"
+    fragment = app + "player/fragment/"
+    holder = exo + "MediaPeriodHolder;"
+    event = "Landroid/view/MotionEvent;"
+    source = play + "player/mediasource/PlaybackQueueMediaSource;"
+    snapshot = play + "player/error/NetworkSnapshotProvider;"
+    methods = {
+        control + ";": {("setSliderFraction", "(F)V")},
+        control + "$g;": {("onScroll", f"({event}{event}FF)Z"), ("onTouch", f"(Landroid/view/View;{event})Z")},
+        fragment + "PlayerLyricsViewFragment;": {(name, "()V") for name in ("onPause", "onResume", "onDestroyView")}
+            | {("onHiddenChanged", "(Z)V")},
+        fragment + "b;": {("P1", "()V"), ("b2", "()V")},
+        fragment + "q;": {("onClick", "(Landroid/view/View;)V")},
+        play + "controller/LocalMediaPlayerController;": {("setVocalAttenuationLevel", "(F)V"), ("setVocalAttenuationMode", "(I)V")},
+        play + "player/PlayerAudioFadeControl;": {("maybeStartCrossFading", f"({holder}{holder}J)Z"),
+            ("maybeDoFadeOut", f"({holder}J)V"), ("doCrossFade", f"({holder}{holder}J)V"), ("reset", "()V")},
+        play + "player/ExoMediaPlayer;": {("onPlayerStateChanged", "(ZI)V"),
+            ("onAudioInputFormatChanged", f"(Ljava/lang/Object;{exo}Format;)V")},
+        play + "player/HlsFormat;": {("getAudioGroupId", "()Ljava/lang/String;"), ("getCodecs", "()Ljava/lang/String;"),
+            ("getSampleRate", "()I"), ("getBitrate", "()I")},
+        play + "player/PlayerTrackSelector;": {("shouldCrossFadeToNextItem", "()Z"),
+            ("findRenderer", f"([{exo}RendererCapabilities;{exo}source/TrackGroup;[IZ)I")},
+        play + "renderer/SVAudioRendererV2;": {("createAudioProcessors", f"()[{exo}audio/AudioProcessor;")},
+        "Ln99;": {("g", "(ILjava/util/Map;)Lkotlin/Pair;"), ("f", "()I")},
+        "Lrc1;": {("<init>", "()V")},
+        "Ldxf;": {("k", "()V")},
+    }
+    fields = {
+        control + "$g;": {("c", control + ";")},
+        fragment + "PlayerLyricsViewFragment;": {("h1", "Landroid/widget/PopupWindow;")},
+        fragment + "q;": {("a", fragment + "PlayerLyricsViewFragment;")},
+        "Lrc1;": {("d", "Ljava/util/List;"), ("e", "Ljava/util/List;")},
+        play + "player/PlayerAudioFadeControl;": {("fadePhase", exo + "AudioFadeControl$FadePhase;")},
+        play + "player/ExoMediaPlayer;": {("playbackQueueId", "J"), ("playbackState", "I"), ("playWhenReady", "Z")},
+        source: {("snapshotProvider", snapshot)},
+    }
+    found_methods, found_fields = {}, {}
+    with zipfile.ZipFile(apk_path) as apk:
+        for name in apk.namelist():
+            if not name.endswith(".dex"):
+                continue
+            _, _, _, dm, df, *_ = parse_dex(apk.read(name))
+            for cls in set(methods) | set(fields):
+                if cls in dm:
+                    found_methods[cls] = dm[cls]
+                if cls in df:
+                    found_fields[cls] = df[cls]
+    for required, found in ((methods, found_methods), (fields, found_fields)):
+        for cls, targets in required.items():
+            missing = targets - found.get(cls, set())
+            if missing:
+                raise AssertionError(f"1631 missing {cls} {missing}")
+    if not any(name == "<init>" and proto.endswith(snapshot + ")V") for name, proto in found_methods.get(source, ())):
+        raise AssertionError("1631 queue source constructor snapshot provider missing")
+    print("    1631 lyrics, Sing, transitions, playback, download and player badge signatures verified.")
 
 
 def build_synthetic_1629_apk(out: Path, javac_exe: str, java_exe: str, d8_jar: Path, android_jar: Path, kotlin_jars: list[Path]):
@@ -478,12 +558,29 @@ def verify_plugin_zip(zip_path: Path):
     print(f"==> Verifying plugin package (PluginStore.validateCode/validateDex rules): {zip_path.name}...")
     with zipfile.ZipFile(zip_path) as z:
         names = [e.filename for e in z.infolist()]
+        if len(names) != len(set(names)):
+            raise AssertionError("Duplicate plugin ZIP entry")
         for n in names:
+            if n.lower().endswith((".so", ".aar", ".apk", ".mnn", ".onnx", ".bin", ".vinet", ".ort")):
+                raise AssertionError(f"Unexpected Sing runtime or weights: {n}")
             if not (n == "plugin.json" or n == "code.jar" or n.startswith("assets/")):
                 raise AssertionError(f"Unsupported plugin ZIP entry: {n}")
         manifest = json.loads(z.read("plugin.json").decode("utf8"))
-        if manifest.get("formatVersion") != 1 or manifest.get("apiVersion") != 1 or manifest.get("minAndroidApi", 0) < 26:
-            raise AssertionError(f"Invalid plugin.json manifest: {manifest}")
+        for field in ("formatVersion", "apiVersion", "versionCode", "minAndroidApi"):
+            if type(manifest.get(field)) is not int:
+                raise AssertionError(f"{field} must be a JSON integer")
+        if (manifest["formatVersion"], manifest["apiVersion"]) != (2, 2):
+            raise AssertionError("Expected SDK v2 plugin manifest (2/2)")
+        if manifest["minAndroidApi"] < 26 or manifest["versionCode"] <= 0:
+            raise AssertionError("Invalid minimum Android API or version code")
+        for field in ("name", "author", "entryClass", "versionName"):
+            value = manifest.get(field)
+            if not isinstance(value, str) or not value.strip() or len(value) > 1024:
+                raise AssertionError(f"Invalid manifest field: {field}")
+        if manifest.get("id") != "com.excent.audioenhancer" or "replaces" in manifest:
+            raise AssertionError("Audio Enhancer must retain its plugin ID without replacing built-in features")
+        if manifest != json.loads((Path(__file__).resolve().parents[1] / "plugin.json").read_text(encoding="utf8")):
+            raise AssertionError("Packaged manifest differs from plugin.json")
         entry_desc = "L" + manifest["entryClass"].replace(".", "/") + ";"
         code_bytes = z.read("code.jar")
 
@@ -493,6 +590,7 @@ def verify_plugin_zip(zip_path: Path):
         if "classes.dex" not in cnames:
             raise AssertionError("code.jar missing classes.dex")
         entry_found = False
+        uses_interceptor = False
         dex_blobs = []
         for cn in cnames:
             if not (re.fullmatch(r"classes(?:[2-9]|[1-9][0-9]+)?\.dex", cn) or cn.startswith("META-INF/")):
@@ -508,7 +606,9 @@ def verify_plugin_zip(zip_path: Path):
                     raise AssertionError(f"Invalid DEX SHA-1 signature in {cn}")
                 if (zlib.adler32(raw[12:]) & 0xFFFFFFFF) != struct.unpack_from("<I", raw, 8)[0]:
                     raise AssertionError(f"Invalid DEX Adler-32 checksum in {cn}")
-                defined, _, _, def_methods, _, _, _, _ = parse_dex(raw)
+                defined, _, _, def_methods, _, _, method_refs, _ = parse_dex(raw)
+                uses_interceptor |= any(owner == "Ldev/amenhancer/plugin/api/PluginHooks;" and name == "intercept"
+                                        for owner, name, _ in method_refs)
                 bundled_sdk = [d for d in defined if d.startswith("Ldev/amenhancer/plugin/api/")]
                 if bundled_sdk:
                     raise AssertionError(f"Plugin must not bundle SDK types: {bundled_sdk[:5]}")
@@ -517,6 +617,8 @@ def verify_plugin_zip(zip_path: Path):
                 dex_blobs.append((cn, len(raw), len(defined)))
         if not entry_found:
             raise AssertionError(f"Missing entryClass {entry_desc}.<init>()V in code.jar")
+        if not uses_interceptor:
+            raise AssertionError("Missing SDK v2 USB write interceptor registration")
     print(f"    Plugin ZIP verified: {zip_path.stat().st_size} B, code.jar {len(code_bytes)} B, dex={dex_blobs}")
 
 
@@ -597,9 +699,9 @@ def main():
     parser.add_argument("--gradle-cache", required=True, type=Path)
     parser.add_argument("--jdk-bin", type=Path, default=None)
     parser.add_argument("--apk", type=Path, default=None)
+    parser.add_argument("--apk-1631", type=Path, help="Apple Music 7.1.0-beta (1631) original base APK")
     parser.add_argument("--backdrop-host-jar", type=Path, default=None)
     parser.add_argument("--plugin-zip", type=Path, default=None)
-    parser.add_argument("--openjoc-native", type=Path, help="native build directory containing host, testdata and out")
     parser.add_argument("--ampp-apk", action="append", type=Path, default=[])
     args = parser.parse_args()
 
@@ -643,7 +745,7 @@ def main():
                                 refs.append(target)
 
         android = args.sdk / "platforms/android-37.0/android.jar"
-        sdkjar = repo / "lib/ampp-plugin-api-v1.jar"
+        sdkjar = repo / "lib/ampp-plugin-api-v2.jar"
         refs += [android, sdkjar]
         compiler = next((args.gradle_cache / "org.jetbrains.kotlin/kotlin-compiler-embeddable/2.4.10").rglob("*.jar"))
         compose = next((args.gradle_cache / "org.jetbrains.kotlin/kotlin-compose-compiler-plugin-embeddable/2.4.10").rglob("*.jar"))
@@ -722,14 +824,13 @@ def main():
         test_cp = os.pathsep.join([str(classes), cp])
         test_sources = [
             *map(str, stubs_dir.rglob("*.java")),
+            str(repo / "tests/TestPluginHooks.java"),
             str(repo / "tests/MenuAndPlayerBadgeTest.java"),
             str(repo / "tests/SettingsChecks.java"),
             str(repo / "tests/StreamSelectionChecks.java"),
             str(repo / "tests/NativeQualityPageChecks.java"),
             str(repo / "tests/UsbOutputChecks.java"),
             str(repo / "tests/SingChecks.java"),
-            str(repo / "tests/AtmosChecks.java"),
-            str(repo / "tests/NowPlayingChecks.java"),
             str(repo / "tests/DolbyCapabilityChecks.java"),
             str(repo / "tests/HostCompatibilityChecks.java"),
         ]
@@ -752,35 +853,7 @@ def main():
             encoding="utf8",
         )
         (shim_dir / "android/os/Handler.java").write_text(
-            (
-                "package android.os;\n"
-                "public class Handler {\n"
-                "    /** Tests run posted work inline, or queue it to check that a caller does not wait. */\n"
-                "    public static volatile boolean inline = true;\n"
-                "    public static volatile boolean refuse = false;\n"
-                "    private static final java.util.ArrayDeque<Runnable> queued = new java.util.ArrayDeque<>();\n"
-                "    public Handler(Looper l) {}\n"
-                "    public boolean post(Runnable r) {\n"
-                "        if (refuse) return false;\n"
-                "        if (inline) { r.run(); return true; }\n"
-                "        synchronized (queued) { queued.add(r); }\n"
-                "        return true;\n"
-                "    }\n"
-                "    public boolean postDelayed(Runnable r, long ms) { return true; }\n"
-                "    public void removeCallbacks(Runnable r) {}\n"
-                "    /** Runs what was queued and returns how many jobs that was. */\n"
-                "    public static int drain() {\n"
-                "        int run = 0;\n"
-                "        while (true) {\n"
-                "            Runnable job;\n"
-                "            synchronized (queued) { job = queued.poll(); }\n"
-                "            if (job == null) return run;\n"
-                "            job.run();\n"
-                "            run++;\n"
-                "        }\n"
-                "    }\n"
-                "}\n"
-            ),
+            "package android.os;\npublic class Handler { public Handler(Looper l) {} public boolean post(Runnable r) { r.run(); return true; } public boolean postDelayed(Runnable r, long ms) { return true; } public void removeCallbacks(Runnable r) {} }\n",
             encoding="utf8",
         )
         shim_classes = out / "shim-classes"
@@ -796,39 +869,25 @@ def main():
         if args.backdrop_host_jar:
             test_cmd.append(str(args.backdrop_host_jar))
         run_java(test_cmd[1:], "menu-test")
-        for suite in ("SettingsChecks", "StreamSelectionChecks", "NativeQualityPageChecks", "UsbOutputChecks", "SingChecks", "DolbyCapabilityChecks", "NowPlayingChecks"):
+        for suite in ("SettingsChecks", "StreamSelectionChecks", "NativeQualityPageChecks", "UsbOutputChecks", "SingChecks", "DolbyCapabilityChecks"):
             run_java(["-cp", run_cp, "com.excent.audioenhancer." + suite], suite)
-
-        fixtures = "-Datmos.fixtures=" + str(repo / "tests/fixtures")
-        openjoc_args = [fixtures, "-cp", run_cp, "com.excent.audioenhancer.AtmosChecks", "--openjoc"]
-        if args.openjoc_native:
-            native = args.openjoc_native.resolve()
-            pack = native / "out/atmos-runtime-1-arm64-v8a.zip"
-            openjoc_args.extend([str(native / "host"), str(native / "testdata"), str(pack)])
-        run_java(openjoc_args, "OpenJocChecks")
-
-        if args.openjoc_native:
-            # The complete Atmos suite: host-independent checks, the native OpenJOC and AMDL
-            # bridges (64 protection shapes), and the two-library runtime pack.
-            run_java(
-                [fixtures, "-Xmx768m", "-cp", run_cp, "com.excent.audioenhancer.AtmosChecks",
-                 str(native / "host"), str(native / "testdata"), str(pack)],
-                "AtmosChecks",
-            )
 
         d8_jar = args.sdk / "build-tools/37.0.0/lib/d8.jar"
         kotlin_jars = [f for f in refs if "kotlin-stdlib" in f.name]
         synth_apk, synth_classes = build_synthetic_1629_apk(out, javac_exe, java_exe, d8_jar, android, kotlin_jars)
-        print("==> Running HostCompatibilityChecks (1626 zero-hint + synthetic 1629 + settings2 + Glasmio + degradation)...")
+        print("==> Running HostCompatibilityChecks (supplied APKs + synthetic 1629 + settings2 + Glasmio + degradation)...")
         run_java(
             ["-cp", run_cp, "com.excent.audioenhancer.HostCompatibilityChecks",
-             str(args.apk) if args.apk else "-", str(synth_apk), str(synth_classes)],
+             str(args.apk) if args.apk else "-", str(synth_apk), str(synth_classes),
+             str(args.apk_1631) if args.apk_1631 else "-"],
             "HostCompatibilityChecks",
         )
 
+        aapt2 = args.sdk / "build-tools/37.0.0" / ("aapt2.exe" if os.name == "nt" else "aapt2")
         if args.apk:
-            aapt2 = args.sdk / "build-tools/37.0.0" / ("aapt2.exe" if os.name == "nt" else "aapt2")
             verify_apk_contract(args.apk, aapt2)
+        if args.apk_1631:
+            verify_apk_contract(args.apk_1631, aapt2, 1631)
 
         manifest_ver = json.loads((repo / "plugin.json").read_text(encoding="utf8"))["versionName"]
         cand_zip = repo / f"AudioEnhancer-{manifest_ver}.zip"
@@ -845,31 +904,7 @@ def main():
             for ampp_apk in args.ampp_apk:
                 verify_ampp_apk_abi(code_jar_bytes, ampp_apk, android)
 
-        if args.openjoc_native:
-            verify_runtime_pack(pack)
-
         print("ALL VERIFICATION CHECKS PASSED (isolated temp build clean).")
-
-
-def verify_runtime_pack(built_pack: Path):
-    """What the plugin downloads from the repository is the very pack the checks ran against."""
-    repo = Path(__file__).resolve().parent.parent
-    published = repo / "runtime" / built_pack.name
-    if not published.is_file():
-        print(f"    (no {built_pack.name} under runtime/: the download address is not checked)")
-        return
-    if published.read_bytes() != built_pack.read_bytes():
-        raise SystemExit(f"runtime/{built_pack.name} is not the pack that was checked ({built_pack}): publish that one")
-    source = (repo / "src/com/excent/audioenhancer/AtmosRuntimeManager.kt").read_text(encoding="utf8")
-    # The address is written with the Kotlin constant in it: `$RUNTIME_ASSET`.
-    asset = re.search(r'RUNTIME_ASSET\s*=\s*"([^"]+)"', source)
-    address = re.search(r'RUNTIME_URL\s*=\s*"([^"]+)"', source)
-    if not asset or not address:
-        raise SystemExit("RUNTIME_ASSET / RUNTIME_URL not found in AtmosRuntimeManager.kt")
-    resolved = address.group(1).replace("$RUNTIME_ASSET", asset.group(1))
-    if asset.group(1) != built_pack.name or not resolved.endswith("/runtime/" + built_pack.name):
-        raise SystemExit(f"the plugin does not download runtime/{built_pack.name} from the repository: {resolved}")
-    print(f"    Runtime pack verified: runtime/{built_pack.name} is the checked pack, {len(published.read_bytes())} B, at {resolved}")
 
 
 if __name__ == "__main__":

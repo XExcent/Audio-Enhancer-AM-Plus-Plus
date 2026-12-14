@@ -92,7 +92,7 @@ internal object SingMixerOverlay {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         val titleView = TextView(activity).apply {
-            text = "人声分离混音"
+            text = "人声与伴奏"
             textSize = 17.5f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(textPrimary)
@@ -251,9 +251,12 @@ internal object SingMixerOverlay {
             syncingUi = true
             try {
                 currentActive = state.separationActive
+                activePill.isEnabled = !state.transitioning && state.runtimeReady
+                activePill.alpha = if (activePill.isEnabled) 1f else 0.45f
                 activePill.text = when {
+                    state.transitioning -> "过渡中"
                     state.engineLoading -> "加载中"
-                    state.separationActive -> "分离已开"
+                    state.separationActive -> "停止分离"
                     else -> "开启分离"
                 }
                 activePill.setTextColor(if (state.separationActive) onAccentColor else textPrimary)
@@ -275,7 +278,7 @@ internal object SingMixerOverlay {
 
                 statusView.text = buildString {
                     append(state.backendSummary)
-                    if (state.dolbyOverrideActive) append(" · 杜比已临时切立体声")
+                    if (state.dolbyOverrideActive) append(" · 仅使用立体声")
                 }
             } finally {
                 syncingUi = false
@@ -330,7 +333,7 @@ internal object SingMixerOverlay {
 
         val sub = controller.observe(Consumer { state ->
             activity.runOnUiThread {
-                if (dialog.isShowing) render(state)
+                if (!state.moduleEnabled) dialog.dismiss() else if (dialog.isShowing) render(state)
             }
         })
         dialog.setOnDismissListener {

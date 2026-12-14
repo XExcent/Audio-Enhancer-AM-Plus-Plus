@@ -24,7 +24,7 @@ import java.util.zip.ZipFile
 class SingRuntimeManager(
     cacheBaseDir: File,
     private val profile: SingDeviceProfile = SingDeviceProfile.detect()
-) {
+) : AutoCloseable {
     data class RemoteArtifact(
         val id: String,
         val url: String,
@@ -96,7 +96,7 @@ class SingRuntimeManager(
             for (abi in profile.supportedAbis) {
                 if (UPSTREAM_APK_BY_ABI.containsKey(abi)) return abi
             }
-            return "arm64-v8a"
+            return profile.primaryAbi
         }
 
         @JvmStatic
@@ -115,25 +115,59 @@ class SingRuntimeManager(
     }
 
     val abi: String = resolveSupportedAbi(profile)
+    val dspDownloadSize: String? get() = when (abi) {
+        "arm64-v8a" -> "11.3 MB"
+        "armeabi-v7a" -> "9.17 MB"
+        "x86_64" -> "11.7 MB"
+        else -> null
+    }
     val runtimeDir: File = File(File(cacheBaseDir, "sing_runtime"), abi)
     val qnnCacheDir: File = File(cacheBaseDir, "sing_qnn_cache")
 
     @Volatile private var ortLoaded = false
     @Volatile private var qnnLoaded = false
 
+    private val dspLoader = { loadDspLibraries() }
+    private val mnnLoader = { loadMnnLibrary() }
+
     init {
-        NativeEnv.dspLoader = { loadDspLibraries() }
-        NativeEnv.mnnLoader = { loadMnnLibrary() }
+        synchronized(NativeEnv) {
+            NativeEnv.dspLoader = dspLoader
+            NativeEnv.mnnLoader = mnnLoader
+        }
     }
 
-    fun isDspInstalled(): Boolean =
-        File(runtimeDir, "libsing_dsp.so").isFile && File(runtimeDir, "libMNN.so").isFile
+    override fun close() {
+        synchronized(NativeEnv) {
+            if (NativeEnv.dspLoader === dspLoader) NativeEnv.dspLoader = null
+            if (NativeEnv.mnnLoader === mnnLoader) NativeEnv.mnnLoader = null
+        }
+    }
+
+    private fun receipt(artifact: RemoteArtifact) = File(runtimeDir, "${artifact.id}.sha256")
+
+    // A cancelled extraction must never look installed. Older caches without a
+    // receipt are revalidated by reinstalling once, only after confirmation.
+    private fun verified(artifact: RemoteArtifact, required: List<String>): Boolean = runCatching {
+        val entries = receipt(artifact).readLines().associate { it.substringBefore(' ') to it.substringAfter(' ') }
+        entries["archive"] == artifact.expectedDigest && required.all { it in entries } &&
+            entries.all { (name, hash) ->
+                name == "archive" || (name.endsWith(".so") && name == File(name).name &&
+                    computeDigest(File(runtimeDir, name), "SHA-256") == hash)
+            }
+    }.getOrDefault(false)
+
+    fun isDspInstalled(): Boolean = UPSTREAM_APK_BY_ABI[abi]?.let {
+        verified(it, listOf("libsing_dsp.so", "libMNN.so"))
+    } == true
+
+    private val ortArtifact get() = if (profile.isArm64 && profile.supportsQnnHtp) ORT_QNN_AAR else ORT_STD_AAR
 
     fun isOnnxInstalled(): Boolean =
-        File(runtimeDir, "libonnxruntime.so").isFile && File(runtimeDir, "libonnxruntime4j_jni.so").isFile
+        verified(ortArtifact, ORT_LIBS)
 
     fun isQnnInstalled(): Boolean {
-        if (!profile.supportsQnnHtp) return false
+        if (!profile.supportsQnnHtp || !verified(QNN_RUNTIME_AAR, listOf("libQnnHtp.so", "libQnnSystem.so"))) return false
         val coreOk = File(runtimeDir, "libQnnHtp.so").isFile && File(runtimeDir, "libQnnSystem.so").isFile
         if (!coreOk) return false
         val arch = profile.hexagonArch ?: return true
@@ -157,7 +191,8 @@ class SingRuntimeManager(
                 onProgress = onProgress
             )
         }
-        if (!loadDspLibraries()) {
+        if (cancelFlag.get()) throw IOException("下载已取消")
+        if (!loadMnnLibrary() || !loadDspLibraries()) {
             throw UnsatisfiedLinkError("无法加载 libsing_dsp.so (${runtimeDir.absolutePath})")
         }
     }
@@ -171,7 +206,6 @@ class SingRuntimeManager(
 
         val useQnnBuild = profile.isArm64 && profile.supportsQnnHtp
         if (!isOnnxInstalled()) {
-            val ortArtifact = if (useQnnBuild) ORT_QNN_AAR else ORT_STD_AAR
             downloadAndExtract(
                 artifact = ortArtifact,
                 entryPrefix = "jni/$abi/",
@@ -211,6 +245,7 @@ class SingRuntimeManager(
             }
         }
 
+        if (cancelFlag.get()) throw IOException("下载已取消")
         configureFastRpcPaths()
         if (requireQnn && useQnnBuild && isQnnInstalled()) {
             loadQnnLibraries()
@@ -381,18 +416,21 @@ class SingRuntimeManager(
         onProgress: (String, Float) -> Unit
     ) {
         runtimeDir.mkdirs()
-        val archiveFile = File(runtimeDir, "${artifact.id}.download.tmp")
+        val archiveFile = File.createTempFile(artifact.id, ".tmp", runtimeDir)
+        val staging = mutableListOf<File>()
         try {
             downloadFile(artifact.url, archiveFile, cancelFlag) { frac ->
                 onProgress(statusPrefix, frac * 0.85f)
             }
-            onProgress("正在校验 ${artifact.id} 完整性...", 0.90f)
+            onProgress("正在校验运行库…", 0.90f)
             val actualDigest = computeDigest(archiveFile, artifact.digestAlgo)
             if (!actualDigest.equals(artifact.expectedDigest, ignoreCase = true)) {
                 throw IOException("运行库校验失败 (${artifact.id}): 期望 ${artifact.expectedDigest.take(12)}，实际 ${actualDigest.take(12)}")
             }
-            onProgress("正在解压 ${artifact.id}...", 0.95f)
-            var extractedCount = 0
+            onProgress("正在安装运行库…", 0.95f)
+            val extracted = linkedMapOf("archive" to artifact.expectedDigest)
+            val marker = receipt(artifact)
+            marker.delete()
             ZipFile(archiveFile).use { zip ->
                 val entries = zip.entries()
                 while (entries.hasMoreElements()) {
@@ -407,14 +445,13 @@ class SingRuntimeManager(
                     if (baseName !in wantedNames) continue
 
                     val target = File(runtimeDir, baseName)
-                    val tmp = File(runtimeDir, "$baseName.tmp")
-                    if (target.exists()) target.setWritable(true, true)
+                    val tmp = File.createTempFile(baseName, ".tmp", runtimeDir).also { staging.add(it) }
                     zip.getInputStream(entry).use { input ->
                         FileOutputStream(tmp).use { output ->
                             input.copyTo(output, 65536)
                         }
                     }
-                    if (target.exists()) target.delete()
+                    if (cancelFlag.get()) throw IOException("下载已取消")
                     if (!tmp.renameTo(target)) {
                         throw IOException("无法落盘运行库文件: ${target.name}")
                     }
@@ -422,15 +459,23 @@ class SingRuntimeManager(
                     target.setWritable(false, false)
                     target.setReadable(true, false)
                     target.setExecutable(true, false)
-                    extractedCount++
+                    extracted[baseName] = computeDigest(target, "SHA-256")
                 }
             }
-            if (extractedCount == 0) {
+            if (cancelFlag.get()) throw IOException("下载已取消")
+            val required = when (artifact) {
+                QNN_RUNTIME_AAR -> listOf("libQnnSystem.so", "libQnnHtp.so") + wantedNames.filter { it.endsWith("Stub.so") || it.endsWith("Skel.so") }
+                ORT_QNN_AAR, ORT_STD_AAR -> ORT_LIBS
+                else -> listOf("libsing_dsp.so", "libMNN.so")
+            }
+            if (!extracted.keys.containsAll(required)) {
                 throw IOException("归档 ${artifact.id} 中未找到目标架构 ($abi) 的运行库")
             }
-            onProgress("${artifact.id} 已就绪", 1.0f)
+            marker.writeText(extracted.entries.joinToString("\n") { "${it.key} ${it.value}" })
+            onProgress("运行库已安装", 1.0f)
         } finally {
             archiveFile.delete()
+            staging.forEach { it.delete() }
         }
     }
 

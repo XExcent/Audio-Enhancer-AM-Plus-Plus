@@ -30,6 +30,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -42,6 +43,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -138,6 +141,22 @@ internal fun SingModulePage(
     }
 }
 
+// Checking multi-megabyte weights must not block Compose or repeat for every progress tick.
+@Composable
+internal fun rememberSingIntegrity(
+    manager: SingModelManager?,
+    version: SingModelVersion?,
+    state: SingUiState,
+): SingModelIntegrity {
+    var result by remember(manager, version) { mutableStateOf(SingModelIntegrity.MISSING) }
+    LaunchedEffect(manager, version, state.isDownloading, state.lastMessage) {
+        if (manager != null && version != null && !state.isDownloading) {
+            result = withContext(Dispatchers.IO) { manager.checkIntegrity(version) }
+        }
+    }
+    return result
+}
+
 @Composable
 private fun SingMainScreen(
     singState: SingUiState,
@@ -174,13 +193,7 @@ private fun SingMainScreen(
             SingModelCatalog.selectRecommendedVersion(selectedEntry, deviceProfile, singState.config.hardwareTarget)
         }
     }
-    val selectedIntegrity = remember(selectedVersion, singState.isDownloading, singState.lastMessage, singEnabled) {
-        if (selectedVersion == null) {
-            SingModelIntegrity.MISSING
-        } else {
-            controller?.modelManager?.checkIntegrity(selectedVersion) ?: SingModelIntegrity.MISSING
-        }
-    }
+    val selectedIntegrity = rememberSingIntegrity(controller?.modelManager, selectedVersion, singState)
 
     val isViNNetModel = selectedEntry?.isViNNetModel == true || selectedVersion?.isVinet == true
     val isMnnModel = selectedVersion?.isMnn == true
@@ -236,6 +249,9 @@ private fun SingMainScreen(
                     onToggleMaster = onToggleMaster,
                     onOpenModelSelection = onOpenModelSelection,
                     onCancelDownload = { controller?.cancelDownload() },
+                    onInstall = { controller?.installRuntimeAsync() },
+                    downloadSize = controller?.runtimeManager?.dspDownloadSize,
+                    abi = controller?.runtimeManager?.abi.orEmpty(),
                 )
 
                 // 2. Quick Actions Row (Upstream QuickActionsRow)
@@ -246,7 +262,7 @@ private fun SingMainScreen(
                     busy = busy,
                     onToggleSeparation = {
                         if (!singEnabled || controller == null) {
-                            toast.show("请先开启上方「人声分离」模块开关")
+                            toast.show("请先开启人声分离")
                             return@SingQuickActionsRow
                         }
                         if (!singState.separationActive && selectedIntegrity != SingModelIntegrity.READY) {
@@ -265,10 +281,12 @@ private fun SingMainScreen(
                     onOpenModelSelection = onOpenModelSelection,
                     onVerifyModel = {
                         if (!singEnabled || controller == null) {
-                            toast.show("请先启用人声分离模块")
+                            toast.show("请先开启人声分离")
                         } else {
-                            val msg = controller.verifySelectedModelIntegrity()
-                            toast.show(msg)
+                            scope.launch {
+                                val msg = withContext(Dispatchers.IO) { controller.verifySelectedModelIntegrity() }
+                                toast.show(msg)
+                            }
                         }
                     },
                 )
@@ -311,7 +329,7 @@ private fun SingMainScreen(
 
                 // 4. Sing Settings Section (Upstream SingSettingsCard)
                 SingSettingsSection(
-                    singEnabled = singEnabled && !busy,
+                    singEnabled = singEnabled && !busy && !singState.isDownloading,
                     config = singState.config,
                     onPreserveSideChange = { v -> controller?.updateConfig({ it.copy(preserveSide = v) }) },
                     onTwoWaySliderChange = { v -> controller?.updateConfig({ it.copy(twoWaySlider = v) }) },
@@ -321,7 +339,7 @@ private fun SingMainScreen(
 
                 // 5. Performance & Hardware Section (Upstream PerformanceSettingsCard, model-aware)
                 SingPerformanceSection(
-                    singEnabled = singEnabled && !busy,
+                    singEnabled = singEnabled && !busy && !singState.isDownloading,
                     config = singState.config,
                     isOnnxModel = isOnnxModel,
                     isMnnModel = isMnnModel,
@@ -341,12 +359,7 @@ private fun SingMainScreen(
                         )
                         toast.show(msg)
                     },
-                    onCpuThreadsChange = { threads ->
-                        controller?.updateConfig(
-                            transform = { it.copy(cpuThreads = threads) },
-                            reloadBackend = true,
-                        )
-                    },
+                    onCpuThreadsChange = { threads -> controller?.setCpuThreads(threads) },
                 )
 
                 // 6. Processing & Pipeline Details Card (Upstream PipelineDetailsCard)
@@ -384,7 +397,8 @@ private fun SingMainTopBar(
     ) {
         Box(
             modifier = Modifier
-                .size(40.dp)
+                .size(48.dp)
+                .semantics { contentDescription = "返回" }
                 .clip(CircleShape)
                 .clickable(role = Role.Button, onClick = onBack),
             contentAlignment = Alignment.Center,
@@ -421,24 +435,42 @@ private fun SingStatusAndModelSection(
     onToggleMaster: (Boolean) -> Unit,
     onOpenModelSelection: () -> Unit,
     onCancelDownload: () -> Unit,
+    onInstall: () -> Unit,
+    downloadSize: String?,
+    abi: String,
 ) {
     val colors = LocalSingM3eColors.current
     val hasIssue = moduleStatus.isNotBlank()
     val statusTitle = when {
-        hasIssue -> "模块状态异常"
-        !singEnabled -> "人声分离未启用"
-        singState.separationActive -> "实时人声分离运行中"
-        singState.engineLoading -> "正在初始化推理引擎..."
+        hasIssue -> "暂时无法使用人声分离"
+        !singEnabled -> "人声分离"
+        singState.transitioning -> "歌曲过渡中"
+        singState.runtimeChecking -> "正在检查运行库…"
+        !singState.runtimeReady && downloadSize == null -> "此设备暂不支持人声分离"
+        singState.isDownloading && !singState.runtimeReady -> "正在安装运行库…"
+        singState.isDownloading -> "正在准备模型…"
+        !singState.runtimeReady -> "需要安装运行库"
+        singState.missingDependencies.isNotBlank() -> "需要安装模型运行库"
+        singState.separationActive -> "正在分离人声"
+        singState.engineLoading -> "正在加载模型…"
         singState.engineReady -> "人声分离已就绪"
-        selectedEntry == null || selectedIntegrity != SingModelIntegrity.READY -> "待下载分离模型"
+        selectedEntry == null -> "请选择分离模型"
+        selectedIntegrity == SingModelIntegrity.MISSING -> "需要下载模型"
+        selectedIntegrity != SingModelIntegrity.READY -> "请重新下载模型"
         else -> "人声分离已启用"
     }
     val statusSub = when {
         hasIssue -> moduleStatus
-        !singEnabled -> "默认关闭 · 启用后按需下载模型，不影响正常播放"
-        singState.dolbyOverrideActive -> "${singState.backendSummary} · 已临时切至立体声"
+        !singEnabled -> "分别调节人声与伴奏音量。首次使用需下载运行库和模型。"
+        singState.transitioning -> "混音或交叉渐变结束后，可点按麦克风重新开启。"
+        singState.runtimeChecking -> "正在验证本地文件。"
+        singState.isDownloading -> "下载完成后将自动校验文件。"
+        !singState.runtimeReady -> if (downloadSize == null) "暂无适用的运行库。" else "安装完成后即可选择模型。"
+        singState.missingDependencies.isNotBlank() -> "安装完成后可使用所选模型。"
+        singState.dolbyOverrideActive -> "分离期间使用立体声音轨。"
+        singState.engineReady && !singState.separationActive -> "点按「开启分离」或歌词页的麦克风即可使用。"
         singState.engineReady -> singState.backendSummary
-        selectedEntry == null -> "点击下方「神经网络模型」下载并选择模型"
+        selectedEntry == null -> "在下方选择一个分离模型。"
         else -> singState.deviceSummary
     }
 
@@ -505,6 +537,32 @@ private fun SingStatusAndModelSection(
             }
         }
 
+        if (singEnabled && !singState.runtimeChecking && downloadSize != null &&
+            (!singState.runtimeReady || singState.missingDependencies.isNotBlank())) {
+            item(key = "runtime_install") {
+                val prompt = when {
+                    !singState.runtimeReady -> "将从 Sing for Android 下载约 $downloadSize 的安装包（$abi），仅提取 DSP 和 MNN 相关组件，无需安装该应用。"
+                    else -> "将从 Maven Central 下载所选模型需要的 ${singState.missingDependencies}。"
+                }
+                Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 14.dp)) {
+                    SingText(text = prompt, color = colors.onSurfaceVariant, fontSize = 13.sp, lineHeight = 18.sp)
+                    if (!singState.isDownloading) {
+                        Spacer(Modifier.height(8.dp))
+                        SingM3eActionButton(
+                            onClick = onInstall,
+                            enabled = !busy,
+                            emphasized = true,
+                            modifier = Modifier.fillMaxWidth(),
+                            contentPadding = PaddingValues(horizontal = 8.dp),
+                        ) { fg ->
+                            SingText(text = if (singState.lastError.isBlank()) "下载并安装" else "重试下载",
+                                color = fg, fontSize = 14.sp)
+                        }
+                    }
+                }
+            }
+        }
+
         // Item 2: Neural Model Selector Row (navigates to dedicated ModelSelectionScreen)
         item(key = "neural_model") {
             Column(
@@ -529,7 +587,7 @@ private fun SingStatusAndModelSection(
                     Spacer(Modifier.width(14.dp))
                     Column(Modifier.weight(1f)) {
                         SingText(
-                            text = "神经网络模型",
+                            text = "分离模型",
                             color = colors.onSurface,
                             fontSize = 15.5.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -537,7 +595,7 @@ private fun SingStatusAndModelSection(
                         val summaryLine = if (selectedEntry != null && selectedVersion != null) {
                             "${selectedEntry.name}\n${selectedVersion.shortDisplayTitle} · ${selectedVersion.sizeFormatted}"
                         } else {
-                            "尚未选择模型，点击浏览并下载"
+                            "浏览可用模型"
                         }
                         SingText(
                             text = summaryLine,
@@ -550,7 +608,7 @@ private fun SingStatusAndModelSection(
                     Spacer(Modifier.width(10.dp))
                     if (selectedEntry != null && singEnabled) {
                         val stateBadge = when (selectedIntegrity) {
-                            SingModelIntegrity.READY -> "已就绪"
+                            SingModelIntegrity.READY -> "已下载"
                             SingModelIntegrity.MISSING -> "未下载"
                             SingModelIntegrity.SIZE_MISMATCH -> "不完整"
                             SingModelIntegrity.CORRUPTED -> "已损坏"
@@ -576,7 +634,7 @@ private fun SingStatusAndModelSection(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         SingText(
-                            text = prog.stage.ifBlank { "正在下载 ${prog.fileName}..." },
+                            text = prog.stage.ifBlank { "正在下载…" },
                             color = colors.primary,
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.Medium,
@@ -628,13 +686,15 @@ private fun SingQuickActionsRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         val toggleLabel = when {
-            singState.engineLoading -> "加载中..."
+            singState.transitioning -> "过渡中"
+            singState.engineLoading -> "加载中…"
             singState.separationActive -> "停止分离"
             else -> "开启分离"
         }
         SingM3eActionButton(
             onClick = onToggleSeparation,
-            enabled = singEnabled && !busy && !singState.engineLoading,
+            enabled = singEnabled && !busy && !singState.engineLoading && !singState.transitioning &&
+                singState.runtimeReady && singState.missingDependencies.isBlank(),
             emphasized = singState.separationActive,
             modifier = Modifier.weight(1.1f),
             contentPadding = PaddingValues(horizontal = 8.dp),
@@ -809,8 +869,8 @@ private fun SingSettingsSection(
         item(key = "preserve_side") {
             SingSettingSwitchRow(
                 icon = { SingPreserveSideIcon(tint = it) },
-                title = "保留侧边和声",
-                description = "仅削弱中置主唱人声，尽量保留左右声道和声与伴唱。",
+                title = "保留左右声道和声",
+                description = "降低居中的人声，尽量保留左右声道中的和声与伴唱。",
                 checked = config.preserveSide,
                 enabled = singEnabled,
                 onCheckedChange = onPreserveSideChange,
@@ -819,8 +879,8 @@ private fun SingSettingsSection(
         item(key = "two_way_slider") {
             SingSettingSwitchRow(
                 icon = { SingSliderIcon(tint = it) },
-                title = "双向滑块模式",
-                description = "在歌词页单滑块上，上半段削弱伴奏（清唱），下半段削弱人声（伴奏）；长按麦克风可呼出双滑块混音。",
+                title = "双向音量滑块",
+                description = "歌词页滑块居中时保留人声和伴奏。向上滑动可降低伴奏，向下滑动可降低人声。",
                 checked = config.twoWaySlider,
                 enabled = singEnabled,
                 onCheckedChange = onTwoWaySliderChange,
@@ -829,8 +889,8 @@ private fun SingSettingsSection(
         item(key = "allow_zero_floor") {
             SingSettingSwitchRow(
                 icon = { SingMicIcon(tint = it, size = 22.dp) },
-                title = "允许完全消除人声",
-                description = "解锁原生人声滑块下限至 0%，拉至底部可输出纯伴奏。",
+                title = "允许将人声音量调至 0%",
+                description = "将歌词页滑块拖到底部可静音分离出的人声。伴奏中仍可能听到部分原唱。",
                 checked = config.allowZeroFloor,
                 enabled = singEnabled,
                 onCheckedChange = onAllowZeroFloorChange,
@@ -839,8 +899,8 @@ private fun SingSettingsSection(
         item(key = "smooth_ramp") {
             SingSettingSwitchRow(
                 icon = { SingWaveIcon(tint = it) },
-                title = "平滑人声过渡",
-                description = "调节人声音量或开关分离时平滑过渡，减少突兀的响度跳变。",
+                title = "平滑调节音量",
+                description = "调节人声音量时逐渐改变音量，减少突变。",
                 checked = config.smoothVocalRamp,
                 enabled = singEnabled,
                 onCheckedChange = onSmoothVocalRampChange,
@@ -862,26 +922,9 @@ private fun SingPerformanceSection(
     onCpuThreadsChange: (Int) -> Unit,
 ) {
     val colors = LocalSingM3eColors.current
-    val targets = remember(isOnnxModel, isMnnModel) {
-        if (isMnnModel) {
-            listOf(
-                SingConfig.HardwareTarget.AUTO,
-                SingConfig.HardwareTarget.NPU,
-                SingConfig.HardwareTarget.GPU,
-                SingConfig.HardwareTarget.NNAPI,
-                SingConfig.HardwareTarget.CPU,
-            )
-        } else {
-            listOf(
-                SingConfig.HardwareTarget.AUTO,
-                SingConfig.HardwareTarget.NPU,
-                SingConfig.HardwareTarget.GPU,
-                SingConfig.HardwareTarget.CPU,
-            )
-        }
-    }
-    val effectiveTarget = if (config.hardwareTarget in targets) config.hardwareTarget else SingConfig.HardwareTarget.AUTO
-    val selectedTargetIdx = targets.indexOf(effectiveTarget).coerceAtLeast(0)
+    val targets = SingConfig.HardwareTarget.entries
+    val effectiveTarget = config.hardwareTarget
+    val selectedTargetIdx = targets.indexOf(effectiveTarget)
 
     SingGroupedSection(
         title = "性能与硬件加速",
@@ -890,8 +933,8 @@ private fun SingPerformanceSection(
         item(key = "eco_mode") {
             SingSettingSwitchRow(
                 icon = { SingEcoIcon(tint = it) },
-                title = "节能缓冲限速",
-                description = "缓冲充足后自动降低后台推理频率，显著减少发热与功耗。",
+                title = "节能模式",
+                description = "缓冲充足时降低处理频率，以减少耗电。",
                 checked = config.ecoMode,
                 enabled = singEnabled,
                 onCheckedChange = onEcoModeChange,
@@ -900,11 +943,13 @@ private fun SingPerformanceSection(
         if (!isViNNetModel) {
             item(key = "hardware_target") {
                 val targetDesc = when (effectiveTarget) {
-                    SingConfig.HardwareTarget.AUTO -> "自动按设备能力择优（优先高通 NPU / GPU，不可用时无缝回退 CPU）。"
-                    SingConfig.HardwareTarget.NPU -> "优先使用高通 QNN Hexagon HTP NPU，功耗最低、速度最快。"
-                    SingConfig.HardwareTarget.GPU -> "使用移动 GPU（OpenCL / Vulkan）执行神经网络推理。"
-                    SingConfig.HardwareTarget.NNAPI -> "通过 Android NNAPI 调度硬件加速器（仅 MNN 可选）。"
-                    SingConfig.HardwareTarget.CPU -> "强制使用多核 CPU（XNNPACK / NEON）推理，兼容性最高。"
+                    SingConfig.HardwareTarget.AUTO -> "根据模型和设备选择加速方式。硬件加速不可用时，尝试使用 CPU。"
+                    SingConfig.HardwareTarget.NPU -> if (isMnnModel) "优先使用 NPU。不可用时尝试使用 GPU 或 CPU。"
+                        else "在支持的骁龙设备上优先使用 QNN。实际加速效果取决于模型和驱动。"
+                    SingConfig.HardwareTarget.GPU -> if (isMnnModel) "优先使用 GPU。不可用时尝试使用 CPU。"
+                        else "ONNX 通过 Android NNAPI 请求加速，由系统选择可用硬件。"
+                    SingConfig.HardwareTarget.NNAPI -> "通过 Android NNAPI 请求硬件加速，由系统选择可用硬件。"
+                    SingConfig.HardwareTarget.CPU -> "使用 CPU 处理音频。可在下方调整线程数。"
                 }
                 Column(
                     modifier = Modifier
@@ -919,7 +964,7 @@ private fun SingPerformanceSection(
                         Spacer(Modifier.width(16.dp))
                         Column(Modifier.weight(1f)) {
                             SingText(
-                                text = "目标加速硬件",
+                                text = "加速偏好",
                                 color = colors.onSurface.copy(alpha = if (singEnabled) 1f else 0.4f),
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.SemiBold,
@@ -956,8 +1001,8 @@ private fun SingPerformanceSection(
             item(key = "mnn_fp16") {
                 SingSettingSwitchRow(
                     icon = { SingGridIcon(tint = it) },
-                    title = "MNN 低精度 (FP16) 加速",
-                    description = "GPU / MNN 后端启用 FP16 计算以提升实时吞吐量。",
+                    title = "MNN 低精度计算",
+                    description = "允许 MNN 在支持的设备上降低计算精度，可能影响分离效果。",
                     checked = config.mnnLowPrecision,
                     enabled = singEnabled,
                     onCheckedChange = onMnnLowPrecisionChange,
@@ -977,7 +1022,7 @@ private fun SingPerformanceSection(
                     SingLayersIcon(tint = colors.onSurface.copy(alpha = if (singEnabled) 1f else 0.4f))
                     Spacer(Modifier.width(16.dp))
                     SingText(
-                        text = "CPU 推理线程数",
+                        text = "CPU 线程数",
                         color = colors.onSurface.copy(alpha = if (singEnabled) 1f else 0.4f),
                         fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -993,16 +1038,13 @@ private fun SingPerformanceSection(
                 Spacer(Modifier.height(8.dp))
                 SingM3eSlider(
                     value = config.cpuThreads.toFloat(),
-                    onValueChange = { raw ->
-                        val next = raw.roundToInt().coerceIn(SingConfig.MIN_CPU_THREADS, SingConfig.MAX_CPU_THREADS)
-                        if (next != config.cpuThreads) onCpuThreadsChange(next)
-                    },
+                    onValueChange = { raw -> onCpuThreadsChange(raw.roundToInt()) },
                     valueRange = SingConfig.MIN_CPU_THREADS.toFloat()..SingConfig.MAX_CPU_THREADS.toFloat(),
                     steps = SingConfig.MAX_CPU_THREADS - SingConfig.MIN_CPU_THREADS - 1,
                     enabled = singEnabled,
                 )
                 SingText(
-                    text = "在 CPU 回退、XNNPACK 或 Vi-NNet 原生引擎下生效，通常 4 线程为能效均衡点。",
+                    text = "仅在使用 CPU 处理时生效。增加线程数可能提高耗电量。",
                     color = colors.onSurfaceVariant.copy(alpha = if (singEnabled) 1f else 0.4f),
                     fontSize = 12.sp,
                     lineHeight = 16.sp,
@@ -1020,69 +1062,20 @@ private fun SingPipelineDetailsSection(
     deviceProfile: SingDeviceProfile,
 ) {
     val colors = LocalSingM3eColors.current
-    val isViNNet = selectedEntry?.isViNNetModel == true || selectedVersion?.isVinet == true
-    val isMnn = selectedVersion?.isMnn == true
-    val isOnnx = selectedVersion?.isOnnx == true
-    val requestedTarget = singState.config.hardwareTarget
-
-    val engineText = when {
-        selectedVersion == null -> "未选择模型"
-        isViNNet -> "Native Vi-NNet (NEON C++)"
-        isOnnx -> if (deviceProfile.supportsQnnHtp) "ONNX Runtime (QNN HTP)" else "ONNX Runtime"
-        else -> "Alibaba MNN"
+    val method = when {
+        selectedEntry == null -> "—"
+        selectedEntry.isTimeDomain -> "时域分帧（${selectedEntry.blockSize} 个采样点）"
+        selectedEntry.isVrModel -> "三频段频谱分离"
+        else -> "频谱分离（FFT ${selectedEntry.fftSize}）"
+    }
+    val rate = selectedEntry?.sampleRate ?: 0
+    val format = when {
+        rate <= 0 -> "—"
+        rate % 1000 == 0 -> "${rate / 1000} kHz · 立体声"
+        else -> String.format(Locale.US, "%.1f kHz · 立体声", rate / 1000.0)
     }
 
-    val rawPrecision = selectedVersion?.precisionBadge ?: "—"
-    val precisionLabel: String
-    val precisionWarn: Boolean
-    when {
-        selectedVersion == null -> {
-            precisionLabel = "—"
-            precisionWarn = false
-        }
-        rawPrecision == "FP32" && (requestedTarget == SingConfig.HardwareTarget.NPU || (requestedTarget == SingConfig.HardwareTarget.AUTO && deviceProfile.supportsQnnHtp)) && (isOnnx || isMnn) -> {
-            precisionLabel = "FP32 → FP16"
-            precisionWarn = true
-        }
-        isMnn && singState.config.mnnLowPrecision && rawPrecision == "FP32" -> {
-            precisionLabel = "FP32 → FP16"
-            precisionWarn = true
-        }
-        else -> {
-            precisionLabel = rawPrecision
-            precisionWarn = false
-        }
-    }
-
-    val activeBackendText = singState.backendSummary
-    val isFallback = !isViNNet && singState.engineReady && when (requestedTarget) {
-        SingConfig.HardwareTarget.NPU -> !activeBackendText.contains("QNN", true) && !activeBackendText.contains("HTP", true) && !activeBackendText.contains("NPU", true)
-        SingConfig.HardwareTarget.GPU -> !activeBackendText.contains("GPU", true) && !activeBackendText.contains("OpenCL", true) && !activeBackendText.contains("Vulkan", true)
-        SingConfig.HardwareTarget.NNAPI -> !activeBackendText.contains("NNAPI", true)
-        else -> false
-    }
-    val hardwareText = when {
-        isViNNet -> "CPU (Vi-NNet 专用 NEON)"
-        singState.engineReady -> if (isFallback) "$activeBackendText（已回退）" else activeBackendText
-        requestedTarget == SingConfig.HardwareTarget.NPU && !deviceProfile.supportsQnnHtp -> "CPU / GPU（设备不支持 QNN NPU）"
-        requestedTarget == SingConfig.HardwareTarget.NPU -> "Qualcomm Hexagon HTP NPU"
-        requestedTarget == SingConfig.HardwareTarget.GPU -> "移动 GPU (OpenCL / Vulkan)"
-        requestedTarget == SingConfig.HardwareTarget.NNAPI -> "Android NNAPI"
-        requestedTarget == SingConfig.HardwareTarget.CPU -> "多核 CPU (${singState.config.cpuThreads} 线程)"
-        deviceProfile.supportsQnnHtp -> "自动 (优先 Hexagon ${deviceProfile.hexagonArch ?: "HTP"})"
-        else -> "自动 (GPU / CPU)"
-    }
-
-    val pipelineText = when {
-        selectedEntry == null -> "KissFFT STFT → NN → iSTFT"
-        selectedEntry.isTimeDomain -> "时域流式分帧 (${selectedEntry.blockSize}) → NN"
-        selectedEntry.isVrModel -> "3 频段 STFT (${selectedEntry.fftSize}) → NN → iSTFT"
-        else -> "KissFFT STFT (${selectedEntry.fftSize}) → NN → iSTFT"
-    }
-    val rate = selectedEntry?.sampleRate ?: 44100
-    val rateLabel = if (rate % 1000 == 0) "${rate / 1000} kHz" else String.format(Locale.US, "%.1f kHz", rate / 1000.0)
-
-    SingGroupedSection(title = "处理管线与引擎详情") {
+    SingGroupedSection(title = "运行详情") {
         item(key = "pipeline_details") {
             Column(
                 modifier = Modifier
@@ -1094,7 +1087,7 @@ private fun SingPipelineDetailsSection(
                     Spacer(Modifier.width(12.dp))
                     Column {
                         SingText(
-                            text = "音频推理管线",
+                            text = "设备信息",
                             color = colors.onSurface,
                             fontSize = 15.5.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -1111,23 +1104,19 @@ private fun SingPipelineDetailsSection(
                 SingM3eDivider(alpha = 0.45f)
                 Spacer(Modifier.height(8.dp))
 
-                SingPipelineSpecRow(label = "推理引擎", value = engineText)
+                SingPipelineSpecRow(label = "模型版本", value = selectedVersion?.shortDisplayTitle ?: "未选择")
+                SingPipelineSpecRow(label = "当前引擎", value = singState.backendSummary)
+                if (selectedEntry != null) {
+                    SingPipelineSpecRow(label = "处理方式", value = method)
+                    SingPipelineSpecRow(label = "模型输入", value = format)
+                }
                 SingPipelineSpecRow(
-                    label = "计算精度",
-                    value = precisionLabel,
-                    valueColor = if (precisionWarn) colors.warning else colors.onSurface,
-                )
-                SingPipelineSpecRow(
-                    label = "运行硬件",
-                    value = hardwareText,
-                    valueColor = if (isFallback) colors.warning else colors.onSurface,
-                )
-                SingPipelineSpecRow(label = "音频管线", value = pipelineText)
-                SingPipelineSpecRow(label = "音频格式", value = "$rateLabel · 立体声")
-                SingPipelineSpecRow(
-                    label = "杜比兼容",
-                    value = if (singState.dolbyOverrideActive) "已临时切换立体声" else "开启分离时自动切立体声",
-                    valueColor = if (singState.dolbyOverrideActive) colors.primary else colors.onSurface,
+                    label = "音轨选择",
+                    value = when {
+                        singState.dolbyOverrideActive -> "分离期间仅使用立体声"
+                        singState.currentTrackIsDolby -> "开启分离时切换至立体声"
+                        else -> "按播放设置选择"
+                    },
                 )
             }
         }
@@ -1178,7 +1167,7 @@ private fun SingCreditSection(
                     SingExternalLinkIcon(tint = colors.onSurfaceVariant, size = 18.dp)
                 }
                 SingText(
-                    text = "本功能移植自 Sing for Android，并针对 AM++ 音质增强进行了适配与修改。",
+                    text = "基于开源项目 Sing for Android 开发。",
                     color = colors.onSurfaceVariant,
                     fontSize = 12.sp,
                     lineHeight = 16.5.sp,

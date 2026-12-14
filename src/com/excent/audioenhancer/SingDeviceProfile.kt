@@ -1,7 +1,7 @@
 /*
  * SoC & Hexagon HTP classification adapted from Sing for Android
  * (https://github.com/22cms/sing-for-android, GPL-3.0).
- * Extended for Xiaomi 17 / SM8850 (Hexagon V81) and pure-JVM testability (2026-12-09).
+ * Extended for Snapdragon 8 Elite Gen 5 / SM8850 (Hexagon V81) and pure-JVM testability (2026-12-09).
  */
 package com.excent.audioenhancer
 
@@ -30,27 +30,50 @@ data class SingDeviceProfile(
             else -> "fp32"
         }
 
-    val summaryText: String
-        get() = buildString {
-            append(socName.ifBlank { "未知处理器" })
-            append(" · ")
-            append(primaryAbi)
-            if (supportsQnnHtp && hexagonArch != null) {
-                append(" · QNN HTP ")
-                append(hexagonArch)
-                append(if (supportsHtpFp16) " (FP16)" else " (INT16)")
-            } else if (isQualcomm) {
-                append(" · Qualcomm (GPU/CPU)")
-            } else {
-                append(" · GPU/CPU 回退")
+    // Keep the raw platform identifier for diagnostics. Marketing names belong to the
+    // chip, not the handset or the model catalog (which can be refreshed remotely).
+    val processorLabel: String
+        get() {
+            val key = socName.uppercase()
+            return when {
+                "SM8850" in key || "KAANAPALI" in key || "8 ELITE GEN 5" in key -> "骁龙 8 Elite Gen 5"
+                "SM8750" in key || key == "PAKALA" -> "骁龙 8 Elite"
+                "SM8650" in key || key == "PINEAPPLE" -> "骁龙 8 Gen 3"
+                "SM8550" in key || key == "KALAMA" -> "骁龙 8 Gen 2"
+                "SM8450" in key || key == "TARO" -> "骁龙 8 Gen 1"
+                "SM8350" in key || key == "LAHAINA" -> "骁龙 888"
+                key.isBlank() || key == "UNKNOWN" || key.startsWith("ANDROID (") -> "未识别处理器"
+                else -> socName
             }
         }
+
+    val summaryText: String
+        get() = listOfNotNull(processorLabel, primaryAbi,
+            hexagonArch?.takeIf { supportsQnnHtp }?.let { "Hexagon $it" }).joinToString(" · ")
+
+    fun recommendationLabel(version: SingModelVersion, target: SingConfig.HardwareTarget): String? {
+        if (version.isVinet) return null
+        val npu = target == SingConfig.HardwareTarget.AUTO || target == SingConfig.HardwareTarget.NPU
+        if (npu && supportsQnnHtp && version.isOnnx &&
+            version.precision.equals(recommendedOnnxPrecision, true)) {
+            val chip = processorLabel.takeIf { it.startsWith("骁龙 ") } ?: "高通"
+            return "$chip NPU 推荐"
+        }
+        return when (target) {
+            SingConfig.HardwareTarget.AUTO -> "设备推荐"
+            SingConfig.HardwareTarget.NPU -> null
+            SingConfig.HardwareTarget.CPU -> "CPU 推荐"
+            SingConfig.HardwareTarget.GPU -> if (version.isMnn) "GPU 推荐" else null
+            SingConfig.HardwareTarget.NNAPI -> "NNAPI 推荐"
+        }
+    }
 
     companion object {
         // Known Qualcomm SoC -> Hexagon HTP architecture table (aligned with upstream v1.2 + SM8850/V81).
         private val SOC_TO_HEXAGON: LinkedHashMap<String, String> = linkedMapOf(
-            // Snapdragon 8 Elite Gen 5 (Xiaomi 17 / HyperOS 4)
+            // Snapdragon 8 Elite Gen 5
             "SM8850" to "V81",
+            "8 ELITE GEN 5" to "V81",
             "KAANAPALI" to "V81",
             // Snapdragon 8 Elite (Gen 4)
             "SM8750" to "V79",
@@ -112,7 +135,8 @@ data class SingDeviceProfile(
             val board = try { Build.BOARD ?: "" } catch (_: Throwable) { "" }
             val hardware = try { Build.HARDWARE ?: "" } catch (_: Throwable) { "" }
             val abis = try {
-                Build.SUPPORTED_ABIS?.toList().orEmpty()
+                val processAbis = if (android.os.Process.is64Bit()) Build.SUPPORTED_64_BIT_ABIS else Build.SUPPORTED_32_BIT_ABIS
+                processAbis?.toList().orEmpty()
             } catch (_: Throwable) {
                 emptyList()
             }
@@ -156,8 +180,12 @@ data class SingDeviceProfile(
             var matchedSoc: String? = null
             var hexagonArch: String? = null
 
+            val identifiers = combined.split(Regex("[^A-Z0-9]+")).toSet()
             for ((token, arch) in SOC_TO_HEXAGON) {
-                if (combined.contains(token)) {
+                // Match codenames as whole tokens (SUN must not match SAMSUNG).
+                // Part numbers may include suffixes, e.g. SM8850-AD.
+                val found = if (token.startsWith("SM") || ' ' in token) token in combined else token in identifiers
+                if (found) {
                     matchedSoc = token
                     hexagonArch = arch
                     break
@@ -181,7 +209,7 @@ data class SingDeviceProfile(
             val supportsQnnHtp = isArm64 && isQualcomm && hexagonArch != null
             val supportsHtpFp16 = supportsQnnHtp && hexagonArch in FP16_HEXAGON_ARCHS
             val displaySoc = when {
-                socModel.isNotBlank() -> socModel.trim()
+                socModel.isNotBlank() && !socModel.equals("unknown", true) -> socModel.trim()
                 matchedSoc != null -> matchedSoc
                 hardware.isNotBlank() -> hardware.trim()
                 board.isNotBlank() -> board.trim()

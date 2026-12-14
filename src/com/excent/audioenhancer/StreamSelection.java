@@ -44,7 +44,7 @@ final class StreamSelection implements AutoCloseable {
 
     private final AtomicReference<WeakReference<Object>> activePlayerRef = new AtomicReference<>();
     private final AtomicReference<WeakReference<Object>> lastPlayerContextRef = new AtomicReference<>();
-    private final ThreadLocal<ArrayDeque<SelectionFrame>> passes = new ThreadLocal<>();
+    private final ThreadLocal<SelectionFrame> passes = new ThreadLocal<>();
     private final WeakHashMap<Object, CapturedSourceCtor> capturedSourceCtors = new WeakHashMap<>();
 
     private static final class CapturedSourceCtor {
@@ -194,6 +194,10 @@ final class StreamSelection implements AutoCloseable {
         return executeHostReload(req);
     }
 
+    void releaseSingForTransition() {
+        session.releaseSingForTransition();
+    }
+
     PlaybackSession.SwitchResult setSingStereoOnly(boolean enable) {
         return setSingStereoOnly(enable, 0L);
     }
@@ -317,39 +321,6 @@ final class StreamSelection implements AutoCloseable {
         return current != null ? current : Settings.defaults();
     }
 
-    /** Keep manual choices and higher-ranked available stereo formats ahead of software Atmos. */
-    String softwareAtmosBlock() {
-        if (session.isSingStereoOnly()) return "唱歌模式使用原生音轨";
-        PlaybackSession.Snapshot current = session.snapshot();
-        Settings.Route route = null;
-        if (automaticEnabled) {
-            WeakReference<Object> ref = lastPlayerContextRef.get();
-            Object pc = ref == null ? null : ref.get();
-            try {
-                if (pc == null || targets == null) return "等待确认当前网络音质策略";
-                route = streamingRoute(pc);
-            } catch (Exception ignored) {
-                return "无法确认当前网络音质策略";
-            }
-        }
-        return softwareAtmosBlock(current, route);
-    }
-
-    static String softwareAtmosBlock(PlaybackSession.Snapshot current, Settings.Route route) {
-        if (current.singStereoOnly) return "唱歌模式使用原生音轨";
-        if (current.nativeBypassed || current.controlMode == PlaybackSession.ControlMode.NATIVE_BYPASS)
-            return "本次已停止接管";
-        if (current.controlMode == PlaybackSession.ControlMode.MANUAL)
-            return current.manualMode == Mode.ATMOS ? null : "本次手动选择了其他音质";
-        if (route == null) return null;
-        for (Mode tier : route.active()) {
-            if (tier == Mode.ATMOS) return null;
-            if (current.availableModes.contains(tier) || (current.actualFormat != null && current.actualFormat.mode == tier))
-                return "当前网络优先播放" + tier.label;
-        }
-        return "当前网络未启用空间音频";
-    }
-
     private Settings.Route streamingRoute(Object playerContext) throws Exception {
         Settings snapshot = safeSettings();
         boolean wifi = (boolean) targets.isConnectedToWifi.invoke(playerContext);
@@ -381,7 +352,7 @@ final class StreamSelection implements AutoCloseable {
             return;
         }
         if (player == null) {
-            session.setHostSwitchAvailability(false, "播放器实例尚未就绪");
+            session.setHostSwitchAvailability(false, "播放器尚未就绪");
             return;
         }
         try {
@@ -396,7 +367,7 @@ final class StreamSelection implements AutoCloseable {
             } else if (dynamic) {
                 session.setHostSwitchAvailability(false, "直播流不支持切换音质");
             } else if (state == 1 || state == 4 || mediaSource == null || windowCount <= 0) {
-                session.setHostSwitchAvailability(false, "播放器未处于可重载播放状态");
+                session.setHostSwitchAvailability(false, "当前播放状态下无法切换音质");
             } else {
                 session.setHostSwitchAvailability(true, null);
             }
@@ -416,7 +387,7 @@ final class StreamSelection implements AutoCloseable {
             return session.failReload(req, t == null ? "选轨目标未初始化" : t.reloadUnavailableReason);
         }
         if (exoPlayer == null) {
-            return session.failReload(req, "未捕获到当前播放器实例");
+            return session.failReload(req, "播放器尚未就绪");
         }
         try {
             Object eventHandler = t.exoEventHandler.get(exoPlayer);
@@ -433,7 +404,7 @@ final class StreamSelection implements AutoCloseable {
             };
             boolean posted = (boolean) t.reload.handlerPost.invoke(eventHandler, reloadAction);
             if (!posted) {
-                return session.failReload(req, "播放器事件队列已退出，无法派发重载");
+                return session.failReload(req, "播放已结束，请重新播放后再试");
             }
             if (done != null) {
                 try {
@@ -445,7 +416,7 @@ final class StreamSelection implements AutoCloseable {
             return req.result;
         } catch (Throwable error) {
             runtime.log("派发音质切换重载失败", error);
-            return session.failReload(req, "派发宿主重载失败：" + error.getClass().getSimpleName());
+            return session.failReload(req, "无法切换音质，请重试");
         }
     }
 
@@ -463,7 +434,7 @@ final class StreamSelection implements AutoCloseable {
                 return;
             }
             if (innerPlayer == null || dynamic || state == 1 || state == 4 || windowCount <= 0) {
-                session.failReload(req, "播放器状态已变化，无法重载当前条目");
+                session.failReload(req, "播放状态已更改，请重新打开音质菜单");
                 return;
             }
             long posMs = (long) t.exoGetCurrentPosition.invoke(exoPlayer);
@@ -493,13 +464,12 @@ final class StreamSelection implements AutoCloseable {
             Throwable root = error instanceof InvocationTargetException && error.getCause() != null
                     ? error.getCause() : error;
             runtime.log("执行音质切换重载失败", root);
-            session.failReload(req, "宿主重载执行失败：" + root.getClass().getSimpleName());
+            session.failReload(req, "无法切换音质，请重试");
         }
     }
 
     private SelectionFrame currentFrame() {
-        ArrayDeque<SelectionFrame> stack = passes.get();
-        return stack == null ? null : stack.peek();
+        return passes.get();
     }
 
     private void installSharedHooks(HostTargets t, HookGroup out) {
@@ -593,46 +563,26 @@ final class StreamSelection implements AutoCloseable {
             }));
         }
 
-        // 2. MappingTrackSelector.selectTracks observer: discovers ALL real host-permitted,
-        //    renderer-supported candidates BEFORE findRenderer locks a TrackGroup to one renderer.
-        out.add(hooks.observe(t.mappingSelectTracks, new PluginObserver() {
-            @Override public void before(PluginObservation call) {
-                try {
-                    if (!t.playerTrackSelector.isInstance(call.getReceiver())) return;
-                    Object selector = call.getReceiver();
-                    Object[] args = call.getArguments();
-                    if (args.length < 3) return;
-                    Object[] caps = (Object[]) args[0];
-                    Object trackGroupArray = args[1];
-                    Object periodId = args[2];
-                    Object mediaPlayer = t.selectorPlayer.get(selector);
-                    rememberPlayer(mediaPlayer);
-
-                    SelectionFrame frame = beginSelectionFrame(t, selector, caps, trackGroupArray, periodId);
-                    ArrayDeque<SelectionFrame> stack = passes.get();
-                    if (stack == null) {
-                        stack = new ArrayDeque<>();
-                        passes.set(stack);
+        // A downstream call may re-enter with the same period ID, or fail while
+        // constructing its frame. Hide the outer frame for the entire nested call.
+        out.add(hooks.intercept(t.mappingSelectTracks, false, chain -> {
+            SelectionFrame previous = passes.get();
+            passes.remove();
+            try {
+                Object selector = chain.getThisObject();
+                if (t.playerTrackSelector.isInstance(selector)) {
+                    try {
+                        Object[] args = chain.getArgs();
+                        rememberPlayer(t.selectorPlayer.get(selector));
+                        passes.set(beginSelectionFrame(t, selector, (Object[]) args[0], args[1], args[2]));
+                    } catch (Throwable error) {
+                        runtime.log("准备选轨上下文失败", error);
                     }
-                    stack.push(frame);
-                } catch (Throwable error) {
-                    runtime.log("准备选轨上下文失败", error);
                 }
-            }
-
-            @Override public void after(PluginObservation call) {
-                try {
-                    if (!t.playerTrackSelector.isInstance(call.getReceiver())) return;
-                    Object[] args = call.getArguments();
-                    Object periodId = args.length >= 3 ? args[2] : null;
-                    ArrayDeque<SelectionFrame> stack = passes.get();
-                    if (stack != null && !stack.isEmpty() && stack.peek().periodId == periodId) {
-                        stack.pop();
-                        if (stack.isEmpty()) passes.remove();
-                    }
-                } catch (Throwable error) {
-                    runtime.log("清理选轨上下文失败", error);
-                }
+                return chain.proceed();
+            } finally {
+                if (previous != null && installed) passes.set(previous);
+                else passes.remove();
             }
         }));
 
@@ -1759,7 +1709,7 @@ final class StreamSelection implements AutoCloseable {
             try {
                 resolvedReload = new ReloadTargets(loader, exoMediaPlayer, exoMediaSource, queueManager);
             } catch (Throwable error) {
-                missingReload = "宿主缺少安全重载接口：" + error.getMessage();
+                missingReload = "当前版本的 Apple Music 不支持切换音质";
             }
             this.reload = resolvedReload;
             this.reloadUnavailableReason = missingReload;

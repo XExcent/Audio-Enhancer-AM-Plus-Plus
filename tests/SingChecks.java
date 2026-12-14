@@ -3,6 +3,8 @@ package com.excent.audioenhancer;
 import org.francasio.sing.audio.PcmOutput;
 import org.francasio.sing.audio.VrChunking;
 import java.io.File;
+import dev.amenhancer.plugin.api.*;
+import java.lang.reflect.Executable;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Files;
@@ -29,11 +31,14 @@ public final class SingChecks {
         checks++;
     }
 
-    public static void main(String[] args) throws Exception {
+    public static void main(String[] args) throws Throwable {
         testStemMixerMath();
+        testLyricsSlider();
+        testLyricsControls();
         testPcmRoundTrips();
         testVrChunking();
         testDeviceProfiles();
+        testRecommendationCopy();
         testBackendFallbackPlanner();
         testModelCatalogAndIntegrity();
         testConfigAndSettingsCompatibility();
@@ -44,6 +49,9 @@ public final class SingChecks {
         testConfigurationProcessorInjection();
         testLosslessFloatConfigurationExtraction();
         testRuntimeArtifactDigests();
+        testRuntimeCache();
+        testFadeObserver();
+        testHookRelease();
         testSingBadgeAvoidanceModes();
         testModelCatalogUiMetadata();
         System.out.println(checks + " Sing integration checks passed");
@@ -102,6 +110,125 @@ public final class SingChecks {
         checkNear(SingStemMixer.clampSample(Float.POSITIVE_INFINITY, -0.5f), -0.5f, 1e-6f, "Inf fallback");
         checkNear(SingStemMixer.clampSample(2.5f, 0f), 1.0f, 1e-6f, "clamp upper");
         checkNear(SingStemMixer.clampSample(-2.5f, 0f), -1.0f, 1e-6f, "clamp lower");
+    }
+
+    private static final class SliderHooks extends TestPluginHooks {
+        PluginInterceptor drag;
+        PluginHook setter;
+        Executable scrollMethod, setMethod;
+        @Override public PluginRegistration observe(Executable m, PluginObserver callback) {
+            throw new AssertionError("unexpected listener");
+        }
+        @Override public PluginRegistration intercept(Executable m, boolean exclusive, PluginInterceptor callback) {
+            scrollMethod = m;
+            drag = callback;
+            return () -> drag = null;
+        }
+        @Override public PluginRegistration hook(Executable m, boolean exclusive, PluginHook callback) {
+            setMethod = m;
+            setter = callback;
+            return () -> setter = null;
+        }
+        float set(float raw) throws Throwable {
+            PluginCall call = new PluginCall(setMethod, new LyricsControl(), new Object[]{raw}, null, null);
+            setter.before(call);
+            return (Float) call.getArguments()[0];
+        }
+        float scroll(float raw) throws Throwable {
+            return (Float) invoke(drag, scrollMethod, scrollMethod.getDeclaringClass().getDeclaredConstructor().newInstance(),
+                    new Object[4], () -> set(raw));
+        }
+    }
+
+    private static void testLyricsControls() {
+        int[] pauses = {0}, restarts = {0};
+        Set<Object> watched = new HashSet<>();
+        LyricsInteractions<Object> controls = new LyricsInteractions<>(
+                () -> { pauses[0]++; return kotlin.Unit.INSTANCE; },
+                () -> { restarts[0]++; return kotlin.Unit.INSTANCE; },
+                view -> { check(watched.add(view), "attach listener once"); return kotlin.Unit.INSTANCE; },
+                view -> { check(watched.remove(view), "detach registered listener"); return kotlin.Unit.INSTANCE; });
+        Object nativeMenu = new Object(), wrappedMenu = new Object(), slider = new Object();
+        controls.translation(null);
+        check(restarts[0] == 1 && !controls.getHeld(), "no popup restarts countdown");
+        controls.translation(nativeMenu);
+        controls.translation(nativeMenu);
+        check(controls.getHeld() && pauses[0] == 1 && restarts[0] == 1, "menu held until window detaches");
+        controls.timerStarted();
+        check(pauses[0] == 2 && restarts[0] == 1, "playback cannot rearm timer under menu");
+        controls.translation(wrappedMenu);
+        controls.release(nativeMenu);
+        check(controls.getHeld() && watched.equals(Set.of(wrappedMenu)), "ignore replaced popup detachment");
+        controls.press(slider);
+        controls.release(wrappedMenu);
+        check(controls.getHeld() && restarts[0] == 1, "keep timer paused until slider released");
+        controls.release(slider);
+        controls.release(slider);
+        check(!controls.getHeld() && restarts[0] == 2 && watched.isEmpty(), "release or cancellation restarts once");
+        controls.press(slider);
+        controls.translation(wrappedMenu);
+        controls.release(slider);
+        check(restarts[0] == 2 && controls.getHeld(), "menu stays held after touch ends");
+        controls.release(wrappedMenu);
+        check(restarts[0] == 3 && !controls.getHeld(), "window detachment starts full timer");
+        controls.translation(nativeMenu);
+        controls.clear(false);
+        controls.release(nativeMenu);
+        check(watched.isEmpty() && restarts[0] == 3, "leaving page never rearms previous page");
+        controls.press(slider);
+        controls.clear(true);
+        check(watched.isEmpty() && restarts[0] == 4, "disabling setting restores host behavior");
+        int before = pauses[0];
+        controls.timerStarted();
+        check(pauses[0] == before, "idle host timer remains untouched");
+    }
+
+    private static void testLyricsSlider() throws Throwable {
+        SingConfig[] cfg = {SingConfig.defaults()};
+        boolean[] active = {true};
+        List<Float> levels = new ArrayList<>();
+        SingLyricsSlider slider = new SingLyricsSlider(() -> cfg[0], () -> active[0],
+            value -> { levels.add(value); return kotlin.Unit.INSTANCE; });
+        SliderHooks hooks = new SliderHooks();
+        try (HookGroup group = new HookGroup()) {
+            check(slider.install(LyricsControl.class, hooks, group, null), "lyrics control discovered");
+            float floor = LyricsControl.FLOOR;
+            check(hooks.set(floor) == floor && levels.isEmpty(), "animation does not affect mixer");
+            check(hooks.scroll(floor) == 0f && levels.remove(0) == 0f, "view and mixer reach zero");
+            check(hooks.scroll(1f) == 1f, "standard release behavior unchanged");
+            cfg[0] = SingConfig.decode("twoWaySlider=true\nallowZeroFloor=false".getBytes("UTF-8"));
+            check(hooks.scroll(floor) == floor, "honor disabled zero setting");
+            float top = hooks.scroll(1f);
+            check(top < 1f && top > .999f && levels.get(levels.size()-1) == 1f, "solo without exit on release");
+            check(slider.level(top) == 1f, "controller echo remains solo");
+            for (float position : new float[]{0f, .25f, .5f, .75f, 1f}) {
+                var gains = SingStemMixer.mapNativeSlider(position, true, 1f);
+                cfg[0] = SingConfig.decode(("twoWaySlider=true\nvocalVolume=" + gains.getVocalGain()
+                    + "\naccompanimentVolume=" + gains.getAccompanimentGain()).getBytes("UTF-8"));
+                checkNear(slider.currentPosition(), position, 1e-6f, "restore two-way position " + position);
+            }
+            levels.clear();
+            try {
+                TestPluginHooks.invoke(hooks.drag, hooks.scrollMethod, null, new Object[4],
+                    () -> { throw new IllegalStateException("gesture"); });
+                throw new AssertionError("lost gesture failure");
+            } catch (IllegalStateException expected) {
+                check(hooks.set(floor) == floor && levels.isEmpty(), "drag scope cleaned on failure");
+            }
+            active[0] = false;
+            check(hooks.scroll(floor) == floor && levels.isEmpty(), "inactive Sing leaves host unchanged");
+        }
+        check(hooks.drag == null && hooks.setter == null, "lyrics hooks released");
+        active[0] = true;
+        levels.clear();
+        try (HookGroup group = new HookGroup()) {
+            check(slider.install(LyricsControl.class, hooks, group, LyricsControl$g.class.getName()),
+                    "1631 anonymous listener selected from DEX");
+            check(hooks.scrollMethod.getDeclaringClass() == LyricsControl$g.class, "prefer scanned gesture to old suffix");
+            check(hooks.scroll(LyricsControl.FLOOR) == 0f && levels.remove(0) == 0f,
+                    "1631 gesture reaches zero on view and mixer");
+            check(hooks.scroll(1f) < 1f && levels.remove(0) == 1f, "1631 solo keeps Sing active");
+        }
     }
 
     private static void testPcmRoundTrips() {
@@ -170,6 +297,41 @@ public final class SingChecks {
             "MT6991", "Mediatek", "k6991", "mt6991", "", "", List.of("arm64-v8a"), 8);
         check(!mtk.isQualcomm() && !mtk.getSupportsQnnHtp(), "MediaTek skips QNN HTP");
         check("fp32".equals(mtk.getRecommendedOnnxPrecision()), "MediaTek ONNX recommends fp32");
+    }
+
+    private static void testRecommendationCopy() {
+        var auto = SingConfig.HardwareTarget.AUTO;
+        var cpu = SingConfig.HardwareTarget.CPU;
+        var model = SingModelCatalog.builtInCatalog().findModel("uvr_mdxnet_1");
+        var arm = List.of("arm64-v8a");
+        for (var profile : List.of(
+                SingDeviceProfile.classify("SM8850-AD", "Qualcomm", "", "", "", "", arm, 8),
+                SingDeviceProfile.classify("unknown", "", "kaanapali", "", "", "", arm, 8),
+                SingDeviceProfile.classify("", "", "", "", "", "660", arm, 8),
+                SingDeviceProfile.classify("Snapdragon 8 Elite Gen 5", "", "", "", "", "", arm, 8))) {
+            var version = SingModelCatalog.selectRecommendedVersion(model, profile, auto);
+            check("骁龙 8 Elite Gen 5 NPU 推荐".equals(profile.recommendationLabel(version, auto)),
+                    "identify SM8850 by chip across device names and identifiers");
+            check(profile.getSummaryText().contains("8 Elite Gen 5"), "details use same chip name");
+            var manual = SingModelCatalog.selectRecommendedVersion(model, profile, cpu);
+            check("CPU 推荐".equals(profile.recommendationLabel(manual, cpu)), "CPU preference overrides NPU hint");
+        }
+        var old = SingDeviceProfile.classify("SM8450", "Qualcomm", "", "", "", "", arm, 8);
+        var quantized = SingModelCatalog.selectRecommendedVersion(model, old, auto);
+        check("骁龙 8 Gen 1 NPU 推荐".equals(old.recommendationLabel(quantized, auto)),
+                "older NPU label is specific to the matching precision");
+        var generic = SingDeviceProfile.classify("Exynos", "Samsung", "", "", "", "", arm, 8);
+        check(!generic.getSupportsQnnHtp(), "Samsung must not match SUN codename");
+        check(generic.recommendationLabel(quantized, SingConfig.HardwareTarget.NPU) == null,
+                "no unsupported NPU recommendation");
+        String cached = """
+                {"version":4,"models":[{"id":"uvr_mdxnet_1","description":"小米 17 NPU 推荐",
+                "versions":[{"file":"UVR_MDXNET_1_9703_fp16.onnx","precision":"fp16","description":"小米 17"}]}]}
+                """;
+        var refreshed = SingModelCatalog.parseCatalogJson(cached, Map.of()).findModel("uvr_mdxnet_1");
+        check(model.getDescription().equals(refreshed.getDescription()), "known models retain reviewed copy");
+        check("ONNX FP16".equals(refreshed.getVersions().get(0).getShortDisplayTitle()),
+                "version titles exclude upstream promotional strings");
     }
 
     private static void testBackendFallbackPlanner() {
@@ -286,6 +448,14 @@ public final class SingChecks {
             check(initial.getSelectedModelId().isEmpty(), "initial model empty (no forced download)");
             check(initial.getHardwareTarget() == SingConfig.HardwareTarget.AUTO, "initial target AUTO");
 
+            for (int threads : new int[]{4, 5, 4, 1, 8, 4}) {
+                float x = 12f + (threads - 1) * 100f;
+                int selected = Math.round(1f + 7f * SingSliderScale.fraction(x, 724f, 12f, 6));
+                check(selected == threads, "CPU thread tick " + threads);
+                store.write(SingConfig.decode(("cpuThreads=" + selected).getBytes("UTF-8")));
+                check(store.read().getCpuThreads() == threads, "CPU threads round trip " + threads);
+            }
+
             SingConfig custom = new SingConfig(
                 "uvr_mdxnet_1", "UVR_MDXNET_1_9703_fp16.onnx",
                 SingConfig.HardwareTarget.NPU, 99, 1.5f, -0.2f,
@@ -373,6 +543,15 @@ public final class SingChecks {
             PlaybackSession.ControlMode.NATIVE, false, null, atmosFmt, null);
         session.onAudioInputFormatChanged(101L, atmosFmt);
         check(session.snapshot().isPlayingDolby(), "Song A restored to Dolby Atmos");
+
+        PlaybackSession.ReloadRequest pending = session.requestSingStereoMode(true, null);
+        check(pending.needsHostReload, "Sing queued a track reload");
+        session.releaseSingForTransition();
+        check(!session.snapshot().switching && !session.snapshot().singStereoOnly,
+                "fade clears stereo guard without a replacement reload");
+        check(!session.isReloadCurrent(pending.sessionId, pending.reloadToken, pending.queueId),
+                "fade rejects pending stereo reload");
+        check(!session.planSelection(songA, 101L, 3L).excludeAtmos, "no automatic re-enable after transition");
 
         // 4. Reload failure while switching Atmos -> Stereo must roll back safely
         PlaybackSession.ReloadRequest failReq = session.requestSingStereoMode(true, null);
@@ -557,6 +736,14 @@ public final class SingChecks {
         boolean second = SingPipelineHooks.appendProcessorToConfigObject(cfg, FakeExoAudioProcessor.class, proxy);
         check(second && cfg.availableAudioProcessors.length == 1,
             "repeated Configuration injection does not duplicate proxy");
+        holder.detach();
+        core.setEnabled(true);
+        check(!proxy.isActive(), "disabled module leaves a pass-through");
+        SingProxyAudioProcessor replacement = new SingProxyAudioProcessor(new SingAudioProcessor(),
+                FakeExoAudioProcessor.class, FakeAudioFormat.class, () -> false);
+        SingPipelineHooks.appendProcessorToConfigObject(cfg, FakeExoAudioProcessor.class, replacement.getProxyInstance());
+        check(cfg.availableAudioProcessors.length == 1 &&
+                cfg.availableAudioProcessors[0] == replacement.getProxyInstance(), "re-enable replaces detached proxy");
     }
 
     static final class FakeInputFormat24 {
@@ -582,6 +769,107 @@ public final class SingChecks {
         check(spec[1] == 2, "resolved stereo channelCount == 2 (not inputPcmFrameSize/4 == 1)");
         check(spec[2] == PcmOutput.ENCODING_PCM_FLOAT,
             "resolved post-resampler outputEncoding == ENCODING_PCM_FLOAT (not raw 24-bit)");
+    }
+
+    enum Phase { IDLE, FADE_OUT, FADE_IN, COMPLETED }
+    static final class Fade {
+        Phase fadePhase = Phase.IDLE;
+        boolean maybeStartCrossFading(Object lead, Object follow, long position) { return false; }
+        void doCrossFade(Object lead, Object follow, long position) {}
+        void maybeDoFadeOut(Object lead, long position) {}
+        void reset() {}
+    }
+
+    private static void testFadeObserver() throws Exception {
+        List<Boolean> changes = new ArrayList<>();
+        SingFadeObserver observer = new SingFadeObserver(Fade.class, changes::add);
+        HookGroup group = new HookGroup();
+        Map<String, Executable> methods = new HashMap<>();
+        observer.install(new TestPluginHooks() {
+            @Override public PluginRegistration observe(Executable m, int priority, PluginObserver callback) {
+                check(priority == PRIORITY_HIGH && callback == observer, "observe final AutoMix outcome");
+                methods.put(m.getName(), m);
+                return () -> methods.remove(m.getName());
+            }
+            @Override public PluginRegistration observe(Executable m, PluginObserver callback) {
+                throw new AssertionError("no default priority");
+            }
+            @Override public PluginRegistration hook(Executable m, boolean exclusive, PluginHook callback) {
+                throw new AssertionError("never suppress host fade");
+            }
+        }, group, Object.class);
+        Fade control = new Fade();
+        Object[] args = new Object[0];
+        var tick = new PluginObservation(methods.get("doCrossFade"), control, args, null, null);
+        var fadeOut = new PluginObservation(methods.get("maybeDoFadeOut"), control, args, null, null);
+        var start = methods.get("maybeStartCrossFading");
+        observer.after(new PluginObservation(start, control, args, false, null));
+        observer.after(fadeOut);
+        check(changes.isEmpty(), "no lock on planning, idle fade attempts or skipped mix");
+        control.fadePhase = Phase.FADE_OUT;
+        observer.after(new PluginObservation(start, control, args, true, null));
+        observer.after(tick);
+        control.fadePhase = Phase.FADE_IN;
+        observer.after(tick);
+        observer.after(new PluginObservation(methods.get("reset"), new Fade(), args, null, null));
+        check(observer.active() && changes.equals(List.of(true)), "lock once through handoff and unrelated reset");
+        control.fadePhase = Phase.COMPLETED;
+        observer.after(tick);
+        check(!observer.active() && changes.equals(List.of(true, false)), "unlock at mix completion");
+        control.fadePhase = Phase.FADE_OUT;
+        observer.after(fadeOut);
+        check(observer.active(), "native fade-out locks even before crossfade");
+        observer.after(new PluginObservation(methods.get("reset"), control, args, null, null));
+        check(!observer.active(), "host reset releases mic");
+        observer.after(fadeOut);
+        observer.after(new PluginObservation(start, control, args, null, new IllegalStateException()));
+        check(!observer.active(), "error releases mic");
+        observer.after(fadeOut);
+        observer.cancel();
+        observer.cancel();
+        check(!observer.active() && changes.size() == 8, "skip or seek cancels once");
+        group.close();
+        check(methods.isEmpty(), "all fade observers unregistered");
+    }
+
+    private static void testHookRelease() {
+        List<Integer> order = new ArrayList<>();
+        HookGroup group = new HookGroup();
+        group.add(() -> order.add(1));
+        group.add(() -> { order.add(2); throw new IllegalStateException("unregister failed"); });
+        group.add(() -> order.add(3));
+        try { group.close(); throw new AssertionError("lost unregister failure"); }
+        catch (IllegalStateException expected) { /* all callbacks still released */ }
+        group.close();
+        check(order.equals(List.of(3, 2, 1)), "cleanup proceeds past failed registration in reverse order");
+    }
+
+    private static void testRuntimeCache() throws Exception {
+        File dir = Files.createTempDirectory("sing-dsp-test").toFile();
+        var profile = SingDeviceProfile.classify("", "", "", "", "", "", List.of("x86_64"), 4);
+        var manager = new SingRuntimeManager(dir, profile);
+        var artifact = SingRuntimeManager.Companion.getUPSTREAM_APK_BY_ABI().get("x86_64");
+        File cache = manager.getRuntimeDir();
+        cache.mkdirs();
+        File dsp = new File(cache, "libsing_dsp.so"), mnn = new File(cache, "libMNN.so");
+        File marker = new File(cache, artifact.getId()+".sha256");
+        try {
+            Files.writeString(dsp.toPath(), "dsp");
+            Files.writeString(mnn.toPath(), "mnn");
+            check(!manager.isDspInstalled(), "unverified files alone are not ready");
+            Files.writeString(marker.toPath(), "archive " + artifact.getExpectedDigest()
+                    + "\nlibsing_dsp.so " + SingRuntimeManager.computeDigest(dsp, "SHA-256")
+                    + "\nlibMNN.so " + SingRuntimeManager.computeDigest(mnn, "SHA-256"));
+            check(manager.isDspInstalled(), "verified cache avoids a second download");
+            Files.writeString(dsp.toPath(), "bad");
+            check(!manager.isDspInstalled(), "same-size corruption requires reinstall");
+            check(!manager.isOnnxInstalled() && !manager.isQnnInstalled(), "optional runtimes are independent");
+            var x86 = SingDeviceProfile.classify("", "", "", "", "", "", List.of("x86"), 4);
+            check("x86".equals(SingRuntimeManager.resolveSupportedAbi(x86)), "unsupported ABI never falls back to arm64");
+        } finally {
+            manager.close();
+            dsp.delete(); mnn.delete(); marker.delete(); cache.delete(); cache.getParentFile().delete(); dir.delete();
+        }
     }
 
     private static void testRuntimeArtifactDigests() {
@@ -760,5 +1048,28 @@ public final class SingChecks {
             for (File c : children) deleteRecursively(c);
         }
         f.delete();
+    }
+}
+
+// Like the anonymous listener in Apple Music 1626, this class is absent from getDeclaredClasses().
+final class LyricsControl {
+    static final float FLOOR = 10f / 156f;
+    private static final float HEIGHT = 156f;
+    private void setSliderFraction(float f) {}
+}
+
+final class LyricsControl$g implements android.view.View.OnTouchListener {
+    final LyricsControl control = new LyricsControl();
+    public boolean onTouch(android.view.View v, android.view.MotionEvent e) { return true; }
+    public boolean onScroll(android.view.MotionEvent a, android.view.MotionEvent b, float dx, float dy) {
+        return true;
+    }
+}
+
+final class LyricsControl$e implements android.view.View.OnTouchListener {
+    final LyricsControl control = new LyricsControl();
+    public boolean onTouch(android.view.View v, android.view.MotionEvent e) { return true; }
+    public boolean onScroll(android.view.MotionEvent a, android.view.MotionEvent b, float dx, float dy) {
+        return true;
     }
 }

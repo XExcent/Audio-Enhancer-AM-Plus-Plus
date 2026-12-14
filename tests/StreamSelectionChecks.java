@@ -122,7 +122,7 @@ public final class StreamSelectionChecks {
         Map<String, byte[]> fullHostBytes = compileInMemory(fullHostSources);
         Map<String, byte[]> noReloadHostBytes = compileInMemory(noReloadHostSources);
 
-        // Compile production classes + runner against our non-throwing Android stubs & ampp-plugin-api-v1.jar
+        // Compile production classes + runner against our non-throwing Android stubs & ampp-plugin-api-v2.jar
         // Note: we reuse already-compiled production .class bytes from the current classpath!
         ChildFirstLoader fullLoader = new ChildFirstLoader(fullHostBytes, StreamSelectionChecks.class.getClassLoader());
         ChildFirstLoader noReloadLoader = new ChildFirstLoader(noReloadHostBytes, StreamSelectionChecks.class.getClassLoader());
@@ -255,7 +255,12 @@ public final class StreamSelectionChecks {
 
             // Full 5-tier HLS track group across SVAudioRendererV2 (ALAC/AAC) & SVMediaCodecAudioRenderer (Atmos/AAC)
             Object song = world.newSongItem("1001", "Full Song", "Artist", false);
+            var currentFrame = StreamSelection.class.getDeclaredMethod("currentFrame");
+            currentFrame.setAccessible(true);
+            world.verifyNestedFrame = () -> currentFrame.invoke(ss);
             world.playSong(101L, song, world.allFiveFormats());
+            ok(world.verifyNestedFrame == null && currentFrame.invoke(ss) == null,
+                    "nested failure restored parent and removed outer frame");
 
             PlaybackSession.Snapshot snap = ss.snapshot();
             ok(snap.hasItem() && snap.item.queueId == 101L, "captured current playing item");
@@ -632,7 +637,7 @@ public final class StreamSelectionChecks {
             PlaybackSession.Snapshot snap = ss.snapshot();
             ok(snap.hasItem() && snap.availableModes.size() == 5, "discovery still works without reload interface");
             ok(!snap.switchable, "switchable is false when host reload interface is missing");
-            ok(snap.switchUnavailableReason != null && snap.switchUnavailableReason.contains("安全重载接口"),
+            ok(snap.switchUnavailableReason != null && snap.switchUnavailableReason.contains("不支持切换音质"),
                     "concrete unavailable reason reported: " + snap.switchUnavailableReason);
             PlaybackSession.SwitchResult res = ss.selectMode(snap.sessionId, Mode.ATMOS);
             ok(res.status == PlaybackSession.SwitchResult.Status.HOST_UNAVAILABLE,
@@ -866,6 +871,7 @@ public final class StreamSelectionChecks {
                 final int id;
                 final Executable target;
                 final boolean exclusive;
+                dev.amenhancer.plugin.api.PluginInterceptor interceptor;
                 final dev.amenhancer.plugin.api.PluginHook hook;
                 final dev.amenhancer.plugin.api.PluginObserver observer;
                 boolean closed;
@@ -908,7 +914,7 @@ public final class StreamSelectionChecks {
             }
 
             dev.amenhancer.plugin.api.PluginContext contextProxy() {
-                dev.amenhancer.plugin.api.PluginHooks hooks = new dev.amenhancer.plugin.api.PluginHooks() {
+                dev.amenhancer.plugin.api.PluginHooks hooks = new TestPluginHooks() {
                     @Override
                     public dev.amenhancer.plugin.api.PluginRegistration observe(
                             Executable target, dev.amenhancer.plugin.api.PluginObserver observer) {
@@ -919,6 +925,13 @@ public final class StreamSelectionChecks {
                     public dev.amenhancer.plugin.api.PluginRegistration hook(
                             Executable target, boolean exclusive, dev.amenhancer.plugin.api.PluginHook hook) {
                         return register(target, exclusive, hook, null);
+                    }
+                    @Override public dev.amenhancer.plugin.api.PluginRegistration intercept(
+                            Executable target, boolean exclusive, dev.amenhancer.plugin.api.PluginInterceptor callback) {
+                        if (exclusive) throw new AssertionError("exclusive selection");
+                        var registration = register(target, false, null, null);
+                        active.get(active.size()-1).interceptor = callback;
+                        return registration;
                     }
                 };
                 return (dev.amenhancer.plugin.api.PluginContext) Proxy.newProxyInstance(
@@ -974,6 +987,9 @@ public final class StreamSelectionChecks {
                     if (e.target.equals(target)) matched.add(e);
                 }
                 Object[] effectiveArgs = args == null ? new Object[0] : args;
+                if (matched.size() == 1 && matched.get(0).interceptor != null) {
+                    return TestPluginHooks.invoke(matched.get(0).interceptor, target, receiver, effectiveArgs, body::run);
+                }
                 dev.amenhancer.plugin.api.PluginCall beforeCall =
                         new dev.amenhancer.plugin.api.PluginCall(target, receiver, effectiveArgs, null, null);
                 for (RegEntry e : matched) {
@@ -1031,6 +1047,7 @@ public final class StreamSelectionChecks {
             final Map<Long, Object> itemsByQueueId = new HashMap<>();
             final Map<Long, List<Object>> formatsByQueueId = new HashMap<>();
             long windowSeqCounter = 1L;
+            FakeRuntime.Body verifyNestedFrame;
             boolean preferAtmosRendererByDefault = false;
             boolean deferAudioFormatCallback = false;
             boolean failHandlerPost = false;
@@ -1461,6 +1478,23 @@ public final class StreamSelectionChecks {
                         .getDeclaredMethod("selectTracks", caps.getClass(), tga.getClass(), periodId.getClass(), timeline.getClass());
 
                 return rt.dispatch(mappingSelect, selector, new Object[]{caps, tga, periodId, timeline}, () -> {
+                    if (verifyNestedFrame != null) {
+                        FakeRuntime.Body frame = verifyNestedFrame;
+                        verifyNestedFrame = null;
+                        Object outer = frame.run();
+                        if (outer == null) throw new AssertionError("missing outer selection frame");
+                        RuntimeException expected = new IllegalStateException("nested selection failure");
+                        try {
+                            rt.dispatch(mappingSelect, selector, new Object[]{caps, tga, periodId, timeline}, () -> {
+                                Object inner = frame.run();
+                                if (inner == null || inner == outer) throw new AssertionError("frame not isolated");
+                                throw expected;
+                            });
+                            throw new AssertionError("exception swallowed");
+                        } catch (RuntimeException actual) {
+                            if (actual != expected || frame.run() != outer) throw new AssertionError("outer frame lost");
+                        }
+                    }
                     // Step A: findRenderer maps the single HLS TrackGroup to ONE renderer
                     Method findRenderer = cls(PLAY + "player.PlayerTrackSelector")
                             .getDeclaredMethod("findRenderer", caps.getClass(), tg.getClass(), int[].class, boolean.class);

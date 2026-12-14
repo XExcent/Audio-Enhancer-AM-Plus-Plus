@@ -20,6 +20,10 @@ import java.util.function.Consumer
 data class SingUiState(
     val moduleEnabled: Boolean,
     val separationActive: Boolean,
+    val transitioning: Boolean,
+    val runtimeReady: Boolean,
+    val runtimeChecking: Boolean,
+    val missingDependencies: String,
     val engineReady: Boolean,
     val engineLoading: Boolean,
     val dolbyOverrideActive: Boolean,
@@ -68,6 +72,7 @@ internal class SingController(
     private val observers = CopyOnWriteArrayList<Consumer<SingUiState>>()
     private val initGeneration = AtomicLong(0L)
     private val downloadCancel = AtomicBoolean(false)
+    private val shutdown = AtomicBoolean(false)
 
     private var pipelineHooks: SingPipelineHooks? = null
     private var selectionListener: PluginRegistration? = null
@@ -77,6 +82,10 @@ internal class SingController(
     @Volatile private var moduleEnabled = false
     @Volatile private var config: SingConfig = loadInitialConfig()
     @Volatile private var separationActive = false
+    @Volatile private var transitioning = false
+    @Volatile private var runtimeReady = false
+    @Volatile private var runtimeChecking = true
+    @Volatile private var missingDependencies = ""
     @Volatile private var engineLoading = false
     @Volatile private var dolbyOverrideActive = false
     @Volatile private var currentTrackIsDolby = false
@@ -106,22 +115,44 @@ internal class SingController(
             runtime = runtime,
             hostResolver = hostResolver,
             processor = audioProcessor,
+            onTransition = ::handleTransition,
             onUserToggleSeparation = { enable -> handleSeparationToggle(enable, fromHost = true) },
             onNativeSliderLevel = { raw -> handleNativeSliderChange(raw) },
             onLongPressVocalControl = { view -> SingMixerOverlay.show(view.context, this) },
-            isSingReadyForUi = { moduleEnabled && (audioProcessor.isEngineReady || hasAnyReadyModel()) },
-            allowZeroFloor = { config.allowZeroFloor },
-            currentVocalVolume = { config.vocalVolume }
+            isSingReadyForUi = { moduleEnabled && runtimeReady && audioProcessor.isEngineReady },
+            sliderConfig = { config }
         )
         hooks.install()
         pipelineHooks = hooks
         moduleEnabled = true
         attachSelectionObserver()
-        // Warm up backend asynchronously ONLY if a verified model is already present locally (never force download).
-        if (resolveConfiguredVersion(config)?.let { modelManager.isReady(it.second) } == true) {
-            scheduleBackendInit()
-        }
+        // Startup only checks the local cache. Network work requires an explicit action.
         publishState()
+        downloadExecutor.execute {
+            val cached = runtimeManager.isDspInstalled()
+            synchronized(this) {
+                if (closed) return@execute
+                runtimeReady = cached
+                runtimeChecking = false
+                if (cached) warmUpIfConfigured()
+                publishState()
+            }
+        }
+    }
+
+    private fun warmUpIfConfigured() {
+        if (resolveConfiguredVersion(config) != null) scheduleBackendInit()
+        else lastMessage = "必要运行库已就绪，请选择分离模型"
+    }
+
+    @Synchronized
+    fun installRuntimeAsync() {
+        if (runtimeReady) {
+            val (model, version) = resolveConfiguredVersion(config) ?: return
+            if (missingDependencies.isNotBlank()) downloadModelAsync(model, version)
+            return
+        }
+        startDownload(null, null, false)
     }
 
     fun refreshSelectionBinding() {
@@ -141,7 +172,9 @@ internal class SingController(
         handlePlaybackSnapshot(sel.snapshot())
     }
 
+    @Synchronized
     private fun handlePlaybackSnapshot(snap: PlaybackSession.Snapshot) {
+        if (closed) return
         val wasDolby = currentTrackIsDolby
         val nowDolby = snap.isPlayingDolby()
         currentTrackIsDolby = nowDolby
@@ -149,7 +182,7 @@ internal class SingController(
 
         // Always switch preloaded Dolby Atmos track to Stereo while vocal separation is active;
         // if no stereo track exists, stop vocal separation cleanly rather than feeding Atmos to stereo model.
-        if (separationActive && nowDolby && !snap.switching) {
+        if (!transitioning && separationActive && nowDolby && !snap.switching) {
             val hasStereo = snap.availableModes.any { it != Mode.ATMOS }
             val sel = selectionSupplier()
             if (hasStereo && sel != null) {
@@ -181,15 +214,18 @@ internal class SingController(
     fun state(): SingUiState = SingUiState(
         moduleEnabled = moduleEnabled,
         separationActive = separationActive,
+        transitioning = transitioning,
+        runtimeReady = runtimeReady,
+        runtimeChecking = runtimeChecking,
+        missingDependencies = missingDependencies,
         engineReady = audioProcessor.isEngineReady,
         engineLoading = engineLoading,
         dolbyOverrideActive = dolbyOverrideActive,
         currentTrackIsDolby = currentTrackIsDolby,
         backendSummary = when {
-            engineLoading -> "正在初始化推理引擎..."
-            audioProcessor.isEngineReady && separationActive ->
-                "${audioProcessor.activeProviderShort} · 通道：${audioProcessor.activePathLabel}"
+            engineLoading -> "正在加载模型…"
             audioProcessor.isEngineReady -> audioProcessor.activeProviderShort
+                .replace(" threads", " 线程").replace("MNN AUTO", "MNN 自动")
             else -> "未加载模型"
         },
         deviceSummary = deviceProfile.summaryText,
@@ -230,15 +266,20 @@ internal class SingController(
                 prev.hardwareTarget != next.hardwareTarget ||
                 prev.cpuThreads != next.cpuThreads ||
                 prev.mnnLowPrecision != next.mnnLowPrecision
-            if (moduleEnabled && backendDirty) {
+            if (moduleEnabled && runtimeReady && backendDirty) {
                 scheduleBackendInit()
             }
             publishState()
-            "已保存 Sing 设置"
+            "已保存人声分离设置"
         } catch (t: Throwable) {
             runtime.log("保存 Sing 配置失败", t)
-            "保存设置失败：${t.message ?: "请重试"}"
+            "无法保存设置，请重试"
         }
+    }
+
+    fun setCpuThreads(value: Int) {
+        val threads = SingConfig.clampThreads(value)
+        if (config.cpuThreads != threads) updateConfig({ it.copy(cpuThreads = threads) })
     }
 
     fun setVocalVolume(volume: Float) {
@@ -279,6 +320,20 @@ internal class SingController(
     }
 
     @Synchronized
+    private fun handleTransition(active: Boolean) {
+        if (closed || transitioning == active) return
+        transitioning = active
+        if (active && (separationActive || audioProcessor.isEnabled || dolbyOverrideActive)) {
+            deactivateSeparationInternal("已为歌曲过渡关闭人声分离", restoreSelection = false,
+                immediateBadgeRestore = true)
+            selectionSupplier()?.releaseSingForTransition()
+            pipelineHooks?.notifyHostSeparationState(false)
+        } else {
+            publishState()
+        }
+    }
+
+    @Synchronized
     private fun handleSeparationToggle(enable: Boolean, fromHost: Boolean): Boolean {
         if (!moduleEnabled || closed) {
             lastError = "请先启用「人声分离」模块"
@@ -289,8 +344,18 @@ internal class SingController(
             if (!separationActive && !audioProcessor.isEnabled && !dolbyOverrideActive) {
                 return true
             }
-            deactivateSeparationInternal(reason = "已关闭人声分离，恢复原生播放链路", restoreSelection = true)
+            deactivateSeparationInternal(reason = "已关闭人声分离", restoreSelection = true)
             return true
+        }
+        if (transitioning || !runtimeReady) {
+            lastError = if (transitioning) "歌曲过渡中，暂时无法开启人声分离" else "请在「人声分离」中安装运行库"
+            if (!transitioning) showToast(lastError)
+            return false
+        }
+        if (engineLoading || missingDependencies.isNotBlank()) {
+            lastError = if (engineLoading) "正在加载模型" else "请先安装 $missingDependencies"
+            showToast(lastError)
+            return false
         }
         if (separationActive && audioProcessor.isEnabled) {
             return true
@@ -306,22 +371,15 @@ internal class SingController(
         }
         val (model, version) = resolved
         if (!audioProcessor.isEngineReady) {
-            val integrity = modelManager.checkIntegrity(version)
-            if (integrity != SingModelIntegrity.READY) {
-                lastError = when (integrity) {
-                    SingModelIntegrity.MISSING -> "模型 ${model.name} 尚未下载，请先在设置中下载"
-                    SingModelIntegrity.SIZE_MISMATCH -> "模型 ${version.fileName} 文件不完整，请重新下载"
-                    SingModelIntegrity.CORRUPTED -> "模型 ${version.fileName} SHA-256 校验失败，请重新下载"
-                    SingModelIntegrity.READY -> ""
-                }
+            // Full SHA-256 verification runs on the initialization worker.
+            if (!modelManager.modelFile(version).isFile) {
+                lastError = "模型 ${model.name} 尚未下载，请先在设置中下载"
                 showToast(lastError)
                 publishState()
                 return false
             }
             scheduleBackendInit()
-            lastError = "正在加载模型 ${model.name}，请稍候数秒后重试"
-            showToast(lastError)
-            publishState()
+            showToast("正在加载模型 ${model.name}，请稍候数秒后重试")
             return false
         }
 
@@ -342,7 +400,7 @@ internal class SingController(
                 lastMessage = result.reason ?: "已从杜比全景声切换至立体声音轨"
                 if (fromHost) showToast(lastMessage)
             } else {
-                lastMessage = "实时人声分离已开启 (${audioProcessor.activeProviderShort})"
+                lastMessage = "已开启人声分离"
             }
         } else {
             if (currentTrackIsDolby) {
@@ -351,7 +409,7 @@ internal class SingController(
                 publishState()
                 return false
             }
-            lastMessage = "实时人声分离已开启 (${audioProcessor.activeProviderShort})"
+            lastMessage = "已开启人声分离"
         }
 
         lastError = ""
@@ -405,16 +463,11 @@ internal class SingController(
     }
 
     private fun handleNativeSliderChange(rawLevel: Float) {
-        val mapped = SingStemMixer.mapNativeSlider(rawLevel, config.twoWaySlider, config.accompanimentVolume)
-        audioProcessor.vocalVolume = mapped.vocalGain
-        audioProcessor.accompanimentVolume = mapped.accompanimentGain
-        val next = config.copy(
-            vocalVolume = mapped.vocalGain,
-            accompanimentVolume = mapped.accompanimentGain
-        )
-        config = next
-        persistQuietly(next)
-        publishState()
+        val cfg = config
+        val mapped = SingStemMixer.mapNativeSlider(rawLevel, cfg.twoWaySlider, cfg.accompanimentVolume)
+        // The lyrics gesture and the playback controller can report the same position.
+        if (mapped.vocalGain == cfg.vocalVolume && mapped.accompanimentGain == cfg.accompanimentVolume) return
+        setStemVolumes(mapped.vocalGain, mapped.accompanimentGain)
     }
 
     fun selectModel(modelId: String, versionFile: String = ""): String {
@@ -433,93 +486,123 @@ internal class SingController(
     }
 
     fun downloadModelAsync(model: SingModelEntry, version: SingModelVersion, autoSelect: Boolean = true) {
-        if (isDownloading) return
+        if (runtimeReady) startDownload(model, version, autoSelect)
+    }
+
+    private fun needsQnn(version: SingModelVersion, cfg: SingConfig) =
+        SingBackendPlanner.planFallbackChain(cfg.hardwareTarget, version, deviceProfile)
+            .contains(SingBackendPlanner.ProviderAttempt.QNN_HTP_STRICT)
+
+    @Synchronized
+    private fun startDownload(model: SingModelEntry?, version: SingModelVersion?, autoSelect: Boolean) {
+        if (closed || !moduleEnabled || isDownloading || runtimeChecking) return
+        val file = version?.fileName ?: "DSP + MNN"
+        val size = version?.sizeBytes ?: 0L
+        val cfg = config
         downloadCancel.set(false)
         isDownloading = true
         lastError = ""
-        lastMessage = "准备下载 ${version.fileName}..."
-        downloadProgress = SingDownloadProgress(version.fileName, 0L, version.sizeBytes, 0f, "准备下载...")
+        lastMessage = "正在准备下载…"
+        downloadProgress = SingDownloadProgress(file, 0L, size, 0f, lastMessage)
         publishState()
-
         downloadExecutor.execute {
             try {
-                // 1. Ensure Scheme-A native runtime libraries for this model format are downloaded & verified.
-                if (version.isOnnx) {
-                    val wantQnn = deviceProfile.supportsQnnHtp &&
-                        (config.hardwareTarget == SingConfig.HardwareTarget.AUTO ||
-                            config.hardwareTarget == SingConfig.HardwareTarget.NPU)
-                    runtimeManager.ensureOnnxReady(requireQnn = wantQnn, cancelFlag = downloadCancel) { stage, frac ->
-                        downloadProgress = SingDownloadProgress(version.fileName, 0L, version.sizeBytes, frac * 0.25f, stage)
-                        publishState()
-                    }
-                } else {
-                    runtimeManager.ensureDspReady(cancelFlag = downloadCancel) { stage, frac ->
-                        downloadProgress = SingDownloadProgress(version.fileName, 0L, version.sizeBytes, frac * 0.20f, stage)
-                        publishState()
-                    }
-                }
-
-                // 2. Download & SHA-256 verify the model weights.
-                modelManager.downloadModel(version, downloadCancel) { prog ->
-                    downloadProgress = prog.copy(fraction = 0.25f + prog.fraction * 0.75f)
+                val runtimeProgress = { stage: String, fraction: Float ->
+                    if (downloadCancel.get()) throw IOException("下载已取消")
+                    val progress = if (version == null) fraction else fraction * 0.25f
+                    downloadProgress = SingDownloadProgress(file, 0L, size, progress, stage)
                     publishState()
                 }
-
-                isDownloading = false
-                downloadProgress = null
-                lastError = ""
-                lastMessage = "${model.name} (${version.precision.uppercase()}) 下载并校验完成"
-                if (autoSelect) {
-                    val next = config.copy(selectedModelId = model.id, selectedVersionFile = version.fileName).sanitized()
-                    config = next
-                    persistQuietly(next)
-                    if (moduleEnabled) scheduleBackendInit()
-                }
-                publishState()
-            } catch (t: Throwable) {
-                isDownloading = false
-                downloadProgress = null
-                val cancelled = downloadCancel.get() || (t.message?.contains("取消") == true)
-                if (cancelled) {
-                    lastMessage = "已取消下载（不影响正常音乐播放）"
-                    lastError = ""
+                if (version != null && version.isOnnx) {
+                    runtimeManager.ensureOnnxReady(needsQnn(version, cfg), downloadCancel, runtimeProgress)
                 } else {
-                    lastError = "下载失败：${t.message ?: t.javaClass.simpleName}（不影响正常音乐播放）"
-                    runtime.log("Sing 模型/运行库下载失败", t)
+                    runtimeManager.ensureDspReady(downloadCancel, runtimeProgress)
                 }
-                publishState()
+                if (version != null) {
+                    modelManager.downloadModel(version, downloadCancel) { prog ->
+                        downloadProgress = prog.copy(fraction = 0.25f + prog.fraction * 0.75f)
+                        publishState()
+                    }
+                }
+                synchronized(this) {
+                    if (closed) return@execute
+                    if (downloadCancel.get()) throw IOException("下载已取消")
+                    runtimeReady = true
+                    isDownloading = false
+                    downloadProgress = null
+                    lastError = ""
+                    if (model == null || version == null) {
+                        warmUpIfConfigured()
+                    } else {
+                        lastMessage = "${model.name} (${version.precision.uppercase()}) 下载并校验完成"
+                        if (autoSelect) {
+                            val next = config.copy(selectedModelId = model.id, selectedVersionFile = version.fileName).sanitized()
+                            config = next
+                            persistQuietly(next)
+                            scheduleBackendInit()
+                        }
+                    }
+                    publishState()
+                }
+            } catch (t: Throwable) {
+                synchronized(this) {
+                    if (closed) return@execute
+                    isDownloading = false
+                    downloadProgress = null
+                    if (downloadCancel.get()) {
+                        lastMessage = "已取消下载，可随时重试"
+                        lastError = ""
+                    } else {
+                        lastError = when {
+                            t is LinkageError -> "无法加载运行库，请检查设备兼容性。"
+                            t.message?.contains("校验") == true -> "文件校验失败，请重新下载。"
+                            t.message?.contains("架构") == true -> "当前设备没有可用的运行库。"
+                            t.message?.contains("空间") == true || t.message?.contains("ENOSPC") == true ->
+                                "存储空间不足，请清理空间后重试。"
+                            else -> "下载失败，请检查网络连接和可用空间后重试。"
+                        }
+                        runtime.log("Sing 模型/运行库下载失败", t)
+                    }
+                    publishState()
+                }
             }
         }
     }
 
     fun cancelDownload() {
         downloadCancel.set(true)
-        lastMessage = "正在取消下载..."
+        lastMessage = "正在取消下载…"
         publishState()
     }
 
+    @Synchronized
     fun deleteModel(version: SingModelVersion): String {
+        if (closed || isDownloading) return "当前无法删除模型"
         val currentSelected = resolveConfiguredVersion(config)?.second?.fileName == version.fileName
         if (currentSelected && separationActive) {
             deactivateSeparationInternal("模型已删除，已停止人声分离", restoreSelection = true)
         }
         val ok = modelManager.deleteModel(version)
         if (currentSelected) {
+            initGeneration.incrementAndGet()
+            missingDependencies = ""
+            engineLoading = false
             releaseBackendQuietly()
         }
-        lastMessage = if (ok) "已删除模型文件 ${version.fileName}" else "删除模型文件失败"
+        lastMessage = if (ok) "已删除 ${version.shortDisplayTitle} 版本" else "删除模型文件失败"
         publishState()
         return lastMessage
     }
 
     fun checkCatalogUpdatesAsync() {
-        if (isCheckingCatalog) return
+        if (closed || isCheckingCatalog) return
         isCheckingCatalog = true
         lastError = ""
         publishState()
         downloadExecutor.execute {
             try {
-                val res = modelManager.refreshCatalog()
+                val res = modelManager.refreshCatalog(shutdown)
+                if (closed) return@execute
                 isCheckingCatalog = false
                 lastMessage = res.message
                 if (res.remoteVersion != config.catalogVersion) {
@@ -530,7 +613,7 @@ internal class SingController(
                 publishState()
             } catch (t: Throwable) {
                 isCheckingCatalog = false
-                lastError = "检查模型目录更新失败：${t.message ?: t.javaClass.simpleName}"
+                lastError = "无法更新模型目录，请检查网络连接后重试。"
                 runtime.log("检查 Sing 模型目录更新失败", t)
                 publishState()
             }
@@ -543,10 +626,10 @@ internal class SingController(
         val (model, version) = resolved
         val status = modelManager.checkIntegrity(version)
         val msg = when (status) {
-            SingModelIntegrity.READY -> "${model.name} (${version.fileName}) SHA-256 校验通过"
-            SingModelIntegrity.MISSING -> "模型文件缺失：${version.fileName}"
-            SingModelIntegrity.SIZE_MISMATCH -> "模型文件大小异常：${version.fileName}，建议重新下载"
-            SingModelIntegrity.CORRUPTED -> "模型文件已损坏（SHA-256 不匹配）：${version.fileName}，请删除后重新下载"
+            SingModelIntegrity.READY -> "${model.name}（${version.shortDisplayTitle}）校验通过"
+            SingModelIntegrity.MISSING -> "未找到模型文件，请重新下载。"
+            SingModelIntegrity.SIZE_MISMATCH -> "模型文件不完整，请重新下载。"
+            SingModelIntegrity.CORRUPTED -> "模型校验失败，请重新下载。"
         }
         if (status == SingModelIntegrity.READY) {
             lastMessage = msg
@@ -558,7 +641,10 @@ internal class SingController(
         return msg
     }
 
+    @Synchronized
     private fun scheduleBackendInit() {
+        if (closed || !runtimeReady) return
+        missingDependencies = ""
         val gen = initGeneration.incrementAndGet()
         val snapConfig = config
         val resolved = resolveConfiguredVersion(snapConfig)
@@ -569,48 +655,72 @@ internal class SingController(
             return
         }
         val (entry, version) = resolved
-        val integrity = modelManager.checkIntegrity(version)
-        if (integrity != SingModelIntegrity.READY) {
-            releaseBackendQuietly()
-            engineLoading = false
-            lastError = modelManager.statusDescription(version)
-            publishState()
-            return
-        }
-
         engineLoading = true
         lastError = ""
-        lastMessage = "正在加载 ${entry.name} (${version.precision.uppercase()})..."
+        lastMessage = "正在加载 ${entry.name}…"
         publishState()
 
         initExecutor.execute {
             if (closed || gen != initGeneration.get()) return@execute
             try {
-                val file = modelManager.modelFile(version)
-                val backend = backendFactory.createBackend(entry, version, file, snapConfig)
-                if (closed || gen != initGeneration.get()) {
-                    try { backend.close() } catch (_: Throwable) {}
+                val needs = mutableListOf<String>()
+                val integrity = modelManager.checkIntegrity(version)
+                val ready = integrity == SingModelIntegrity.READY
+                if (version.isOnnx && !runtimeManager.isOnnxInstalled()) needs.add("ONNX Runtime")
+                if (needsQnn(version, snapConfig) && !runtimeManager.isQnnInstalled()) needs.add("QNN")
+                if (!ready || needs.isNotEmpty()) {
+                    synchronized(this) {
+                        if (closed || gen != initGeneration.get()) return@execute
+                        if (separationActive) {
+                            deactivateSeparationInternal("已暂停人声分离", restoreSelection = true)
+                            pipelineHooks?.notifyHostSeparationState(false)
+                        }
+                        releaseBackendQuietly()
+                        engineLoading = false
+                        if (ready) missingDependencies = needs.joinToString("、")
+                        lastMessage = when (integrity) {
+                            SingModelIntegrity.READY -> "请安装所选模型需要的运行库"
+                            SingModelIntegrity.MISSING -> "请下载所选模型"
+                            else -> "模型校验失败，请重新下载"
+                        }
+                        publishState()
+                    }
                     return@execute
                 }
-                val previous: InferenceBackend?
-                synchronized(this) {
-                    previous = currentBackend
-                    currentBackend = backend
-                    audioProcessor.attachBackend(backend)
+                if (closed || gen != initGeneration.get()) return@execute
+                val file = modelManager.modelFile(version)
+                val backend = backendFactory.createBackend(entry, version, file, snapConfig)
+                var attached = false
+                try {
+                    synchronized(this) {
+                        if (closed || gen != initGeneration.get()) return@execute
+                        val previous = currentBackend
+                        audioProcessor.attachBackend(backend)
+                        currentBackend = backend
+                        attached = true
+                        if (previous !== backend) runCatching { previous?.close() }
+                        engineLoading = false
+                        lastError = ""
+                        lastMessage = "已加载 ${entry.name}（${version.shortDisplayTitle}）"
+                        runtime.log("Sing 推理引擎就绪: ${backend.providerName}", null)
+                        publishState()
+                    }
+                } finally {
+                    if (!attached) runCatching { backend.close() }
                 }
-                if (previous != null && previous !== backend) {
-                    try { previous.close() } catch (_: Throwable) {}
-                }
-                engineLoading = false
-                lastError = ""
-                lastMessage = "引擎就绪：${backend.shortProviderName}"
-                runtime.log("Sing 推理引擎就绪: ${backend.providerName}", null)
-                publishState()
             } catch (t: Throwable) {
-                engineLoading = false
-                lastError = "推理引擎初始化失败：${t.message ?: t.javaClass.simpleName}（不影响正常播放）"
-                runtime.log("Sing 推理后端初始化失败", t)
-                publishState()
+                synchronized(this) {
+                    if (closed || gen != initGeneration.get()) return@execute
+                    engineLoading = false
+                    if (separationActive) {
+                        deactivateSeparationInternal("已停止人声分离", restoreSelection = true)
+                        pipelineHooks?.notifyHostSeparationState(false)
+                    }
+                    releaseBackendQuietly()
+                    lastError = "无法加载模型。请尝试其他模型版本，或将加速偏好设为「自动」。"
+                    runtime.log("Sing 推理后端初始化失败", t)
+                    publishState()
+                }
             }
         }
     }
@@ -625,11 +735,6 @@ internal class SingController(
             null
         } ?: SingModelCatalog.selectRecommendedVersion(entry, deviceProfile, cfg.hardwareTarget)
         return entry to ver
-    }
-
-    private fun hasAnyReadyModel(): Boolean {
-        val resolved = resolveConfiguredVersion(config)
-        return resolved != null && modelManager.isReady(resolved.second)
     }
 
     private fun applyConfigToProcessor(cfg: SingConfig) {
@@ -675,23 +780,26 @@ internal class SingController(
         if (closed) return
         closed = true
         moduleEnabled = false
+        shutdown.set(true)
+        mainHandler.removeCallbacksAndMessages(null)
         downloadCancel.set(true)
         initGeneration.incrementAndGet()
+        selectionListener?.let { try { it.close() } catch (_: Throwable) {} }
+        selectionListener = null
         deactivateSeparationInternal(
             reason = "Sing 模块已停用",
             restoreSelection = true,
             waitReloadMs = 600L,
             immediateBadgeRestore = true
         )
-        selectionListener?.let { try { it.close() } catch (_: Throwable) {} }
-        selectionListener = null
         pipelineHooks?.let { try { it.close() } catch (_: Throwable) {} }
         pipelineHooks = null
-        audioProcessor.release()
+        runCatching { audioProcessor.release() }
         currentBackend?.let { try { it.close() } catch (_: Throwable) {} }
         currentBackend = null
         initExecutor.shutdownNow()
         downloadExecutor.shutdownNow()
+        runtimeManager.close()
         observers.clear()
     }
 }

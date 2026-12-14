@@ -5,6 +5,7 @@ parser=argparse.ArgumentParser()
 parser.add_argument('--sdk',required=True,type=Path)
 parser.add_argument('--gradle-cache',type=Path,default=Path.home()/'.gradle/caches/modules-2/files-2.1')
 parser.add_argument('--jdk-bin',type=Path,default=None)
+parser.add_argument('--output-dir',type=Path,default=None,help='Directory for the plugin ZIP (default: project root)')
 args=parser.parse_args()
 root=Path(__file__).resolve().parent
 manifest=json.loads((root/'plugin.json').read_text(encoding='utf8'))
@@ -35,7 +36,7 @@ for group in cache.iterdir():
        bundled_jars.append(target)
 sdk=args.sdk
 android=sdk/'platforms/android-37.0/android.jar'
-sdkjar=root/'lib/ampp-plugin-api-v1.jar'
+sdkjar=root/'lib/ampp-plugin-api-v2.jar'
 refs+=[android,sdkjar]
 compiler=next((cache/'org.jetbrains.kotlin/kotlin-compiler-embeddable/2.4.10').rglob('*.jar'))
 compose=next((cache/'org.jetbrains.kotlin/kotlin-compose-compiler-plugin-embeddable/2.4.10').rglob('*.jar'))
@@ -66,6 +67,8 @@ with zipfile.ZipFile(r8_jar) as src, zipfile.ZipFile(out/'code.jar','w',zipfile.
  for entry in sorted(src.infolist(), key=lambda e: e.filename):
   if re.fullmatch(r'classes(?:[2-9]|[1-9][0-9]+)?\.dex', entry.filename):
    dst.writestr(entry.filename, src.read(entry.filename), compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
-with zipfile.ZipFile(root/('AudioEnhancer-'+manifest['versionName']+'.zip'),'w',zipfile.ZIP_DEFLATED,compresslevel=9) as z:
+destination=args.output_dir or root
+destination.mkdir(parents=True,exist_ok=True)
+with zipfile.ZipFile(destination/('AudioEnhancer-'+manifest['versionName']+'.zip'),'w',zipfile.ZIP_DEFLATED,compresslevel=9) as z:
  z.write(root/'plugin.json','plugin.json');z.write(out/'code.jar','code.jar');z.write(root/'LICENSE','assets/licenses/LICENSE');z.write(root/'THIRD_PARTY_NOTICES.md','assets/licenses/THIRD_PARTY_NOTICES.md')
 print('BUILT')

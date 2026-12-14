@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -51,6 +52,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -117,7 +120,7 @@ internal fun SingModelSelectionScreen(
                     toast.show("请先启用人声分离模块")
                 } else {
                     controller.checkCatalogUpdatesAsync()
-                    toast.show("正在检查模型目录更新...")
+                    toast.show("正在检查模型更新…")
                 }
             },
         )
@@ -135,7 +138,7 @@ internal fun SingModelSelectionScreen(
                     .fillMaxWidth(),
             ) {
                 SingText(
-                    text = "按需下载并切换分离模型与引擎版本（支持 ONNX / MNN / Native）",
+                    text = "选择适合歌曲的模型。下载后会自动选中，开启人声分离后生效。",
                     color = colors.onSurfaceVariant,
                     fontSize = 13.sp,
                     lineHeight = 18.sp,
@@ -157,7 +160,7 @@ internal fun SingModelSelectionScreen(
 
                 Spacer(Modifier.height(14.dp))
 
-                if (!singEnabled) {
+                if (!singEnabled || !singState.runtimeReady) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -167,7 +170,12 @@ internal fun SingModelSelectionScreen(
                             .padding(horizontal = 16.dp, vertical = 12.dp),
                     ) {
                         SingText(
-                            text = "当前仅预览模型目录；返回上一页开启「启用人声分离」后即可下载并切换模型。",
+                            text = when {
+                                !singEnabled -> "仅供预览。请先返回上一页，开启「人声分离」。"
+                                singState.runtimeChecking -> "正在检查运行库…"
+                                singState.isDownloading -> "正在安装运行库，完成后即可下载模型。"
+                                else -> "请先返回上一页安装必要的运行库。"
+                            },
                             color = colors.warning,
                             fontSize = 12.5.sp,
                             lineHeight = 17.sp,
@@ -176,6 +184,15 @@ internal fun SingModelSelectionScreen(
                     Spacer(Modifier.height(12.dp))
                 }
 
+                if (singState.lastError.isNotBlank() && singEnabled && !singState.isDownloading) {
+                    SingText(
+                        text = singState.lastError,
+                        color = colors.error,
+                        fontSize = 13.sp,
+                        lineHeight = 18.sp,
+                        modifier = Modifier.padding(start = 20.dp, end = 20.dp, bottom = 12.dp),
+                    )
+                }
                 if (visibleModels.isEmpty()) {
                     Box(
                         modifier = Modifier
@@ -237,22 +254,14 @@ internal fun SingModelSelectionScreen(
                         Spacer(Modifier.width(14.dp))
                         Column(Modifier.weight(1f)) {
                             SingText(
-                                text = "硬件加速与格式说明",
+                                text = "如何选择版本",
                                 color = colors.onSurface,
                                 fontSize = 14.5.sp,
                                 fontWeight = FontWeight.SemiBold,
                             )
                             Spacer(Modifier.height(6.dp))
-                            val recommendation = when {
-                                deviceProfile.supportsHtpFp16 ->
-                                    "当前设备支持高通 Hexagon HTP FP16（${deviceProfile.hexagonArch ?: "NPU"}），推荐优先选用 ONNX FP16 版本获得最佳能效。"
-                                deviceProfile.supportsQnnHtp ->
-                                    "当前设备支持高通 Hexagon HTP INT16（${deviceProfile.hexagonArch ?: "NPU"}），推荐选用 ONNX INT16 QDQ 版本。"
-                                else ->
-                                    "当前设备未命中高通 NPU 白名单，推荐选用 MNN FP16（GPU 加速）或 Apple Sing Vi-NNet（低延迟 CPU 原生引擎）。"
-                            }
                             SingText(
-                                text = "$recommendation\n首次下载模型时将同步拉取对应运行库并执行 SHA-256 校验，下载失败或取消绝不影响 Apple Music 正常播放。",
+                                text = "推荐版本根据处理器和加速偏好选择。实际使用的引擎取决于模型和设备驱动，可在「运行详情」中查看。\n显示的大小仅包含模型文件，首次使用部分版本还需下载运行库。",
                                 color = colors.onSurfaceVariant,
                                 fontSize = 12.sp,
                                 lineHeight = 17.sp,
@@ -297,7 +306,8 @@ private fun SingModelTopBar(
     ) {
         Box(
             modifier = Modifier
-                .size(40.dp)
+                .size(48.dp)
+                .semantics { contentDescription = "返回" }
                 .clip(CircleShape)
                 .clickable(role = Role.Button, onClick = onBack),
             contentAlignment = Alignment.Center,
@@ -322,7 +332,8 @@ private fun SingModelTopBar(
         }
         Box(
             modifier = Modifier
-                .size(40.dp)
+                .size(48.dp)
+                .semantics { contentDescription = "检查模型目录更新" }
                 .alpha(if (canRefresh || isChecking) 1f else 0.42f)
                 .clip(CircleShape)
                 .clickable(enabled = canRefresh, role = Role.Button, onClick = onRefresh),
@@ -464,8 +475,8 @@ private fun SingModelGroupCard(
                     fontSize = 16.5.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
-                if (entry.isDefaultModel) {
-                    SingStatusBadge(text = "推荐", highlighted = true)
+                if (isModelSelected) {
+                    SingStatusBadge(text = "已选择", highlighted = true)
                 }
             }
 
@@ -549,7 +560,7 @@ private fun SingModelGroupCard(
 
         // Displayed Version Rows
         displayedVersions.forEachIndexed { idx, version ->
-            val integrity = modelManager?.checkIntegrity(version) ?: SingModelIntegrity.MISSING
+            val integrity = rememberSingIntegrity(modelManager, version, singState)
             val isThisSelected = isModelSelected &&
                 (singState.config.selectedVersionFile == version.fileName ||
                     (singState.config.selectedVersionFile.isBlank() && version.fileName == recommendedVersion.fileName))
@@ -557,20 +568,20 @@ private fun SingModelGroupCard(
                 singState.downloadProgress?.fileName == version.fileName
 
             SingModelVersionRow(
-                entry = entry,
                 version = version,
                 integrity = integrity,
                 isSelected = isThisSelected,
-                isRecommended = version.fileName == recommendedVersion.fileName,
-                isExpanded = expanded,
+                recommendation = if (hasMultipleVersions && version.fileName == recommendedVersion.fileName)
+                    deviceProfile.recommendationLabel(version, singState.config.hardwareTarget) else null,
                 isThisDownloading = isThisDownloading,
                 anyDownloading = singState.isDownloading,
                 downloadProgress = if (isThisDownloading) singState.downloadProgress else null,
-                singEnabled = singEnabled,
-                deviceProfile = deviceProfile,
+                singEnabled = singEnabled && singState.runtimeReady,
                 onSelect = {
                     if (!singEnabled || controller == null) {
                         toast.show("请先启用人声分离模块")
+                    } else if (!singState.runtimeReady || singState.isDownloading) {
+                        toast.show("请先在上一页完成必要运行库安装")
                     } else {
                         val msg = controller.selectModel(entry.id, version.fileName)
                         toast.show(msg)
@@ -579,6 +590,8 @@ private fun SingModelGroupCard(
                 onDownload = {
                     if (!singEnabled || controller == null) {
                         toast.show("请先启用人声分离模块")
+                    } else if (!singState.runtimeReady) {
+                        toast.show("请先在上一页完成必要运行库安装")
                     } else if (singState.isDownloading) {
                         toast.show("已有正在进行的下载任务")
                     } else {
@@ -621,7 +634,7 @@ private fun SingModelGroupCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 SingText(
-                    text = if (expanded) "收起版本" else "展开全部 ${entry.versions.size} 个版本",
+                    text = if (expanded) "收起版本" else "查看其他版本（共 ${entry.versions.size} 个）",
                     color = colors.primary,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -638,17 +651,14 @@ private fun SingModelGroupCard(
 
 @Composable
 private fun SingModelVersionRow(
-    entry: SingModelEntry,
     version: SingModelVersion,
     integrity: SingModelIntegrity,
     isSelected: Boolean,
-    isRecommended: Boolean,
-    isExpanded: Boolean,
+    recommendation: String?,
     isThisDownloading: Boolean,
     anyDownloading: Boolean,
     downloadProgress: SingDownloadProgress?,
     singEnabled: Boolean,
-    deviceProfile: SingDeviceProfile,
     onSelect: () -> Unit,
     onDownload: () -> Unit,
     onCancelDownload: () -> Unit,
@@ -656,23 +666,12 @@ private fun SingModelVersionRow(
 ) {
     val colors = LocalSingM3eColors.current
     val isReady = integrity == SingModelIntegrity.READY
-    val isEnginePreferred = when {
-        version.isVinet -> false
-        deviceProfile.supportsQnnHtp -> version.isOnnx
-        else -> version.isMnn
-    }
-    val isPrecisionPreferred = when {
-        version.isVinet -> false
-        version.isOnnx -> version.precision.equals(deviceProfile.recommendedOnnxPrecision, ignoreCase = true)
-        else -> version.precision.equals("fp16", ignoreCase = true)
-    }
+    val canSelect = singEnabled && isReady && !anyDownloading && !isSelected
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(enabled = !isThisDownloading) {
-                if (isReady) onSelect() else onDownload()
-            }
+            .clickable(enabled = canSelect, onClick = onSelect)
             .padding(horizontal = 18.dp, vertical = 14.dp),
     ) {
         Row(
@@ -681,8 +680,8 @@ private fun SingModelVersionRow(
         ) {
             SingM3eRadioButton(
                 selected = isSelected && isReady,
-                enabled = isReady && !isThisDownloading,
-                onClick = { if (isReady) onSelect() else onDownload() },
+                enabled = singEnabled && isReady && !anyDownloading,
+                onClick = { if (canSelect) onSelect() },
             )
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
@@ -692,23 +691,21 @@ private fun SingModelVersionRow(
                     fontSize = 14.5.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
-                Spacer(Modifier.height(5.dp))
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    SingStatusBadge(text = version.engineBadge, highlighted = isEnginePreferred)
-                    SingStatusBadge(text = version.precisionBadge, highlighted = isPrecisionPreferred)
+                Spacer(Modifier.height(4.dp))
+                SingText(
+                    text = if (isReady) "已下载 · ${version.sizeFormatted}" else version.sizeFormatted,
+                    color = colors.onSurfaceVariant,
+                    fontSize = 12.sp,
+                )
+                if (recommendation != null) {
                     SingText(
-                        text = "· ${version.sizeFormatted}",
-                        color = colors.onSurfaceVariant,
-                        fontSize = 11.5.sp,
+                        text = recommendation,
+                        color = colors.primary,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
                         fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(top = 4.dp),
                     )
-                }
-                if (isExpanded && isRecommended) {
-                    Spacer(Modifier.height(6.dp))
-                    SingStatusBadge(text = "设备推荐", highlighted = true)
                 }
                 if (integrity == SingModelIntegrity.SIZE_MISMATCH || integrity == SingModelIntegrity.CORRUPTED) {
                     Spacer(Modifier.height(6.dp))
@@ -724,13 +721,11 @@ private fun SingModelVersionRow(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    if (isSelected) {
-                        SingCheckIcon(tint = colors.primary, size = 20.dp)
-                    }
                     if (!anyDownloading) {
                         Box(
                             modifier = Modifier
-                                .size(34.dp)
+                                .size(48.dp)
+                                .semantics { contentDescription = "删除 ${version.shortDisplayTitle} 模型" }
                                 .clip(CircleShape)
                                 .clickable(enabled = singEnabled, role = Role.Button, onClick = onDelete),
                             contentAlignment = Alignment.Center,
@@ -745,16 +740,6 @@ private fun SingModelVersionRow(
             }
         }
 
-        if (version.description.isNotBlank()) {
-            SingText(
-                text = version.description,
-                color = colors.onSurfaceVariant,
-                fontSize = 12.sp,
-                lineHeight = 16.sp,
-                modifier = Modifier.padding(start = 36.dp, top = 6.dp),
-            )
-        }
-
         if (isThisDownloading && downloadProgress != null) {
             Column(
                 modifier = Modifier
@@ -767,7 +752,7 @@ private fun SingModelVersionRow(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     SingText(
-                        text = downloadProgress.stage.ifBlank { "正在下载..." },
+                        text = downloadProgress.stage.ifBlank { "正在下载…" },
                         color = colors.primary,
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.Medium,
@@ -805,7 +790,7 @@ private fun SingModelVersionRow(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(36.dp)
+                        .heightIn(min = 44.dp)
                         .alpha(if (btnEnabled) 1f else 0.45f)
                         .clip(RoundedCornerShape(18.dp))
                         .background(colors.primary.copy(alpha = if (colors.isDark) 0.18f else 0.13f))
@@ -818,9 +803,9 @@ private fun SingModelVersionRow(
                     Spacer(Modifier.width(6.dp))
                     SingText(
                         text = if (integrity == SingModelIntegrity.MISSING) {
-                            "下载并启用 (${version.sizeFormatted})"
+                            "下载并选择"
                         } else {
-                            "重新下载修复 (${version.sizeFormatted})"
+                            "重新下载"
                         },
                         color = colors.primary,
                         fontSize = 12.5.sp,

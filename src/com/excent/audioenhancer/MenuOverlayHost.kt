@@ -457,7 +457,7 @@ internal class MenuOverlayHost(
         private fun handleCandidateSelection(candidate: MenuTrackCandidate) {
             if (destroyed) return
             val result = runCatching { actionDelegate.onSelectCandidate(uiState.value.snapshot.sessionId, candidate) }
-                .getOrElse { MenuActionResult.rejected("切换音轨失败：${it.message ?: it.javaClass.simpleName}") }
+                .getOrElse { MenuActionResult.rejected("无法切换音质，请重试。") }
             if (result.updatedSnapshot != null) {
                 uiState.value = uiState.value.copy(snapshot = result.updatedSnapshot)
                 onSnapshotUpdated(result.updatedSnapshot)
@@ -472,7 +472,7 @@ internal class MenuOverlayHost(
         private fun handleExitTakeover() {
             if (destroyed) return
             val result = runCatching { actionDelegate.onExitTakeoverForCurrentPlay(uiState.value.snapshot.sessionId) }
-                .getOrElse { MenuActionResult.rejected("退出接管失败：${it.message ?: it.javaClass.simpleName}") }
+                .getOrElse { MenuActionResult.rejected("无法恢复默认音质，请重试。") }
             if (result.updatedSnapshot != null) {
                 uiState.value = uiState.value.copy(snapshot = result.updatedSnapshot)
                 onSnapshotUpdated(result.updatedSnapshot)

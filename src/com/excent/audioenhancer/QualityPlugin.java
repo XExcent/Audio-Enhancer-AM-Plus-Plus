@@ -39,12 +39,10 @@ public final class QualityPlugin extends AmppPlugin {
     private QualityTakeover quality;
     private UsbOutput usb;
     private PlaybackNotifications notifications;
-    private volatile StreamSelection selection;
+    private StreamSelection selection;
     private MenuIntegration menu;
     private SingController sing;
-    private AtmosController atmos;
-
-    synchronized AtmosController atmosController() { return atmos; }
+    private LyricsControls lyricsControls;
     private boolean closed;
 
     @Override public synchronized void onLoad(PluginContext context) throws Exception {
@@ -61,7 +59,7 @@ public final class QualityPlugin extends AmppPlugin {
             runtime.log("无法读取模块配置，本次使用默认设置", problem);
         }
         context.onClose(this::close);
-        for (Settings.Feature module : new Settings.Feature[]{QUALITY, USB, MENU, TOAST, SING, ATMOS}) {
+        for (Settings.Feature module : new Settings.Feature[]{QUALITY, USB, MENU, TOAST, SING, KEEP_LYRICS_CONTROLS}) {
             if (!config.checked(module)) continue;
             try {
                 apply(module, config);
@@ -121,13 +119,8 @@ public final class QualityPlugin extends AmppPlugin {
             } catch (Throwable ignored) {}
         }
         return new SingUiState(
-                false,
-                false,
-                false,
-                false,
-                false,
-                false,
-                "未启用",
+                false, false, false, false, false, "",
+                false, false, false, false, "未启用",
                 profile.getSummaryText(),
                 cfg,
                 SingModelCatalog.builtInCatalog(),
@@ -180,12 +173,12 @@ public final class QualityPlugin extends AmppPlugin {
     }
 
     synchronized String saveRoutes(Settings draft) {
-        if (closed || quality == null) return "音质接管未启用，路线未保存";
+        if (closed || quality == null) return "请先开启「音质选择增强」再保存";
         Settings next = config.withRoutesFrom(draft);
         try {
             store.write(next);
             config = next;
-            return SAVED_ON;
+            return "已保存音质设置";
         } catch (IOException | RuntimeException failure) {
             runtime.log("保存音质路线失败", failure);
             return "保存失败，请重试";
@@ -223,7 +216,6 @@ public final class QualityPlugin extends AmppPlugin {
                     try {
                         candidate.install();
                         notifications = candidate;
-                        candidate.setSoftwareAtmos(atmos != null && atmos.getState().getSoftwareOutput());
                     } catch (Exception | LinkageError failure) {
                         candidate.close();
                         throw failure;
@@ -236,24 +228,12 @@ public final class QualityPlugin extends AmppPlugin {
             case MENU:
                 configureMenu(next);
                 break;
-            case ATMOS:
-                if (next.checked(ATMOS) && atmos == null) {
-                    AtmosController candidate = new AtmosController(runtime, () -> {
-                        StreamSelection current = selection;
-                        if (current != null) return current.softwareAtmosBlock();
-                        return config.enabled(QUALITY) ? "等待音质策略就绪" : null;
-                    }, this::onAtmosOutput);
-                    try {
-                        candidate.start();
-                        atmos = candidate;
-                    } catch (Exception | LinkageError failure) {
-                        candidate.close();
-                        throw failure;
-                    }
-                } else if (!next.checked(ATMOS) && atmos != null) {
-                    atmos.close();
-                    atmos = null;
-                    onAtmosOutput(false);
+            case KEEP_LYRICS_CONTROLS:
+                if (next.checked(KEEP_LYRICS_CONTROLS)) {
+                    if (lyricsControls == null) lyricsControls = LyricsControls.install(runtime, hostResolver);
+                } else if (lyricsControls != null) {
+                    lyricsControls.close();
+                    lyricsControls = null;
                 }
                 break;
             case SING:
@@ -316,12 +296,6 @@ public final class QualityPlugin extends AmppPlugin {
         }
     }
 
-    private synchronized void onAtmosOutput(boolean active) {
-        if (closed) return;
-        if (menu != null) menu.setSoftwareAtmos(active);
-        if (notifications != null) notifications.setSoftwareAtmos(active);
-    }
-
     private void configureMenu(Settings next) throws Exception {
         boolean active = interactive(next) || next.enabled(EXTENDED_BADGE);
         if (!active && menu != null) {
@@ -332,14 +306,13 @@ public final class QualityPlugin extends AmppPlugin {
         if (active) {
             if (menu == null) menu = new MenuIntegration(runtime, hostResolver, dolbyCapability);
             menu.configure(next, selection);
-            menu.setSoftwareAtmos(atmos != null && atmos.getState().getSoftwareOutput());
         }
     }
 
     private synchronized void close() {
         closed = true;
-        if (atmos != null) atmos.close();
-        atmos = null;
+        if (lyricsControls != null) lyricsControls.close();
+        lyricsControls = null;
         if (sing != null) sing.close();
         if (menu != null) menu.close();
         if (quality != null) quality.close();

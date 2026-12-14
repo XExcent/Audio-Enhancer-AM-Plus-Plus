@@ -493,7 +493,7 @@ internal fun MenuAnchoredOverlayContent(
 
                         if (candidates.isEmpty()) {
                             val emptyMessage = state.snapshot.switchUnavailableReason?.takeIf { it.isNotBlank() }
-                                ?: "当前播放暂无可切换音轨候选"
+                                ?: "当前歌曲暂无其他可用音轨"
                             MenuLabel(
                                 text = emptyMessage,
                                 fontSize = MENU_BODY2_SIZE,
@@ -784,10 +784,10 @@ private fun MenuHeaderSection(
     val statusText = when {
         inCancelZone -> "松手取消选择"
         !takeover.statusSummary.isNullOrBlank() -> takeover.statusSummary
-        takeover.bypassedForCurrentPlay -> "本次播放已退出自动接管"
+        takeover.bypassedForCurrentPlay -> "本次使用默认音质"
         takeover.manualOverrideActive -> "本次播放已手动切换"
-        takeover.autoTakeoverActive -> "自动接管生效中"
-        else -> "自动接管未开启"
+        takeover.autoTakeoverActive -> "按音质优先顺序播放"
+        else -> "使用默认音质"
     }
 
     if (isGlass && mode == MenuPresentationMode.SHORT_PRESS_FULL) {
@@ -1220,7 +1220,7 @@ private fun MenuExitTakeoverRow(
         verticalAlignment = Alignment.CenterVertically,
         modifier = styledModifier
             .clickable(role = Role.Button, onClick = onClick)
-            .semantics { contentDescription = "本次停止接管，仅对当前播放生效" }
+            .semantics { contentDescription = "仅本次播放使用 Apple Music 默认音质" }
             .padding(
                 start = startPad,
                 end = endPad,
@@ -1230,14 +1230,14 @@ private fun MenuExitTakeoverRow(
     ) {
         Column(Modifier.weight(1f)) {
             MenuLabel(
-                text = "本次停止接管",
+                text = "恢复默认音质",
                 fontSize = if (compactMode) 14.sp else if (isGlass) 16.sp else MENU_BODY1_SIZE,
                 fontWeight = if (isHovered) FontWeight.SemiBold else FontWeight.Medium,
                 color = if (isGlass) Color.White else if (compactMode && isHovered) accentColor else contentColor,
             )
             if (!compactMode) {
                 MenuLabel(
-                    text = "仅本次播放恢复原生选轨",
+                    text = "仅对本次播放生效",
                     fontSize = MENU_BODY2_SIZE,
                     color = if (isGlass) Color.White.copy(alpha = 0.70f) else summaryColor,
                 )

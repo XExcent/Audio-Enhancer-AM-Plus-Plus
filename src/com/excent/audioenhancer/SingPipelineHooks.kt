@@ -21,6 +21,7 @@ import android.view.ViewGroup
 import dev.amenhancer.plugin.api.PluginCall
 import dev.amenhancer.plugin.api.PluginContext
 import dev.amenhancer.plugin.api.PluginHook
+import dev.amenhancer.plugin.api.PluginHooks
 import dev.amenhancer.plugin.api.PluginObservation
 import dev.amenhancer.plugin.api.PluginObserver
 import org.francasio.sing.audio.PcmOutput
@@ -39,15 +40,17 @@ internal class SingPipelineHooks(
     private val runtime: PluginContext,
     private val hostResolver: HostResolver,
     private val processor: SingAudioProcessor,
+    private val onTransition: (Boolean) -> Unit,
     private val onUserToggleSeparation: (Boolean) -> Boolean,
     private val onNativeSliderLevel: (Float) -> Unit,
     private val onLongPressVocalControl: (View) -> Unit,
     private val isSingReadyForUi: () -> Boolean,
-    private val allowZeroFloor: () -> Boolean,
-    private val currentVocalVolume: () -> Float = { processor.vocalVolume }
+    private val sliderConfig: () -> SingConfig
 ) : AutoCloseable {
 
     companion object {
+        // Main-thread only. Existing views survive module disable/enable in the same activity.
+        private val controls = WeakHashMap<View, ControlState>()
         private const val VOCAL_STATE_PROVIDER = "com.apple.android.music.playback.player.VocalAttenuationStateProvider"
         private const val VOCAL_STATE_COMPANION = "$VOCAL_STATE_PROVIDER\$Companion"
         private const val PREM_RESAMPLE = "com.apple.android.music.playback.processors.PremResampleAudioProcessor"
@@ -188,6 +191,16 @@ internal class SingPipelineHooks(
             }
             return null
         }
+        @Suppress("UNCHECKED_CAST")
+        private fun withProcessor(type: Class<*>, array: Array<*>, element: Any): Array<Any?> {
+            val slot = array.indexOfFirst { SingProxyAudioProcessor.retired(it) }
+            val size = if (slot < 0) array.size + 1 else array.size
+            val result = java.lang.reflect.Array.newInstance(type, size) as Array<Any?>
+            System.arraycopy(array, 0, result, 0, array.size)
+            result[if (slot < 0) array.size else slot] = element
+            return result
+        }
+
         @JvmStatic
         fun appendProcessorToConfigObject(
             container: Any,
@@ -208,11 +221,7 @@ internal class SingPipelineHooks(
                             injected = true
                             continue
                         }
-                        @Suppress("UNCHECKED_CAST")
-                        val expanded = java.lang.reflect.Array.newInstance(audioProcessorClass, arr.size + 1) as Array<Any?>
-                        System.arraycopy(arr, 0, expanded, 0, arr.size)
-                        expanded[arr.size] = element
-                        f.set(container, expanded)
+                        f.set(container, withProcessor(audioProcessorClass, arr, element))
                         injected = true
                     } catch (_: Throwable) {}
                 }
@@ -237,6 +246,14 @@ internal class SingPipelineHooks(
         var lastHandledTransitionSeq: Long = -1L
     }
 
+    private class ControlState {
+        var binding: SingPipelineHooks? = null
+        var originalLongClickable = false
+        var enabledBeforeFade: Boolean? = null
+        var alphaBeforeFade = 1f
+    }
+
+    private var fade: SingFadeObserver? = null
     private val hooks = HookGroup()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val sinkSingState = Collections.synchronizedMap(WeakHashMap<Any, Boolean>())
@@ -248,7 +265,11 @@ internal class SingPipelineHooks(
     @Volatile private var internalSeekInProgress = false
     @Volatile private var syncingHostState = false
     @Volatile private var suppressHostInitLevelUntilMs: Long = 0L
-    @Volatile private var vocalControlFloor: Float? = null
+    private val lyricsSlider = SingLyricsSlider(sliderConfig, { installed && processor.isEnabled && !syncingHostState }) {
+        // A real drag takes precedence over the initial 1.0 sent by the host.
+        suppressHostInitLevelUntilMs = 0L
+        onNativeSliderLevel(it)
+    }
     @Volatile private var controllerRef: WeakReference<Any>? = null
     @Volatile private var knownVocalsProcessorRef: WeakReference<Any>? = null
     @Volatile private var nativeVocalsInActiveSink: Boolean = false
@@ -289,7 +310,7 @@ internal class SingPipelineHooks(
             installAudioSinkHooks(cl)
             installVocalsProcessorHooks(cl)
             installExoPlayerVocalGuards(cl)
-            installCrossFadeGuard(cl)
+            installFadeObserver(cl)
             installPlaybackControllerHooks(cl)
             installVocalControlLongPressHook(cl)
             installBadgeAvoidanceHooks(cl)
@@ -300,6 +321,7 @@ internal class SingPipelineHooks(
                 mainHandler.post { applyBadgeAvoidanceToTrackedViews(active, transition, seq, fromHostBind = false) }
             })
             installed = true
+            mainHandler.post { if (installed) controls.keys.toList().forEach(::bindControl) }
         } catch (t: Throwable) {
             badgeStateSub?.let { try { it.close() } catch (_: Throwable) {} }
             badgeStateSub = null
@@ -311,6 +333,17 @@ internal class SingPipelineHooks(
     override fun close() {
         synchronized(this) {
             installed = false
+            mainHandler.removeCallbacksAndMessages(null)
+            proxyAudioProcessor?.detach()
+            mainHandler.post {
+                for ((view, state) in controls.entries.toList()) {
+                    if (state.binding !== this) continue
+                    updateControl(view, state, false)
+                    view.setOnLongClickListener(null)
+                    view.isLongClickable = state.originalLongClickable
+                    state.binding = null
+                }
+            }
             controllerRef = null
             knownVocalsProcessorRef = null
             nativeVocalsInActiveSink = false
@@ -339,13 +372,14 @@ internal class SingPipelineHooks(
             suppressHostInitLevelUntilMs = System.currentTimeMillis() + 800L
         }
         mainHandler.post {
+            if (!installed || active != processor.isEnabled) return@post
             syncingHostState = true
             try {
                 val m = findMethod(controller.javaClass, "setVocalAttenuationMode", Int::class.javaPrimitiveType!!)
                 m?.invoke(controller, if (active) 1 else 0)
                 if (active) {
                     val levelMethod = findMethod(controller.javaClass, "setVocalAttenuationLevel", Float::class.javaPrimitiveType!!)
-                    levelMethod?.invoke(controller, currentVocalVolume())
+                    levelMethod?.invoke(controller, lyricsSlider.currentPosition())
                 }
             } catch (_: Throwable) {
             } finally {
@@ -459,7 +493,9 @@ internal class SingPipelineHooks(
         // and append VocalsAudioProcessor or our SingProxyAudioProcessor if absent.
         if (apCls != null) {
             findMethod(rendererCls, "createAudioProcessors")?.let { m ->
-                hooks.add(runtime.hooks.hook(m, false, object : PluginHook {
+                // LOW after runs before AutoMix appends its EQ, matching the float path
+                // where AutoMix appends at the end of renderer construction.
+                hooks.add(runtime.hooks.hook(m, PluginHooks.PRIORITY_LOW, false, object : PluginHook {
                     override fun after(call: PluginCall) {
                         if (call.throwable != null) return
                         val arr = call.result as? Array<*> ?: return
@@ -471,11 +507,7 @@ internal class SingPipelineHooks(
                         val proxyInst = proxyAudioProcessor?.proxyInstance
                         if (proxyInst != null && arr.any { it === proxyInst }) return
                         val addition = obtainOrCreateVocalsProcessor() ?: proxyInst ?: return
-                        @Suppress("UNCHECKED_CAST")
-                        val expanded = java.lang.reflect.Array.newInstance(apCls, arr.size + 1) as Array<Any?>
-                        System.arraycopy(arr, 0, expanded, 0, arr.size)
-                        expanded[arr.size] = addition
-                        call.returnResult(expanded)
+                        call.returnResult(withProcessor(apCls, arr, addition))
                     }
                 }))
             }
@@ -582,18 +614,10 @@ internal class SingPipelineHooks(
                 arr.any { it === targetProcessor || (!isProxy && it != null && it.javaClass.name.contains("VocalsAudioProcessor")) }
 
             if (toInt != null && !hasSameProcessor(toInt)) {
-                @Suppress("UNCHECKED_CAST")
-                val expandedInt = java.lang.reflect.Array.newInstance(apCls, toInt.size + 1) as Array<Any?>
-                System.arraycopy(toInt, 0, expandedInt, 0, toInt.size)
-                expandedInt[toInt.size] = targetProcessor
-                setField(sink, "toIntPcmAvailableAudioProcessors", expandedInt)
+                setField(sink, "toIntPcmAvailableAudioProcessors", withProcessor(apCls, toInt, targetProcessor))
             }
             if (toFloat != null && !hasSameProcessor(toFloat)) {
-                @Suppress("UNCHECKED_CAST")
-                val expandedFloat = java.lang.reflect.Array.newInstance(apCls, toFloat.size + 1) as Array<Any?>
-                System.arraycopy(toFloat, 0, expandedFloat, 0, toFloat.size)
-                expandedFloat[toFloat.size] = targetProcessor
-                setField(sink, "toFloatPcmAvailableAudioProcessors", expandedFloat)
+                setField(sink, "toFloatPcmAvailableAudioProcessors", withProcessor(apCls, toFloat, targetProcessor))
             }
 
             // CRITICAL: ExoPlayer's setupAudioProcessors() reads configuration.availableAudioProcessors
@@ -632,7 +656,7 @@ internal class SingPipelineHooks(
 
         for (ctor in sinkCls.declaredConstructors) {
             ctor.isAccessible = true
-            hooks.add(runtime.hooks.observe(ctor, object : PluginObserver {
+            hooks.add(runtime.hooks.observe(ctor, PluginHooks.PRIORITY_HIGH, object : PluginObserver {
                 override fun after(call: PluginObservation) {
                     val sink = call.receiver ?: return
                     ensureSinkHasSingProcessor(sink)
@@ -724,10 +748,7 @@ internal class SingPipelineHooks(
                                     proxy.configureRaw(spec.sampleRate, spec.channelCount, spec.encoding)
                                 }
                                 if (proxy.isActiveNow()) {
-                                    @Suppress("UNCHECKED_CAST")
-                                    val newActive = java.lang.reflect.Array.newInstance(apCls, current.size + 1) as Array<Any?>
-                                    System.arraycopy(current, 0, newActive, 0, current.size)
-                                    newActive[current.size] = proxyInst
+                                    val newActive = withProcessor(apCls, current, proxyInst)
                                     setField(sink, "activeAudioProcessors", newActive)
                                     setField(sink, "outputBuffers", arrayOfNulls<ByteBuffer>(newActive.size))
                                     findMethod(sink.javaClass, "flushAudioProcessors")?.invoke(sink)
@@ -889,18 +910,15 @@ internal class SingPipelineHooks(
             }))
         }
 
-        // Note: slider volume updates are handled exclusively at LocalMediaPlayerController.setVocalAttenuationLevel
-        // (and ExoMediaPlayer fallback), NOT on VocalsAudioProcessor.setLevel, preventing double-invocation and
-        // host init setLevel(1.0f) clobbering user's vocalVolume to unity gain.
-
+        // Do not treat processor initialization as a slider gesture.
         findMethod(procCls, "setMode", Int::class.javaPrimitiveType!!)?.let { m ->
             hooks.add(runtime.hooks.hook(m, false, object : PluginHook {
                 override fun before(call: PluginCall) {
                     if (syncingHostState) return
                     val mode = (call.arguments.firstOrNull() as? Number)?.toInt() ?: return
-                    val wantEnable = mode == 1
-                    val accepted = onUserToggleSeparation(wantEnable)
-                    if (wantEnable && !accepted) {
+                    // Lower layers replay modes when the next deck is prepared. Only the
+                    // controller/UI may start separation, never a replay from the sink.
+                    if (mode == 1 && (!processor.isEnabled || fade?.active() == true)) {
                         call.returnResult(null)
                     }
                 }
@@ -917,12 +935,13 @@ internal class SingPipelineHooks(
                     override fun before(call: PluginCall) {
                         val player = call.receiver ?: return
                         val mode = (call.arguments.firstOrNull() as? Number)?.toInt() ?: 0
+                        if (mode == 1 && (!processor.isEnabled || fade?.active() == true)) {
+                            call.returnResult(null)
+                            return
+                        }
                         val hasProcessor = vocalsCls != null &&
                             ensureVocalsProcessorOnHost(player, vocalsCls) { obtainOrCreateVocalsProcessor() }
                         if (!hasProcessor) {
-                            if (!syncingHostState) {
-                                onUserToggleSeparation(mode == 1)
-                            }
                             call.returnResult(null)
                         }
                     }
@@ -982,17 +1001,70 @@ internal class SingPipelineHooks(
         }
     }
 
-    private fun installCrossFadeGuard(cl: ClassLoader) {
-        val fadeCls = findClass(FADE_CONTROL, cl) ?: return
-        findMethod(fadeCls, "isCrossFadeEnabled")?.let { m ->
-            hooks.add(runtime.hooks.hook(m, false, object : PluginHook {
-                override fun before(call: PluginCall) {
-                    if (processor.isEnabled) {
-                        call.returnResult(false)
+    private fun installFadeObserver(cl: ClassLoader) {
+        try {
+            val type = cl.loadClass(FADE_CONTROL)
+            val holder = cl.loadClass("com.google.android.exoplayer2.MediaPeriodHolder")
+            val observer = SingFadeObserver(type) { active ->
+                if (installed) {
+                    onTransition(active)
+                    mainHandler.post {
+                        if (installed) controls.forEach { (view, state) ->
+                            if (state.binding === this) updateControl(view, state, fade?.active() == true)
+                        }
                     }
                 }
-            }))
+            }
+            observer.install(runtime.hooks, hooks, holder)
+            fade = observer
+        } catch (e: ReflectiveOperationException) {
+            runtime.log("当前宿主缺少过渡状态接口，无法自动暂停人声分离", e)
         }
+        val player = findClass(EXO_MEDIA_PLAYER, cl) ?: return
+        for (name in listOf("stop", "release", "onPlayerError")) {
+            for (m in player.declaredMethods.filter { it.name == name }) {
+                hooks.add(runtime.hooks.observe(m, object : PluginObserver {
+                    override fun after(call: PluginObservation) {
+                        if (fade?.active() != true) return
+                        val control = call.receiver?.let { getField(it, "fadeControl") }
+                        if (control == null || fade?.owns(control) == true) fade?.cancel()
+                    }
+                }))
+            }
+        }
+    }
+
+    private fun updateControl(view: View, state: ControlState, locked: Boolean) {
+        if (locked) {
+            if (state.enabledBeforeFade == null) {
+                state.enabledBeforeFade = view.isEnabled
+                state.alphaBeforeFade = view.alpha
+            }
+            view.cancelLongPress()
+            view.isEnabled = false
+            view.alpha = state.alphaBeforeFade * 0.4f
+        } else {
+            val enabled = state.enabledBeforeFade ?: return
+            view.isEnabled = enabled
+            view.alpha = state.alphaBeforeFade
+            state.enabledBeforeFade = null
+        }
+    }
+
+    private fun bindControl(view: View) {
+        if (!installed) return
+        val state = controls.getOrPut(view) { ControlState() }
+        if (state.binding == null) state.originalLongClickable = view.isLongClickable
+        state.binding = this
+        view.isLongClickable = true
+        view.setOnLongClickListener {
+            if (installed && fade?.active() != true) {
+                it.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                onLongPressVocalControl(it)
+            }
+            true
+        }
+        updateControl(view, state, fade?.active() == true)
     }
 
     private fun installPlaybackControllerHooks(cl: ClassLoader) {
@@ -1014,29 +1086,13 @@ internal class SingPipelineHooks(
                     // Only apply native slider level when Sing is actively running.
                     if (!processor.isEnabled) return
                     val raw = (call.arguments.firstOrNull() as? Number)?.toFloat() ?: 0f
-                    // Suppress Apple Music's automatic init/sync setVocalAttenuationLevel(1.0f)
-                    // right after Sing turns ON so it NEVER wipes user's vocalVolume back to 1.0f!
-                    val now = System.currentTimeMillis()
-                    if (now < suppressHostInitLevelUntilMs && raw >= 0.995f && currentVocalVolume() < 0.95f) {
-                        val restored = currentVocalVolume()
-                        if (call.arguments.isNotEmpty()) call.arguments[0] = restored
+                    if (!raw.isFinite()) return
+                    if (System.currentTimeMillis() < suppressHostInitLevelUntilMs && raw >= 0.995f) {
+                        call.arguments[0] = lyricsSlider.currentPosition()
                         return
                     }
-                    val floor = vocalControlFloor
-                    val level = if (!raw.isFinite()) {
-                        0.0f
-                    } else if (allowZeroFloor()) {
-                        when {
-                            raw <= 0.005f || (floor != null && raw <= floor + 0.002f) -> 0.0f
-                            raw >= 0.995f -> 1.0f
-                            else -> raw.coerceIn(0.0f, 1.0f)
-                        }
-                    } else {
-                        raw.coerceIn(0.0f, 1.0f)
-                    }
-                    if (call.arguments.isNotEmpty()) {
-                        call.arguments[0] = level
-                    }
+                    val level = lyricsSlider.level(raw)
+                    call.arguments[0] = lyricsSlider.hostPosition(level)
                     onNativeSliderLevel(level)
                 }
             }))
@@ -1050,6 +1106,10 @@ internal class SingPipelineHooks(
                     if (syncingHostState) return
                     val mode = (call.arguments.firstOrNull() as? Number)?.toInt() ?: return
                     val wantEnable = mode == 1
+                    if (wantEnable && fade?.active() == true) {
+                        call.returnResult(null)
+                        return
+                    }
                     val wasActive = processor.isEnabled
                     val posBefore = if (wasActive && !wantEnable) readControllerPosition(controller) else -1L
                     val cushionMs = if (wasActive && !wantEnable) processor.bufferedCushionMs else 0L
@@ -1065,7 +1125,10 @@ internal class SingPipelineHooks(
 
                     if (wasActive && !wantEnable && posBefore >= 0L && cushionMs > 240L) {
                         val delayMs = cushionMs - 240L
+                        val generation = fade?.generation()
                         mainHandler.postDelayed({
+                            if (!installed || processor.isEnabled || fade?.active() == true ||
+                                generation != fade?.generation()) return@postDelayed
                             try {
                                 val ctrl = controllerRef?.get() ?: controller
                                 val nowPos = readControllerPosition(ctrl).takeIf { it >= 0L } ?: posBefore
@@ -1092,6 +1155,7 @@ internal class SingPipelineHooks(
                 override fun after(call: PluginObservation) {
                     if (!internalSeekInProgress) {
                         if (processor.isEnabled) processor.reset()
+                        fade?.cancel()
                         SingBadgeState.onPlaybackSeekOrSkip()
                     }
                 }
@@ -1102,6 +1166,7 @@ internal class SingPipelineHooks(
                 hooks.add(runtime.hooks.observe(m, object : PluginObserver {
                     override fun after(call: PluginObservation) {
                         if (processor.isEnabled) processor.reset()
+                        fade?.cancel()
                         SingBadgeState.onPlaybackSeekOrSkip()
                     }
                 }))
@@ -1111,6 +1176,7 @@ internal class SingPipelineHooks(
             hooks.add(runtime.hooks.observe(m, object : PluginObserver {
                 override fun after(call: PluginObservation) {
                     if (processor.isEnabled) processor.reset()
+                    fade?.cancel()
                     SingBadgeState.onPlaybackSeekOrSkip()
                 }
             }))
@@ -1121,35 +1187,21 @@ internal class SingPipelineHooks(
         val controlCls = findClass(VOCAL_CONTROL_VIEW, cl)
             ?: findClass(VOCAL_CONTROL_VIEW_FALLBACK, cl)
             ?: return
-        // Discover Apple Music's native non-zero vocal floor constant (if present) for allowZeroFloor snapping.
         try {
-            for (f in controlCls.declaredFields) {
-                if (Modifier.isStatic(f.modifiers) && f.type == Float::class.javaPrimitiveType) {
-                    f.isAccessible = true
-                    val v = f.getFloat(null)
-                    if (v in 0.02f..0.25f) {
-                        vocalControlFloor = v
-                        break
-                    }
-                }
+            val gesture = runCatching { hostResolver.resolveLyricsControls()?.touch }.getOrNull()
+            if (!lyricsSlider.install(controlCls, runtime.hooks, hooks, gesture)) {
+                runtime.log("Sing 未识别歌词滑块手势，保留播放器音量回调", null)
             }
-        } catch (_: Throwable) {}
+        } catch (t: Throwable) {
+            runtime.log("Sing 歌词滑块手势不可用，保留播放器音量回调", t)
+        }
 
         for (ctor in controlCls.declaredConstructors) {
             ctor.isAccessible = true
             hooks.add(runtime.hooks.observe(ctor, object : PluginObserver {
                 override fun after(call: PluginObservation) {
                     val view = call.receiver as? View ?: return
-                    view.post {
-                        try {
-                            view.isLongClickable = true
-                            view.setOnLongClickListener {
-                                it.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                                onLongPressVocalControl(it)
-                                true
-                            }
-                        } catch (_: Throwable) {}
-                    }
+                    view.post { bindControl(view) }
                 }
             }))
         }

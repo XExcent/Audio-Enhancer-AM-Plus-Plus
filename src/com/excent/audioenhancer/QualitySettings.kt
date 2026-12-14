@@ -29,15 +29,14 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.theme.ThemeController
 
 internal enum class SettingsModuleDestination(
-    val feature: Settings.Feature,
+    val feature: Settings.Feature?,
     val title: String,
 ) {
     QUALITY(Settings.Feature.QUALITY, "音质选择增强"),
     USB(Settings.Feature.USB, "USB 音频输出"),
     MENU(Settings.Feature.MENU, "音质选择菜单"),
-    TOAST(Settings.Feature.TOAST, "音轨提示"),
     SING(Settings.Feature.SING, "人声分离"),
-    ATMOS(Settings.Feature.ATMOS, "杜比全景声软件渲染"),
+    OTHER(null, "其他设置"),
 }
 
 internal class SettingsToastPresenter(private val context: Context) {
@@ -152,15 +151,7 @@ internal class QualitySettings(
                         wide = wide,
                         onSettingsChanged = onSettingsChanged,
                     )
-                    SettingsModuleDestination.TOAST -> ToastModulePage(
-                        plugin = plugin,
-                        toast = toast,
-                        bottomPadding = bottomPadding,
-                        nestedScroll = nestedScroll,
-                        wide = wide,
-                        onSettingsChanged = onSettingsChanged,
-                    )
-                    SettingsModuleDestination.ATMOS -> AtmosModulePage(
+                    SettingsModuleDestination.OTHER -> OtherSettingsPage(
                         plugin, toast, bottomPadding, nestedScroll, wide, onSettingsChanged,
                     )
                     SettingsModuleDestination.SING -> Unit
@@ -244,15 +235,13 @@ private fun SettingsHomePage(
             ) {
                 Card(Modifier.fillMaxWidth()) {
                     ALL_DESTINATIONS.forEach { destination ->
-                        val enabled = saved.checked(destination.feature)
-                        val status = remember(plugin, revision, destination) {
-                            safeModuleStatus(plugin, destination.feature)
-                        }
-                        val stateLabel = if (enabled) "已启用" else "未启用"
-                        val summary = if (status.isNotBlank()) {
-                            "$stateLabel · $status"
+                        val feature = destination.feature
+                        val summary = if (feature == null) {
+                            "音轨提示、歌词页播放控件"
                         } else {
-                            stateLabel
+                            val status = remember(plugin, revision, feature) { safeModuleStatus(plugin, feature) }
+                            val stateLabel = if (saved.checked(feature)) "已启用" else "未启用"
+                            if (status.isBlank()) stateLabel else "$stateLabel · $status"
                         }
                         ArrowPreference(
                             title = destination.title,

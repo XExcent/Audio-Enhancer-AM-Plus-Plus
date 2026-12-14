@@ -637,7 +637,7 @@ public final class MenuAndPlayerBadgeTest {
             @Override public void onClose(Runnable cleanup) { closeCallbacks.add(cleanup); }
             @Override public PluginRegistration claimResource(String key, boolean exclusive) { return () -> {}; }
             @Override public PluginHooks getHooks() {
-                return new PluginHooks() {
+                return new TestPluginHooks() {
                     @Override public PluginRegistration observe(Executable target, PluginObserver callback) {
                         observeCount.incrementAndGet();
                         assertEquals("q8.qb", target.getDeclaringClass().getName(), "observes q8.qb");

@@ -11,7 +11,16 @@ final class HookGroup implements AutoCloseable {
     void add(PluginRegistration registration) { entries.add(registration); }
 
     @Override public void close() {
-        for (int i = entries.size() - 1; i >= 0; i--) entries.get(i).close();
-        entries.clear();
+        RuntimeException first = null;
+        while (!entries.isEmpty()) {
+            PluginRegistration registration = entries.remove(entries.size() - 1);
+            try {
+                registration.close();
+            } catch (RuntimeException error) {
+                if (first == null) first = error;
+                else if (first != error) first.addSuppressed(error);
+            }
+        }
+        if (first != null) throw first;
     }
 }

@@ -1,12 +1,12 @@
 {
-  "formatVersion": 1,
-  "apiVersion": 1,
+  "formatVersion": 2,
+  "apiVersion": 2,
   "id": "com.excent.audioenhancer",
   "name": "音质增强",
   "author": "Excent",
-  "versionName": "1.3.1",
-  "versionCode": 22,
+  "versionName": "1.4.0",
+  "versionCode": 23,
   "entryClass": "com.excent.audioenhancer.QualityPlugin",
   "minAndroidApi": 26,
-  "description": "独立启用音质选择增强、实验性 USB 音频输出、播放器音质选择菜单、音轨提示、实时人声分离与杜比全景声软件渲染（接管在线播放或试听本地音轨）。"
+  "description": "按网络和下载场景设置音质优先级，在播放器中切换音轨或调节人声与伴奏。另可启用音轨提示、歌词页播放控件和实验性 USB 音频输出。"
 }

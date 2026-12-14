@@ -49,9 +49,8 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -66,8 +65,8 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
@@ -700,6 +699,17 @@ internal fun SingM3eActionButton(
     }
 }
 
+internal object SingSliderScale {
+    @JvmStatic
+    fun fraction(x: Float, width: Float, inset: Float, steps: Int): Float {
+        val track = (width - 2f * inset).coerceAtLeast(1f)
+        val raw = ((x - inset) / track).coerceIn(0f, 1f)
+        if (steps <= 0) return raw
+        val segments = steps + 1
+        return (raw * segments).roundToInt().toFloat() / segments
+    }
+}
+
 /**
  * Material 3 Expressive Thick-Track Slider with vertical pill thumb & smooth drag/tap handling.
  */
@@ -715,19 +725,15 @@ internal fun SingM3eSlider(
     val colors = LocalSingM3eColors.current
     val span = (valueRange.endInclusive - valueRange.start).coerceAtLeast(1e-5f)
     val fraction = ((value - valueRange.start) / span).coerceIn(0f, 1f)
-    var widthPx by remember { mutableFloatStateOf(1f) }
+    // Keep the gesture alive across recompositions, but dispatch to the current settings.
+    val latestChange by rememberUpdatedState(onValueChange)
+    val trackInset = 4.dp
 
-    fun emitForX(x: Float) {
-        if (!enabled || widthPx <= 1f) return
-        val rawFrac = (x / widthPx).coerceIn(0f, 1f)
-        val mapped = if (steps > 0) {
-            val segments = steps + 1
-            val snapped = (rawFrac * segments).roundToInt().coerceIn(0, segments)
-            valueRange.start + (snapped.toFloat() / segments.toFloat()) * span
-        } else {
-            valueRange.start + rawFrac * span
-        }
-        onValueChange(mapped)
+    fun PointerInputScope.emitForX(x: Float) {
+        val pad = trackInset.toPx()
+        if (!enabled || size.width <= 2f * pad) return
+        val next = SingSliderScale.fraction(x, size.width.toFloat(), pad, steps)
+        latestChange(valueRange.start + next * span)
     }
 
     Box(
@@ -735,7 +741,6 @@ internal fun SingM3eSlider(
             .fillMaxWidth()
             .height(34.dp)
             .alpha(if (enabled) 1f else 0.42f)
-            .onSizeChanged { widthPx = it.width.toFloat().coerceAtLeast(1f) }
             .pointerInput(enabled, valueRange, steps) {
                 if (!enabled) return@pointerInput
                 detectTapGestures { offset -> emitForX(offset.x) }
@@ -751,7 +756,7 @@ internal fun SingM3eSlider(
     ) {
         Canvas(Modifier.fillMaxWidth().height(28.dp)) {
             val cy = size.height / 2f
-            val pad = 4.dp.toPx()
+            val pad = trackInset.toPx()
             val usableW = (size.width - pad * 2f).coerceAtLeast(1f)
             val thumbX = pad + usableW * fraction
             val activeH = 12.dp.toPx()

@@ -2,41 +2,13 @@ SettingsHostView.kt is adapted from PluginGlassHostView.kt in Kifranei/AM-plus-p
 
 Reference: https://github.com/Kifranei/AM-plus-plus-media-plugin
 
-Miuix 0.9.4 and Compose are supplied by AM++ 1.7.1.
+Miuix and Compose are supplied by the AM++ host.
 
----
-
-### OpenJOC 0.21.1 and SADIE II
-
-The optional arm64-v8a runtime uses [OpenJOC](https://github.com/chyinan/OpenJOC/tree/1b5249d3fa427c788f2bda13a129cb2d3ee5512d),
-Copyright chyinan and OpenJOC contributors, under Apache License 2.0.
-The runtime ZIP includes the upstream LICENSE and THIRD_PARTY_NOTICES.md under licenses/OpenJOC.
-The Audio Enhancer JNI adapter (`native/openjoc-jni`) and playback integration are GPL-3.0.
-
-SADIE II D1 / KU100 measurements are Copyright University of York.
-SADIE II D2 / KEMAR is Copyright 2018, University of York.
-Both prepared HRIR datasets are distributed under Apache License 2.0.
-Source: [University of York, SADIE II Database](https://www.york.ac.uk/sadie-project/database.html).
-The runtime uses OpenJOC's prepared data without further modification.
-
-### Kyant0/AMDL (GPL-3.0)
-
-`native/amdl-jni` adapts the Widevine licence exchange (`drm.rs`) and the sample
-decryption (`decrypt.rs`) of [Kyant0/AMDL](https://github.com/Kyant0/AMDL) at commit
-`01b373d`, Copyright the AMDL authors and contributors, under GNU General Public License
-version 3. The adapted files keep their SPDX and origin headers and list every change in
-the file header: JNI symbols bound to `com.excent.audioenhancer.atmos.AmdlNative`, Rust
-panics contained at every export, an id-keyed handle table instead of raw pointers, and a
-stricter reading of the protection boxes (`tenc` version 0 and both constant-IV layouts,
-`senc` consumed exactly by the IV size, a constant IV honoured for `cenc`), and
-`parse_moof_mdat` taking the input limit as an argument. `src/stream.rs` is an addition of
-this program: a stateful decryptor that reuses the upstream sample parsing and decryption
-to decrypt an asset while it arrives. The upstream public L3 device file and the protocol
-constant of `decrypt.rs` are compiled in, as in the upstream build. The complete licence text ships with the sources (`native/amdl-jni/LICENSE`)
-and inside the runtime ZIP under licenses/AMDL. The resulting `libamdl_jni.so` is part of
-this program under GPL-3.0.
-
-Build tools (JDK, NDK and Rust toolchain) are supplied by the developer.
+The compile-only AM++ plugin SDK v2 JAR was built from the unmodified
+[AM++ v1.7.4 plugin-api Java sources](https://github.com/Zennmn/AM-plus-plus/tree/v1.7.4/plugin-api/src/main/java/dev/amenhancer/plugin/api)
+with Java 17 bytecode and Android SDK 37. The project is licensed under
+[GPL-3.0](https://github.com/Zennmn/AM-plus-plus/blob/v1.7.4/LICENSE).
+The SDK classes are provided by the host and excluded from the plugin ZIP.
 
 ---
 

@@ -21,7 +21,7 @@ import javax.tools.*;
 
 /**
  * Compatibility & graceful-degradation checks covering:
- * - Zero-hint structural DEX resolution against real Apple Music 1626 APK
+ * - Structural DEX resolution against real Apple Music 1626 and 1631 APKs
  * - Synthetic Apple Music 1629 (-repackageclasses "") multi-layout flat-package APK
  * - Renamed settings2 (um8/wm8) NativeQualityPage takeover
  * - AM++ 1.7.2/1.7.3 Glasmio RegularGlass & Backdrop masks and material fallback policy
@@ -43,6 +43,7 @@ public final class HostCompatibilityChecks {
         String synth1629Classes = args.length >= 3 && !"-".equals(args[2]) ? args[2] : null;
 
         testMaterialPolicyAndMasks();
+        if (args.length >= 4 && !"-".equals(args[3])) testReal1631Scan(args[3]);
         if (apk1626 != null) {
             testReal1626ZeroHintScan(apk1626);
         }
@@ -90,8 +91,51 @@ public final class HostCompatibilityChecks {
     }
 
     // -------------------------------------------------------------------------
-    // 2. Real Apple Music 1626 zero-hint DEX scan & persistent cache hit
+    // 2. Real Apple Music 1631 and 1626 DEX scans & persistent cache hit
     // -------------------------------------------------------------------------
+    private static void testReal1631Scan(String apkPath) throws Exception {
+        // Scan the actual DEX, then exercise the resolved constructor fields on a desktop double.
+        Map<String, String> sources = Map.of("rc1", """
+                import java.util.List;
+                public final class rc1 {
+                    public static final List<String> f = List.of("HLS"), g = List.of("HQ"), h = List.of("1080p","720p");
+                    public final List<String> d = h;
+                    public final List<String> e = g;
+                }
+                """);
+        ClassLoader loader = new ChildFirstLoader(compileInMemory(sources), HostCompatibilityChecks.class.getClassLoader());
+        File dir = Files.createTempDirectory("ae-1631-cache").toFile();
+        try {
+            HostResolver resolver = new HostResolver(loader, List.of(apkPath), dir, 1631L);
+            HostResolver.LyricsTargets t = resolver.resolveLyricsControls();
+            check(t.timerId == 0x7f0a077a && "P1".equals(t.cancel) && "b2".equals(t.start), "1631 timer pair");
+            check("com.apple.android.music.player.fragment.q".equals(t.click), "1631 translation popup");
+            check((HostResolver.VOCAL_CONTROL + "$g").equals(t.touch), "1631 Sing gesture");
+            Properties props = new Properties();
+            try (FileInputStream in = new FileInputStream(new File(dir, "host-targets-v1.properties"))) { props.load(in); }
+            check("n99".equals(props.getProperty("selectorClass")) && "g".equals(props.getProperty("selectorChooseMethod"))
+                    && "f".equals(props.getProperty("selectorQualityMethod")), "1631 download selector");
+            check("cxf".equals(props.getProperty("badgeBaseClass")) && "dxf".equals(props.getProperty("badgeImplClasses"))
+                    && "k".equals(props.getProperty("badgeExecuteMethods")), "1631 player badge");
+            check("jyf".equals(props.getProperty("y0Class")) && "T".equals(props.getProperty("y0Variant"))
+                    && "R".equals(props.getProperty("y0SampleRate")) && "Q".equals(props.getProperty("y0BitDepth"))
+                    && "S".equals(props.getProperty("y0Codec")), "1631 player format metadata");
+            check("rc1".equals(props.getProperty("flavorClass")) && "e".equals(props.getProperty("flavorField")),
+                    "1631 list flavor class and audio field");
+            HostResolver.DownloadFlavorTarget flavor = resolver.resolveDownloadFlavor();
+            Object cfg = flavor.ctor.newInstance();
+            Field audio = flavor.resolveAudioField(cfg);
+            flavor.requestHls(cfg);
+            check(List.of("HLS").equals(audio.get(cfg)), "1631 request HLS for HQ singleton");
+            check(List.of("1080p", "720p").equals(cfg.getClass().getField("d").get(cfg)), "video unchanged");
+            check(List.of("HQ").equals(cfg.getClass().getField("g").get(null)), "static default untouched");
+            List<String> unknown = List.of("future");
+            audio.set(cfg, unknown);
+            flavor.requestHls(cfg);
+            check(audio.get(cfg) == unknown, "unrecognized flavor left intact");
+        } finally { deleteTree(dir); }
+    }
+
     private static void testReal1626ZeroHintScan(String apkPath) throws Exception {
         File cacheDir = Files.createTempDirectory("ae-1626-cache").toFile();
         try {
@@ -101,6 +145,13 @@ public final class HostCompatibilityChecks {
                     cacheDir,
                     1626L);
             scanner.resolveDownloadSelector();
+            HostResolver.LyricsTargets lyrics = scanner.resolveLyricsControls();
+            check(lyrics.timerId == 0x7f0a077b && "a2".equals(lyrics.start) && "O1".equals(lyrics.cancel),
+                    "1626 lyrics controls fade timer");
+            check("com.apple.android.music.player.fragment.Z".equals(lyrics.click),
+                    "1626 translations popup click listener");
+            check("com.apple.android.music.common.views.VocalAttenuationControl$e".equals(lyrics.touch),
+                    "1626 lyrics slider touch listener");
 
             File cacheFile = new File(cacheDir, "host-targets-v1.properties");
             check(cacheFile.isFile(), "1626 host-targets-v1.properties written");
@@ -155,6 +206,10 @@ public final class HostCompatibilityChecks {
             cacheFile.setLastModified(stampTime);
             HostResolver cached = new HostResolver(f8Loader, List.of(apkPath), cacheDir, 1626L);
             HostResolver.DownloadSelectorTarget target = cached.resolveDownloadSelector();
+            HostResolver.LyricsTargets cachedLyrics = cached.resolveLyricsControls();
+            check(lyrics.click.equals(cachedLyrics.click) && lyrics.touch.equals(cachedLyrics.touch)
+                            && lyrics.timerId == cachedLyrics.timerId && lyrics.start.equals(cachedLyrics.start)
+                            && lyrics.cancel.equals(cachedLyrics.cancel), "lyrics targets survive cache reload");
             check(target != null && "F8.k".equals(target.owner.getName())
                     && chooseName.equals(target.chooseMethod.getName()), "1626 cache-hit live F8.k resolve");
             check(cacheFile.lastModified() == stampTime, "cache hit did not rescan APK");
@@ -186,6 +241,8 @@ public final class HostCompatibilityChecks {
             Field audioField = flav.resolveAudioField(fInstance);
             check(audioField != null && "b".equals(audioField.getName()),
                     "1629 DownloadFlavor skips video 720p field and selects audio field b");
+            flav.requestHls(fInstance);
+            check(Arrays.equals(new String[]{"HLS"}, (String[]) audioField.get(fInstance)), "legacy array HLS flavor");
 
             HostResolver.PlayerBadgeTarget badge = resolver.resolvePlayerBadge();
             check(badge != null && "p0".equals(badge.bindingBase.getName()),
@@ -592,34 +649,36 @@ public final class HostCompatibilityChecks {
 
         Method selBefore = loader.loadClass("com.google.android.exoplayer2.trackselection.MappingTrackSelector")
                 .getDeclaredMethod("selectTracks", capsArr.getClass(), tgaCls, periodCls, tlCls);
-        rt.dispatchBefore(selBefore, selector, new Object[]{capsArr, tga, period, tl});
-        int[][][] support = new int[][][]{ { { 4, 4 } } };
-        Method selAll = loader.loadClass("com.google.android.exoplayer2.trackselection.DefaultTrackSelector")
-                .getDeclaredMethod("selectAllTracks", mtiCls, int[][][].class, int[].class,
-                        loader.loadClass("com.google.android.exoplayer2.trackselection.DefaultTrackSelector$Parameters"), periodCls);
-        Class<?> defCls = loader.loadClass("com.google.android.exoplayer2.trackselection.TrackSelection$Definition");
-        Object initialDefs = java.lang.reflect.Array.newInstance(defCls, 1);
-        Object defRes = rt.dispatchAfterHook(selAll, selector, new Object[]{mti, support, new int[]{0},
-                selector.getClass().getMethod("getParameters").invoke(selector), period}, initialDefs);
-        Object chosenFmt = fHires;
-        if (defRes != null && java.lang.reflect.Array.getLength(defRes) > 0) {
-            Object def0 = java.lang.reflect.Array.get(defRes, 0);
-            if (def0 != null) {
-                Object defGroup = def0.getClass().getField("group").get(def0);
-                int[] defTracks = (int[]) def0.getClass().getField("tracks").get(def0);
-                chosenFmt = tgCls.getMethod("getFormat", int.class).invoke(defGroup, defTracks[0]);
+        var interceptor = (dev.amenhancer.plugin.api.PluginInterceptor) rt.matching(selBefore).get(0).handler;
+        TestPluginHooks.invoke(interceptor, selBefore, selector, new Object[]{capsArr, tga, period, tl}, () -> {
+            int[][][] support = new int[][][]{ { { 4, 4 } } };
+            Method selAll = loader.loadClass("com.google.android.exoplayer2.trackselection.DefaultTrackSelector")
+                    .getDeclaredMethod("selectAllTracks", mtiCls, int[][][].class, int[].class,
+                            loader.loadClass("com.google.android.exoplayer2.trackselection.DefaultTrackSelector$Parameters"), periodCls);
+            Class<?> defCls = loader.loadClass("com.google.android.exoplayer2.trackselection.TrackSelection$Definition");
+            Object initialDefs = java.lang.reflect.Array.newInstance(defCls, 1);
+            Object defRes = rt.dispatchAfterHook(selAll, selector, new Object[]{mti, support, new int[]{0},
+                    selector.getClass().getMethod("getParameters").invoke(selector), period}, initialDefs);
+            Object chosenFmt = fHires;
+            if (defRes != null && java.lang.reflect.Array.getLength(defRes) > 0) {
+                Object def0 = java.lang.reflect.Array.get(defRes, 0);
+                if (def0 != null) {
+                    Object defGroup = def0.getClass().getField("group").get(def0);
+                    int[] defTracks = (int[]) def0.getClass().getField("tracks").get(def0);
+                    chosenFmt = tgCls.getMethod("getFormat", int.class).invoke(defGroup, defTracks[0]);
+                }
             }
-        }
-        Class<?> tsCls = loader.loadClass("com.google.android.exoplayer2.trackselection.TrackSelection");
-        Object tsArr = java.lang.reflect.Array.newInstance(tsCls, 1);
-        java.lang.reflect.Array.set(tsArr, 0, tsCls.getConstructor(fmtCls).newInstance(chosenFmt));
-        Object pair = loader.loadClass("android.util.Pair")
-                .getConstructor(Object.class, Object.class)
-                .newInstance(new Object[1], tsArr);
-        Method defSel = loader.loadClass("com.google.android.exoplayer2.trackselection.DefaultTrackSelector")
-                .getDeclaredMethod("selectTracks", mtiCls, int[][][].class, int[].class, periodCls);
-        rt.dispatchAfterHook(defSel, selector, new Object[]{mti, support, new int[]{0}, period}, pair);
-        rt.dispatchAfterObservation(selBefore, selector, new Object[]{capsArr, tga, period, tl});
+            Class<?> tsCls = loader.loadClass("com.google.android.exoplayer2.trackselection.TrackSelection");
+            Object tsArr = java.lang.reflect.Array.newInstance(tsCls, 1);
+            java.lang.reflect.Array.set(tsArr, 0, tsCls.getConstructor(fmtCls).newInstance(chosenFmt));
+            Object pair = loader.loadClass("android.util.Pair")
+                    .getConstructor(Object.class, Object.class)
+                    .newInstance(new Object[1], tsArr);
+            Method defSel = loader.loadClass("com.google.android.exoplayer2.trackselection.DefaultTrackSelector")
+                    .getDeclaredMethod("selectTracks", mtiCls, int[][][].class, int[].class, periodCls);
+            rt.dispatchAfterHook(defSel, selector, new Object[]{mti, support, new int[]{0}, period}, pair);
+            return null;
+        });
     }
 
     private static void testStreamSelectionDegradation() throws Exception {
@@ -672,8 +731,10 @@ public final class HostCompatibilityChecks {
     // 6b. Dynamic PlaybackQueueMediaSource.<init> capture & field synthesis
     // -------------------------------------------------------------------------
     private static void testDynamicPlaybackQueueMediaSourceReload() throws Exception {
-        // Case A: Observed 11-arg reordered ctor with unknown config + boolean flag
+        // Case A: Reordered constructor with extra settings and 1631's trailing snapshot provider
         Map<String, String> src1 = baseStreamSelectionStubs(true, false);
+        src1.put("com.apple.android.music.playback.player.error.NetworkSnapshotProvider",
+                "package com.apple.android.music.playback.player.error; public interface NetworkSnapshotProvider {}");
         src1.put("com.apple.android.music.playback.player.mediasource.PlaybackExtraConfig",
                 "package com.apple.android.music.playback.player.mediasource; public class PlaybackExtraConfig {}");
         src1.put("com.apple.android.music.playback.player.mediasource.PlaybackQueueMediaSource",
@@ -685,10 +746,13 @@ public final class HostCompatibilityChecks {
               + "  public final PlaybackExtraConfig extraConfig; public final boolean extraFlag;\n"
               + "  public final PlayerMediaItemPositionProvider positionProvider; public final int playbackState;\n"
               + "  public final MediaPlayer.ListenerDelegate listenerDelegate;\n"
+              + "  public final com.apple.android.music.playback.player.error.NetworkSnapshotProvider snapshotProvider;\n"
               + "  public PlaybackQueueMediaSource(PlaybackExtraConfig cfg, boolean flag, DrmManager dm,\n"
               + "      PlaybackQueueManager qm, PlaybackEventControl ec, PlayerMediaItemPositionProvider pp,\n"
               + "      MediaPlayer.ListenerDelegate ld, PlayerDataSourceFactory dsf,\n"
-              + "      MediaSourcePrepareListener pl, int playbackState, PlaybackAssetRequestManager arm) {\n"
+              + "      MediaSourcePrepareListener pl, int playbackState, PlaybackAssetRequestManager arm,\n"
+              + "      com.apple.android.music.playback.player.error.NetworkSnapshotProvider snapshot) {\n"
+              + "    this.snapshotProvider = snapshot;\n"
               + "    this.extraConfig = cfg; this.extraFlag = flag; this.positionProvider = pp;\n"
               + "    this.playbackState = playbackState; this.listenerDelegate = ld;\n"
               + "  }\n"
@@ -743,11 +807,13 @@ public final class HostCompatibilityChecks {
             Object origPosProv = Proxy.newProxyInstance(loader, new Class<?>[]{posProvCls}, (p, m, a) -> null);
             Object oldDelegate = delImplCls.getConstructor(empCls).newInstance(emp);
             Constructor<?> pqmsCtor = pqmsCls.getDeclaredConstructors()[0];
+            Class<?> snapshotType = loader.loadClass("com.apple.android.music.playback.player.error.NetworkSnapshotProvider");
+            Object snapshot = Proxy.newProxyInstance(loader, new Class<?>[]{snapshotType}, (p, m, a) -> null);
             Object[] origArgs = new Object[]{
                     origCfg, Boolean.TRUE, empCls.getField("drmManager").get(emp),
                     empCls.getField("playbackQueueManager").get(emp), empCls.getField("playbackEventControl").get(emp),
                     origPosProv, oldDelegate, empCls.getField("dataSourceFactory").get(emp),
-                    emp, Integer.valueOf(1), empCls.getField("assetRequestManager").get(emp)
+                    emp, Integer.valueOf(1), empCls.getField("assetRequestManager").get(emp), snapshot
             };
             Object oldSource = pqmsCtor.newInstance(origArgs);
             empCls.getField("mediaSource").set(emp, oldSource);
@@ -771,10 +837,13 @@ public final class HostCompatibilityChecks {
                     || pqmsCls.getField("listenerDelegate").get(replacement) == oldDelegate
                     || !exo.getClass().getField("prepared").getBoolean(exo)
                     || exo.getClass().getField("lastSource").get(exo) != replacement) {
-                throw new AssertionError("Observed 11-arg PlaybackQueueMediaSource reload failed");
+                throw new AssertionError("Observed PlaybackQueueMediaSource reload failed");
+            }
+            if (pqmsCls.getField("snapshotProvider").get(replacement) != snapshot) {
+                throw new AssertionError("Lost 1631 network snapshot provider on quality switch");
             }
             ss.close();
-            return 6;
+            return 7;
         }
     }
 
@@ -881,7 +950,7 @@ public final class HostCompatibilityChecks {
         public FakeHookRuntime(ClassLoader loader) { this.loader = loader; }
 
         public dev.amenhancer.plugin.api.PluginContext contextProxy() {
-            dev.amenhancer.plugin.api.PluginHooks reg = new dev.amenhancer.plugin.api.PluginHooks() {
+            dev.amenhancer.plugin.api.PluginHooks reg = new TestPluginHooks() {
                 @Override public dev.amenhancer.plugin.api.PluginRegistration observe(
                         Executable t, dev.amenhancer.plugin.api.PluginObserver obs) {
                     HookEntry e = new HookEntry(t, false, obs);
@@ -891,6 +960,12 @@ public final class HostCompatibilityChecks {
                 @Override public dev.amenhancer.plugin.api.PluginRegistration hook(
                         Executable t, boolean ex, dev.amenhancer.plugin.api.PluginHook h) {
                     HookEntry e = new HookEntry(t, ex, h);
+                    hooks.add(e);
+                    return () -> hooks.remove(e);
+                }
+                @Override public dev.amenhancer.plugin.api.PluginRegistration intercept(
+                        Executable t, boolean ex, dev.amenhancer.plugin.api.PluginInterceptor interceptor) {
+                    HookEntry e = new HookEntry(t, ex, interceptor);
                     hooks.add(e);
                     return () -> hooks.remove(e);
                 }

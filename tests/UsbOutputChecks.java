@@ -1,6 +1,7 @@
 package com.excent.audioenhancer;
 
 import android.media.AudioFormat;
+import dev.amenhancer.plugin.api.PluginChain;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -22,7 +23,104 @@ public final class UsbOutputChecks {
         return b0 | (b1 << 8) | (b2 << 16);
     }
 
-    public static void main(String[] args) {
+    private static class WriteChain implements PluginChain {
+        final Object[] args;
+        int calls;
+        WriteChain(Object... args) { this.args = args; }
+        @Override public java.lang.reflect.Executable getExecutable() { throw new AssertionError(); }
+        @Override public Object getThisObject() { throw new AssertionError(); }
+        @Override public Object getArg(int index) { return args[index]; }
+        @Override public Object[] getArgs() { return args.clone(); }
+        @Override public Object proceed() throws Throwable { return proceed(args); }
+        @Override public Object proceed(Object[] next) throws Throwable {
+            if (++calls != 1) throw new AssertionError("Repeated write");
+            return write(next);
+        }
+        Object write(Object[] next) throws Throwable { return next[1]; }
+    }
+
+    private static void checkWriteInterceptor() throws Throwable {
+        UsbWriteInterceptor usb = new UsbWriteInterceptor(UsbPcmConverter.Mode.FLOAT_TO_PCM_24_PACKED);
+        ByteBuffer src = ByteBuffer.allocateDirect(16).order(ByteOrder.LITTLE_ENDIAN);
+        src.putFloat(4, 0.5f).position(4);
+        WriteChain timestamped = new WriteChain(src, 12, 1, 123L) {
+            @Override Object write(Object[] next) throws Throwable {
+                check(next != args && next[0] != src && next[1].equals(9), "converted argument copy");
+                check(next[2].equals(1) && next[3].equals(123L), "mode and timestamp preserved");
+                check(readSignedLe24((ByteBuffer) next[0], 0) == 4194304, "starts at original position");
+                WriteChain nested = new WriteChain(next[0], next[1], next[2]) {
+                    @Override Object write(Object[] inner) {
+                        check(inner == args, "nested write delegates without converting twice");
+                        return 6;
+                    }
+                };
+                return usb.intercept(nested);
+            }
+        };
+        check(usb.intercept(timestamped).equals(8) && timestamped.calls == 1, "one partial downstream write");
+        check(src.position() == 12 && timestamped.args[1].equals(12), "advance only consumed input");
+
+        Throwable failure = new IllegalStateException("simulated device failure");
+        WriteChain failing = new WriteChain(src, 4, 0) {
+            @Override Object write(Object[] next) throws Throwable { throw failure; }
+        };
+        try {
+            usb.intercept(failing);
+            throw new AssertionError("Expected downstream failure");
+        } catch (Throwable thrown) {
+            check(thrown == failure && failing.calls == 1 && src.position() == 12, "propagate original error once");
+        }
+        for (int status : new int[]{0, -6}) {
+            WriteChain stopped = new WriteChain(src, 4, 0) {
+                @Override Object write(Object[] next) {
+                    check(next[1].equals(3), "conversion guard reset after failure");
+                    return status;
+                }
+            };
+            check(usb.intercept(stopped).equals(status) && src.position() == 12, "non-positive writes do not advance");
+        }
+        check(usb.intercept(new WriteChain(src, 4, 0)).equals(4) && !src.hasRemaining(), "write resumes normally");
+    }
+
+    private static void checkBuilderInterceptor() throws Throwable {
+        int[] size = {16};
+        Object track = new Object();
+        WriteChain success = new WriteChain() {
+            @Override Object write(Object[] args) {
+                check(size[0] == 24, "conversion active during build");
+                return track;
+            }
+        };
+        Object result = UsbOutput34.buildConverted(success, () -> size[0] = 24, () -> size[0] = 16,
+                (value, failure) -> check(value == track && failure == null, "only completed track registered"));
+        check(result == track && success.calls == 1 && size[0] == 16, "successful build restores reusable builder");
+
+        RuntimeException error = new IllegalStateException("simulated host rejection");
+        for (boolean rejectSetter : new boolean[]{false, true}) {
+            WriteChain failure = new WriteChain() {
+                @Override Object write(Object[] args) { throw error; }
+            };
+            int[] completed = {0};
+            try {
+                UsbOutput34.buildConverted(failure, () -> {
+                    size[0] = 24;
+                    if (rejectSetter) throw error;
+                }, () -> size[0] = 16, (value, cause) -> {
+                    check(value == null && cause == error, "failed build never registers a track");
+                    completed[0]++;
+                    throw new IllegalArgumentException("cleanup failure");
+                });
+                throw new AssertionError("lost builder failure");
+            } catch (IllegalStateException actual) {
+                check(actual == error && size[0] == 16, "original failure and builder state preserved");
+                check(completed[0] == 1 && failure.calls == (rejectSetter ? 0 : 1), "single creation cleanup");
+            }
+        }
+    }
+
+    public static void main(String[] args) throws Throwable {
+        checkBuilderInterceptor();
+        checkWriteInterceptor();
         // 1. Format selection and priority
         check(UsbPcmConverter.selectConversion(AudioFormat.ENCODING_PCM_16BIT, AudioFormat.ENCODING_PCM_16BIT)
                 == UsbPcmConverter.Mode.NONE, "16->16 NONE");

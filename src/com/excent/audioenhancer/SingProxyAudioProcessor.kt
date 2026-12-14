@@ -23,11 +23,27 @@ import java.nio.ByteOrder
  * already active to guarantee zero double processing.
  */
 internal class SingProxyAudioProcessor(
-    private val processor: SingAudioProcessor,
+    processor: SingAudioProcessor,
     private val audioProcessorInterface: Class<*>,
     private val audioFormatClass: Class<*>,
-    private val isNativeVocalsActive: () -> Boolean
+    @Volatile private var isNativeVocalsActive: () -> Boolean
 ) : InvocationHandler {
+
+    // A configured sink can outlive the module. Leave it a transparent pass-through
+    // until its next setup, without retaining the old controller or inference engine.
+    @Volatile private var processor: SingAudioProcessor? = processor
+    fun detach() {
+        processor = null
+        isNativeVocalsActive = { true }
+    }
+
+    companion object {
+        fun retired(value: Any?): Boolean {
+            if (value == null || !Proxy.isProxyClass(value.javaClass)) return false
+            val handler = Proxy.getInvocationHandler(value) as? SingProxyAudioProcessor ?: return false
+            return handler.processor == null
+        }
+    }
 
     private val emptyBuffer: ByteBuffer = ByteBuffer.allocateDirect(0).order(ByteOrder.nativeOrder())
     private val notSetFormat: Any = audioFormatClass.getField("NOT_SET").get(null)!!
@@ -92,7 +108,7 @@ internal class SingProxyAudioProcessor(
             PcmOutput.isSupportedEncoding(configuredEncoding)
 
     fun isActiveNow(): Boolean =
-        processor.isEnabled && !isNativeVocalsActive() && isConfiguredStereo()
+        processor?.isEnabled == true && !isNativeVocalsActive() && isConfiguredStereo()
 
     fun createAudioFormat(sampleRate: Int, channelCount: Int, encoding: Int): Any? {
         return try {
@@ -132,7 +148,7 @@ internal class SingProxyAudioProcessor(
                     out.flip()
                     return null
                 }
-                processor.processDirect(
+                processor?.processDirect(
                     inputBuffer = buf,
                     sampleRate = configuredSampleRate,
                     channelCount = configuredChannelCount,
@@ -144,13 +160,13 @@ internal class SingProxyAudioProcessor(
             "queueEndOfStream" -> {
                 inputEnded = true
                 if (isActiveNow()) {
-                    processor.onEndOfStream()
+                    processor?.onEndOfStream()
                 }
                 null
             }
             "getOutput" -> {
                 if (isActiveNow() && !outputBuffer.hasRemaining()) {
-                    processor.drainPendingDirect(
+                    processor?.drainPendingDirect(
                         sampleRate = configuredSampleRate,
                         channelCount = configuredChannelCount,
                         encoding = configuredEncoding,
@@ -167,14 +183,14 @@ internal class SingProxyAudioProcessor(
                 } else if (!isActiveNow()) {
                     !outputBuffer.hasRemaining()
                 } else {
-                    !outputBuffer.hasRemaining() && processor.isEnded()
+                    !outputBuffer.hasRemaining() && processor?.isEnded() != false
                 }
             }
             "flush" -> {
                 outputBuffer = emptyBuffer
                 inputEnded = false
                 if (isActiveNow()) {
-                    processor.reset()
+                    processor?.reset()
                 }
                 null
             }
@@ -185,8 +201,8 @@ internal class SingProxyAudioProcessor(
                 configuredSampleRate = -1
                 configuredChannelCount = -1
                 configuredEncoding = -1
-                if (processor.isEnabled && !isNativeVocalsActive()) {
-                    processor.reset()
+                if (processor?.isEnabled == true && !isNativeVocalsActive()) {
+                    processor?.reset()
                 }
                 null
             }

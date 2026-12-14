@@ -16,7 +16,7 @@ final class PlaybackSession {
     static final long UNSET_WINDOW_SEQ = Long.MIN_VALUE;
     private static final int MAX_PREPARED_PERIODS = 16;
     private static final int MAX_RECENT_FORMATS = 16;
-    static final String DEFAULT_RECORD = "等待下一首在线歌曲选轨";
+    static final String DEFAULT_RECORD = "播放下一首在线歌曲时生效";
 
     enum ControlMode {
         NATIVE,
@@ -406,6 +406,7 @@ final class PlaybackSession {
     private boolean switching;
     private boolean awaitingReloadSelection;
     private long activeReloadToken = 0L;
+    private long singReloadToken = -1L;
     private FormatInfo selectedFormat;
     private FormatInfo actualFormat;
     private String lastSelectionRecord = DEFAULT_RECORD;
@@ -428,7 +429,7 @@ final class PlaybackSession {
                 preparedPeriods.clear();
                 recentFormats.clear();
                 hostSwitchAvailable = false;
-                hostSwitchUnavailableReason = "选轨入口未启用";
+                hostSwitchUnavailableReason = "音质切换未开启";
                 lastSelectionRecord = DEFAULT_RECORD;
                 changed = true;
             } else if ((!interactive && overrideState != ControlMode.NATIVE)
@@ -457,7 +458,7 @@ final class PlaybackSession {
     void setHostSwitchAvailability(boolean available, String reason) {
         Snapshot notify = null;
         synchronized (lock) {
-            String normalized = available ? null : (reason == null || reason.isEmpty() ? "当前无可用宿主切换接口" : reason);
+            String normalized = available ? null : (reason == null || reason.isEmpty() ? "当前版本的 Apple Music 不支持切换音质" : reason);
             if (this.hostSwitchAvailable != available || !Objects.equals(this.hostSwitchUnavailableReason, normalized)) {
                 this.hostSwitchAvailable = available;
                 this.hostSwitchUnavailableReason = normalized;
@@ -813,16 +814,16 @@ final class PlaybackSession {
         ReloadRequest req;
         synchronized (lock) {
             if (!active) {
-                return rejected(SwitchResult.Status.NOT_ACTIVE, "选轨入口未启用");
+                return rejected(SwitchResult.Status.NOT_ACTIVE, "音质切换未开启");
             }
             if (expectedSessionId <= NO_SESSION || expectedSessionId != this.sessionId) {
-                return rejected(SwitchResult.Status.STALE_SESSION, "当前播放条目已变更，菜单已过期");
+                return rejected(SwitchResult.Status.STALE_SESSION, "歌曲已切换，请重新打开音质菜单");
             }
             if (currentItem == null || !currentItem.isSong() || activeQueueId < 0) {
                 return rejected(SwitchResult.Status.UNSUPPORTED_ITEM, "当前没有可切换音质的歌曲");
             }
             if (mode == null || !availableModes.contains(mode)) {
-                return rejected(SwitchResult.Status.MODE_UNAVAILABLE, "当前歌曲没有可用的目标音质轨道");
+                return rejected(SwitchResult.Status.MODE_UNAVAILABLE, "这首歌没有所选音质的音轨");
             }
             if (!hostSwitchAvailable) {
                 return rejected(SwitchResult.Status.HOST_UNAVAILABLE, hostSwitchUnavailableReason);
@@ -830,7 +831,7 @@ final class PlaybackSession {
             if (overrideState == ControlMode.MANUAL && manualMode == mode && !switching) {
                 Snapshot snap = buildSnapshotLocked();
                 return new ReloadRequest(sessionId, activeReloadToken, activeQueueId, false,
-                        new SwitchResult(SwitchResult.Status.NO_OP, sessionId, snap, "当前已处于该手动音质"), null);
+                        new SwitchResult(SwitchResult.Status.NO_OP, sessionId, snap, "当前已使用此音质"), null);
             }
 
             OverrideSnapshot rollback = captureOverrideLocked();
@@ -851,7 +852,7 @@ final class PlaybackSession {
                 Snapshot snap = buildSnapshotLocked();
                 notify = snap;
                 req = new ReloadRequest(sessionId, activeReloadToken, activeQueueId, false,
-                        new SwitchResult(SwitchResult.Status.APPLIED, sessionId, snap, "已锁定本次手动音质：" + mode.label),
+                        new SwitchResult(SwitchResult.Status.APPLIED, sessionId, snap, "本次播放使用" + mode.label),
                         rollback);
             } else {
                 long token = ++reloadTokenSequence;
@@ -867,7 +868,7 @@ final class PlaybackSession {
                 Snapshot snap = buildSnapshotLocked();
                 notify = snap;
                 req = new ReloadRequest(sessionId, token, activeQueueId, true,
-                        new SwitchResult(SwitchResult.Status.APPLIED, sessionId, snap, "正在切换到：" + mode.label),
+                        new SwitchResult(SwitchResult.Status.APPLIED, sessionId, snap, "正在切换至" + mode.label),
                         rollback);
             }
         }
@@ -880,10 +881,10 @@ final class PlaybackSession {
         ReloadRequest req;
         synchronized (lock) {
             if (!active) {
-                return rejected(SwitchResult.Status.NOT_ACTIVE, "选轨入口未启用");
+                return rejected(SwitchResult.Status.NOT_ACTIVE, "音质切换未开启");
             }
             if (expectedSessionId <= NO_SESSION || expectedSessionId != this.sessionId) {
-                return rejected(SwitchResult.Status.STALE_SESSION, "当前播放条目已变更，菜单已过期");
+                return rejected(SwitchResult.Status.STALE_SESSION, "歌曲已切换，请重新打开音质菜单");
             }
             if (currentItem == null || !currentItem.isSong() || activeQueueId < 0) {
                 return rejected(SwitchResult.Status.UNSUPPORTED_ITEM, "当前没有正在播放的歌曲");
@@ -896,7 +897,7 @@ final class PlaybackSession {
                     && !switching) {
                 Snapshot snap = buildSnapshotLocked();
                 return new ReloadRequest(sessionId, activeReloadToken, activeQueueId, false,
-                        new SwitchResult(SwitchResult.Status.NO_OP, sessionId, snap, "当前已处于原生选轨"), null);
+                        new SwitchResult(SwitchResult.Status.NO_OP, sessionId, snap, "当前已使用默认音质"), null);
             }
 
             OverrideSnapshot rollback = captureOverrideLocked();
@@ -913,7 +914,7 @@ final class PlaybackSession {
             Snapshot snap = buildSnapshotLocked();
             notify = snap;
             req = new ReloadRequest(sessionId, token, activeQueueId, true,
-                    new SwitchResult(SwitchResult.Status.APPLIED, sessionId, snap, "已停止本次接管，正在恢复原生音质"),
+                    new SwitchResult(SwitchResult.Status.APPLIED, sessionId, snap, "正在恢复本次播放的默认音质"),
                     rollback);
         }
         if (notify != null) dispatch(notify);
@@ -926,17 +927,26 @@ final class PlaybackSession {
      * Dolby/auto/native strategy when Sing stops — without ever mutating persisted user settings.
      */
     ReloadRequest requestSingStereoMode(boolean enable, Settings.Route preferredAutoRoute) {
+        return requestSingStereoMode(enable, preferredAutoRoute, true);
+    }
+
+    void releaseSingForTransition() {
+        requestSingStereoMode(false, null, false);
+    }
+
+    private ReloadRequest requestSingStereoMode(boolean enable, Settings.Route preferredAutoRoute,
+                                                boolean allowReload) {
         Snapshot notify = null;
         ReloadRequest req;
         synchronized (lock) {
             if (!active) {
-                return rejected(SwitchResult.Status.NOT_ACTIVE, "选轨服务未启用，无法协调杜比音轨");
+                return rejected(SwitchResult.Status.NOT_ACTIVE, "暂时无法切换至立体声");
             }
             if (enable) {
                 if (singStereoOnly && !isPlayingDolbyLocked()) {
                     Snapshot snap = buildSnapshotLocked();
                     return new ReloadRequest(sessionId, activeReloadToken, activeQueueId, false,
-                            new SwitchResult(SwitchResult.Status.NO_OP, sessionId, snap, "人声分离立体声保护已生效"), null);
+                            new SwitchResult(SwitchResult.Status.NO_OP, sessionId, snap, "人声分离正在使用立体声"), null);
                 }
                 if (currentItem == null || !currentItem.isSong() || activeQueueId < 0) {
                     singStereoOnly = true;
@@ -947,7 +957,7 @@ final class PlaybackSession {
                     Snapshot snap = buildSnapshotLocked();
                     notify = snap;
                     req = new ReloadRequest(sessionId, activeReloadToken, activeQueueId, false,
-                            new SwitchResult(SwitchResult.Status.NO_OP, sessionId, snap, "人声分离已就绪，播放歌曲时将自动避开杜比全景声"), null);
+                            new SwitchResult(SwitchResult.Status.NO_OP, sessionId, snap, "人声分离已就绪，播放时将使用立体声"), null);
                 } else if (!isPlayingDolbyLocked()) {
                     singStereoOnly = true;
                     singForcedStereoOnCurrentSession = false;
@@ -970,7 +980,7 @@ final class PlaybackSession {
                         notify = snap;
                         req = new ReloadRequest(sessionId, activeReloadToken, activeQueueId, false,
                                 new SwitchResult(SwitchResult.Status.MODE_UNAVAILABLE, sessionId, snap,
-                                        "当前曲目未找到可用的普通立体声音轨，已中止人声分离以保持正常播放"), null);
+                                        "这首歌没有可用的立体声音轨，无法开启人声分离"), null);
                     } else if (!hostSwitchAvailable) {
                         singStereoOnly = false;
                         singForcedStereoOnCurrentSession = false;
@@ -989,6 +999,7 @@ final class PlaybackSession {
                         singStereoOnly = true;
                         singForcedStereoOnCurrentSession = true;
                         singTargetStereoMode = bestStereo;
+                        singReloadToken = token;
                         switching = true;
                         awaitingReloadSelection = true;
                         activeReloadToken = token;
@@ -1005,10 +1016,16 @@ final class PlaybackSession {
                 if (!singStereoOnly && !singForcedStereoOnCurrentSession) {
                     Snapshot snap = buildSnapshotLocked();
                     return new ReloadRequest(sessionId, activeReloadToken, activeQueueId, false,
-                            new SwitchResult(SwitchResult.Status.NO_OP, sessionId, snap, "未处于人声分离立体声覆盖状态"), null);
+                            new SwitchResult(SwitchResult.Status.NO_OP, sessionId, snap, "当前使用原有音质设置"), null);
                 }
                 OverrideSnapshot rollback = captureOverrideLocked();
-                boolean shouldRestoreAtmos = singForcedStereoOnCurrentSession
+                // The two decks already have their tracks. Never rebuild either during a fade.
+                if (!allowReload && singReloadToken == activeReloadToken && awaitingReloadSelection) {
+                    activeReloadToken = ++reloadTokenSequence;
+                    awaitingReloadSelection = false;
+                    switching = false;
+                }
+                boolean shouldRestoreAtmos = allowReload && singForcedStereoOnCurrentSession
                         && currentItem != null && currentItem.isSong() && activeQueueId >= 0
                         && hostSwitchAvailable
                         && (availableModes.isEmpty() || availableModes.contains(Mode.ATMOS));
@@ -1031,7 +1048,7 @@ final class PlaybackSession {
                     notify = snap;
                     req = new ReloadRequest(sessionId, token, activeQueueId, true,
                             new SwitchResult(SwitchResult.Status.APPLIED, sessionId, snap,
-                                    "人声分离已关闭，正在恢复原有杜比音轨策略"),
+                                    "人声分离已关闭，正在恢复杜比全景声"),
                             rollback);
                 } else {
                     revision++;
@@ -1039,7 +1056,7 @@ final class PlaybackSession {
                     notify = snap;
                     req = new ReloadRequest(sessionId, activeReloadToken, activeQueueId, false,
                             new SwitchResult(SwitchResult.Status.NO_OP, sessionId, snap,
-                                    "人声分离已关闭，已恢复原有音轨选择策略"),
+                                    "人声分离已关闭，已恢复原有音质设置"),
                             null);
                 }
             }
@@ -1105,7 +1122,7 @@ final class PlaybackSession {
             }
             Snapshot snap = notify != null ? notify : buildSnapshotLocked();
             failed = new SwitchResult(SwitchResult.Status.HOST_UNAVAILABLE, snap.sessionId, snap,
-                    reason == null || reason.isEmpty() ? "宿主重载失败，未能切换音轨" : reason);
+                    reason == null || reason.isEmpty() ? "无法切换音质，请重试" : reason);
         }
         if (notify != null) dispatch(notify);
         return failed;
@@ -1227,15 +1244,15 @@ final class PlaybackSession {
         boolean canSwitch = false;
         String reason = null;
         if (!active) {
-            reason = "选轨入口未启用";
+            reason = "音质切换未开启";
         } else if (currentItem == null || activeQueueId < 0) {
             reason = "当前没有正在播放的歌曲";
         } else if (!currentItem.isSong()) {
-            reason = "当前条目不是音频歌曲，不支持音质切换";
+            reason = "当前内容不支持切换音质";
         } else if (availableModes.isEmpty()) {
-            reason = "当前歌曲尚未捕获实际可选音轨，请切歌或重新点播后再试";
+            reason = "尚未获取可用音轨，请重新播放后再试";
         } else if (!hostSwitchAvailable) {
-            reason = hostSwitchUnavailableReason != null ? hostSwitchUnavailableReason : "当前无可用宿主切换接口";
+            reason = hostSwitchUnavailableReason != null ? hostSwitchUnavailableReason : "当前版本的 Apple Music 不支持切换音质";
         } else {
             canSwitch = true;
         }

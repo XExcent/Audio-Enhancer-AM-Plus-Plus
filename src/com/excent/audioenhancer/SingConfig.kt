@@ -27,11 +27,11 @@ data class SingConfig(
     val catalogVersion: Int = 3
 ) {
     enum class HardwareTarget(val key: String, val label: String) {
-        AUTO("AUTO", "自动选择（优先 NPU / GPU）"),
-        NPU("NPU", "高通 QNN / Hexagon NPU"),
-        GPU("GPU", "GPU 加速（MNN OpenCL/Vulkan）"),
+        AUTO("AUTO", "自动"),
+        NPU("NPU", "NPU"),
+        GPU("GPU", "GPU"),
         NNAPI("NNAPI", "Android NNAPI"),
-        CPU("CPU", "CPU 回退（XNNPACK / NEON）");
+        CPU("CPU", "CPU");
 
         companion object {
             @JvmStatic

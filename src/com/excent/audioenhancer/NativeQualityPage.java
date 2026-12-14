@@ -15,7 +15,7 @@ import java.util.function.BooleanSupplier;
  */
 final class NativeQualityPage implements AutoCloseable {
     private static final String MODEL = "com.apple.android.music.settings2.model.";
-    static final String NOTICE = "该选项已被音质增强插件接管";
+    static final String NOTICE = "请在「音质增强」插件中调整此设置";
 
     private final PluginContext context;
     private final BooleanSupplier active;

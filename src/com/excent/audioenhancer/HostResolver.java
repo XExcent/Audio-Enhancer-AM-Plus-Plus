@@ -67,6 +67,20 @@ final class HostResolver {
             this.secondaryField = secondaryField;
         }
 
+        void requestHls(Object instance) throws IllegalAccessException {
+            Field field = resolveAudioField(instance);
+            if (field == null) return;
+            if (field.getType() == List.class) {
+                // 1631 stores HQ/HLS as singleton lists. Never replace the video list,
+                // mutate a shared default, or change an unfamiliar host format.
+                if (Collections.singletonList("HQ").equals(field.get(instance))) {
+                    field.set(instance, Collections.singletonList("HLS"));
+                }
+            } else {
+                field.set(instance, new String[]{"HLS"});
+            }
+        }
+
         Field resolveAudioField(Object instance) throws IllegalAccessException {
             if (audioFlavorField != null) return audioFlavorField;
             if (secondaryField == null) return null;
@@ -181,7 +195,24 @@ final class HostResolver {
         }
     }
 
+    static final String LYRICS_PAGE = "com.apple.android.music.player.fragment.PlayerLyricsViewFragment";
+    static final String VOCAL_CONTROL = "com.apple.android.music.common.views.VocalAttenuationControl";
+
+    static final class LyricsTargets {
+        String start, cancel, click, touch;
+        int timerId;
+    }
+
+    LyricsTargets resolveLyricsControls() {
+        synchronized (scanLock) {
+            ensureNames();
+            if (names != null && names.lyrics == null) invalidateCacheAndRescan();
+            return names == null ? null : names.lyrics;
+        }
+    }
+
     private static final class ResolvedNames {
+        LyricsTargets lyrics;
         String selectorClass;
         String selectorChooseMethod;
         String selectorQualityMethod;
@@ -234,6 +265,13 @@ final class HostResolver {
             put(p, "navClass", navClass);
             put(p, "navMethod", navMethod);
             put(p, "dialogClass", dialogClass);
+            if (lyrics != null) {
+                p.setProperty("lyrics.timer", Integer.toString(lyrics.timerId));
+                put(p, "lyrics.start", lyrics.start);
+                put(p, "lyrics.cancel", lyrics.cancel);
+                put(p, "lyrics.click", lyrics.click);
+                put(p, "lyrics.touch", lyrics.touch);
+            }
             return p;
         }
 
@@ -264,6 +302,15 @@ final class HostResolver {
             n.navClass = emptyToNull(p.getProperty("navClass"));
             n.navMethod = emptyToNull(p.getProperty("navMethod"));
             n.dialogClass = emptyToNull(p.getProperty("dialogClass"));
+            if (p.containsKey("lyrics.timer")) {
+                n.lyrics = new LyricsTargets();
+                try { n.lyrics.timerId = Integer.parseInt(p.getProperty("lyrics.timer")); }
+                catch (NumberFormatException corrupt) { return null; }
+                n.lyrics.start = p.getProperty("lyrics.start");
+                n.lyrics.cancel = p.getProperty("lyrics.cancel");
+                n.lyrics.click = p.getProperty("lyrics.click");
+                n.lyrics.touch = p.getProperty("lyrics.touch");
+            }
             return n;
         }
 
@@ -547,7 +594,12 @@ final class HostResolver {
         }
         List<Field> stringArrayFields = new ArrayList<>(2);
         for (Field f : cls.getDeclaredFields()) {
-            if (!Modifier.isStatic(f.getModifiers()) && f.getType() == String[].class) {
+            if (Modifier.isStatic(f.getModifiers())) continue;
+            if (f.getType() == List.class && f.getName().equals(preferredField)) {
+                f.setAccessible(true);
+                return new DownloadFlavorTarget(ctor, f, null);
+            }
+            if (f.getType() == String[].class) {
                 f.setAccessible(true);
                 stringArrayFields.add(f);
             }
@@ -934,10 +986,64 @@ final class HostResolver {
             }
         }
 
+        result.lyrics = findLyricsTargets(images);
         if (result.badgeBaseClass != null) {
             resolvePlayerBadgeDetails(result, images);
         }
         return result;
+    }
+
+    // Resolve the host's own timer pair, not a fixed duration or obfuscated method names.
+    private static LyricsTargets findLyricsTargets(List<DexImage> images) {
+        LyricsTargets out = new LyricsTargets();
+        DexClassInfo page = findClassAcrossDexes(images, "L" + LYRICS_PAGE.replace('.', '/') + ";");
+        if (page == null) return out;
+        DexClassInfo parent = findClassAcrossDexes(images, page.superDescriptor);
+        if (parent == null) return out;
+        Map<Integer, String> starts = new HashMap<>(), stops = new HashMap<>();
+        for (DexMethodInfo m : parent.methods) {
+            if (!"()V".equals(m.proto) || Modifier.isStatic(m.access)) continue;
+            LyricsCode code = m.image.lyricsCode(m.codeOffset);
+            for (int id : code.ids) {
+                if (code.calls.contains("sendMessageDelayed")) starts.put(id, m.name);
+                if (code.calls.contains("removeMessages")) stops.put(id, m.name);
+            }
+        }
+        starts.keySet().retainAll(stops.keySet());
+        if (starts.size() != 1) return out;
+        out.timerId = starts.keySet().iterator().next();
+        out.start = starts.get(out.timerId);
+        out.cancel = stops.get(out.timerId);
+        out.click = findLyricsListener(images, page, "onCreateView", "onClick", "showAsDropDown");
+        DexClassInfo vocal = findClassAcrossDexes(images, "L" + VOCAL_CONTROL.replace('.', '/') + ";");
+        if (vocal != null) out.touch = findLyricsListener(images, vocal, null, "onTouch", "onTouchEvent");
+        return out;
+    }
+
+    private static String findLyricsListener(List<DexImage> images, DexClassInfo owner,
+                                             String setup, String callback, String call) {
+        Set<String> candidates = new LinkedHashSet<>();
+        for (DexMethodInfo m : owner.methods) {
+            if (setup == null || setup.equals(m.name))
+                candidates.addAll(m.image.lyricsCode(m.codeOffset).created);
+        }
+        String match = null;
+        for (String type : candidates) {
+            if (!type.startsWith(owner.descriptor.substring(0, owner.descriptor.lastIndexOf('/') + 1))) continue;
+            DexClassInfo listener = findClassAcrossDexes(images, type);
+            if (listener == null) continue;
+            for (DexMethodInfo m : listener.methods) {
+                if (!callback.equals(m.name) || !m.image.lyricsCode(m.codeOffset).calls.contains(call)) continue;
+                if (match != null) return null;
+                match = descriptorToClassName(type);
+            }
+        }
+        return match;
+    }
+
+    private static final class LyricsCode {
+        final Set<Integer> ids = new LinkedHashSet<>();
+        final Set<String> calls = new LinkedHashSet<>(), created = new LinkedHashSet<>();
     }
 
     private static void resolvePlayerBadgeDetails(ResolvedNames result, List<DexImage> images) {
@@ -1366,6 +1472,7 @@ final class HostResolver {
             int minimalSeekBarIdx = findTypeIndex(MINIMAL_SEEK_BAR);
             int viewDataBindingIdx = findTypeIndex(VIEW_DATA_BINDING);
             int stringArrayIdx = findTypeIndex("[Ljava/lang/String;");
+            int listIdx = findTypeIndex("Ljava/util/List;");
             int voidIdx = findTypeIndex("V");
             int intIdx = findTypeIndex("I");
             int pairIdx = findTypeIndex("Lkotlin/Pair;");
@@ -1431,12 +1538,14 @@ final class HostResolver {
                 int vmCnt = readUleb128(pos);
 
                 int fIdx = 0;
+                int staticLists = 0;
                 for (int j = 0; j < sfCnt; j++) {
                     fIdx += readUleb128(pos);
                     readUleb128(pos);
+                    if ((buf.getShort(fieldOff + fIdx * 8 + 2) & 0xFFFF) == listIdx) staticLists++;
                 }
 
-                int strArrCount = 0;
+                int strArrCount = 0, instanceLists = 0;
                 boolean hasMinimalSeekBar = false;
                 boolean extendsVdb = superIdx == viewDataBindingIdx && viewDataBindingIdx >= 0;
 
@@ -1446,6 +1555,7 @@ final class HostResolver {
                     readUleb128(pos);
                     int fTypeIdx = buf.getShort(fieldOff + fIdx * 8 + 2) & 0xFFFF;
                     if (fTypeIdx == stringArrayIdx) strArrCount++;
+                    if (fTypeIdx == listIdx) instanceLists++;
                     if (extendsVdb && fTypeIdx == minimalSeekBarIdx && minimalSeekBarIdx >= 0) {
                         hasMinimalSeekBar = true;
                     }
@@ -1514,13 +1624,15 @@ final class HostResolver {
                     out.selectorChooseMethod = chooseMethodName;
                     if (intZeroCnt == 1) out.selectorQualityMethod = qualityMethodName;
                 }
-                if (out.flavorClass == null && strArrCount == 2 && hasZeroVoidCtor) {
+                boolean listFlavors = instanceLists == 2 && staticLists == 3 && strArrCount == 0;
+                if (out.flavorClass == null && (strArrCount == 2 || listFlavors) && hasZeroVoidCtor) {
                     if (codeReferencesAnyString(zeroVoidCtorCode, "HIGH_QUALITY", "LOSSLESS", "HIGH_RES_LOSSLESS")) {
                         String classDesc = getType(typeIdx);
-                        out.flavorClass = descriptorToClassName(classDesc);
+                        String flavorType = listFlavors ? "Ljava/util/List;" : "[Ljava/lang/String;";
                         List<DexFieldRef> writes = extractFieldWrites(zeroVoidCtorCode, classDesc);
                         for (int k = writes.size() - 1; k >= 0; k--) {
-                            if ("[Ljava/lang/String;".equals(writes.get(k).type)) {
+                            if (flavorType.equals(writes.get(k).type)) {
+                                out.flavorClass = descriptorToClassName(classDesc);
                                 out.flavorField = writes.get(k).name;
                                 break;
                             }
@@ -1620,6 +1732,26 @@ final class HostResolver {
                 list.add(getType(buf.getShort(ifacesOff + 4 + i * 2) & 0xFFFF));
             }
             return list;
+        }
+
+        LyricsCode lyricsCode(int codeOff) {
+            LyricsCode result = new LyricsCode();
+            int count = codeInsnSize(codeOff), start = codeOff + 16;
+            for (int pc = 0; pc + 1 < count; ) {
+                int offset = start + pc * 2;
+                int unit = buf.getShort(offset) & 0xffff, op = unit & 0xff;
+                int index = buf.getShort(offset + 2) & 0xffff;
+                if (op == 0x14 && pc + 2 < count) { // const
+                    int value = buf.getInt(offset + 2);
+                    if ((value >>> 24) == 0x7f) result.ids.add(value);
+                } else if (op == 0x22) { // new-instance
+                    result.created.add(getType(index));
+                } else if ((op == 0x6e || op == 0x74) && index < methodCount) { // invoke-virtual[/range]
+                    result.calls.add(getString(buf.getInt(methodOff + index * 8 + 4)));
+                }
+                pc += dalvikInsnWidth(start, count, pc, unit);
+            }
+            return result;
         }
 
         int codeInsnSize(int codeOff) {

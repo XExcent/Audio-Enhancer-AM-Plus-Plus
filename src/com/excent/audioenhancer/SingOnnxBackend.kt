@@ -427,15 +427,11 @@ class SingBackendFactory(
         val plan = SingBackendPlanner.planFallbackChain(config.hardwareTarget, version, profile)
         val threads = SingConfig.clampThreads(config.cpuThreads)
 
-        // Ensure required native runtime libraries are present and loaded.
+        // Backend warm-up must be offline, including after the system clears the cache.
+        check(runtimeManager.loadMnnLibrary() && runtimeManager.loadDspLibraries()) { "缺少 DSP 或 MNN 运行库" }
         if (version.isOnnx) {
-            val wantQnn = plan.any {
-                it == SingBackendPlanner.ProviderAttempt.QNN_HTP_STRICT ||
-                    it == SingBackendPlanner.ProviderAttempt.QNN_HTP_PARTITIONED
-            }
-            runtimeManager.ensureOnnxReady(requireQnn = wantQnn)
-        } else {
-            runtimeManager.ensureDspReady()
+            if (SingBackendPlanner.ProviderAttempt.QNN_HTP_STRICT in plan) runtimeManager.loadQnnLibraries()
+            runtimeManager.loadOnnxLibraries()
         }
 
         val errors = ArrayList<String>()

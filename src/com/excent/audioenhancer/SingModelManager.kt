@@ -71,8 +71,7 @@ class SingModelManager(
 
     fun deleteModel(version: SingModelVersion): Boolean {
         val file = modelFile(version)
-        val tmp = File(modelsDir, "${version.fileName}.tmp")
-        tmp.delete()
+        val tmp = File.createTempFile("sing-model-", ".tmp", modelsDir)
         return !file.exists() || file.delete()
     }
 
@@ -114,7 +113,7 @@ class SingModelManager(
                         bytesDownloaded = done,
                         totalBytes = total,
                         fraction = frac * 0.92f,
-                        stage = "正在下载 ${version.fileName}"
+                        stage = "正在下载模型（${version.shortDisplayTitle}）"
                     )
                 )
             }
@@ -125,7 +124,7 @@ class SingModelManager(
                     bytesDownloaded = tmp.length(),
                     totalBytes = version.sizeBytes.takeIf { it > 0L } ?: tmp.length(),
                     fraction = 0.95f,
-                    stage = "正在校验 SHA-256 完整性..."
+                    stage = "正在校验模型文件…"
                 )
             )
             val integrity = SingModelCatalog.verifyIntegrity(tmp, version)
@@ -140,9 +139,7 @@ class SingModelManager(
                     }
                 )
             }
-            if (target.exists() && !target.delete()) {
-                throw IOException("无法覆盖旧模型文件: ${target.name}")
-            }
+            if (cancelFlag.get()) throw IOException("下载已取消")
             if (!tmp.renameTo(target)) {
                 throw IOException("无法保存已校验的模型文件: ${target.name}")
             }
@@ -299,5 +296,5 @@ class SingModelManager(
     }
 
     private fun formatMb(bytes: Long): String =
-        if (bytes <= 0L) "未知大小" else String.format("%.1f MB", bytes.toDouble() / (1024.0 * 1024.0))
+        if (bytes <= 0L) "未知大小" else String.format("%.1f MB", bytes / 1_000_000.0)
 }

@@ -15,8 +15,11 @@ import android.os.Handler;
 import android.os.Looper;
 
 import dev.amenhancer.plugin.api.PluginCall;
+import dev.amenhancer.plugin.api.PluginChain;
+import java.util.function.BiConsumer;
 import dev.amenhancer.plugin.api.PluginContext;
 import dev.amenhancer.plugin.api.PluginHook;
+import dev.amenhancer.plugin.api.PluginInterceptor;
 import dev.amenhancer.plugin.api.PluginObservation;
 import dev.amenhancer.plugin.api.PluginObserver;
 
@@ -46,14 +49,14 @@ final class UsbOutput34 implements UsbOutput {
     /** Media tracks seen by the play hook; true while play() is in flight. Weak so released tracks vanish. */
     private final Map<AudioTrack, Boolean> tracks = new WeakHashMap<>();
     /** Converted tracks currently open; write hooks stay alive until every converted track releases. */
-    private final Map<AudioTrack, TrackConversion> conversions = new WeakHashMap<>();
+    private final Map<AudioTrack, UsbWriteInterceptor> conversions = new WeakHashMap<>();
     private final Map<AudioTrack.Builder, BuilderState> builders = new WeakHashMap<>();
     private final Set<AudioTrack> routed = Collections.newSetFromMap(new WeakHashMap<>());
     private final HookGroup playbackHooks = new HookGroup();
     private final HookGroup writeHooks = new HookGroup();
     private final ThreadLocal<Deque<PendingCreation>> pendingCreations = ThreadLocal.withInitial(ArrayDeque::new);
-    private final ThreadLocal<PendingWrite> activeWrite = new ThreadLocal<>();
-    private boolean enabled, closed, refreshing, dirty, mixerListening, hookFailed, writeHooksInstalled;
+    private volatile boolean enabled, closed;
+    private boolean refreshing, dirty, mixerListening, hookFailed, writeHooksInstalled;
     /** Our live request, with the preference that existed before it so it can be put back. */
     private Request applied;
     /** Last request the system refused; not retried until device, attributes or format change. */
@@ -88,17 +91,6 @@ final class UsbOutput34 implements UsbOutput {
         }
     }
 
-    private static final class TrackConversion {
-        final UsbPcmConverter.Mode mode;
-        final int sourceEncoding;
-        ByteBuffer scratch;
-
-        TrackConversion(UsbPcmConverter.Mode mode, int sourceEncoding) {
-            this.mode = mode;
-            this.sourceEncoding = sourceEncoding;
-        }
-    }
-
     private static final class BuilderState {
         AudioAttributes attributes;
         AudioFormat format;
@@ -108,27 +100,10 @@ final class UsbOutput34 implements UsbOutput {
     }
 
     private static final class PendingCreation {
-        static final PendingCreation EMPTY = new PendingCreation(null, 0);
+        static final PendingCreation EMPTY = new PendingCreation(null);
         final UsbPcmConverter.Mode mode;
-        final int sourceEncoding;
 
-        PendingCreation(UsbPcmConverter.Mode mode, int sourceEncoding) {
-            this.mode = mode;
-            this.sourceEncoding = sourceEncoding;
-        }
-    }
-
-    private static final class PendingWrite {
-        final ByteBuffer src;
-        final int origPos;
-        final int requestedInput;
-        final UsbPcmConverter.Mode mode;
-        int depth;
-
-        PendingWrite(ByteBuffer src, int origPos, int requestedInput, UsbPcmConverter.Mode mode) {
-            this.src = src;
-            this.origPos = origPos;
-            this.requestedInput = requestedInput;
+        PendingCreation(UsbPcmConverter.Mode mode) {
             this.mode = mode;
         }
     }
@@ -137,13 +112,11 @@ final class UsbOutput34 implements UsbOutput {
         final AudioFormat format;
         final int bufferSize;
         final UsbPcmConverter.Mode mode;
-        final int sourceEncoding;
 
-        PreparedTrack(AudioFormat format, int bufferSize, UsbPcmConverter.Mode mode, int sourceEncoding) {
+        PreparedTrack(AudioFormat format, int bufferSize, UsbPcmConverter.Mode mode) {
             this.format = format;
             this.bufferSize = bufferSize;
             this.mode = mode;
-            this.sourceEncoding = sourceEncoding;
         }
     }
 
@@ -242,7 +215,11 @@ final class UsbOutput34 implements UsbOutput {
         Deque<PendingCreation> deque = pendingCreations.get();
         PendingCreation pending = deque.pollFirst();
         if (deque.isEmpty()) pendingCreations.remove();
-        if (pending == null || pending.mode == null || pending.mode == UsbPcmConverter.Mode.NONE) return;
+        finishCreatedTrack(pending, created, error);
+    }
+
+    private void finishCreatedTrack(PendingCreation pending, Object created, Throwable error) {
+        if (closed || pending == null || pending.mode == null || pending.mode == UsbPcmConverter.Mode.NONE) return;
         if (error != null) {
             runtime.log("USB converted AudioTrack creation failed", error);
             synchronized (this) {
@@ -259,7 +236,8 @@ final class UsbOutput34 implements UsbOutput {
         }
         if (created instanceof AudioTrack) {
             synchronized (conversionLock) {
-                conversions.put((AudioTrack) created, new TrackConversion(pending.mode, pending.sourceEncoding));
+                if (closed) return;
+                conversions.put((AudioTrack) created, new UsbWriteInterceptor(pending.mode));
             }
         }
     }
@@ -285,7 +263,7 @@ final class UsbOutput34 implements UsbOutput {
                                         (AudioFormat) args[1],
                                         (Integer) args[2]);
                                 if (prep != null) {
-                                    pending = new PendingCreation(prep.mode, prep.sourceEncoding);
+                                    pending = new PendingCreation(prep.mode);
                                     if (prep.mode != UsbPcmConverter.Mode.NONE) {
                                         args[1] = prep.format;
                                         args[2] = prep.bufferSize;
@@ -311,57 +289,71 @@ final class UsbOutput34 implements UsbOutput {
         observeBuilderSetter("setTransferMode", int.class, Integer.class,
                 (state, arg) -> state.transferMode = (Integer) arg);
 
-        playbackHooks.add(runtime.getHooks().hook(
-                AudioTrack.Builder.class.getDeclaredMethod("build"),
-                false,
-                new PluginHook() {
-                    @Override public void before(PluginCall call) {
-                        PendingCreation pending = PendingCreation.EMPTY;
-                        try {
-                            Object recv = call.getReceiver();
-                            if (!(recv instanceof AudioTrack.Builder)) return;
-                            AudioTrack.Builder builder = (AudioTrack.Builder) recv;
-                            AudioAttributes attrs;
-                            AudioFormat fmt;
-                            int bufSize;
-                            int transferMode;
-                            synchronized (conversionLock) {
-                                BuilderState state = builders.get(builder);
-                                if (state == null) return;
-                                attrs = state.attributes;
-                                fmt = state.format;
-                                bufSize = state.bufferSize;
-                                transferMode = state.transferMode;
-                            }
-                            if (transferMode != AudioTrack.MODE_STREAM || attrs == null || fmt == null) return;
-                            PreparedTrack prep = prepareTrackCreation(attrs, fmt, Math.max(0, bufSize));
-                            if (prep == null) return;
-                            pending = new PendingCreation(prep.mode, prep.sourceEncoding);
-                            if (prep.mode != UsbPcmConverter.Mode.NONE) {
-                                synchronized (conversionLock) {
-                                    builderStateLocked(builder).adjusting = true;
-                                }
-                                try {
-                                    builder.setAudioFormat(prep.format);
-                                    if (bufSize > 0 && prep.bufferSize > 0) {
-                                        builder.setBufferSizeInBytes(prep.bufferSize);
-                                    }
-                                } finally {
-                                    synchronized (conversionLock) {
-                                        BuilderState state = builders.get(builder);
-                                        if (state != null) state.adjusting = false;
-                                    }
-                                }
-                            }
-                        } finally {
-                            pendingCreations.get().push(pending);
-                        }
+        playbackHooks.add(runtime.getHooks().intercept(
+                AudioTrack.Builder.class.getDeclaredMethod("build"), false, chain -> {
+                    AudioTrack.Builder builder = (AudioTrack.Builder) chain.getThisObject();
+                    AudioAttributes attrs;
+                    AudioFormat format;
+                    int size;
+                    synchronized (conversionLock) {
+                        BuilderState state = builders.get(builder);
+                        boolean eligible = state != null && !state.adjusting
+                                && state.transferMode == AudioTrack.MODE_STREAM;
+                        attrs = eligible ? state.attributes : null;
+                        format = eligible ? state.format : null;
+                        size = eligible ? state.bufferSize : 0;
                     }
+                    if (attrs == null || format == null) return chain.proceed();
+                    PreparedTrack prep = prepareTrackCreation(attrs, format, Math.max(0, size));
+                    if (prep == null || prep.mode == UsbPcmConverter.Mode.NONE) return chain.proceed();
 
-                    @Override public void after(PluginCall call) {
-                        finishCreatedTrack(call.getResult(), call.getThrowable());
-                    }
+                    // Each invocation owns its conversion. A nested constructor has a
+                    // separate before/after stack and cannot consume the builder state.
+                    PendingCreation pending = new PendingCreation(prep.mode);
+                    boolean resize = size > 0 && prep.bufferSize > 0 && size != prep.bufferSize;
+                    return buildConverted(chain,
+                            () -> adjustBuilder(builder, prep.format, resize ? prep.bufferSize : 0),
+                            () -> {
+                                try { adjustBuilder(builder, format, resize ? size : 0); }
+                                catch (RuntimeException error) { runtime.log("USB builder restore failed", error); }
+                            },
+                            (track, error) -> finishCreatedTrack(pending, track, error));
                 }));
+    }
+
+    static Object buildConverted(PluginChain chain, Runnable apply, Runnable restore,
+                                 BiConsumer<Object, Throwable> finish) throws Throwable {
+        Object track;
+        try {
+            apply.run();
+            track = chain.proceed();
+        } catch (Throwable failure) {
+            try { finish.accept(null, failure); }
+            catch (RuntimeException cleanup) {
+                if (cleanup != failure) failure.addSuppressed(cleanup);
+            }
+            throw failure;
+        } finally {
+            restore.run();
+        }
+        finish.accept(track, null);
+        return track;
+    }
+
+    private void adjustBuilder(AudioTrack.Builder builder, AudioFormat format, int size) {
+        synchronized (conversionLock) {
+            BuilderState state = builders.get(builder);
+            if (state != null) state.adjusting = true;
+        }
+        try {
+            builder.setAudioFormat(format);
+            if (size > 0) builder.setBufferSizeInBytes(size);
+        } finally {
+            synchronized (conversionLock) {
+                BuilderState state = builders.get(builder);
+                if (state != null) state.adjusting = false;
+            }
+        }
     }
 
     private BuilderState builderStateLocked(AudioTrack.Builder builder) {
@@ -375,63 +367,20 @@ final class UsbOutput34 implements UsbOutput {
 
     private boolean ensureWriteHooks() {
         if (writeHooksInstalled) return true;
-        PluginHook writeHook = new PluginHook() {
-            @Override public void before(PluginCall call) {
-                if (closed) return;
-                PendingWrite current = activeWrite.get();
-                if (current != null) {
-                    current.depth++;
-                    return;
-                }
-                if (!(call.getReceiver() instanceof AudioTrack)) return;
-                AudioTrack track = (AudioTrack) call.getReceiver();
-                TrackConversion conv;
-                synchronized (conversionLock) {
-                    conv = conversions.get(track);
-                }
-                if (conv == null || conv.mode == UsbPcmConverter.Mode.NONE) return;
-                Object[] args = call.getArguments();
-                if (args == null || args.length < 2) return;
-                if (!(args[0] instanceof ByteBuffer) || !(args[1] instanceof Integer)) return;
-                ByteBuffer src = (ByteBuffer) args[0];
-                int sizeInBytes = (Integer) args[1];
-                if (sizeInBytes <= 0 || src.remaining() <= 0) return;
-
-                int origPos = src.position();
-                int requestedInput = Math.min(sizeInBytes, src.remaining());
-                ByteBuffer converted;
-                synchronized (conv) {
-                    converted = UsbPcmConverter.convert(conv.mode, src, requestedInput, conv.scratch);
-                    conv.scratch = converted;
-                }
-                activeWrite.set(new PendingWrite(src, origPos, requestedInput, conv.mode));
-                args[0] = converted;
-                args[1] = converted.remaining();
+        PluginInterceptor writeHook = chain -> {
+            Object track = chain.getThisObject();
+            if (closed || !(track instanceof AudioTrack)) return chain.proceed();
+            UsbWriteInterceptor conversion;
+            synchronized (conversionLock) {
+                conversion = conversions.get(track);
             }
-
-            @Override public void after(PluginCall call) {
-                PendingWrite pw = activeWrite.get();
-                if (pw == null) return;
-                if (pw.depth > 0) {
-                    pw.depth--;
-                    return;
-                }
-                activeWrite.remove();
-                if (call.getThrowable() != null) return;
-                Object res = call.getResult();
-                if (!(res instanceof Integer)) return;
-                int writtenOut = (Integer) res;
-                if (writtenOut <= 0) return;
-                int consumed = UsbPcmConverter.consumedInputBytes(pw.mode, writtenOut, pw.requestedInput);
-                pw.src.position(Math.min(pw.src.limit(), pw.origPos + consumed));
-                call.returnResult(consumed);
-            }
+            return conversion == null ? chain.proceed() : conversion.intercept(chain);
         };
         try {
-            writeHooks.add(runtime.getHooks().hook(
+            writeHooks.add(runtime.getHooks().intercept(
                     AudioTrack.class.getDeclaredMethod("write", ByteBuffer.class, int.class, int.class),
                     false, writeHook));
-            writeHooks.add(runtime.getHooks().hook(
+            writeHooks.add(runtime.getHooks().intercept(
                     AudioTrack.class.getDeclaredMethod("write", ByteBuffer.class, int.class, int.class, long.class),
                     false, writeHook));
             // Keep release observed while converted tracks stay open after Bit-perfect is switched off mid-track.
@@ -528,7 +477,7 @@ final class UsbOutput34 implements UsbOutput {
                 return null;
             }
             if (selected.mode == UsbPcmConverter.Mode.NONE) {
-                return new PreparedTrack(format, bufferSize, UsbPcmConverter.Mode.NONE, format.getEncoding());
+                return new PreparedTrack(format, bufferSize, UsbPcmConverter.Mode.NONE);
             }
             if (!ensureWriteHooks()) return null;
             AudioFormat converted = new AudioFormat.Builder(format)
@@ -542,7 +491,7 @@ final class UsbOutput34 implements UsbOutput {
             }
             int targetBuf = UsbPcmConverter.targetBufferSize(
                     selected.mode, bufferSize, format.getChannelCount(), minBytes);
-            return new PreparedTrack(converted, targetBuf, selected.mode, format.getEncoding());
+            return new PreparedTrack(converted, targetBuf, selected.mode);
         }
     }
 
@@ -682,7 +631,7 @@ final class UsbOutput34 implements UsbOutput {
         if (runtime.getApplication().checkSelfPermission(Manifest.permission.MODIFY_AUDIO_SETTINGS)
                 != PackageManager.PERMISSION_GRANTED) {
             restore();
-            publish(false, "Apple Music 缺少修改音频设置权限");
+            publish(false, "Apple Music 没有修改音频设置的权限。");
             return;
         }
         boolean anyUsb = false, anyPerfect = false;
@@ -693,23 +642,23 @@ final class UsbOutput34 implements UsbOutput {
         }
         if (!anyUsb) {
             restore();
-            publish(false, "未连接 USB 音频设备，请接入小尾巴");
+            publish(false, "未检测到 USB 音频设备，请检查连接。");
             return;
         }
         if (!anyPerfect) {
             restore();
-            publish(false, "系统未向已连接的 USB 设备提供 Bit-perfect 模式");
+            publish(false, "已连接的 USB 设备暂不支持逐比特输出。");
             return;
         }
         if (!enabled) {
             restore();
             rejected = null;
-            publish(true, "已检测到支持 Bit-perfect 的 USB 设备，开启后将在播放时申请原样输出");
+            publish(true, "已连接支持逐比特输出的 USB 设备。");
             return;
         }
         if (hookFailed) {
             restore();
-            publish(true, "无法监听 Apple Music 播放，Bit-perfect 未生效，详情见插件日志");
+            publish(true, "无法获取 Apple Music 的播放状态，逐比特输出未生效。");
             return;
         }
         AudioTrack current = null;
@@ -726,7 +675,7 @@ final class UsbOutput34 implements UsbOutput {
             if (output == null || !usb(output)) continue;
             if (current != null) {
                 restore();
-                publish(true, "多个音频流同时播放，等待单路输出后申请原样输出");
+                publish(true, "多个音频流正在播放。恢复单路播放后将重试。");
                 return;
             }
             current = track;
@@ -735,13 +684,13 @@ final class UsbOutput34 implements UsbOutput {
         if (current == null) {
             restore();
             rejected = null;
-            publish(true, "已开启，将在 Apple Music 下次开始播放时申请原样输出");
+            publish(true, "下次开始播放时将请求逐比特输出。");
             return;
         }
         List<AudioMixerAttributes> formats = perfectFormats(device);
         if (formats.isEmpty()) {
             restore();
-            publish(false, "当前 USB 输出设备未提供 Bit-perfect 模式");
+            publish(false, "当前 USB 设备暂不支持逐比特输出。");
             return;
         }
         AudioFormat actual = current.getFormat();
@@ -755,31 +704,31 @@ final class UsbOutput34 implements UsbOutput {
                     ? selectBestMixerAttributes(device, actual) : null;
             if (fallback != null && rejected != null
                     && rejected.same(current.getAudioAttributes(), device, fallback.mixer)) {
-                publish(true, "系统拒绝本次 Bit-perfect 请求，当前使用系统默认输出");
+                publish(true, "系统未接受逐比特输出请求，正在使用默认输出。");
             } else if (fallback != null) {
-                publish(true, "设备支持原样输出，当前音轨使用 Float PCM，切歌或重新播放后将尝试对齐 · "
+                publish(true, "当前音轨为浮点 PCM，切歌或重新播放时将重试 · "
                         + actual.getSampleRate() + " Hz");
             } else {
-                publish(true, "设备支持原样输出，但本次音频格式不匹配 · " + actual.getSampleRate() + " Hz");
+                publish(true, "当前音频格式不支持逐比特输出 · " + actual.getSampleRate() + " Hz");
             }
             return;
         }
         AudioAttributes attributes = current.getAudioAttributes();
         if (!requestMixerAttributes(attributes, device, matched)) {
-            publish(true, "系统拒绝本次 Bit-perfect 请求，当前使用系统默认输出");
+            publish(true, "系统未接受逐比特输出请求，正在使用默认输出。");
             return;
         }
         AudioMixerAttributes preference = manager.getPreferredMixerAttributes(attributes, device);
         if (!matched.equals(preference)) {
             // Someone else changed it; do not fight back, and restore() will leave theirs alone.
-            publish(true, "原样输出请求已被系统或其他设置更改，等待重新播放");
+            publish(true, "系统输出设置已更改，请重新播放。");
             return;
         }
         AudioDeviceInfo route = current.getRoutedDevice();
         String progress = route != null && route.getId() == device.getId()
-                ? "系统已接受原样输出请求，USB 路由与输出格式已匹配"
-                : "系统已接受原样输出请求，等待 USB 路由确认";
-        TrackConversion conv;
+                ? "系统已接受逐比特输出请求，USB 设备和音频格式匹配"
+                : "系统已接受逐比特输出请求，正在确认输出设备";
+        UsbWriteInterceptor conv;
         synchronized (conversionLock) {
             conv = conversions.get(current);
         }

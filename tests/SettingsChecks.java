@@ -13,6 +13,9 @@ public final class SettingsChecks {
 
     public static void main(String[] args) throws IOException {
         Settings defaults = Settings.defaults();
+        Settings controls = Settings.decode(defaults.withSwitch(Settings.Feature.KEEP_LYRICS_CONTROLS, true).encode());
+        check(controls.enabled(Settings.Feature.KEEP_LYRICS_CONTROLS) && !controls.enabled(Settings.Feature.SING),
+                "lyrics controls setting persists independently of Sing");
         for (Settings.Feature feature : Settings.Feature.values()) {
             check(!defaults.checked(feature), "default " + feature);
             Settings only = defaults.withSwitch(feature, true);
@@ -54,6 +57,27 @@ public final class SettingsChecks {
                 + "QUICK_ANIMATION=true\nFAST_ANIMATION=true\n";
         Settings legacyAnimDecoded = Settings.decode(legacyAnimV2.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
         check(legacyAnimDecoded.checked(Settings.Feature.QUALITY), "legacy animation keys ignored safely");
+
+        // In 1.3.x the standalone switch and the native audio tier had the same name.
+        String previous = new String(applied.withSwitch(Settings.Feature.SING, true)
+                .withSwitch(Settings.Feature.TOAST, true).encode(),
+                java.nio.charset.StandardCharsets.ISO_8859_1).replace("KEEP_LYRICS_CONTROLS=false", "") + "ATMOS=true\n";
+        Settings upgraded = Settings.decode(previous.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
+        check(upgraded.enabled(Settings.Feature.TOAST), "existing track notification setting is retained");
+        Settings both = Settings.decode(upgraded.withSwitch(Settings.Feature.KEEP_LYRICS_CONTROLS, true).encode());
+        check(both.enabled(Settings.Feature.TOAST) && both.enabled(Settings.Feature.KEEP_LYRICS_CONTROLS),
+                "both other settings can be enabled");
+        check(both.withSwitch(Settings.Feature.TOAST, false).enabled(Settings.Feature.KEEP_LYRICS_CONTROLS),
+                "disabling track notifications leaves lyrics controls enabled");
+        check(!upgraded.checked(Settings.Feature.KEEP_LYRICS_CONTROLS),
+                "lyrics controls remain off for existing users");
+        check(upgraded.enabled(Settings.Feature.QUALITY) && upgraded.enabled(Settings.Feature.SING)
+                && upgraded.enabled(Settings.Feature.BIT_PERFECT), "upgrade preserves independent modules");
+        java.util.Properties rewritten = new java.util.Properties();
+        rewritten.load(new java.io.ByteArrayInputStream(upgraded.encode()));
+        check(!rewritten.containsKey("ATMOS"), "retired module switch is not saved again");
+        check(Settings.decode(upgraded.encode()).effective(Settings.Scene.CELLULAR).active()
+                .equals(List.of(Mode.ATMOS, Mode.LOSSLESS)), "upgrade preserves native tier order and inheritance");
 
         Settings glassOn = defaults.withSwitch(Settings.Feature.MENU, true)
                 .withSwitch(Settings.Feature.LIQUID_GLASS_MENU, true);

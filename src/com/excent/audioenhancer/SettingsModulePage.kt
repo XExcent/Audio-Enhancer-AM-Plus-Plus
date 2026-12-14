@@ -69,7 +69,7 @@ import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 private const val FAST_MENU_SUMMARY =
-    "长按播放器中的音质标识，快速打开音质选择菜单。支持滑动选择或点击选择，无需进入完整音质菜单。"
+    "长按音质标识后，滑动或点按即可切换本次播放的音质。"
 
 @Composable
 internal fun QualityModulePage(
@@ -111,8 +111,7 @@ internal fun QualityModulePage(
     val qualityEnabled = saved.checked(Settings.Feature.QUALITY)
     val same = draft.same(scene)
     val route = draft.effective(scene)
-    val softwareAtmos = scene != Settings.Scene.DOWNLOAD && plugin.atmosController()?.state?.config?.takeover == true
-    val showAtmos = dolbySnapshot.isNativeDolbySupported || softwareAtmos
+    val showAtmos = dolbySnapshot.isNativeDolbySupported
     val visibleOrder = remember(route, showAtmos) { route.visibleOrder(showAtmos) }
     val visibleActiveCount = remember(route, showAtmos) { route.active(showAtmos).size }
     val hasChanges = !sameRoutes(draft, saved)
@@ -169,7 +168,7 @@ internal fun QualityModulePage(
         ) {
             item("master") {
                 ModuleMasterSection(
-                    summary = "按网络与下载场景自定义音质回退顺序与档位",
+                    summary = "分别设置蜂窝网络、Wi-Fi 和下载时的音质优先顺序。",
                     checked = qualityEnabled,
                     enabled = !busy && drag.tier == null,
                     status = status,
@@ -204,7 +203,7 @@ internal fun QualityModulePage(
                 SmallTitle(text = "网络与下载")
                 Card(Modifier.fillMaxWidth()) {
                     OverlayDropdownPreference(
-                        title = "选择网络制式 / 下载",
+                        title = "使用场景",
                         items = scenes.map { it.label },
                         selectedIndex = scenes.indexOf(scene),
                         enabled = controlsEnabled && drag.tier == null,
@@ -215,8 +214,8 @@ internal fun QualityModulePage(
                     )
                     if (scene != Settings.Scene.WIFI) {
                         SwitchPreference(
-                            title = "与 Wi-Fi 流播放相同",
-                            summary = "使用 Wi-Fi 的音质顺序与开关",
+                            title = "沿用 Wi-Fi 设置",
+                            summary = "同步使用 Wi-Fi 的音质选择和排序。",
                             checked = same,
                             enabled = controlsEnabled && drag.tier == null,
                             onCheckedChange = { checked ->
@@ -228,12 +227,12 @@ internal fun QualityModulePage(
                 }
             }
             item("route") {
-                SmallTitle(text = "音质回退路线")
+                SmallTitle(text = "音质优先顺序")
                 SettingsNoticeText(
                     text = when {
-                        !qualityEnabled -> "启用音质选择增强后可编辑各场景音质顺序与开关。"
-                        same -> "当前采用 Wi-Fi 排序。关闭上方开关后可单独调整。"
-                        else -> "从上到下依次尝试。长按左侧三横手柄拖动排序；关闭的音质移至末尾。"
+                        !qualityEnabled -> "开启「音质选择增强」后即可调整。"
+                        same -> "如需单独调整，请关闭「沿用 Wi-Fi 设置」。"
+                        else -> "从上到下依次尝试已开启的音质。按住左侧的三条横线可拖动排序，关闭的音质将移至末尾。"
                     },
                 )
                 Card(Modifier.fillMaxWidth()) {
@@ -375,25 +374,20 @@ internal fun QualityModulePage(
                     }
                 }
             }
-            if (softwareAtmos && !dolbySnapshot.isNativeDolbySupported) {
-                item("software-atmos-notice") {
-                    SettingsNoticeText(text = "空间音频由 OpenJOC 渲染。将它排在已启用的立体声音质之前可优先使用，关闭后此网络不接管。请保留一种立体声音质用于回退。")
-                }
-            }
             if (!showAtmos) {
                 item("dolby-capability-notice") {
                     SettingsNoticeText(
                         text = if (dolbySnapshot.isUnknown) {
-                            "当前无法可靠确认原生 Dolby Atmos 能力，已隐藏空间音频选项并保留 Apple Music 原生行为（不删除已保存的配置）。"
+                            "暂时无法确认是否支持杜比全景声。已隐藏该选项，原设置保留。"
                         } else {
-                            "当前设备或音频路径不支持原生 Dolby Atmos，已隐藏空间音频选项（不删除已保存的配置）。"
+                            "当前设备或输出方式不支持杜比全景声。已隐藏该选项，原设置保留。"
                         },
                     )
                 }
             }
             item("save-help") {
                 SettingsNoticeText(
-                    text = "路线修改仅暂存在本页，点击确定后保存全部场景。关闭本模块或离开页面将丢弃未保存的修改。流播放在后续选轨时应用，下载在新任务选轨时应用。全部关闭或没有匹配音轨时，播放会停止，下载会失败。",
+                    text = "点按「保存」应用所有场景的更改。离开页面或关闭此功能会放弃未保存的更改。\n新设置在下次选择音轨或开始新下载时生效。若未开启任何音质或没有匹配的音轨，播放将停止，下载可能失败。",
                 )
             }
         }
@@ -433,7 +427,7 @@ internal fun QualityModulePage(
                     }
                 },
             ) {
-                Text(if (savingRoutes) "正在保存" else "确定")
+                Text(if (savingRoutes) "正在保存…" else "保存")
             }
         }
     }
@@ -472,7 +466,7 @@ internal fun UsbModulePage(
 
     ModulePageContainer(nestedScroll = nestedScroll, bottomPadding = bottomPadding, wide = wide) {
         ModuleMasterSection(
-            summary = "管理外接 USB 音频设备检测与逐比特输出选项",
+            summary = "检测已连接的 USB 音频设备，并管理输出方式。",
             checked = usbEnabled,
             enabled = !runner.busy,
             status = runner.status,
@@ -484,13 +478,13 @@ internal fun UsbModulePage(
                 if (usbEnabled) "正在检测 USB 音频设备" else "启用 USB 音频输出后可配置"
             }
             val summaryText = if (usbEnabled && bitPerfectChecked && !usbStatus.supported) {
-                "$statusLine\n当前设备或系统不支持，可手动关闭此开关。"
+                "$statusLine\n此设置暂未生效。"
             } else {
                 statusLine
             }
             SwitchPreference(
-                title = "Bit-perfect 逐比特输出",
-                summary = "在 Android 14 及以上，会在音轨创建前请求与播放格式匹配的逐比特混音器，并将高解析 Float PCM 无损对齐为 USB DAC 原生支持的 24/32-bit 整数格式。系统、驱动或设备可能影响输出，部分组合会出现无声或音量异常。\n$summaryText",
+                title = "逐比特输出（Bit-perfect）",
+                summary = "需要 Android 14 或更高版本及兼容的 USB 音频设备。播放时会向系统请求逐比特输出，实际效果取决于系统、驱动和设备。如遇无声或音量异常，请关闭此选项。\n$summaryText",
                 checked = bitPerfectChecked,
                 enabled = bitPerfectEnabled,
                 onCheckedChange = { next ->
@@ -517,7 +511,7 @@ internal fun MenuModulePage(
 
     ModulePageContainer(nestedScroll = nestedScroll, bottomPadding = bottomPadding, wide = wide) {
         ModuleMasterSection(
-            summary = "管理播放器音质标识与快捷音质菜单入口",
+            summary = "自定义播放器中的音质标识和菜单打开方式。",
             checked = menuEnabled,
             enabled = !runner.busy,
             status = runner.status,
@@ -527,7 +521,7 @@ internal fun MenuModulePage(
         Card(Modifier.fillMaxWidth()) {
             SwitchPreference(
                 title = "扩展音质标识",
-                summary = "在播放器中扩展显示当前音轨的音质标识信息",
+                summary = "在播放器中显示当前音轨的更多音频规格。",
                 checked = runner.saved.checked(Settings.Feature.EXTENDED_BADGE),
                 enabled = menuEnabled && !runner.busy,
                 onCheckedChange = {
@@ -536,11 +530,11 @@ internal fun MenuModulePage(
                 },
             )
         }
-        SmallTitle(text = "快捷音质选择")
+        SmallTitle(text = "打开菜单的方式")
         Card(Modifier.fillMaxWidth()) {
             SwitchPreference(
-                title = "快捷音质选择",
-                summary = "点击播放器中的音质标识时打开快捷音质选择菜单",
+                title = "点按打开完整菜单",
+                summary = "点按音质标识，查看可用音轨和音频规格。",
                 checked = runner.saved.checked(Settings.Feature.QUICK_MENU),
                 enabled = menuEnabled && !runner.busy,
                 onCheckedChange = {
@@ -549,10 +543,9 @@ internal fun MenuModulePage(
                 },
             )
         }
-        SmallTitle(text = "更快的音质选择")
         Card(Modifier.fillMaxWidth()) {
             SwitchPreference(
-                title = "更快的音质选择",
+                title = "长按快速切换",
                 summary = FAST_MENU_SUMMARY,
                 checked = runner.saved.checked(Settings.Feature.FAST_MENU),
                 enabled = menuEnabled && !runner.busy,
@@ -566,7 +559,7 @@ internal fun MenuModulePage(
         Card(Modifier.fillMaxWidth()) {
             SwitchPreference(
                 title = "液态玻璃菜单",
-                summary = "开启后优先复用 Kifranei 媒体插件的弹窗玻璃与按钮样式，未启用时跟随 AM++ 液态玻璃（支持常规与清透样式），不可用时回退至 Miuix 或原生样式",
+                summary = "优先沿用 Kifranei 的菜单样式，其次使用 AM++ 液态玻璃。不支持时使用默认样式。",
                 checked = runner.saved.checked(Settings.Feature.LIQUID_GLASS_MENU),
                 enabled = menuEnabled && !runner.busy,
                 onCheckedChange = {
@@ -579,7 +572,7 @@ internal fun MenuModulePage(
 }
 
 @Composable
-internal fun ToastModulePage(
+internal fun OtherSettingsPage(
     plugin: QualityPlugin,
     toast: SettingsToastPresenter,
     bottomPadding: Dp,
@@ -587,25 +580,33 @@ internal fun ToastModulePage(
     wide: Boolean,
     onSettingsChanged: () -> Unit,
 ) {
-    val runner = rememberSwitchRunner(plugin, Settings.Feature.TOAST, toast, onSettingsChanged)
-    val toastEnabled = runner.saved.checked(Settings.Feature.TOAST)
+    val track = rememberSwitchRunner(plugin, Settings.Feature.TOAST, toast, onSettingsChanged)
+    val lyrics = rememberSwitchRunner(plugin, Settings.Feature.KEEP_LYRICS_CONTROLS, toast, onSettingsChanged)
 
     ModulePageContainer(nestedScroll = nestedScroll, bottomPadding = bottomPadding, wide = wide) {
-        ModuleMasterSection(
-            summary = "切歌或音轨切换时显示当前音质与音频规格提示",
-            checked = toastEnabled,
-            enabled = !runner.busy,
-            status = runner.status,
-            onCheckedChange = { runner.toggle(Settings.Feature.TOAST, it) },
-        )
-        SettingsNoticeText(
-            text = "仅控制播放音轨提示开关，不影响音质选择增强、USB 音频输出或音质选择菜单。",
-        )
+        Card(Modifier.fillMaxWidth()) {
+            SwitchPreference(
+                title = "音轨提示",
+                summary = "切换歌曲或音轨时，短暂显示当前音质和音频规格。",
+                checked = track.saved.checked(Settings.Feature.TOAST),
+                enabled = !track.busy,
+                onCheckedChange = { track.toggle(Settings.Feature.TOAST, it) },
+            )
+            SwitchPreference(
+                title = "操作时保持播放控件显示",
+                summary = "在歌词页打开翻译菜单或调节人声时，播放控件不会自动隐藏。关闭菜单或松开滑块后重新计时。",
+                checked = lyrics.saved.checked(Settings.Feature.KEEP_LYRICS_CONTROLS),
+                enabled = !lyrics.busy,
+                onCheckedChange = { lyrics.toggle(Settings.Feature.KEEP_LYRICS_CONTROLS, it) },
+            )
+        }
+        if (track.status.isNotBlank()) SettingsNoticeText(text = "音轨提示 · ${track.status}", isError = true)
+        if (lyrics.status.isNotBlank()) SettingsNoticeText(text = "歌词页播放控件 · ${lyrics.status}", isError = true)
     }
 }
 
 @Stable
-internal class ModuleSwitchRunner(
+private class ModuleSwitchRunner(
     private val plugin: QualityPlugin,
     private val mainFeature: Settings.Feature,
     private val toast: SettingsToastPresenter,
@@ -633,7 +634,7 @@ internal class ModuleSwitchRunner(
 }
 
 @Composable
-internal fun rememberSwitchRunner(
+private fun rememberSwitchRunner(
     plugin: QualityPlugin,
     mainFeature: Settings.Feature,
     toast: SettingsToastPresenter,
@@ -646,7 +647,7 @@ internal fun rememberSwitchRunner(
 }
 
 @Composable
-internal fun ModulePageContainer(
+private fun ModulePageContainer(
     nestedScroll: NestedScrollConnection,
     bottomPadding: Dp,
     wide: Boolean,
@@ -670,7 +671,7 @@ internal fun ModulePageContainer(
 }
 
 @Composable
-internal fun ModuleMasterSection(
+private fun ModuleMasterSection(
     summary: String,
     checked: Boolean,
     enabled: Boolean,

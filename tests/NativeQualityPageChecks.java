@@ -93,7 +93,7 @@ public final class NativeQualityPageChecks {
             Object atmosRow = audioRows.get(1);
             Object crossFadeRow = audioRows.get(2);
             ok("音频质量".equals(linkCls.getField("b").get(qualityRow)), "audio quality title kept");
-            ok("该选项已被音质增强插件接管".equals(linkCls.getField("c").get(qualityRow)), "audio quality shows takeover notice");
+            ok("请在「音质增强」插件中调整此设置".equals(linkCls.getField("c").get(qualityRow)), "audio quality shows takeover notice");
             ok(!linkCls.getField("d").getBoolean(qualityRow), "audio quality row disabled");
             ok(linkCls.getField("j").get(qualityRow) == null, "audio quality onClick cleared");
             ok("无损".equals(linkCls.getField("e").get(qualityRow)), "audio quality trailing value preserved");
@@ -102,7 +102,7 @@ public final class NativeQualityPageChecks {
                     && !linkCls.getField("i").getBoolean(qualityRow), "link mask bits preserved");
 
             ok("空间音频".equals(toggleCls.getField("c").get(atmosRow)), "atmos toggle title kept");
-            ok("该选项已被音质增强插件接管".equals(toggleCls.getField("d").get(atmosRow)), "atmos toggle shows takeover notice");
+            ok("请在「音质增强」插件中调整此设置".equals(toggleCls.getField("d").get(atmosRow)), "atmos toggle shows takeover notice");
             ok(!toggleCls.getField("e").getBoolean(atmosRow), "atmos toggle disabled");
             ok(toggleCls.getField("b").getBoolean(atmosRow), "atmos checked state preserved");
             ok(toggleCls.getField("f").get(atmosRow) != null, "atmos onChanged kept non-null");
@@ -113,7 +113,7 @@ public final class NativeQualityPageChecks {
             List<?> dlRows = (List<?>) catCls.getField("c").get(dlCat);
             Object dlAtmosRow = dlRows.get(0);
             ok("下载空间音频".equals(toggleCls.getField("c").get(dlAtmosRow)), "download atmos title kept");
-            ok("该选项已被音质增强插件接管".equals(toggleCls.getField("d").get(dlAtmosRow)), "download atmos shows takeover notice");
+            ok("请在「音质增强」插件中调整此设置".equals(toggleCls.getField("d").get(dlAtmosRow)), "download atmos shows takeover notice");
             ok(!toggleCls.getField("e").getBoolean(dlAtmosRow), "download atmos toggle disabled");
 
             // 2. Active 2nd-level takeover (Lossless ON: 1 toggle + 3 links)
@@ -126,7 +126,7 @@ public final class NativeQualityPageChecks {
                     () -> subMethod.invoke(subVm, action, action, action));
             ok(subResultOn.size() == 1, "2nd-level returns 1 category");
             Object subCatOn = subResultOn.get(0);
-            ok("该选项已被音质增强插件接管".equals(catCls.getField("d").get(subCatOn)),
+            ok("请在「音质增强」插件中调整此设置".equals(catCls.getField("d").get(subCatOn)),
                     "2nd-level category footer shows takeover notice");
             List<?> subRowsOn = (List<?>) catCls.getField("c").get(subCatOn);
             ok(subRowsOn.size() == 4, "2nd-level Lossless-ON has 4 disabled rows");
@@ -154,7 +154,7 @@ public final class NativeQualityPageChecks {
                     new Object[]{action, action, action},
                     () -> subMethod.invoke(subVm, action, action, action));
             Object subCatOff = subResultOff.get(0);
-            ok("该选项已被音质增强插件接管".equals(catCls.getField("d").get(subCatOff)),
+            ok("请在「音质增强」插件中调整此设置".equals(catCls.getField("d").get(subCatOff)),
                     "2nd-level Lossless-OFF footer shows takeover notice");
             List<?> subRowsOff = (List<?>) catCls.getField("c").get(subCatOff);
             ok(subRowsOff.size() == 2, "2nd-level Lossless-OFF has 2 disabled rows");
@@ -240,7 +240,7 @@ public final class NativeQualityPageChecks {
             }
 
             dev.amenhancer.plugin.api.PluginContext contextProxy() {
-                dev.amenhancer.plugin.api.PluginHooks hooks = new dev.amenhancer.plugin.api.PluginHooks() {
+                dev.amenhancer.plugin.api.PluginHooks hooks = new TestPluginHooks() {
                     @Override
                     public dev.amenhancer.plugin.api.PluginRegistration observe(
                             Executable target, dev.amenhancer.plugin.api.PluginObserver observer) {
