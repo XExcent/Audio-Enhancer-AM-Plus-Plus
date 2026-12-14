@@ -37,7 +37,7 @@ public final class QualityPlugin extends AmppPlugin {
     private volatile Settings config = Settings.defaults();
     private final EnumMap<Settings.Feature, String> errors = new EnumMap<>(Settings.Feature.class);
     private QualityTakeover quality;
-    private UsbOutput usb;
+    private AudioOutputController usb;
     private PlaybackNotifications notifications;
     private StreamSelection selection;
     private MenuIntegration menu;
@@ -96,13 +96,49 @@ public final class QualityPlugin extends AmppPlugin {
     }
 
     synchronized UsbOutput.Status usbStatus() {
-        return usb == null ? new UsbOutput.Status(false, "USB 音频输出已关闭") : usb.status();
+        return usb == null ? new UsbOutput.Status(false, "音频输出已关闭") : usb.bitPerfectStatus();
     }
 
     synchronized AutoCloseable observeUsbStatus(Consumer<UsbOutput.Status> observer) {
-        if (usb != null) return usb.observe(observer);
+        if (usb != null) return usb.observeBitPerfectStatus(observer);
         observer.accept(usbStatus());
         return () -> {};
+    }
+
+    synchronized UsbOutput.Status usbExclusiveStatus() {
+        return usb == null ? new UsbOutput.Status(false, "音频输出已关闭") : usb.exclusiveStatus();
+    }
+
+    synchronized AutoCloseable observeUsbExclusiveStatus(Consumer<UsbOutput.Status> observer) {
+        if (usb != null) return usb.observeExclusiveStatus(observer);
+        observer.accept(usbExclusiveStatus());
+        return () -> {};
+    }
+
+    synchronized UsbExclusiveConfig usbExclusiveConfig() {
+        if (usb != null) return usb.exclusiveConfig();
+        return runtime == null
+                ? UsbExclusiveConfig.defaults()
+                : new UsbExclusiveConfig.Store(runtime.getDataDirectory()).read();
+    }
+
+    synchronized String updateUsbExclusiveConfig(UsbExclusiveConfig next) {
+        if (closed) return "设置页面已关闭";
+        if (usb != null) {
+            return usb.updateExclusiveConfig(next) ? "已更新硬件音量设置" : "保存设置失败，请重试";
+        }
+        if (runtime == null) return "设置尚未就绪";
+        try {
+            new UsbExclusiveConfig.Store(runtime.getDataDirectory()).write(next);
+            return "已保存硬件音量设置";
+        } catch (IOException | RuntimeException error) {
+            runtime.log("保存 USB 独占设置失败", error);
+            return "保存失败，请重试";
+        }
+    }
+
+    synchronized boolean requestUsbPermission() {
+        return usb != null && usb.requestUsbPermission();
     }
 
     synchronized SingController singController() {
@@ -202,10 +238,12 @@ public final class QualityPlugin extends AmppPlugin {
                 break;
             case USB:
                 if (next.checked(USB)) {
-                    if (usb == null) usb = UsbOutput.create(runtime);
-                    usb.setEnabled(next.enabled(BIT_PERFECT));
+                    if (usb == null) {
+                        usb = new AudioOutputController(
+                                runtime, new UsbExclusiveConfig.Store(runtime.getDataDirectory()));
+                    }
+                    usb.apply(next);
                 } else if (usb != null) {
-                    usb.setEnabled(false);
                     usb.close();
                     usb = null;
                 }

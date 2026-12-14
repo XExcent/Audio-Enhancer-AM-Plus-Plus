@@ -64,6 +64,7 @@ import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Text
+import top.yukonga.miuix.kmp.preference.ArrowPreference
 import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
@@ -444,52 +445,111 @@ internal fun UsbModulePage(
 ) {
     val runner = rememberSwitchRunner(plugin, Settings.Feature.USB, toast, onSettingsChanged)
     var usbStatus by remember { mutableStateOf(safeUsbStatus(plugin)) }
+    var exclusiveStatus by remember { mutableStateOf(safeUsbExclusiveStatus(plugin)) }
+    var exclusiveConfig by remember { mutableStateOf(safeUsbExclusiveConfig(plugin)) }
 
     val usbEnabled = runner.saved.checked(Settings.Feature.USB)
+    val exclusiveChecked = runner.saved.checked(Settings.Feature.USB_EXCLUSIVE)
     val bitPerfectChecked = runner.saved.checked(Settings.Feature.BIT_PERFECT)
-    val bitPerfectEnabled = usbEnabled && !runner.busy && (usbStatus.supported || bitPerfectChecked)
+    val bitPerfectEnabled = usbEnabled && !runner.busy && (
+        (!exclusiveChecked && usbStatus.supported) || bitPerfectChecked
+    )
 
     DisposableEffect(plugin, usbEnabled) {
         var active = true
-        val handle = runCatching {
+        val bitPerfectHandle = runCatching {
             plugin.observeUsbStatus(Consumer { next ->
                 if (active && next != null) {
                     usbStatus = next
                 }
             })
         }.getOrNull()
+        val exclusiveHandle = runCatching {
+            plugin.observeUsbExclusiveStatus(Consumer { next ->
+                if (active && next != null) {
+                    exclusiveStatus = next
+                }
+            })
+        }.getOrNull()
         onDispose {
             active = false
-            runCatching { handle?.close() }
+            runCatching { bitPerfectHandle?.close() }
+            runCatching { exclusiveHandle?.close() }
         }
     }
 
     ModulePageContainer(nestedScroll = nestedScroll, bottomPadding = bottomPadding, wide = wide) {
         ModuleMasterSection(
-            summary = "检测已连接的 USB 音频设备，并管理输出方式。",
+            summary = "管理 USB 独占直出与实验性系统逐比特输出。",
             checked = usbEnabled,
             enabled = !runner.busy,
             status = runner.status,
             onCheckedChange = { runner.toggle(Settings.Feature.USB, it) },
         )
-        SmallTitle(text = "USB 音频输出（实验性）")
+
+        SmallTitle(text = "USB 独占输出")
         Card(Modifier.fillMaxWidth()) {
-            val statusLine = usbStatus.message.orEmpty().ifBlank {
-                if (usbEnabled) "正在检测 USB 音频设备" else "启用 USB 音频输出后可配置"
-            }
-            val summaryText = if (usbEnabled && bitPerfectChecked && !usbStatus.supported) {
-                "$statusLine\n此设置暂未生效。"
-            } else {
-                statusLine
+            val exclusiveLine = exclusiveStatus.message.orEmpty().ifBlank {
+                if (usbEnabled) "正在检测 USB 音频设备" else "启用音频输出后可配置"
             }
             SwitchPreference(
-                title = "逐比特输出（Bit-perfect）",
-                summary = "需要 Android 14 或更高版本及兼容的 USB 音频设备。播放时会向系统请求逐比特输出，实际效果取决于系统、驱动和设备。如遇无声或音量异常，请关闭此选项。\n$summaryText",
+                title = "USB 独占直出（UAC 1.0 / 2.0）",
+                summary = "通过用户态 USB 传输直接驱动外接 DAC，绕过 Android 系统重采样（SRC）。兼容 Root 与免 Root 嵌入模式；开启后优先于系统逐比特输出生效。\n$exclusiveLine",
+                checked = exclusiveChecked,
+                enabled = usbEnabled && !runner.busy,
+                onCheckedChange = { next ->
+                    if (!usbEnabled || runner.busy) return@SwitchPreference
+                    runner.toggle(Settings.Feature.USB_EXCLUSIVE, next)
+                },
+            )
+            ArrowPreference(
+                title = "USB DAC 授权与设备重检",
+                summary = if (!usbEnabled) "开启音频输出后可检测设备并申请 USB 访问权限" else exclusiveLine,
+                enabled = usbEnabled && !runner.busy,
+                onClick = {
+                    val prompted = runCatching { plugin.requestUsbPermission() }.getOrDefault(false)
+                    toast.show(
+                        if (prompted) "已发起 USB 访问权限请求或设备扫描"
+                        else "当前设备已授权或未检测到待授权的 USB 音频设备",
+                    )
+                },
+            )
+            SwitchPreference(
+                title = "DAC 硬件音量直控",
+                summary = "将手机媒体音量按键同步至 DAC 硬件 Feature Unit 衰减（不支持硬件音量的设备保持数字直出），防止满音量输出。",
+                checked = exclusiveConfig.hardwareVolume,
+                enabled = usbEnabled && exclusiveChecked && !runner.busy,
+                onCheckedChange = { next ->
+                    if (!usbEnabled || !exclusiveChecked || runner.busy) return@SwitchPreference
+                    val updated = exclusiveConfig.withHardwareVolume(next)
+                    val msg = runCatching { plugin.updateUsbExclusiveConfig(updated) }
+                        .getOrDefault("更新设置失败")
+                    exclusiveConfig = safeUsbExclusiveConfig(plugin)
+                    toast.show(msg)
+                },
+            )
+        }
+
+        SmallTitle(text = "系统逐比特输出（实验性）")
+        Card(Modifier.fillMaxWidth()) {
+            val statusLine = usbStatus.message.orEmpty().ifBlank {
+                if (usbEnabled) "正在检测 USB 音频设备" else "启用音频输出后可配置"
+            }
+            val summaryText = when {
+                usbEnabled && exclusiveChecked ->
+                    "已由「USB 独占直出」优先接管；关闭 USB 独占后恢复此实验性系统模式。\n$statusLine"
+                usbEnabled && bitPerfectChecked && !usbStatus.supported ->
+                    "$statusLine\n此设置暂未生效。"
+                else -> statusLine
+            }
+            SwitchPreference(
+                title = "逐比特输出（Bit-perfect · 实验性）",
+                summary = "实验性功能，依赖 Android 14+ 系统 HAL 开放支持。开启后将在音轨创建前请求系统逐比特混音器，并将高解析 Float PCM 对齐为 24/32-bit 整数。如遇无声或异常，请关闭或改用上方 USB 独占。\n$summaryText",
                 checked = bitPerfectChecked,
                 enabled = bitPerfectEnabled,
                 onCheckedChange = { next ->
                     if (!usbEnabled || runner.busy) return@SwitchPreference
-                    if (next && !usbStatus.supported) return@SwitchPreference
+                    if (next && (exclusiveChecked || !usbStatus.supported)) return@SwitchPreference
                     runner.toggle(Settings.Feature.BIT_PERFECT, next)
                 },
             )
@@ -725,6 +785,12 @@ internal fun safeModuleStatus(plugin: QualityPlugin, feature: Settings.Feature):
 
 private fun safeUsbStatus(plugin: QualityPlugin): UsbOutput.Status =
     runCatching { plugin.usbStatus() }.getOrElse { UsbOutput.Status(false, "正在检测 USB 音频设备") }
+
+private fun safeUsbExclusiveStatus(plugin: QualityPlugin): UsbOutput.Status =
+    runCatching { plugin.usbExclusiveStatus() }.getOrElse { UsbOutput.Status(false, "正在检测 USB DAC") }
+
+private fun safeUsbExclusiveConfig(plugin: QualityPlugin): UsbExclusiveConfig =
+    runCatching { plugin.usbExclusiveConfig() }.getOrElse { UsbExclusiveConfig.defaults() }
 
 private fun safeDolbySnapshot(plugin: QualityPlugin): DolbyCapabilityManager.Snapshot =
     runCatching { plugin.dolbyCapabilitySnapshot() }.getOrElse {

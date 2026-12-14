@@ -1,8 +1,9 @@
 from pathlib import Path
-import zipfile,subprocess,os,re,json,tempfile
+import zipfile,subprocess,os,re,json,tempfile,sys
 import argparse
 parser=argparse.ArgumentParser()
 parser.add_argument('--sdk',required=True,type=Path)
+parser.add_argument('--ndk',default=None,type=Path,help='Path to Android NDK (default: newest under <sdk>/ndk/)')
 parser.add_argument('--gradle-cache',type=Path,default=Path.home()/'.gradle/caches/modules-2/files-2.1')
 parser.add_argument('--jdk-bin',type=Path,default=None)
 parser.add_argument('--output-dir',type=Path,default=None,help='Directory for the plugin ZIP (default: project root)')
@@ -35,6 +36,30 @@ for group in cache.iterdir():
       if group.name=='com.microsoft.onnxruntime':
        bundled_jars.append(target)
 sdk=args.sdk
+ndk=args.ndk
+if ndk is None:
+ ndk_root=sdk/'ndk'
+ ndk_candidates=sorted([p for p in ndk_root.iterdir() if p.is_dir()]) if ndk_root.is_dir() else []
+ if not ndk_candidates:
+  raise SystemExit(f'Missing Android NDK under {ndk_root}; pass --ndk')
+ ndk=ndk_candidates[-1]
+prebuilt_root=ndk/'toolchains/llvm/prebuilt'
+host_tag='windows-x86_64' if os.name=='nt' else ('darwin-x86_64' if sys.platform=='darwin' else 'linux-x86_64')
+llvm_bin=prebuilt_root/host_tag/'bin'
+if not llvm_bin.is_dir():
+ llvm_bin=next(prebuilt_root.iterdir())/'bin'
+exe_suffix='.exe' if os.name=='nt' else ''
+clang_pp=llvm_bin/('clang++'+exe_suffix)
+strip_bin=llvm_bin/('llvm-strip'+exe_suffix)
+native_src=root/'native/usb_uac_engine.cpp'
+native_libs=[]
+for abi,triple in (('arm64-v8a','aarch64-linux-android26'),('armeabi-v7a','armv7a-linux-androideabi26')):
+ abi_dir=out/'native'/abi
+ abi_dir.mkdir(parents=True,exist_ok=True)
+ so_path=abi_dir/'libaudioenhancer_usb.so'
+ subprocess.run([str(clang_pp),f'--target={triple}','-O3','-std=c++17','-fno-exceptions','-fno-rtti','-fvisibility=hidden','-Wall','-Wextra','-Werror','-shared','-static-libstdc++','-Wl,-soname,libaudioenhancer_usb.so','-Wl,-z,max-page-size=16384','-Wl,-z,noexecstack','-llog','-o',str(so_path),str(native_src)],check=True)
+ subprocess.run([str(strip_bin),'--strip-unneeded',str(so_path)],check=True)
+ native_libs.append((abi,so_path))
 android=sdk/'platforms/android-37.0/android.jar'
 sdkjar=root/'lib/ampp-plugin-api-v2.jar'
 refs+=[android,sdkjar]
@@ -71,4 +96,6 @@ destination=args.output_dir or root
 destination.mkdir(parents=True,exist_ok=True)
 with zipfile.ZipFile(destination/('AudioEnhancer-'+manifest['versionName']+'.zip'),'w',zipfile.ZIP_DEFLATED,compresslevel=9) as z:
  z.write(root/'plugin.json','plugin.json');z.write(out/'code.jar','code.jar');z.write(root/'LICENSE','assets/licenses/LICENSE');z.write(root/'THIRD_PARTY_NOTICES.md','assets/licenses/THIRD_PARTY_NOTICES.md')
+ for abi,so_path in native_libs:
+  z.write(so_path,f'lib/{abi}/{so_path.name}',compress_type=zipfile.ZIP_DEFLATED,compresslevel=9)
 print('BUILT')

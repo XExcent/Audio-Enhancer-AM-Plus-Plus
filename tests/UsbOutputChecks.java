@@ -3,8 +3,11 @@ package com.excent.audioenhancer;
 import android.media.AudioFormat;
 import dev.amenhancer.plugin.api.PluginChain;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.List;
 
 /** JVM checks for UsbPcmConverter bit-exact float-to-integer alignment and buffer semantics. */
 public final class UsbOutputChecks {
@@ -244,6 +247,160 @@ public final class UsbOutputChecks {
         check(UsbPcmConverter.consumedInputBytes(UsbPcmConverter.Mode.FLOAT_TO_PCM_24_PACKED, -6, 400) == -6,
                 "negative AudioTrack error passthrough");
 
-        System.out.println(count + " USB PCM converter checks passed");
+        checkUac2DescriptorParser();
+        checkUac1DescriptorParser();
+        checkMalformedDescriptors();
+        checkVolumeMath();
+        checkExclusiveConfig();
+
+        System.out.println(count + " USB output checks passed");
+    }
+
+    private static void desc(ByteArrayOutputStream out, int... bytes) {
+        out.write(bytes.length + 1);
+        for (int b : bytes) out.write(b & 0xFF);
+    }
+
+    private static void checkUac2DescriptorParser() {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        // Config descriptor (9 bytes)
+        desc(out, 0x02, 0x00, 0x00, 0x03, 0x01, 0x00, 0x80, 50);
+        // AudioControl IF 0, Alt 0, UAC2 (protocol=0x20)
+        desc(out, 0x04, 0, 0, 0, 0x01, 0x01, 0x20, 0);
+        // AC HEADER UAC2 bcdADC=0x0200
+        desc(out, 0x24, 0x01, 0x00, 0x02, 0x02, 0x40, 0x00, 0x00);
+        // CLOCK_SOURCE ID 10, bmAttributes=0x03 (internal programmable)
+        desc(out, 0x24, 0x0A, 10, 0x03, 0x03, 0, 0);
+        // CLOCK_SELECTOR ID 11 -> input pin 1 = ClockSource 10
+        desc(out, 0x24, 0x0B, 11, 1, 10, 0x03, 0);
+        // Playback INPUT_TERMINAL ID 1, USB Streaming (0x0101), bCSourceID=11, 2 ch
+        desc(out, 0x24, 0x02, 1, 0x01, 0x01, 0, 11, 2, 3, 0, 0, 0, 0, 0, 0, 0);
+        // Playback FEATURE_UNIT ID 2, bSourceID=1, master mute RW(0x03) + master vol RW(0x0C) = 0x0F
+        desc(out, 0x24, 0x06, 2, 1, 0x0F, 0x00, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        // Playback OUTPUT_TERMINAL ID 3, Headphones (0x0302), bSourceID=2, bCSourceID=11
+        desc(out, 0x24, 0x03, 3, 0x02, 0x03, 0, 2, 11, 0, 0, 0);
+        // Capture INPUT_TERMINAL ID 4, Microphone (0x0201), 1 ch
+        desc(out, 0x24, 0x02, 4, 0x01, 0x02, 0, 10, 1, 1, 0, 0, 0, 0, 0, 0, 0);
+        // Capture FEATURE_UNIT ID 5, bSourceID=4, vol RW (must NOT be selected for playback!)
+        desc(out, 0x24, 0x06, 5, 4, 0x0F, 0x00, 0x00, 0x00, 0, 0, 0, 0, 0);
+        // Capture OUTPUT_TERMINAL ID 6, USB Streaming (0x0101), bSourceID=5
+        desc(out, 0x24, 0x03, 6, 0x01, 0x01, 0, 5, 10, 0, 0, 0);
+
+        // AS IF 1 Alt 0 (zero-bandwidth idle)
+        desc(out, 0x04, 1, 0, 0, 0x01, 0x02, 0x20, 0);
+        // AS IF 1 Alt 1: stereo 24-bit packed, Async OUT EP 0x01 + FB IN EP 0x81
+        desc(out, 0x04, 1, 1, 2, 0x01, 0x02, 0x20, 0);
+        desc(out, 0x24, 0x01, 1, 0, 1, 0x01, 0, 0, 0, 2, 3, 0, 0, 0, 0);
+        desc(out, 0x24, 0x02, 1, 3, 24);
+        desc(out, 0x05, 0x01, 0x05, 0x00, 0x01, 1); // async OUT maxPkt=256
+        desc(out, 0x05, 0x81, 0x11, 0x04, 0x00, 4); // feedback IN maxPkt=4
+        // AS IF 1 Alt 2: stereo 32-bit, Async HS mult (0x0840 -> 64 * 2 = 128)
+        desc(out, 0x04, 1, 2, 2, 0x01, 0x02, 0x20, 0);
+        desc(out, 0x24, 0x01, 1, 0, 1, 0x01, 0, 0, 0, 2, 3, 0, 0, 0, 0);
+        desc(out, 0x24, 0x02, 1, 4, 32);
+        desc(out, 0x05, 0x01, 0x05, 0x40, 0x08, 1); // HS 2x64=128
+        desc(out, 0x05, 0x81, 0x11, 0x04, 0x00, 4);
+        // Capture AS IF 2 Alt 1: IN endpoint linked to Terminal 6 (must be skipped!)
+        desc(out, 0x04, 2, 1, 1, 0x01, 0x02, 0x20, 0);
+        desc(out, 0x24, 0x01, 6, 0, 1, 0x01, 0, 0, 0, 1, 1, 0, 0, 0, 0);
+        desc(out, 0x24, 0x02, 1, 2, 16);
+        desc(out, 0x05, 0x82, 0x05, 0x64, 0x00, 1);
+
+        UsbAudioDescriptorParser.DeviceProfile p = UsbAudioDescriptorParser.parse(out.toByteArray());
+        check(p != null && p.uacVersion == 2 && p.controlInterface == 0, "UAC2 parsed header");
+        check(p.playbackAlts.size() == 2, "UAC2 captures skipped, 2 playback alts found");
+        check(p.featureUnit != null && p.featureUnit.unitId == 2 && p.featureUnit.hasMasterMute
+                && p.featureUnit.hasMasterVolume, "UAC2 playback FeatureUnit selected over capture FU");
+        UsbAudioDescriptorParser.StreamingAltSetting alt1 = p.playbackAlts.get(0);
+        UsbAudioDescriptorParser.StreamingAltSetting alt2 = p.playbackAlts.get(1);
+        check(alt1.subslotBytes == 3 && alt1.bitResolution == 24 && alt1.outEndpointAddress == 0x01
+                && alt1.feedbackEndpointAddress == 0x81 && alt1.feedbackMaxPacketSize == 4
+                && alt1.syncType == UsbAudioDescriptorParser.SYNC_ASYNC
+                && alt1.clock != null && alt1.clock.clockId == 10 && alt1.clock.selectorId == 11,
+                "UAC2 alt1 endpoints and ClockSelector->ClockSource");
+        check(alt2.subslotBytes == 4 && alt2.bitResolution == 32 && alt2.maxPacketSize == 128,
+                "UAC2 alt2 High-Speed packet multiplier");
+
+        // GET_RANGE: wNumSubRanges=2 -> [44100..44100 step 0], [48000..192000 step 48000]
+        byte[] range = new byte[2 + 24];
+        range[0] = 2;
+        ByteBuffer.wrap(range).order(ByteOrder.LITTLE_ENDIAN)
+                .putInt(2, 44100).putInt(6, 44100).putInt(10, 0)
+                .putInt(14, 48000).putInt(18, 192000).putInt(22, 48000);
+        List<Integer> rates = UsbAudioDescriptorParser.parseUac2ClockRange(range);
+        check(rates.equals(List.of(44100, 48000, 96000, 192000)), "parseUac2ClockRange rates");
+
+        UsbAudioDescriptorParser.StreamingAltSetting pick24 =
+                UsbAudioDescriptorParser.selectBestAltSetting(p, rates, 96000, 2, 24);
+        UsbAudioDescriptorParser.StreamingAltSetting pick32 =
+                UsbAudioDescriptorParser.selectBestAltSetting(p, rates, 96000, 2, 32);
+        check(pick24 == alt1, "24-bit source picks 24-bit alt1");
+        check(pick32 == alt2, "32-bit source picks 32-bit alt2");
+        check(UsbAudioDescriptorParser.selectBestAltSetting(p, rates, 384000, 2, 24) == null,
+                "unsupported sample rate returns null");
+        check(UsbAudioDescriptorParser.selectBestAltSetting(p, rates, 96000, 6, 24) == null,
+                "unsupported channel count returns null");
+    }
+
+    private static void checkUac1DescriptorParser() {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        desc(out, 0x02, 0x00, 0x00, 0x02, 0x01, 0x00, 0x80, 50);
+        desc(out, 0x04, 0, 0, 0, 0x01, 0x01, 0x00, 0);
+        desc(out, 0x24, 0x01, 0x00, 0x01, 0x30, 0x00, 0x01, 0x01); // UAC 1.0
+        desc(out, 0x24, 0x02, 1, 0x01, 0x01, 0, 2, 3, 0, 0, 0);
+        desc(out, 0x24, 0x06, 2, 1, 1, 0x03, 0x00, 0x00, 0); // master Mute+Volume (bControlSize=1)
+        desc(out, 0x24, 0x03, 3, 0x02, 0x03, 0, 2, 0);
+
+        desc(out, 0x04, 1, 1, 2, 0x01, 0x02, 0x00, 0);
+        desc(out, 0x24, 0x01, 1, 1, 1, 0); // wFormatTag = 1 (PCM)
+        // FORMAT_TYPE I: 2ch, subframe=3, bits=24, bSamFreqType=2 (44100, 96000)
+        desc(out, 0x24, 0x02, 1, 2, 3, 24, 2,
+                0x44, 0xAC, 0x00,
+                0x00, 0x77, 0x01);
+        desc(out, 0x05, 0x02, 0x05, 0x48, 0x02, 1, 0, 0x82); // 584B, bSynchAddress=0x82
+        desc(out, 0x25, 0x01, 0x01, 0, 0, 0); // SamplingFreqControl=1
+        desc(out, 0x05, 0x82, 0x11, 0x03, 0x00, 1, 0, 0); // FB IN EP 0x82, 3 bytes
+
+        UsbAudioDescriptorParser.DeviceProfile p = UsbAudioDescriptorParser.parse(out.toByteArray());
+        check(p != null && p.uacVersion == 1 && p.playbackAlts.size() == 1, "UAC1 parsed");
+        check(p.featureUnit != null && p.featureUnit.unitId == 2 && p.featureUnit.hasMasterVolume,
+                "UAC1 FeatureUnit parsed");
+        UsbAudioDescriptorParser.StreamingAltSetting alt = p.playbackAlts.get(0);
+        check(alt.uac1SamplingFreqControl && alt.feedbackEndpointAddress == 0x82
+                && alt.discreteRates.equals(List.of(44100, 96000)), "UAC1 discrete rates & EP");
+        check(UsbAudioDescriptorParser.selectBestAltSetting(p, null, 96000, 2, 24) == alt, "UAC1 accepts 96kHz");
+        check(UsbAudioDescriptorParser.selectBestAltSetting(p, null, 48000, 2, 24) == null, "UAC1 rejects unlisted 48kHz");
+    }
+
+    private static void checkMalformedDescriptors() {
+        check(UsbAudioDescriptorParser.parse(null) == null, "null descriptor -> null");
+        check(UsbAudioDescriptorParser.parse(new byte[0]) == null, "empty descriptor -> null");
+        check(UsbAudioDescriptorParser.parse(new byte[]{0, 0, 0, 0}) == null, "0-len guard avoids loop");
+        check(UsbAudioDescriptorParser.parse(new byte[]{9, 4, 0}) == null, "truncated descriptor -> null");
+        check(UsbAudioDescriptorParser.parseUac2ClockRange(new byte[]{1, 0, 4}).isEmpty(), "truncated range safe");
+    }
+
+    private static void checkVolumeMath() {
+        check(UsbAudioDescriptorParser.UsbVolumeMath.volumeRatioToUacRaw(0.0f, -15360, 0, 256)
+                == UsbAudioDescriptorParser.UsbVolumeMath.RAW_MUTE, "zero ratio -> MUTE");
+        check(UsbAudioDescriptorParser.UsbVolumeMath.volumeRatioToUacRaw(Float.NaN, -15360, 0, 256)
+                == UsbAudioDescriptorParser.UsbVolumeMath.RAW_MUTE, "NaN ratio -> MUTE");
+        check(UsbAudioDescriptorParser.UsbVolumeMath.volumeRatioToUacRaw(1.0f, -15360, 0, 256) == 0,
+                "1.0 ratio -> maxRaw");
+        int half = UsbAudioDescriptorParser.UsbVolumeMath.volumeRatioToUacRaw(0.5f, -15360, 0, 256);
+        check(half == -3072, "0.5 ratio -> -12.0 dB quantized to 256 step");
+        check("-12.0 dB".equals(UsbAudioDescriptorParser.UsbVolumeMath.uacRawToDbString(half)), "dB formatting");
+        check("静音".equals(UsbAudioDescriptorParser.UsbVolumeMath.uacRawToDbString(
+                UsbAudioDescriptorParser.UsbVolumeMath.RAW_MUTE)), "mute formatting");
+    }
+
+    private static void checkExclusiveConfig() throws IOException {
+        UsbExclusiveConfig def = UsbExclusiveConfig.defaults();
+        check(def.hardwareVolume && def.bufferDurationMs == 120, "exclusive config defaults");
+        check(new UsbExclusiveConfig(false, 5).bufferDurationMs == UsbExclusiveConfig.MIN_BUFFER_MS, "min buffer clamp");
+        check(new UsbExclusiveConfig(false, 9999).bufferDurationMs == UsbExclusiveConfig.MAX_BUFFER_MS, "max buffer clamp");
+        UsbExclusiveConfig roundTrip = UsbExclusiveConfig.decode(new UsbExclusiveConfig(false, 200).encode());
+        check(!roundTrip.hardwareVolume && roundTrip.bufferDurationMs == 200, "exclusive config round-trip");
+        check(UsbExclusiveConfig.decode(new byte[0]).equals(def), "empty config falls back to defaults");
     }
 }

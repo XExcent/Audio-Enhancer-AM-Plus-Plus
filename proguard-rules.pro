@@ -19,6 +19,9 @@
 # and reflective OnnxRuntime.initialiseAPIBase(23) initialization.
 -keep class ai.onnxruntime.** { *; }
 
+# Preserve exact JNI class & native method signatures for libaudioenhancer_usb.so.
+-keep class com.excent.audioenhancer.UsbNativeBridge { *; }
+
 -allowaccessmodification
 -repackageclasses 'c'
 

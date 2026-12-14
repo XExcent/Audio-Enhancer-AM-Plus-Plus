@@ -108,6 +108,16 @@ public final class SettingsChecks {
             check(QualityPlugin.SAVED_OFF.equals(QualityPlugin.saveToast(feature, false)),
                     "saveToast OFF for " + feature);
         }
+        // Older modules-v2 files before USB_EXCLUSIVE existed still decode cleanly.
+        String legacyUsbV2 = new String(defaults.withSwitch(Settings.Feature.USB, true)
+                .withSwitch(Settings.Feature.BIT_PERFECT, true).encode(),
+                java.nio.charset.StandardCharsets.ISO_8859_1)
+                .replaceFirst("USB_EXCLUSIVE=false\\r?\\n?", "");
+        Settings legacyUsbDecoded = Settings.decode(legacyUsbV2.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
+        check(!legacyUsbDecoded.checked(Settings.Feature.USB_EXCLUSIVE)
+                && legacyUsbDecoded.enabled(Settings.Feature.BIT_PERFECT),
+                "legacy properties without USB_EXCLUSIVE default to false");
+
         System.out.println(count + " configuration checks passed");
     }
 }

@@ -33,7 +33,7 @@ internal enum class SettingsModuleDestination(
     val title: String,
 ) {
     QUALITY(Settings.Feature.QUALITY, "音质选择增强"),
-    USB(Settings.Feature.USB, "USB 音频输出"),
+    USB(Settings.Feature.USB, "音频输出"),
     MENU(Settings.Feature.MENU, "音质选择菜单"),
     SING(Settings.Feature.SING, "人声分离"),
     OTHER(null, "其他设置"),

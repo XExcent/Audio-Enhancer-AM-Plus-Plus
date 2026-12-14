@@ -1,5 +1,22 @@
 # 更新日志
 
+## 1.5.0 · 2026-12-14
+
+**基于 AM++ SDK v2（`2/2` 清单）新增用户态 USB 独占直出模式（UAC 1.0 / 2.0，绕过 Android SRC）**，并将原设置入口「USB 音频输出」整合更名为「音频输出」，原 Android 14+ 逐比特混音器开关继续标注为实验性功能。
+
+### 新增与调整
+
+- **用户态 USB 独占直出（UAC 1.0 / 2.0）**：
+  - 随插件包直接打包符合 AM++ SDK v2 规范的 16KB 页对齐原生等时传输引擎 `lib/<abi>/libaudioenhancer_usb.so`（支持 `arm64-v8a` 与 `armeabi-v7a`，零额外 `.so` 依赖），在用户态通过 `usbdevfs` 异步多队列 URB 与硬件 Feedback 端点时钟同步直驱外接 DAC，绕过 Android AudioFlinger 重采样（SRC），兼容 Android 8.0+ 与 Root / NPatch Embedded 免 Root 嵌入模式。
+  - 新增纯 Java `UsbAudioDescriptorParser`（支持 UAC 1.0 / 2.0 播放拓扑解析、Clock Selector / Clock Source 采样率协商与无损 AltSetting 择优）、`UsbAudioDeviceController`（设备热插拔监听、权限请求、采样率锁定及 Feature Unit 硬件音量同步）与 `UsbExclusiveOutput`（基于 SDK v2 `PluginHooks.intercept` + `deoptimize` 拦截 `AudioTrack` 构造、`write`、播放控制、硬件进度/延迟统计与软件增益）。
+- **「音频输出」设置重构**：
+  - 设置首页模块标题由「USB 音频输出」改为「**音频输出**」。
+  - 在「音频输出」内提供「USB 独占直出（UAC 1.0 / 2.0）」开关、「USB DAC 授权与设备重检」入口及「DAC 硬件音量直控」开关（开启 USB 独占后自动优先于系统逐比特输出）；下方保留「系统逐比特输出（实验性） -> 逐比特输出（Bit-perfect · 实验性）」。
+- **构建与校验**：
+  - `build.py` 支持通过 Android NDK 自动编译并条带化 `libaudioenhancer_usb.so`，`tests/run.py` 扩展 ELF 头/架构与 16KB `PT_LOAD` 对齐检查。
+  - 本地自动化检查：通过 1,145 项自动化检查（菜单与徽章 170、设置 98、选轨 218、原生设置页 57、USB 输出 124、Sing 370、Dolby 54、宿主兼容 54）以及 `AudioEnhancer-1.5.0.zip` 包体与双架构 16KB ELF 校验；本轮未传入 `--apk` / `--apk-1631` / `--ampp-apk` 实包参数，尚未完成 Android 真机联测。
+  - 构建产物体积：`AudioEnhancer-1.5.0.zip` 501,181 B，`code.jar` 467,927 B（`classes.dex` 958,512 B、926 个类、`5,367` 个方法、`6,452` 个字符串），`lib/arm64-v8a/libaudioenhancer_usb.so` 21,272 B，`lib/armeabi-v7a/libaudioenhancer_usb.so` 20,480 B。
+
 ## 1.4.0 · 2026-12-14
 
 **请先升级 AM++ 至 1.7.4 或支持插件 SDK v2 的更新版本。** 旧版宿主无法加载本版插件。1.3.x 用户可直接覆盖导入，原有音质排序和保留功能的设置继续生效。

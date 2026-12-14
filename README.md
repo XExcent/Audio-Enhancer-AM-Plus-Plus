@@ -2,9 +2,9 @@
 
 为 Android 版 Apple Music 设置播放和下载的音质优先级，在播放器中临时切换音轨，或在歌词页单独调节人声与伴奏。
 
-**[下载 AudioEnhancer-1.4.0.zip](https://github.com/XExcent/Audio-Enhancer-AM-Plus-Plus/releases/download/v1.4.0/AudioEnhancer-1.4.0.zip)** · [更新日志](CHANGELOG.md) · [AM++ 宿主](https://github.com/Zennmn/AM-plus-plus/releases) · [反馈问题](https://github.com/XExcent/Audio-Enhancer-AM-Plus-Plus/issues)
+**[下载 AudioEnhancer-1.5.0.zip](https://github.com/XExcent/Audio-Enhancer-AM-Plus-Plus/releases/download/v1.5.0/AudioEnhancer-1.5.0.zip)** · [更新日志](CHANGELOG.md) · [AM++ 宿主](https://github.com/Zennmn/AM-plus-plus/releases) · [反馈问题](https://github.com/XExcent/Audio-Enhancer-AM-Plus-Plus/issues)
 
-> **升级到 1.4.0 前，请先将 AM++ 更新到 1.7.4 或支持插件 SDK v2 的更新版本。** 本版移除了独立的杜比全景声软件渲染模块。设备和输出路径支持时，仍可选择 Apple Music 原生杜比音轨。
+> **需要 AM++ 1.7.4 或支持插件 SDK v2（`2/2` 与 Native `.so`）的更新版本。** 从 1.4.0 升级可直接覆盖导入，既有音质排序与功能开关继续生效；原「USB 音频输出」已调整为「音频输出」。
 
 ## 安装与升级
 
@@ -21,7 +21,7 @@
 | Wi-Fi 优先无损，蜂窝网络节省流量 | 音质选择增强 | 分场景选择音质，拖动排序后点「保存」 |
 | 只为正在播放的歌曲切换音质 | 音质选择菜单 | 启用「点按打开完整菜单」或「长按快速切换」 |
 | 跟唱、听伴奏或单独听人声 | 人声分离 | 安装运行库并下载一个模型，再点歌词页的麦克风 |
-| 使用外接 USB DAC | USB 音频输出 | 在 Android 14 及以上设备上尝试「逐比特输出」 |
+| 使用外接 USB DAC 绕过 SRC 或开启实验性逐比特输出 | 音频输出 | 启用「USB 独占直出（UAC 1.0 / 2.0）」或开启「逐比特输出（Bit-perfect · 实验性）」 |
 | 切歌时查看实际音质 | 其他设置 | 开启「音轨提示」 |
 | 操作翻译菜单或 Sing 滑块时保留播放面板 | 其他设置 | 开启「操作时保持播放控件显示」 |
 
@@ -51,11 +51,12 @@
 
 **为什么切歌后麦克风关了？** AutoMix 或交叉渐入渐出开始时，Sing 自动关闭，过渡期间麦克风暂不可用。过渡结束后，如需继续跟唱，请再次点按麦克风。Sing 播放使用立体声音轨，关闭后恢复原有音质策略。
 
-### 其他设置与 USB 输出
+### 其他设置与音频输出
 
 - **音轨提示**会在切歌或切换音轨时短暂显示音质和音频规格。关闭后仍会显示设置保存反馈和播放错误。
 - **操作时保持播放控件显示**会在原生或 tcrrry 翻译菜单打开、按住或拖动 Sing 滑块期间暂停自动隐藏。菜单关闭或手指松开后，从头计算原有的隐藏时间。仍可手动收起面板。
-- **USB 逐比特输出为实验性功能**。需连接兼容的 USB 音频设备。播放中途启用时可能要等下一次创建音轨才生效。系统接受请求也无法保证整条链路逐比特一致。遇到无声或音量异常时请关闭该选项。
+- **USB 独占直出（UAC 1.0 / 2.0）** 直接接管已授权的 USB DAC（支持 Root 及免 Root 嵌入版 AM++，Android 8.0+），绕过 Android SRC，并支持硬件 Feature Unit 音量直控；首次使用时请在「音频输出」内授予 USB 设备访问权限（若未自动弹窗可点击「USB DAC 授权与设备重检」）。
+- **逐比特输出（Bit-perfect · 实验性）** 继续保留在「音频输出」内，依赖 Android 14+ 系统 HAL 开放支持，开启「USB 独占直出」后将优先由 USB 独占接管；遇到无声或音量异常时请关闭实验性选项或改用 USB 独占。
 
 ## 兼容性与反馈
 
@@ -67,16 +68,16 @@
 | Apple Music 7.1.0-beta（1629） | 使用模拟宿主测试混淆类名及结构变化 |
 | AM++ 1.7.4 独立版、嵌入版 | 核对插件引用的类型、方法和字段 |
 
-本版尚未完成 Android 真机联测。反馈问题时，请附上 Apple Music 构建号、AM++ 版本、Android 版本、设备型号和复现步骤。涉及音频时请注明输出设备。涉及 Sing 时请附上模型版本和实际引擎。
+1.5.0 本轮已完成 1,145 项本地自动化检查及插件包校验（`AudioEnhancer-1.5.0.zip` 501,181 B，`code.jar` 467,927 B，`lib/arm64-v8a/libaudioenhancer_usb.so` 21,272 B，`lib/armeabi-v7a/libaudioenhancer_usb.so` 20,480 B），测试命令未传入 `--apk` / `--apk-1631` / `--ampp-apk` 实包参数，**尚未完成 1.5.0 实包复核与 Android 真机联测**（上表实包范围源自 1.4.0 基线验证）。反馈问题时，请附上 Apple Music 构建号、AM++ 版本、Android 版本、设备型号和复现步骤。涉及音频时请注明输出设备。涉及 Sing 时请附上模型版本和实际引擎。
 
 ## 本地构建与验证
 
-Windows 环境需要 JDK 21、Python 3、Android SDK 的 `platforms/android-37.0` 和 `build-tools/37.0.0`，以及包含 [固定版本依赖](build-dependencies.json) 的 Gradle 缓存。请将 `javac` 加入 PATH，并设置 `ANDROID_HOME`。
+Windows 环境需要 JDK 21、Python 3、Android SDK 的 `platforms/android-37.0`、`build-tools/37.0.0`、Android NDK（用于编译 `libaudioenhancer_usb.so`），以及包含 [固定版本依赖](build-dependencies.json) 的 Gradle 缓存。请将 `javac` 加入 PATH，并设置 `ANDROID_HOME`。
 
 ```powershell
 $cache = Join-Path $HOME '.gradle/caches/modules-2/files-2.1'
 python build.py --sdk $env:ANDROID_HOME --gradle-cache $cache --output-dir build/dist
-python tests/run.py --sdk $env:ANDROID_HOME --gradle-cache $cache --plugin-zip build/dist/AudioEnhancer-1.4.0.zip
+python tests/run.py --sdk $env:ANDROID_HOME --gradle-cache $cache --plugin-zip build/dist/AudioEnhancer-1.5.0.zip
 ```
 
 可向测试命令追加以下参数。未提供 APK 时会跳过对应的实包检查。

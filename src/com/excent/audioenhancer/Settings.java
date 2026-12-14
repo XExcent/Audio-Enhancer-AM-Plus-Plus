@@ -6,7 +6,7 @@ import java.util.*;
 final class Settings {
     enum Feature {
         QUALITY(null), USB(null), MENU(null), TOAST(null), SING(null), KEEP_LYRICS_CONTROLS(null),
-        BIT_PERFECT(USB), EXTENDED_BADGE(MENU), QUICK_MENU(MENU), FAST_MENU(MENU),
+        USB_EXCLUSIVE(USB), BIT_PERFECT(USB), EXTENDED_BADGE(MENU), QUICK_MENU(MENU), FAST_MENU(MENU),
         LIQUID_GLASS_MENU(MENU);
 
         final Feature parent;

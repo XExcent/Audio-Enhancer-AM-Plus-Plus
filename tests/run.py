@@ -554,17 +554,63 @@ def parse_jar_classes(path: Path):
     return defined, supers, ifaces, dm, df
 
 
+def verify_elf_16kb(elf_bytes: bytes, bits: int, machine: int, name: str):
+    if len(elf_bytes) < (64 if bits == 2 else 52):
+        raise AssertionError(f"Truncated ELF header in {name}")
+    if (
+        elf_bytes[0:4] != b"\x7fELF"
+        or elf_bytes[4] != bits
+        or elf_bytes[5] != 1
+        or elf_bytes[6] != 1
+        or struct.unpack_from("<HH", elf_bytes, 16) != (3, machine)
+    ):
+        raise AssertionError(f"Invalid ELF header for {name} (bits={bits}, machine={machine})")
+    if bits == 2:
+        phoff = struct.unpack_from("<Q", elf_bytes, 32)[0]
+        phentsz, phnum = struct.unpack_from("<HH", elf_bytes, 54)
+        for i in range(phnum):
+            off = phoff + i * phentsz
+            ptype = struct.unpack_from("<I", elf_bytes, off)[0]
+            if ptype == 1:  # PT_LOAD
+                palign = struct.unpack_from("<Q", elf_bytes, off + 48)[0]
+                if palign < 16384:
+                    raise AssertionError(f"{name} PT_LOAD[{i}] align {palign} < 16384")
+    else:
+        phoff = struct.unpack_from("<I", elf_bytes, 28)[0]
+        phentsz, phnum = struct.unpack_from("<HH", elf_bytes, 42)
+        for i in range(phnum):
+            off = phoff + i * phentsz
+            ptype = struct.unpack_from("<I", elf_bytes, off)[0]
+            if ptype == 1:  # PT_LOAD
+                palign = struct.unpack_from("<I", elf_bytes, off + 28)[0]
+                if palign < 16384:
+                    raise AssertionError(f"{name} PT_LOAD[{i}] align {palign} < 16384")
+
+
 def verify_plugin_zip(zip_path: Path):
     print(f"==> Verifying plugin package (PluginStore.validateCode/validateDex rules): {zip_path.name}...")
+    expected_libs = {
+        "lib/arm64-v8a/libaudioenhancer_usb.so": (2, 183),
+        "lib/armeabi-v7a/libaudioenhancer_usb.so": (1, 40),
+    }
+    found_libs = {}
     with zipfile.ZipFile(zip_path) as z:
         names = [e.filename for e in z.infolist()]
         if len(names) != len(set(names)):
             raise AssertionError("Duplicate plugin ZIP entry")
         for n in names:
+            if n in expected_libs:
+                bits, machine = expected_libs[n]
+                elf_bytes = z.read(n)
+                verify_elf_16kb(elf_bytes, bits, machine, n)
+                found_libs[n] = len(elf_bytes)
+                continue
             if n.lower().endswith((".so", ".aar", ".apk", ".mnn", ".onnx", ".bin", ".vinet", ".ort")):
-                raise AssertionError(f"Unexpected Sing runtime or weights: {n}")
+                raise AssertionError(f"Unexpected native runtime or weights: {n}")
             if not (n == "plugin.json" or n == "code.jar" or n.startswith("assets/")):
                 raise AssertionError(f"Unsupported plugin ZIP entry: {n}")
+        if set(found_libs) != set(expected_libs):
+            raise AssertionError(f"Missing expected USB native libs: {sorted(set(expected_libs) - set(found_libs))}")
         manifest = json.loads(z.read("plugin.json").decode("utf8"))
         for field in ("formatVersion", "apiVersion", "versionCode", "minAndroidApi"):
             if type(manifest.get(field)) is not int:
@@ -619,7 +665,7 @@ def verify_plugin_zip(zip_path: Path):
             raise AssertionError(f"Missing entryClass {entry_desc}.<init>()V in code.jar")
         if not uses_interceptor:
             raise AssertionError("Missing SDK v2 USB write interceptor registration")
-    print(f"    Plugin ZIP verified: {zip_path.stat().st_size} B, code.jar {len(code_bytes)} B, dex={dex_blobs}")
+    print(f"    Plugin ZIP verified: {zip_path.stat().st_size} B, code.jar {len(code_bytes)} B, dex={dex_blobs}, native={found_libs}")
 
 
 def verify_ampp_apk_abi(code_jar_bytes: bytes, ampp_apk: Path, android_jar: Path):
