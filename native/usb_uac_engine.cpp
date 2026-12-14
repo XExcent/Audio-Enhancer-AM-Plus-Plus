@@ -17,30 +17,27 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <mutex>
+#include <shared_mutex>
+#include <new>
 
 #ifndef USBDEVFS_GET_SPEED
 #define USBDEVFS_GET_SPEED _IO('U', 31)
 #endif
 
+#include "usb_pcm.h"
+
 namespace {
+using namespace usb_pcm;
 
 constexpr const char* kTag = "AmppUsbUac";
 constexpr int kMaxOutUrbs = 8;
 constexpr int kMaxFeedbackUrbs = 2;
 constexpr int kMaxPacketsPerUrb = 8;
 
-constexpr int kEncodingPcm16 = 2;
-constexpr int kEncodingPcmFloat = 4;
-constexpr int kEncodingPcm24Packed = 21;
-constexpr int kEncodingPcm32 = 22;
-
 constexpr jint kErrDeadObject = -6;
 constexpr jint kErrInvalidOp = -3;
 constexpr jint kErrBadValue = -2;
-
-constexpr double kScaleFloatTo24 = 2147483647.0 / 256.0;
-constexpr double kScaleFloatTo32 = 2147483648.0;
-constexpr double kScaleFloatTo16 = 32768.0;
 
 struct AdpfApi {
     void* lib = nullptr;
@@ -108,6 +105,13 @@ struct UsbStreamSession {
     int channels = 2;
     int subslotBytes = 4;
     int outFrameBytes = 8;
+    int validBits = 32;
+    std::mutex writer;
+    std::mutex transport;
+    std::mutex clockLock;
+    std::atomic<float> systemGain{0.0f};
+    std::atomic<bool> quiescent{true};
+    uint64_t playedBase = 0;
     int maxPacketBytes = 512;
     int bInterval = 1;
     int syncType = 0;
@@ -131,11 +135,10 @@ struct UsbStreamSession {
     std::atomic<double> measuredFeedbackHz{0.0};
     std::atomic<double> activeTargetHz{48000.0};
 
-    std::atomic<bool> running{false};
     std::atomic<bool> paused{true};
     std::atomic<bool> closing{false};
     std::atomic<bool> disconnected{false};
-    std::atomic<bool> flushRequested{false};
+
 
     pthread_mutex_t writeMutex = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t writeCond = PTHREAD_COND_INITIALIZER;
@@ -156,166 +159,6 @@ int64_t monotonicNanos() {
     struct timespec ts{};
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + static_cast<int64_t>(ts.tv_nsec);
-}
-
-int32_t clampI32(int64_t v, int32_t lo, int32_t hi) {
-    if (v < lo) return lo;
-    if (v > hi) return hi;
-    return static_cast<int32_t>(v);
-}
-
-int32_t readLe24(const uint8_t* p) {
-    int32_t u = static_cast<int32_t>(p[0]) | (static_cast<int32_t>(p[1]) << 8) |
-                (static_cast<int32_t>(static_cast<int8_t>(p[2])) << 16);
-    return u;
-}
-
-int16_t readLe16(const uint8_t* p) {
-    return static_cast<int16_t>(static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8));
-}
-
-int32_t readLe32(const uint8_t* p) {
-    uint32_t u = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
-                 (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
-    return static_cast<int32_t>(u);
-}
-
-float readLeFloat(const uint8_t* p) {
-    float v = 0.0f;
-    memcpy(&v, p, sizeof(float));
-    return v;
-}
-
-void writeLe16(uint8_t* p, int16_t v) {
-    uint16_t u = static_cast<uint16_t>(v);
-    p[0] = static_cast<uint8_t>(u & 0xFFu);
-    p[1] = static_cast<uint8_t>((u >> 8) & 0xFFu);
-}
-
-void writeLe24(uint8_t* p, int32_t s24) {
-    uint32_t u = static_cast<uint32_t>(s24);
-    p[0] = static_cast<uint8_t>(u & 0xFFu);
-    p[1] = static_cast<uint8_t>((u >> 8) & 0xFFu);
-    p[2] = static_cast<uint8_t>((u >> 16) & 0xFFu);
-}
-
-void writeLe32(uint8_t* p, int32_t s32) {
-    uint32_t u = static_cast<uint32_t>(s32);
-    p[0] = static_cast<uint8_t>(u & 0xFFu);
-    p[1] = static_cast<uint8_t>((u >> 8) & 0xFFu);
-    p[2] = static_cast<uint8_t>((u >> 16) & 0xFFu);
-    p[3] = static_cast<uint8_t>((u >> 24) & 0xFFu);
-}
-
-bool isExactContainer(int srcEncoding, int subslotBytes) {
-    return (srcEncoding == kEncodingPcm16 && subslotBytes == 2) ||
-           (srcEncoding == kEncodingPcm24Packed && subslotBytes == 3) ||
-           (srcEncoding == kEncodingPcm32 && subslotBytes == 4);
-}
-
-int srcBytesPerSample(int srcEncoding) {
-    switch (srcEncoding) {
-        case kEncodingPcm16: return 2;
-        case kEncodingPcm24Packed: return 3;
-        case kEncodingPcm32:
-        case kEncodingPcmFloat: return 4;
-        default: return 0;
-    }
-}
-
-void convertChunkToTarget(
-        const uint8_t* src,
-        uint8_t* dst,
-        size_t frames,
-        int channels,
-        int srcEncoding,
-        int subslotBytes,
-        float gain) {
-    const size_t samples = frames * static_cast<size_t>(channels);
-    const bool unityGain = (gain >= 0.999999f);
-    if (unityGain && isExactContainer(srcEncoding, subslotBytes)) {
-        memcpy(dst, src, frames * static_cast<size_t>(channels * subslotBytes));
-        return;
-    }
-
-    const int srcBps = srcBytesPerSample(srcEncoding);
-    const double g = gain < 0.0f ? 0.0 : (gain > 1.0f ? 1.0 : static_cast<double>(gain));
-
-    for (size_t i = 0; i < samples; ++i) {
-        const uint8_t* sp = src + i * static_cast<size_t>(srcBps);
-        uint8_t* dp = dst + i * static_cast<size_t>(subslotBytes);
-
-        if (unityGain) {
-            if (srcEncoding == kEncodingPcmFloat) {
-                float f = readLeFloat(sp);
-                if (subslotBytes == 4) {
-                    int32_t out = std::isnan(f) ? 0 : clampI32(
-                            llround(static_cast<double>(f) * kScaleFloatTo32),
-                            std::numeric_limits<int32_t>::min(),
-                            std::numeric_limits<int32_t>::max());
-                    writeLe32(dp, out);
-                } else if (subslotBytes == 3) {
-                    int32_t out = std::isnan(f) ? 0 : clampI32(
-                            llround(static_cast<double>(f) * kScaleFloatTo24),
-                            -8388608, 8388607);
-                    writeLe24(dp, out);
-                } else {
-                    int32_t out = std::isnan(f) ? 0 : clampI32(
-                            llround(static_cast<double>(f) * kScaleFloatTo16),
-                            -32768, 32767);
-                    writeLe16(dp, static_cast<int16_t>(out));
-                }
-            } else if (srcEncoding == kEncodingPcm16) {
-                int32_t s16 = readLe16(sp);
-                if (subslotBytes == 3) {
-                    writeLe24(dp, s16 << 8);
-                } else {
-                    writeLe32(dp, static_cast<int32_t>(static_cast<uint32_t>(s16) << 16));
-                }
-            } else if (srcEncoding == kEncodingPcm24Packed) {
-                int32_t s24 = readLe24(sp);
-                if (subslotBytes == 4) {
-                    writeLe32(dp, static_cast<int32_t>(static_cast<uint32_t>(s24) << 8));
-                } else {
-                    writeLe16(dp, static_cast<int16_t>(s24 >> 8));
-                }
-            } else if (srcEncoding == kEncodingPcm32) {
-                int32_t s32 = readLe32(sp);
-                if (subslotBytes == 3) {
-                    writeLe24(dp, s32 >> 8);
-                } else {
-                    writeLe16(dp, static_cast<int16_t>(s32 >> 16));
-                }
-            }
-            continue;
-        }
-
-        double norm = 0.0;
-        if (srcEncoding == kEncodingPcmFloat) {
-            float f = readLeFloat(sp);
-            norm = std::isnan(f) ? 0.0 : static_cast<double>(f);
-        } else if (srcEncoding == kEncodingPcm16) {
-            norm = static_cast<double>(readLe16(sp)) / 32768.0;
-        } else if (srcEncoding == kEncodingPcm24Packed) {
-            norm = static_cast<double>(readLe24(sp)) / 8388608.0;
-        } else if (srcEncoding == kEncodingPcm32) {
-            norm = static_cast<double>(readLe32(sp)) / 2147483648.0;
-        }
-        norm *= g;
-
-        if (subslotBytes == 4) {
-            int32_t out = clampI32(llround(norm * kScaleFloatTo32),
-                                   std::numeric_limits<int32_t>::min(),
-                                   std::numeric_limits<int32_t>::max());
-            writeLe32(dp, out);
-        } else if (subslotBytes == 3) {
-            int32_t out = clampI32(llround(norm * kScaleFloatTo24), -8388608, 8388607);
-            writeLe24(dp, out);
-        } else {
-            int32_t out = clampI32(llround(norm * kScaleFloatTo16), -32768, 32767);
-            writeLe16(dp, static_cast<int16_t>(out));
-        }
-    }
 }
 
 void decodeAndApplyFeedback(UsbStreamSession* s, const uint8_t* data, int actualLength) {
@@ -402,6 +245,8 @@ void discardAllActiveUrbs(UsbStreamSession* s) {
             poll(&pfd, 1, 5);
         }
     }
+    for (const auto& slot : s->outUrbs) if (slot.active) s->disconnected.store(true);
+    for (const auto& slot : s->fbUrbs) if (slot.active) s->disconnected.store(true);
     s->inFlightFrames.store(0, std::memory_order_release);
 }
 
@@ -423,7 +268,7 @@ bool submitOutUrb(UsbStreamSession* s, int slotIdx) {
         uint64_t acc = static_cast<uint64_t>(s->frameAccum16_16) + s->framesPerPkt16_16;
         uint32_t pktFrames = static_cast<uint32_t>(acc >> 16);
         s->frameAccum16_16 = static_cast<uint32_t>(acc & 0xFFFFULL);
-        if (pktFrames > maxFramesPkt) pktFrames = maxFramesPkt;
+        if (pktFrames > maxFramesPkt) return false;
         if (pktFrames == 0) pktFrames = 1;
 
         const uint32_t pktBytes = pktFrames * static_cast<uint32_t>(s->outFrameBytes);
@@ -444,6 +289,8 @@ bool submitOutUrb(UsbStreamSession* s, int slotIdx) {
                        part1);
                 memcpy(slot.buffer + offset + part1, s->ring, part2);
             }
+            preparePacket(slot.buffer + offset, copyFrames * s->channels,
+                          s->subslotBytes, s->validBits, s->systemGain.load(std::memory_order_relaxed));
             rPos += copyFrames;
             avail -= copyFrames;
         }
@@ -466,13 +313,6 @@ bool submitOutUrb(UsbStreamSession* s, int slotIdx) {
         offset += static_cast<int>(pktBytes);
     }
 
-    if (rPos != s->readFrames.load(std::memory_order_relaxed)) {
-        s->readFrames.store(rPos, std::memory_order_release);
-        pthread_mutex_lock(&s->writeMutex);
-        pthread_cond_signal(&s->writeCond);
-        pthread_mutex_unlock(&s->writeMutex);
-    }
-
     urb->type = USBDEVFS_URB_TYPE_ISO;
     urb->endpoint = static_cast<uint8_t>(s->outEp);
     urb->flags = USBDEVFS_URB_ISO_ASAP;
@@ -489,6 +329,13 @@ bool submitOutUrb(UsbStreamSession* s, int slotIdx) {
         }
         return false;
     }
+    if (rPos != s->readFrames.load(std::memory_order_relaxed)) {
+        s->readFrames.store(rPos, std::memory_order_release);
+        pthread_mutex_lock(&s->writeMutex);
+        pthread_cond_signal(&s->writeCond);
+        pthread_mutex_unlock(&s->writeMutex);
+    }
+
     slot.active = true;
     s->inFlightFrames.fetch_add(totalReal, std::memory_order_relaxed);
     return true;
@@ -542,36 +389,15 @@ void* ioThreadLoop(void* arg) {
 
     while (!s->closing.load(std::memory_order_acquire) &&
            !s->disconnected.load(std::memory_order_acquire)) {
-        if (s->paused.load(std::memory_order_acquire)) {
-            pthread_mutex_lock(&s->lifecycleMutex);
-            while (s->paused.load(std::memory_order_acquire) &&
-                   !s->closing.load(std::memory_order_acquire) &&
-                   !s->disconnected.load(std::memory_order_acquire)) {
-                if (s->flushRequested.exchange(false, std::memory_order_acq_rel)) {
-                    uint64_t w = s->writeFrames.load(std::memory_order_acquire);
-                    s->readFrames.store(w, std::memory_order_release);
-                    s->framesPlayed.store(0, std::memory_order_release);
-                    s->lastTimestampFrames.store(0, std::memory_order_release);
-                    s->lastTimestampNanos.store(monotonicNanos(), std::memory_order_release);
-                    s->inFlightFrames.store(0, std::memory_order_release);
-                    s->hasAudioData.store(false, std::memory_order_release);
-                }
-                pthread_cond_wait(&s->stateCond, &s->lifecycleMutex);
-            }
-            pthread_mutex_unlock(&s->lifecycleMutex);
-            continue;
+        pthread_mutex_lock(&s->lifecycleMutex);
+        while (s->paused.load() && !s->closing.load() && !s->disconnected.load()) {
+            s->quiescent.store(true);
+            pthread_cond_broadcast(&s->stateCond);
+            pthread_cond_wait(&s->stateCond, &s->lifecycleMutex);
         }
-
-        if (s->flushRequested.exchange(false, std::memory_order_acq_rel)) {
-            discardAllActiveUrbs(s);
-            uint64_t w = s->writeFrames.load(std::memory_order_acquire);
-            s->readFrames.store(w, std::memory_order_release);
-            s->framesPlayed.store(0, std::memory_order_release);
-            s->lastTimestampFrames.store(0, std::memory_order_release);
-            s->lastTimestampNanos.store(monotonicNanos(), std::memory_order_release);
-            s->hasAudioData.store(false, std::memory_order_release);
-        }
-
+        s->quiescent.store(false);
+        pthread_mutex_unlock(&s->lifecycleMutex);
+        if (s->closing.load() || s->disconnected.load()) break;
         s->frameAccum16_16 = 0;
         s->framesPerPkt16_16 = s->nominalFramesPerPkt16_16;
         s->activeTargetHz.store(static_cast<double>(s->sampleRate), std::memory_order_relaxed);
@@ -593,28 +419,16 @@ void* ioThreadLoop(void* arg) {
             break;
         }
 
+        int64_t lastOutput = monotonicNanos();
         while (!s->closing.load(std::memory_order_acquire) &&
-               !s->paused.load(std::memory_order_acquire) &&
+               (!s->paused.load() || s->inFlightFrames.load() != 0) &&
                !s->disconnected.load(std::memory_order_acquire)) {
-            if (s->flushRequested.exchange(false, std::memory_order_acq_rel)) {
-                discardAllActiveUrbs(s);
-                uint64_t w = s->writeFrames.load(std::memory_order_acquire);
-                s->readFrames.store(w, std::memory_order_release);
-                s->framesPlayed.store(0, std::memory_order_release);
-                s->lastTimestampFrames.store(0, std::memory_order_release);
-                s->lastTimestampNanos.store(monotonicNanos(), std::memory_order_release);
-                s->hasAudioData.store(false, std::memory_order_release);
-                for (int i = 0; i < kMaxOutUrbs; ++i) {
-                    if (!submitOutUrb(s, i)) break;
-                }
-                for (int i = 0; i < kMaxFeedbackUrbs; ++i) {
-                    if (!s->fbUrbs[i].active) submitFeedbackUrb(s, i);
-                }
-                continue;
-            }
-
             struct pollfd pfd{s->fd, POLLOUT, 0};
             int pr = poll(&pfd, 1, 20);
+            if (monotonicNanos() - lastOutput > 500000000LL) {
+                s->disconnected.store(true);
+                break;
+            }
             if (pr < 0) {
                 if (errno == EINTR) continue;
                 s->disconnected.store(true, std::memory_order_release);
@@ -639,27 +453,35 @@ void* ioThreadLoop(void* arg) {
                 auto slotIdx = reinterpret_cast<uintptr_t>(urb->usercontext);
 
                 if (urb->endpoint == static_cast<uint8_t>(s->outEp) && slotIdx < kMaxOutUrbs) {
+                    lastOutput = monotonicNanos();
                     OutUrbSlot& slot = s->outUrbs[slotIdx];
                     slot.active = false;
                     uint32_t urbReal = 0;
+                    bool complete = urb->status == 0 && urb->error_count == 0;
                     for (int p = 0; p < urb->number_of_packets && p < kMaxPacketsPerUrb; ++p) {
+                        const auto& desc = urb->iso_frame_desc[p];
+                        if (desc.status != 0 || desc.actual_length != desc.length) complete = false;
                         urbReal += slot.packetRealFrames[p];
                     }
                     uint64_t prevFlight = s->inFlightFrames.load(std::memory_order_relaxed);
                     s->inFlightFrames.store(prevFlight >= urbReal ? (prevFlight - urbReal) : 0,
                                             std::memory_order_relaxed);
+                    if (!complete) {
+                        s->disconnected.store(true);
+                        break;
+                    }
                     if (urbReal > 0) {
+                        std::lock_guard<std::mutex> clock(s->clockLock);
                         uint64_t played = s->framesPlayed.fetch_add(urbReal, std::memory_order_release) + urbReal;
                         s->lastTimestampFrames.store(played, std::memory_order_relaxed);
                         s->lastTimestampNanos.store(monotonicNanos(), std::memory_order_release);
                     }
-                    if (urb->status == -ENODEV || urb->status == -ESHUTDOWN) {
-                        s->disconnected.store(true, std::memory_order_release);
-                        break;
-                    }
                     if (!s->closing.load(std::memory_order_acquire) &&
                         !s->paused.load(std::memory_order_acquire)) {
-                        if (!submitOutUrb(s, static_cast<int>(slotIdx))) break;
+                        if (!submitOutUrb(s, static_cast<int>(slotIdx))) {
+                            s->disconnected.store(true);
+                            break;
+                        }
                     }
                 } else if (s->feedbackEp != 0 &&
                            urb->endpoint == static_cast<uint8_t>(s->feedbackEp) &&
@@ -691,6 +513,10 @@ void* ioThreadLoop(void* arg) {
         }
     }
 
+    pthread_mutex_lock(&s->lifecycleMutex);
+    s->quiescent.store(true);
+    pthread_cond_broadcast(&s->stateCond);
+    pthread_mutex_unlock(&s->lifecycleMutex);
     adpf.destroy();
     return nullptr;
 }
@@ -711,11 +537,14 @@ jint writePcmInternal(
     if (s->disconnected.load(std::memory_order_acquire)) return kErrDeadObject;
     if (byteLen <= 0 || !srcBytes) return 0;
 
+    std::unique_lock<std::mutex> writeLock(s->writer, std::defer_lock);
+    if (blocking) writeLock.lock();
+    else if (!writeLock.try_lock()) return 0;
     const int srcBps = srcBytesPerSample(srcEncoding);
     if (srcBps <= 0) return kErrBadValue;
     const int srcFrameBytes = srcBps * s->channels;
     const uint64_t reqFrames = static_cast<uint64_t>(byteLen / srcFrameBytes);
-    if (reqFrames == 0) return 0;
+    if (reqFrames == 0) return kErrBadValue;
 
     uint64_t writtenFrames = 0;
     const float gain = s->softwareGain.load(std::memory_order_relaxed);
@@ -827,11 +656,58 @@ void destroySession(UsbStreamSession* s) {
     pthread_cond_destroy(&s->writeCond);
     pthread_mutex_destroy(&s->lifecycleMutex);
     pthread_cond_destroy(&s->stateCond);
-    free(s);
+    delete s;
 }
 
-UsbStreamSession* fromHandle(jlong handle) {
-    return handle == 0 ? nullptr : reinterpret_cast<UsbStreamSession*>(static_cast<intptr_t>(handle));
+// Never expose pointers as handles. A close wakes pending operations, then
+// waits for every in-flight JNI call before joining the USB worker.
+std::shared_mutex sessions;
+UsbStreamSession* current = nullptr;
+jlong generation = 0;
+
+struct SessionRef {
+    std::shared_lock<std::shared_mutex> lock{sessions};
+    UsbStreamSession* ptr;
+    explicit SessionRef(jlong id) : ptr(id == generation ? current : nullptr) {}
+};
+
+void setPaused(UsbStreamSession* s, bool paused) {
+    pthread_mutex_lock(&s->lifecycleMutex);
+    s->paused.store(paused);
+    pthread_cond_broadcast(&s->stateCond);
+    pthread_mutex_unlock(&s->lifecycleMutex);
+    pthread_mutex_lock(&s->writeMutex);
+    pthread_cond_broadcast(&s->writeCond);
+    pthread_mutex_unlock(&s->writeMutex);
+}
+
+void resetStream(UsbStreamSession* s, bool drain) {
+    std::lock_guard<std::mutex> command(s->transport);
+    const bool resume = !s->paused.load() && !drain;
+    if (!drain) setPaused(s, true);
+    std::lock_guard<std::mutex> writer(s->writer);
+    const uint64_t end = s->writeFrames.load();
+    if (drain && !s->paused.load()) {
+        const int64_t deadline = monotonicNanos() + 300000000LL +
+                static_cast<int64_t>(s->ringCapacityFrames) * 1000000000LL / s->sampleRate;
+        while (s->framesPlayed.load() + s->playedBase < end && !s->closing.load() &&
+               !s->disconnected.load() && monotonicNanos() < deadline) usleep(1000);
+    }
+    setPaused(s, true);
+    pthread_mutex_lock(&s->lifecycleMutex);
+    while (!s->quiescent.load() && !s->closing.load() && !s->disconnected.load()) {
+        pthread_cond_wait(&s->stateCond, &s->lifecycleMutex);
+    }
+    pthread_mutex_unlock(&s->lifecycleMutex);
+    if (s->closing.load() || s->disconnected.load()) return;
+    s->readFrames.store(end);
+    std::lock_guard<std::mutex> clock(s->clockLock);
+    s->playedBase = end;
+    s->framesPlayed.store(0);
+    s->lastTimestampFrames.store(0);
+    s->lastTimestampNanos.store(0);
+    s->hasAudioData.store(false);
+    if (resume) setPaused(s, false);
 }
 
 }  // namespace
@@ -843,22 +719,19 @@ Java_com_excent_audioenhancer_UsbNativeBridge_nativeOpen(
         JNIEnv*, jclass,
         jint fd, jint outEp, jint feedbackEp, jint feedbackBytes,
         jint uacVersion, jint sampleRate, jint channels, jint subslotBytes,
-        jint maxPacketSize, jint bInterval, jint syncType, jboolean isHighSpeed,
+        jint validBits, jint maxPacketSize, jint bInterval, jint syncType,
         jint ringFramesHint) {
     if (fd < 0 || sampleRate <= 0 || channels <= 0 || channels > 8 ||
         (subslotBytes != 2 && subslotBytes != 3 && subslotBytes != 4) ||
-        maxPacketSize <= 0) {
+        validBits < 16 || validBits > subslotBytes * 8 || maxPacketSize <= 0) {
         return 0;
     }
 
-    auto* s = static_cast<UsbStreamSession*>(calloc(1, sizeof(UsbStreamSession)));
+    std::unique_lock<std::shared_mutex> lock(sessions);
+    if (current) return 0;
+    auto* s = new (std::nothrow) UsbStreamSession();
     if (!s) return 0;
-
-    pthread_mutex_init(&s->writeMutex, nullptr);
-    pthread_cond_init(&s->writeCond, nullptr);
-    pthread_mutex_init(&s->lifecycleMutex, nullptr);
-    pthread_cond_init(&s->stateCond, nullptr);
-
+    s->validBits = validBits;
     s->fd = fd;
     s->outEp = outEp;
     s->feedbackEp = feedbackEp;
@@ -873,7 +746,12 @@ Java_com_excent_audioenhancer_UsbNativeBridge_nativeOpen(
     s->syncType = syncType;
 
     int detectedSpeed = ioctl(fd, USBDEVFS_GET_SPEED, nullptr);
-    bool hs = (detectedSpeed >= 3) || (detectedSpeed < 0 && isHighSpeed);
+    // A UAC version is not a bus speed. Guessing wrong changes packet cadence by 8x.
+    if (detectedSpeed < 2) {
+        destroySession(s);
+        return 0;
+    }
+    bool hs = detectedSpeed >= 3;
     int interval = bInterval < 1 ? 1 : bInterval;
     if (hs) {
         int shift = interval - 1;
@@ -886,6 +764,11 @@ Java_com_excent_audioenhancer_UsbNativeBridge_nativeOpen(
     }
     if (s->packetsPerSecond < 125) s->packetsPerSecond = 125;
 
+    if (maxPacketSize / s->outFrameBytes <
+            (sampleRate + s->packetsPerSecond - 1) / s->packetsPerSecond) {
+        destroySession(s);
+        return 0;
+    }
     if (s->packetsPerSecond >= 4000) {
         s->packetsPerUrb = 8;
     } else if (s->packetsPerSecond >= 2000) {
@@ -936,7 +819,6 @@ Java_com_excent_audioenhancer_UsbNativeBridge_nativeOpen(
 
     s->softwareGain.store(1.0f, std::memory_order_release);
     s->paused.store(true, std::memory_order_release);
-    s->running.store(false, std::memory_order_release);
     s->lastTimestampNanos.store(monotonicNanos(), std::memory_order_release);
 
     if (pthread_create(&s->ioThread, nullptr, ioThreadLoop, s) != 0) {
@@ -948,84 +830,57 @@ Java_com_excent_audioenhancer_UsbNativeBridge_nativeOpen(
                         "Opened UAC%d stream rate=%d ch=%d bits=%d pps=%d pkt=%d maxPkt=%d sync=%d hs=%d",
                         uacVersion, sampleRate, channels, subslotBytes * 8,
                         s->packetsPerSecond, s->packetsPerUrb, maxPacketSize, syncType, hs ? 1 : 0);
-    return static_cast<jlong>(reinterpret_cast<intptr_t>(s));
+    current = s;
+    return ++generation;
 }
 
 JNIEXPORT void JNICALL
 Java_com_excent_audioenhancer_UsbNativeBridge_nativeStart(JNIEnv*, jclass, jlong handle) {
-    UsbStreamSession* s = fromHandle(handle);
+    SessionRef ref(handle);
+    UsbStreamSession* s = ref.ptr;
     if (!s || s->closing.load(std::memory_order_acquire)) return;
-    pthread_mutex_lock(&s->lifecycleMutex);
-    s->running.store(true, std::memory_order_release);
-    s->paused.store(false, std::memory_order_release);
-    pthread_cond_broadcast(&s->stateCond);
-    pthread_mutex_unlock(&s->lifecycleMutex);
+    std::lock_guard<std::mutex> command(s->transport);
+    setPaused(s, false);
 }
 
 JNIEXPORT void JNICALL
 Java_com_excent_audioenhancer_UsbNativeBridge_nativePause(JNIEnv*, jclass, jlong handle) {
-    UsbStreamSession* s = fromHandle(handle);
-    if (!s) return;
-    pthread_mutex_lock(&s->lifecycleMutex);
-    s->paused.store(true, std::memory_order_release);
-    pthread_cond_broadcast(&s->stateCond);
-    pthread_mutex_unlock(&s->lifecycleMutex);
-
-    pthread_mutex_lock(&s->writeMutex);
-    pthread_cond_broadcast(&s->writeCond);
-    pthread_mutex_unlock(&s->writeMutex);
+    SessionRef ref(handle);
+    if (!ref.ptr) return;
+    std::lock_guard<std::mutex> command(ref.ptr->transport);
+    setPaused(ref.ptr, true);
 }
 
 JNIEXPORT void JNICALL
 Java_com_excent_audioenhancer_UsbNativeBridge_nativeStop(JNIEnv*, jclass, jlong handle) {
-    UsbStreamSession* s = fromHandle(handle);
-    if (!s) return;
-    pthread_mutex_lock(&s->lifecycleMutex);
-    s->paused.store(true, std::memory_order_release);
-    s->running.store(false, std::memory_order_release);
-    s->flushRequested.store(true, std::memory_order_release);
-    uint64_t w = s->writeFrames.load(std::memory_order_acquire);
-    s->readFrames.store(w, std::memory_order_release);
-    s->framesPlayed.store(0, std::memory_order_release);
-    s->lastTimestampFrames.store(0, std::memory_order_release);
-    s->hasAudioData.store(false, std::memory_order_release);
-    pthread_cond_broadcast(&s->stateCond);
-    pthread_mutex_unlock(&s->lifecycleMutex);
-
-    pthread_mutex_lock(&s->writeMutex);
-    pthread_cond_broadcast(&s->writeCond);
-    pthread_mutex_unlock(&s->writeMutex);
+    SessionRef ref(handle);
+    if (ref.ptr) resetStream(ref.ptr, true);
 }
 
 JNIEXPORT void JNICALL
 Java_com_excent_audioenhancer_UsbNativeBridge_nativeFlush(JNIEnv*, jclass, jlong handle) {
-    UsbStreamSession* s = fromHandle(handle);
-    if (!s) return;
-    pthread_mutex_lock(&s->lifecycleMutex);
-    s->flushRequested.store(true, std::memory_order_release);
-    uint64_t w = s->writeFrames.load(std::memory_order_acquire);
-    s->readFrames.store(w, std::memory_order_release);
-    s->framesPlayed.store(0, std::memory_order_release);
-    s->lastTimestampFrames.store(0, std::memory_order_release);
-    s->hasAudioData.store(false, std::memory_order_release);
-    pthread_cond_broadcast(&s->stateCond);
-    pthread_mutex_unlock(&s->lifecycleMutex);
-
-    pthread_mutex_lock(&s->writeMutex);
-    pthread_cond_broadcast(&s->writeCond);
-    pthread_mutex_unlock(&s->writeMutex);
+    SessionRef ref(handle);
+    if (ref.ptr) resetStream(ref.ptr, false);
 }
 
 JNIEXPORT void JNICALL
 Java_com_excent_audioenhancer_UsbNativeBridge_nativeClose(JNIEnv*, jclass, jlong handle) {
-    destroySession(fromHandle(handle));
+    {
+        SessionRef ref(handle);
+        if (!ref.ptr || ref.ptr->closing.exchange(true)) return;
+        setPaused(ref.ptr, true);
+    }
+    std::unique_lock<std::shared_mutex> lock(sessions);
+    destroySession(current);
+    current = nullptr;
 }
 
 JNIEXPORT jint JNICALL
 Java_com_excent_audioenhancer_UsbNativeBridge_nativeWriteDirect(
         JNIEnv* env, jclass, jlong handle,
         jobject buffer, jint offset, jint length, jint srcEncoding, jboolean blocking) {
-    UsbStreamSession* s = fromHandle(handle);
+    SessionRef ref(handle);
+    UsbStreamSession* s = ref.ptr;
     if (!s || !buffer || offset < 0 || length < 0) return kErrBadValue;
     auto* base = static_cast<const uint8_t*>(env->GetDirectBufferAddress(buffer));
     jlong cap = env->GetDirectBufferCapacity(buffer);
@@ -1037,10 +892,11 @@ JNIEXPORT jint JNICALL
 Java_com_excent_audioenhancer_UsbNativeBridge_nativeWriteArray(
         JNIEnv* env, jclass, jlong handle,
         jbyteArray array, jint offset, jint length, jint srcEncoding, jboolean blocking) {
-    UsbStreamSession* s = fromHandle(handle);
+    SessionRef ref(handle);
+    UsbStreamSession* s = ref.ptr;
     if (!s || !array || offset < 0 || length < 0) return kErrBadValue;
     jsize arrLen = env->GetArrayLength(array);
-    if (offset + length > arrLen) return kErrBadValue;
+    if (length > arrLen - offset) return kErrBadValue;
     if (length == 0) return 0;
 
     auto* tmp = static_cast<uint8_t*>(malloc(static_cast<size_t>(length)));
@@ -1054,10 +910,18 @@ Java_com_excent_audioenhancer_UsbNativeBridge_nativeWriteArray(
 JNIEXPORT void JNICALL
 Java_com_excent_audioenhancer_UsbNativeBridge_nativeSetSoftwareGain(
         JNIEnv*, jclass, jlong handle, jfloat gain) {
-    UsbStreamSession* s = fromHandle(handle);
+    SessionRef ref(handle);
+    UsbStreamSession* s = ref.ptr;
     if (!s) return;
-    float clamped = gain < 0.0f ? 0.0f : (gain > 1.0f ? 1.0f : gain);
+    float clamped = !std::isfinite(gain) || gain < 0.0f ? 0.0f : (gain > 1.0f ? 1.0f : gain);
     s->softwareGain.store(clamped, std::memory_order_release);
+}
+
+JNIEXPORT void JNICALL
+Java_com_excent_audioenhancer_UsbNativeBridge_nativeSetSystemGain(
+        JNIEnv*, jclass, jlong handle, jfloat gain) {
+    SessionRef ref(handle);
+    if (ref.ptr) ref.ptr->systemGain.store(std::isfinite(gain) && gain >= 0 && gain <= 1 ? gain : 0.f);
 }
 
 JNIEXPORT void JNICALL
@@ -1065,12 +929,14 @@ Java_com_excent_audioenhancer_UsbNativeBridge_nativeGetClockSnapshot(
         JNIEnv* env, jclass, jlong handle, jlongArray out) {
     if (!out || env->GetArrayLength(out) < 5) return;
     jlong vals[5] = {0, 0, monotonicNanos(), 0, 0};
-    UsbStreamSession* s = fromHandle(handle);
+    SessionRef ref(handle);
+    UsbStreamSession* s = ref.ptr;
     if (s) {
         uint64_t rPos = s->readFrames.load(std::memory_order_acquire);
         uint64_t wPos = s->writeFrames.load(std::memory_order_acquire);
         uint64_t queued = wPos > rPos ? (wPos - rPos) : 0;
         uint64_t flight = s->inFlightFrames.load(std::memory_order_relaxed);
+        std::lock_guard<std::mutex> clock(s->clockLock);
         vals[0] = static_cast<jlong>(s->framesPlayed.load(std::memory_order_acquire));
         vals[1] = static_cast<jlong>(s->lastTimestampFrames.load(std::memory_order_relaxed));
         vals[2] = static_cast<jlong>(s->lastTimestampNanos.load(std::memory_order_acquire));
@@ -1082,8 +948,9 @@ Java_com_excent_audioenhancer_UsbNativeBridge_nativeGetClockSnapshot(
 
 JNIEXPORT jboolean JNICALL
 Java_com_excent_audioenhancer_UsbNativeBridge_nativeIsDisconnected(JNIEnv*, jclass, jlong handle) {
-    UsbStreamSession* s = fromHandle(handle);
-    return (s && s->disconnected.load(std::memory_order_acquire)) ? JNI_TRUE : JNI_FALSE;
+    SessionRef ref(handle);
+    UsbStreamSession* s = ref.ptr;
+    return (!s || s->closing.load() || s->disconnected.load(std::memory_order_acquire)) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL
@@ -1091,7 +958,8 @@ Java_com_excent_audioenhancer_UsbNativeBridge_nativeGetDiagnostics(
         JNIEnv* env, jclass, jlong handle, jdoubleArray out) {
     if (!out || env->GetArrayLength(out) < 2) return;
     jdouble vals[2] = {0.0, 0.0};
-    UsbStreamSession* s = fromHandle(handle);
+    SessionRef ref(handle);
+    UsbStreamSession* s = ref.ptr;
     if (s) {
         vals[0] = static_cast<jdouble>(s->measuredFeedbackHz.load(std::memory_order_relaxed));
         vals[1] = static_cast<jdouble>(s->activeTargetHz.load(std::memory_order_relaxed));

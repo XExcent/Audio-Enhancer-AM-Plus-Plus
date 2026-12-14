@@ -89,7 +89,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
         final int sourceEncoding;
         final int uacVersion;
         final String deviceName;
-        final boolean hardwareVolumeActive;
+        volatile boolean hardwareVolumeActive;
         final int bufferDurationMs;
         final long nativeHandle;
         final AtomicBoolean released = new AtomicBoolean();
@@ -142,10 +142,10 @@ final class UsbAudioDeviceController implements AutoCloseable {
     private UsbDeviceConnection openConnection;
     private int openDeviceId = -1;
     private final List<UsbInterface> claimedInterfaces = new ArrayList<>();
-    private int activeIfNum = -1;
-    private int activeAltSetting = -1;
-    private int activeSampleRate = -1;
     private ActiveStream activeStream;
+    private boolean preferHardwareVolume;
+    volatile String lastOpenError;
+    static final class Busy extends Exception {}
     private boolean registered;
     private volatile boolean closed;
 
@@ -421,7 +421,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
         }
     }
 
-    ActiveStream openStream(int sampleRate, int channels, int sourceEncoding, UsbExclusiveConfig config) {
+    ActiveStream openStream(int sampleRate, int channels, int sourceEncoding, UsbExclusiveConfig config) throws Busy {
         if (closed || !UsbNativeBridge.ensureLoaded()) return null;
         int srcBits = UsbAudioDescriptorParser.sourceBitDepth(sourceEncoding);
         if (srcBits <= 0) return null;
@@ -444,238 +444,194 @@ final class UsbAudioDeviceController implements AutoCloseable {
         UsbExclusiveConfig effectiveCfg = config != null ? config : UsbExclusiveConfig.defaults();
         synchronized (stateLock) {
             if (closed) return null;
-            if (activeStream != null) {
-                try {
-                    UsbNativeBridge.nativeClose(activeStream.nativeHandle);
-                } catch (Throwable ignored) {}
-                activeStream.released.set(true);
-                activeStream = null;
-            }
-
-            if (openConnection != null && openDeviceId != dev.getDeviceId()) {
-                closeConnectionLocked();
-            }
-            if (openConnection == null) {
+            if (activeStream != null) throw new Busy();
+            lastOpenError = null;
+            try {
                 openConnection = usbManager.openDevice(dev);
                 if (openConnection == null) return null;
                 openDeviceId = dev.getDeviceId();
-                activeIfNum = -1;
-                activeAltSetting = -1;
-                activeSampleRate = -1;
-            }
-
-            int fd = openConnection.getFileDescriptor();
-            if (fd < 0) {
-                closeConnectionLocked();
+                return startStreamLocked(dev, cached, alt, sampleRate, sourceEncoding, effectiveCfg);
+            } catch (RuntimeException | LinkageError error) {
+                runtime.log("USB exclusive setup failed", error);
                 return null;
-            }
-
-            boolean needReclaim = (activeIfNum != alt.interfaceNumber || activeAltSetting != alt.alternateSetting);
-            if (needReclaim) {
-                releaseClaimedInterfacesLocked();
-                UsbInterface acIntf = findAndroidInterface(dev, cached.profile.controlInterface, 0);
-                UsbInterface asZero = findAndroidInterface(dev, alt.interfaceNumber, 0);
-                UsbInterface asTarget = findAndroidInterface(dev, alt.interfaceNumber, alt.alternateSetting);
-                if (asTarget == null) {
-                    closeConnectionLocked();
-                    return null;
-                }
-                if (acIntf != null) {
-                    if (openConnection.claimInterface(acIntf, true)) {
-                        claimedInterfaces.add(acIntf);
-                    }
-                    if (cached.profile.uacVersion == 2 && cached.clockRates.isEmpty()
-                            && alt.clock != null && alt.clock.clockId > 0) {
-                        List<Integer> freshRates = queryUac2ClockRates(
-                                openConnection, cached.profile.controlInterface, alt.clock.clockId);
-                        if (!freshRates.isEmpty()) {
-                            cached.clockRates = freshRates;
-                        }
-                    }
-                    if (cached.profile.featureUnit != null
-                            && cached.profile.featureUnit.supportsVolume()
-                            && !cached.volRangeQueried) {
-                        queryFeatureUnitRange(
-                                openConnection, cached.profile.uacVersion, cached.profile.featureUnit, cached);
-                    }
-                }
-                if (alt.interfaceNumber != cached.profile.controlInterface) {
-                    if (!openConnection.claimInterface(asTarget, true)) {
-                        releaseClaimedInterfacesLocked();
-                        closeConnectionLocked();
-                        return null;
-                    }
-                    claimedInterfaces.add(asTarget);
-                }
-                if (asZero != null && alt.alternateSetting != 0) {
-                    openConnection.setInterface(asZero);
-                }
-                if (alt.uacVersion == 2) {
-                    applySampleRate(openConnection, cached.profile.controlInterface, alt, sampleRate);
-                }
-                if (!openConnection.setInterface(asTarget)) {
+            } finally {
+                if (activeStream == null) {
                     releaseClaimedInterfacesLocked();
                     closeConnectionLocked();
-                    return null;
+                    releaseWakeLockLocked();
+                    if (lastOpenError == null) lastOpenError = "USB 独占启动失败，已回退系统输出";
+                    notifyStateChanged();
                 }
-                if (alt.uacVersion == 1) {
-                    applySampleRate(openConnection, cached.profile.controlInterface, alt, sampleRate);
-                }
-                activeIfNum = alt.interfaceNumber;
-                activeAltSetting = alt.alternateSetting;
-                activeSampleRate = sampleRate;
-            } else if (activeSampleRate != sampleRate) {
-                UsbInterface asZero = findAndroidInterface(dev, alt.interfaceNumber, 0);
-                UsbInterface asTarget = findAndroidInterface(dev, alt.interfaceNumber, alt.alternateSetting);
-                if (asZero != null && alt.alternateSetting != 0) {
-                    openConnection.setInterface(asZero);
-                }
-                if (alt.uacVersion == 2) {
-                    applySampleRate(openConnection, cached.profile.controlInterface, alt, sampleRate);
-                }
-                if (asTarget != null) {
-                    openConnection.setInterface(asTarget);
-                }
-                if (alt.uacVersion == 1) {
-                    applySampleRate(openConnection, cached.profile.controlInterface, alt, sampleRate);
-                }
-                activeSampleRate = sampleRate;
-            }
-
-            String volLabel = "数字直出";
-            boolean hwVolActive = false;
-            if (cached.profile.featureUnit != null) {
-                UsbAudioDescriptorParser.FeatureUnitInfo fu = cached.profile.featureUnit;
-                if (fu.hasMasterMute) {
-                    setFeatureMute(openConnection, cached.profile.uacVersion, fu, false);
-                }
-                if (effectiveCfg.hardwareVolume && fu.supportsVolume()) {
-                    String applied = applySystemVolumeToFeatureUnit(openConnection, cached, fu);
-                    if (applied != null) {
-                        hwVolActive = true;
-                        volLabel = applied;
-                    }
-                }
-            }
-
-            boolean isHs = alt.uacVersion == 2 || alt.maxPacketSize > 1023 || alt.bInterval > 1;
-            int ringFrames = Math.max(2048, (sampleRate * effectiveCfg.bufferDurationMs) / 1000);
-            int fbBytes = alt.feedbackMaxPacketSize >= 4 ? 4 : 3;
-
-            long handle = UsbNativeBridge.nativeOpen(
-                    fd,
-                    alt.outEndpointAddress,
-                    alt.feedbackEndpointAddress,
-                    fbBytes,
-                    alt.uacVersion,
-                    sampleRate,
-                    alt.channels,
-                    alt.subslotBytes,
-                    alt.maxPacketSize,
-                    alt.bInterval,
-                    alt.syncType,
-                    isHs,
-                    ringFrames);
-            if (handle == 0L) {
-                releaseClaimedInterfacesLocked();
-                closeConnectionLocked();
-                return null;
-            }
-
-            acquireWakeLockLocked();
-            int targetBits = alt.bitResolution > 0 ? alt.bitResolution : (alt.subslotBytes * 8);
-            ActiveStream stream = new ActiveStream(
-                    dev.getDeviceId(),
-                    sampleRate,
-                    alt.channels,
-                    targetBits,
-                    sourceEncoding,
-                    alt.uacVersion,
-                    deviceDisplayName(dev),
-                    hwVolActive,
-                    effectiveCfg.bufferDurationMs,
-                    handle,
-                    volLabel);
-            activeStream = stream;
-            notifyStateChanged();
-            return stream;
-        }
-    }
-
-    void releaseStream(ActiveStream stream) {
-        if (stream == null || !stream.released.compareAndSet(false, true)) return;
-        try {
-            UsbNativeBridge.nativeClose(stream.nativeHandle);
-        } catch (Throwable ignored) {}
-
-        synchronized (stateLock) {
-            if (activeStream == stream) {
-                activeStream = null;
-                releaseClaimedInterfacesLocked();
-                closeConnectionLocked();
-                releaseWakeLockLocked();
-                notifyStateChanged();
             }
         }
     }
 
-    void resetAllStreams() {
-        ActiveStream current;
-        synchronized (stateLock) {
-            current = activeStream;
-            activeStream = null;
+    private ActiveStream startStreamLocked(UsbDevice dev, CachedDevice cached,
+            UsbAudioDescriptorParser.StreamingAltSetting alt, int sampleRate, int sourceEncoding,
+            UsbExclusiveConfig effectiveCfg) {
+        int fd = openConnection.getFileDescriptor();
+        if (fd < 0) return null;
+        UsbInterface control = findAndroidInterface(dev, cached.profile.controlInterface, 0);
+        UsbInterface idle = findAndroidInterface(dev, alt.interfaceNumber, 0);
+        UsbInterface target = findAndroidInterface(dev, alt.interfaceNumber, alt.alternateSetting);
+        if (target == null) return null;
+        if (control != null && openConnection.claimInterface(control, true)) claimedInterfaces.add(control);
+        if (!openConnection.claimInterface(target, true)) return null;
+        claimedInterfaces.add(target);
+        if (idle != null && alt.alternateSetting != 0 && !openConnection.setInterface(idle)) return null;
+        if (alt.uacVersion == 1 && !openConnection.setInterface(target)) return null;
+        if (!applySampleRate(openConnection, cached.profile.controlInterface, alt, sampleRate)) {
+            lastOpenError = "DAC 未确认 " + sampleRate + " Hz，已回退系统输出";
+            runtime.log(lastOpenError, null);
+            return null;
+        }
+        if (alt.uacVersion == 2 && !openConnection.setInterface(target)) return null;
+        if (!cached.volRangeQueried && cached.profile.featureUnit != null
+                && cached.profile.featureUnit.supportsVolume()) {
+            queryFeatureUnitRange(openConnection, cached.profile.uacVersion, cached.profile.featureUnit, cached);
+        }
+
+        int ringFrames = Math.max(2048, (sampleRate * effectiveCfg.bufferDurationMs) / 1000);
+        int fbBytes = alt.feedbackMaxPacketSize >= 4 ? 4 : 3;
+
+        long handle = UsbNativeBridge.nativeOpen(
+                fd,
+                alt.outEndpointAddress,
+                alt.feedbackEndpointAddress,
+                fbBytes,
+                alt.uacVersion,
+                sampleRate,
+                alt.channels,
+                alt.subslotBytes,
+                alt.bitResolution,
+                alt.maxPacketSize,
+                alt.bInterval,
+                alt.syncType,
+                ringFrames);
+        if (handle == 0L) {
             releaseClaimedInterfacesLocked();
             closeConnectionLocked();
-            releaseWakeLockLocked();
+            return null;
         }
-        if (current != null && current.released.compareAndSet(false, true)) {
-            try {
-                UsbNativeBridge.nativeClose(current.nativeHandle);
-            } catch (Throwable ignored) {}
+
+        acquireWakeLockLocked();
+        int targetBits = alt.bitResolution > 0 ? alt.bitResolution : (alt.subslotBytes * 8);
+        ActiveStream stream = new ActiveStream(
+                dev.getDeviceId(),
+                sampleRate,
+                alt.channels,
+                targetBits,
+                sourceEncoding,
+                alt.uacVersion,
+                deviceDisplayName(dev),
+                false,
+                effectiveCfg.bufferDurationMs,
+                handle,
+                "");
+        activeStream = stream;
+        preferHardwareVolume = effectiveCfg.hardwareVolume;
+        try {
+            updateVolumeLocked(stream, cached);
+        } catch (RuntimeException | LinkageError error) {
+            closeActiveLocked();
+            throw error;
+        }
+        notifyStateChanged();
+        return stream;
+    }
+
+    // Serialize claims and teardown. The I/O thread must exit before its fd is released.
+    private void closeActiveLocked() {
+        ActiveStream old = activeStream;
+        activeStream = null;
+        if (old != null && old.released.compareAndSet(false, true)) {
+            UsbNativeBridge.nativeClose(old.nativeHandle);
+        }
+        releaseClaimedInterfacesLocked();
+        closeConnectionLocked();
+        releaseWakeLockLocked();
+    }
+
+    void onStreamFailure(ActiveStream stream) {
+        synchronized (stateLock) {
+            if (stream != activeStream) return;
+            lastOpenError = "USB 传输中断，请重新播放或检查 DAC 连接";
+            closeActiveLocked();
         }
         notifyStateChanged();
     }
 
-    void syncLiveHardwareVolume() {
+    void releaseStream(ActiveStream stream) {
         synchronized (stateLock) {
-            ActiveStream stream = activeStream;
-            if (stream == null || openConnection == null || !stream.hardwareVolumeActive) return;
-            CachedDevice cached = probedCache.get(stream.deviceId);
-            if (cached == null || cached.profile.featureUnit == null) return;
-            String label = applySystemVolumeToFeatureUnit(openConnection, cached, cached.profile.featureUnit);
-            if (label != null) {
-                stream.hardwareVolumeLabel = label;
-                notifyStateChanged();
-            }
+            if (stream == null || activeStream != stream) return;
+            closeActiveLocked();
+        }
+        notifyStateChanged();
+    }
+
+    void resetAllStreams() {
+        synchronized (stateLock) {
+            closeActiveLocked();
+            lastOpenError = null;
+        }
+        notifyStateChanged();
+    }
+
+    void syncLiveHardwareVolume(boolean preferHardware) {
+        synchronized (stateLock) {
+            preferHardwareVolume = preferHardware;
+            syncLiveHardwareVolume();
         }
     }
 
+    private void syncLiveHardwareVolume() {
+        synchronized (stateLock) {
+            if (activeStream == null || openConnection == null) return;
+            CachedDevice cached = probedCache.get(activeStream.deviceId);
+            if (cached != null) updateVolumeLocked(activeStream, cached);
+        }
+        notifyStateChanged();
+    }
+
+    static float softwareVolume(int current, int max) {
+        if (current <= 0 || max <= 0) return 0f;
+        float ratio = Math.min(1f, (float) current / max);
+        return ratio * ratio;
+    }
+
+    private void updateVolumeLocked(ActiveStream stream, CachedDevice cached) {
+        UsbAudioDescriptorParser.FeatureUnitInfo fu = cached.profile.featureUnit;
+        String label = null;
+        float gain = 0f;
+        try {
+            int max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+            int cur = audioManager.isStreamMute(AudioManager.STREAM_MUSIC) ? 0
+                    : audioManager.getStreamVolume(AudioManager.STREAM_MUSIC);
+            gain = softwareVolume(cur, max);
+            if (gain == 0) UsbNativeBridge.nativeSetSystemGain(stream.nativeHandle, 0f);
+            if (gain > 0 && preferHardwareVolume && fu != null && fu.supportsVolume()
+                    && cached.volRangeQueried && cached.volMinRaw < cached.volMaxRaw
+                    && cached.volMinRaw <= 0) {
+                label = applySystemVolumeToFeatureUnit(openConnection, cached, fu, (float) cur / max);
+                if (label != null && fu.hasMasterMute) {
+                    setFeatureMute(openConnection, cached.profile.uacVersion, fu, false);
+                }
+            }
+        } catch (RuntimeException error) {
+            runtime.log("USB volume control unavailable", error);
+            label = null;
+        }
+        stream.hardwareVolumeActive = label != null;
+        stream.hardwareVolumeLabel = label == null ? "" : label;
+        UsbNativeBridge.nativeSetSystemGain(stream.nativeHandle, label == null ? gain : 1f);
+    }
+
     private void handleDetached(int deviceId) {
-        ActiveStream detachedStream = null;
         synchronized (stateLock) {
             probedCache.remove(deviceId);
             permissionDeniedOrAsked.remove(deviceId);
-            if (openDeviceId == deviceId) {
-                detachedStream = activeStream;
-                activeStream = null;
-                claimedInterfaces.clear();
-                if (openConnection != null) {
-                    try {
-                        openConnection.close();
-                    } catch (RuntimeException ignored) {}
-                    openConnection = null;
-                }
-                openDeviceId = -1;
-                activeIfNum = -1;
-                activeAltSetting = -1;
-                activeSampleRate = -1;
-                releaseWakeLockLocked();
-            }
-        }
-        if (detachedStream != null && detachedStream.released.compareAndSet(false, true)) {
-            try {
-                UsbNativeBridge.nativeClose(detachedStream.nativeHandle);
-            } catch (Throwable ignored) {}
+            if (openDeviceId == deviceId) closeActiveLocked();
+            lastOpenError = null;
         }
     }
 
@@ -699,9 +655,6 @@ final class UsbAudioDeviceController implements AutoCloseable {
             }
         }
         claimedInterfaces.clear();
-        activeIfNum = -1;
-        activeAltSetting = -1;
-        activeSampleRate = -1;
     }
 
     private void closeConnectionLocked() {
@@ -712,9 +665,6 @@ final class UsbAudioDeviceController implements AutoCloseable {
             openConnection = null;
         }
         openDeviceId = -1;
-        activeIfNum = -1;
-        activeAltSetting = -1;
-        activeSampleRate = -1;
     }
 
     private void acquireWakeLockLocked() {
@@ -746,41 +696,51 @@ final class UsbAudioDeviceController implements AutoCloseable {
         return UsbAudioDescriptorParser.parseUac2ClockRange(trimmed);
     }
 
-    private void applySampleRate(
-            UsbDeviceConnection conn, int acIf,
-            UsbAudioDescriptorParser.StreamingAltSetting alt, int sampleRate) {
-        if (alt.uacVersion == 2 && alt.clock != null && alt.clock.clockId > 0) {
-            if (alt.clock.selectorId > 0 && alt.clock.selectorPin > 0) {
-                byte[] pinBuf = new byte[]{(byte) alt.clock.selectorPin};
-                conn.controlTransfer(
-                        REQ_SET_IF_OUT, UAC2_CUR, CX_CLOCK_SELECTOR_CONTROL << 8,
-                        ((alt.clock.selectorId & 0xFF) << 8) | (acIf & 0xFF), pinBuf, 1, 500);
-            }
-            byte[] freq = new byte[]{
-                    (byte) (sampleRate & 0xFF),
-                    (byte) ((sampleRate >> 8) & 0xFF),
-                    (byte) ((sampleRate >> 16) & 0xFF),
-                    (byte) ((sampleRate >> 24) & 0xFF)
-            };
-            int res = conn.controlTransfer(
-                    REQ_SET_IF_OUT, UAC2_CUR, CS_SAM_FREQ_CONTROL << 8,
-                    ((alt.clock.clockId & 0xFF) << 8) | (acIf & 0xFF), freq, 4, 500);
-            if (res < 0) {
-                runtime.log("UAC2 sample rate SET_CUR failed for " + sampleRate + " Hz", null);
-            }
-        } else if (alt.uacVersion == 1 && alt.uac1SamplingFreqControl) {
-            byte[] freq = new byte[]{
-                    (byte) (sampleRate & 0xFF),
-                    (byte) ((sampleRate >> 8) & 0xFF),
-                    (byte) ((sampleRate >> 16) & 0xFF)
-            };
-            int res = conn.controlTransfer(
-                    REQ_SET_EP_OUT, UAC1_SET_CUR, CS_SAM_FREQ_CONTROL << 8,
-                    alt.outEndpointAddress & 0xFF, freq, 3, 500);
-            if (res < 0) {
-                runtime.log("UAC1 sample rate SET_CUR failed for " + sampleRate + " Hz", null);
-            }
+    static boolean matchesRate(byte[] bytes, int count, int rate) {
+        if (count != bytes.length || (count != 3 && count != 4)) return false;
+        for (int i = 0; i < count; i++) {
+            if (bytes[i] != (byte) (rate >>> (8 * i))) return false;
         }
+        return true;
+    }
+
+    private boolean applySampleRate(UsbDeviceConnection conn, int acIf,
+            UsbAudioDescriptorParser.StreamingAltSetting alt, int sampleRate) {
+        boolean uac2 = alt.uacVersion == 2;
+        int index;
+        if (uac2) {
+            if (alt.clock == null || alt.clock.clockId <= 0) return false;
+            if (alt.clock.selectorId > 0 && alt.clock.selectorPin > 0) {
+                int selector = (alt.clock.selectorId << 8) | acIf;
+                byte[] pin = {(byte) alt.clock.selectorPin};
+                conn.controlTransfer(REQ_SET_IF_OUT, UAC2_CUR, CX_CLOCK_SELECTOR_CONTROL << 8,
+                        selector, pin, 1, 300);
+                pin[0] = 0;
+                if (conn.controlTransfer(REQ_GET_IF_IN, UAC2_CUR, CX_CLOCK_SELECTOR_CONTROL << 8,
+                        selector, pin, 1, 300) != 1 || (pin[0] & 255) != alt.clock.selectorPin) return false;
+            }
+            index = (alt.clock.clockId << 8) | acIf;
+        } else {
+            if (!alt.uac1SamplingFreqControl) {
+                return alt.discreteRates.size() == 1 && alt.discreteRates.get(0) == sampleRate;
+            }
+            index = alt.outEndpointAddress;
+        }
+        int width = uac2 ? 4 : 3;
+        byte[] freq = new byte[width];
+        for (int i = 0; i < width; i++) freq[i] = (byte) (sampleRate >>> (8 * i));
+        int request = uac2 ? REQ_SET_IF_OUT : REQ_SET_EP_OUT;
+        int control = CS_SAM_FREQ_CONTROL << 8;
+        // Read-only clocks may reject SET_CUR when already at the requested rate.
+        conn.controlTransfer(request, 1, control, index, freq, width, 400);
+        for (int attempt = 0; attempt < 3; attempt++) {
+            if (attempt > 0) android.os.SystemClock.sleep(10);
+            byte[] read = new byte[width];
+            int received = conn.controlTransfer(request | USB_DIR_IN, uac2 ? UAC2_CUR : 0x81,
+                    control, index, read, width, 300);
+            if (matchesRate(read, received, sampleRate)) return true;
+        }
+        return false;
     }
 
     private static void queryFeatureUnitRange(
@@ -822,32 +782,33 @@ final class UsbAudioDeviceController implements AutoCloseable {
         conn.controlTransfer(REQ_SET_IF_OUT, req, (FU_MUTE_CONTROL << 8), wIndex, val, 1, 300);
     }
 
-    private String applySystemVolumeToFeatureUnit(
-            UsbDeviceConnection conn, CachedDevice cached, UsbAudioDescriptorParser.FeatureUnitInfo fu) {
-        if (!fu.supportsVolume() || audioManager == null) return null;
-        int max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
-        int cur = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC);
-        float ratio = max > 0 ? (float) cur / (float) max : 1.0f;
+    private String applySystemVolumeToFeatureUnit(UsbDeviceConnection conn, CachedDevice cached,
+            UsbAudioDescriptorParser.FeatureUnitInfo fu, float ratio) {
         int raw = UsbAudioDescriptorParser.UsbVolumeMath.volumeRatioToUacRaw(
-                ratio, cached.volMinRaw, cached.volMaxRaw, cached.volResRaw);
+                ratio, cached.volMinRaw, Math.min(0, cached.volMaxRaw), cached.volResRaw);
         byte[] payload = new byte[]{(byte) (raw & 0xFF), (byte) ((raw >> 8) & 0xFF)};
-        int req = cached.profile.uacVersion == 2 ? UAC2_CUR : UAC1_SET_CUR;
+        boolean uac2 = cached.profile.uacVersion == 2;
         int wIndex = ((fu.unitId & 0xFF) << 8) | (fu.controlInterface & 0xFF);
 
-        boolean ok = false;
-        if (fu.hasMasterVolume) {
-            ok = conn.controlTransfer(REQ_SET_IF_OUT, req, (FU_VOLUME_CONTROL << 8), wIndex, payload, 2, 300) >= 0;
-        }
-        if (!ok && fu.hasPerChannelVolume) {
-            boolean any = true;
+        boolean ok = fu.hasMasterVolume && writeVolume(conn, uac2, wIndex, 0, payload);
+        if (!ok && fu.hasPerChannelVolume && fu.channels > 0) {
+            ok = true;
             for (int ch = 1; ch <= fu.channels; ch++) {
-                int r = conn.controlTransfer(
-                        REQ_SET_IF_OUT, req, (FU_VOLUME_CONTROL << 8) | ch, wIndex, payload, 2, 300);
-                if (r < 0) any = false;
+                if (!writeVolume(conn, uac2, wIndex, ch, payload)) ok = false;
             }
-            ok = any;
         }
         return ok ? UsbAudioDescriptorParser.UsbVolumeMath.uacRawToDbString(raw) : null;
+    }
+
+    private static boolean writeVolume(UsbDeviceConnection conn, boolean uac2, int index,
+                                       int channel, byte[] volume) {
+        int value = (FU_VOLUME_CONTROL << 8) | channel;
+        if (conn.controlTransfer(REQ_SET_IF_OUT, uac2 ? UAC2_CUR : UAC1_SET_CUR,
+                value, index, volume, 2, 100) != 2) return false;
+        byte[] actual = new byte[2];
+        return conn.controlTransfer(REQ_GET_IF_IN, uac2 ? UAC2_CUR : 0x81,
+                value, index, actual, 2, 100) == 2
+                && actual[0] == volume[0] && actual[1] == volume[1];
     }
 
     private void notifyStateChanged() {

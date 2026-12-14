@@ -16,7 +16,7 @@ import dev.amenhancer.plugin.api.PluginObserver;
 
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
+import android.os.Build;
 import java.util.Collections;
 import java.util.Map;
 import java.util.WeakHashMap;
@@ -42,46 +42,60 @@ final class UsbExclusiveOutput implements UsbOutput {
         volatile float gain = 1.0f;
         volatile boolean fallbackToAndroid;
         volatile UsbAudioDeviceController.ActiveStream stream;
+        private final Object copyLock = new Object();
         private ByteBuffer fallbackCopyBuf;
+        private ByteBuffer prefill;
+        final int frameBytes;
+        volatile boolean retired;
 
         VirtualSession(int sampleRate, int channels, int encoding) {
             this.sampleRate = sampleRate;
             this.channels = channels;
             this.encoding = encoding;
+            this.frameBytes = channels * (encoding == AudioFormat.ENCODING_PCM_16BIT ? 2
+                    : encoding == AudioFormat.ENCODING_PCM_24BIT_PACKED ? 3 : 4);
         }
 
-        ByteBuffer ensureLittleEndianDirectCopy(ByteBuffer src, int requestedBytes, int encoding) {
-            if (fallbackCopyBuf == null || fallbackCopyBuf.capacity() < requestedBytes) {
-                fallbackCopyBuf = ByteBuffer.allocateDirect(Math.max(4096, requestedBytes));
+        // AudioTrack consumes raw native PCM. duplicate()/slice() can change order()
+        // without changing the bytes. Never reinterpret samples based on that flag.
+        ByteBuffer copyPcmBytes(ByteBuffer src, int bytes) {
+            if (fallbackCopyBuf == null || fallbackCopyBuf.capacity() < bytes) {
+                fallbackCopyBuf = ByteBuffer.allocateDirect(Math.max(4096, bytes));
             }
+            ByteBuffer view = src.duplicate();
+            view.limit(view.position() + bytes);
             fallbackCopyBuf.clear();
-            fallbackCopyBuf.order(ByteOrder.LITTLE_ENDIAN);
-            int base = src.position();
-            if (src.order() == ByteOrder.LITTLE_ENDIAN) {
-                ByteBuffer dup = src.duplicate();
-                dup.limit(base + requestedBytes);
-                fallbackCopyBuf.put(dup);
-            } else if (encoding == AudioFormat.ENCODING_PCM_16BIT) {
-                for (int i = 0; i + 2 <= requestedBytes; i += 2) {
-                    fallbackCopyBuf.putShort(src.getShort(base + i));
-                }
-            } else if (encoding == AudioFormat.ENCODING_PCM_FLOAT) {
-                for (int i = 0; i + 4 <= requestedBytes; i += 4) {
-                    fallbackCopyBuf.putFloat(src.getFloat(base + i));
-                }
-            } else if (encoding == AudioFormat.ENCODING_PCM_32BIT) {
-                for (int i = 0; i + 4 <= requestedBytes; i += 4) {
-                    fallbackCopyBuf.putInt(src.getInt(base + i));
-                }
-            } else if (encoding == AudioFormat.ENCODING_PCM_24BIT_PACKED) {
-                for (int i = 0; i + 3 <= requestedBytes; i += 3) {
-                    fallbackCopyBuf.put(src.get(base + i + 2));
-                    fallbackCopyBuf.put(src.get(base + i + 1));
-                    fallbackCopyBuf.put(src.get(base + i));
-                }
-            }
+            fallbackCopyBuf.put(view);
             fallbackCopyBuf.flip();
             return fallbackCopyBuf;
+        }
+
+        // Keep preloaded PCM local until play(). Every native ring holds at least 2048 frames.
+        synchronized int stageBeforePlay(ByteBuffer src, int requested) {
+            if (retired) return AudioTrack.ERROR_DEAD_OBJECT;
+            if (playState == AudioTrack.PLAYSTATE_PLAYING || stream != null) return -1;
+            if (prefill == null) prefill = ByteBuffer.allocateDirect(2048 * frameBytes);
+            int bytes = Math.min(prefill.remaining(), requested);
+            bytes -= bytes % frameBytes;
+            ByteBuffer view = src.duplicate();
+            view.limit(view.position() + bytes);
+            prefill.put(view);
+            src.position(src.position() + bytes);
+            return bytes;
+        }
+
+        synchronized ByteBuffer takePrefill() {
+            ByteBuffer data = prefill;
+            prefill = null;
+            if (data != null) data.flip();
+            return data;
+        }
+
+        void restorePrefill(AudioTrack track) {
+            ByteBuffer data = takePrefill();
+            if (data != null && data.hasRemaining()) {
+                track.write(data, data.remaining(), AudioTrack.WRITE_BLOCKING);
+            }
         }
     }
 
@@ -131,7 +145,7 @@ final class UsbExclusiveOutput implements UsbOutput {
         try {
             configStore.write(next);
             config = next;
-            devices.syncLiveHardwareVolume();
+            devices.syncLiveHardwareVolume(next.hardwareVolume);
             refresh();
             return true;
         } catch (Exception | LinkageError error) {
@@ -193,9 +207,7 @@ final class UsbExclusiveOutput implements UsbOutput {
         }
         synchronized (sessions) {
             for (VirtualSession s : sessions.values()) {
-                UsbAudioDeviceController.ActiveStream stream = s.stream;
-                s.stream = null;
-                if (stream != null) devices.releaseStream(stream);
+                releaseSession(s, true);
             }
             sessions.clear();
         }
@@ -248,7 +260,7 @@ final class UsbExclusiveOutput implements UsbOutput {
         int rate = format.getSampleRate();
         int ch = format.getChannelCount();
         int enc = format.getEncoding();
-        if (rate <= 0 || (ch != 1 && ch != 2) || !UsbPcmConverter.isLinearPcm(enc)) return null;
+        if (rate <= 0 || (ch != 1 && ch != 2) || UsbAudioDescriptorParser.sourceBitDepth(enc) == 0) return null;
         if (!devices.hasAuthorizedPlaybackCandidate(rate, ch, enc)) {
             UsbAudioDeviceController.DeviceSnapshot snap = devices.snapshot();
             if (snap.hasDevice && !snap.authorized) {
@@ -294,8 +306,10 @@ final class UsbExclusiveOutput implements UsbOutput {
                 (s, a) -> s.format = (AudioFormat) a);
         observeBuilderSetter("setTransferMode", int.class, Integer.class,
                 (s, a) -> s.transferMode = (Integer) a);
-        observeBuilderSetter("setOffloadedPlayback", boolean.class, Boolean.class,
-                (s, a) -> s.offloaded = (Boolean) a);
+        if (Build.VERSION.SDK_INT >= 29) {
+            observeBuilderSetter("setOffloadedPlayback", boolean.class, Boolean.class,
+                    (s, a) -> s.offloaded = (Boolean) a);
+        }
 
         hooks.add(runtime.getHooks().intercept(
                 AudioTrack.Builder.class.getDeclaredMethod("build"),
@@ -331,11 +345,18 @@ final class UsbExclusiveOutput implements UsbOutput {
         hooks.add(ph.intercept(AudioTrack.class.getDeclaredMethod("play"), prio, false, chain -> {
             VirtualSession s = activeSession(chain.getThisObject());
             if (s == null) return chain.proceed();
-            UsbAudioDeviceController.ActiveStream stream = ensureStreamOpen(s);
-            if (stream == null) return chain.proceed();
-            UsbNativeBridge.nativeSetSoftwareGain(stream.nativeHandle, s.gain);
-            UsbNativeBridge.nativeStart(stream.nativeHandle);
-            s.playState = AudioTrack.PLAYSTATE_PLAYING;
+            UsbAudioDeviceController.ActiveStream stream;
+            synchronized (s) {
+                stream = ensureStreamOpen(s);
+                if (stream != null) UsbNativeBridge.nativeStart(stream.nativeHandle);
+                if (!s.fallbackToAndroid) s.playState = AudioTrack.PLAYSTATE_PLAYING;
+            }
+            if (stream == null && s.fallbackToAndroid) {
+                ((AudioTrack) chain.getThisObject()).setVolume(s.gain);
+                Object result = chain.proceed();
+                s.restorePrefill((AudioTrack) chain.getThisObject());
+                return result;
+            }
             refresh();
             return null;
         }));
@@ -351,14 +372,20 @@ final class UsbExclusiveOutput implements UsbOutput {
         hooks.add(ph.intercept(
                 AudioTrack.class.getDeclaredMethod("write", byte[].class, int.class, int.class),
                 prio, false, this::handleWriteByteArray));
+        hooks.add(ph.intercept(
+                AudioTrack.class.getDeclaredMethod("write", byte[].class, int.class, int.class, int.class),
+                prio, false, this::handleWriteByteArray));
 
         hooks.add(ph.intercept(
                 AudioTrack.class.getDeclaredMethod("pause"),
                 prio, false, chain -> {
                     VirtualSession s = activeSession(chain.getThisObject());
                     if (s == null) return chain.proceed();
-                    s.playState = AudioTrack.PLAYSTATE_PAUSED;
-                    if (s.stream != null) UsbNativeBridge.nativePause(s.stream.nativeHandle);
+                    synchronized (s) {
+                        s.playState = AudioTrack.PLAYSTATE_PAUSED;
+                        UsbAudioDeviceController.ActiveStream stream = s.stream;
+                        if (stream != null) UsbNativeBridge.nativePause(stream.nativeHandle);
+                    }
                     return null;
                 }));
 
@@ -367,7 +394,17 @@ final class UsbExclusiveOutput implements UsbOutput {
                 prio, false, chain -> {
                     VirtualSession s = activeSession(chain.getThisObject());
                     if (s == null) return chain.proceed();
-                    if (s.stream != null) UsbNativeBridge.nativeFlush(s.stream.nativeHandle);
+                    synchronized (s) {
+                        UsbAudioDeviceController.ActiveStream stream = s.stream;
+                        if (s.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                            // A paused, flushed deck has no audio left to own the DAC.
+                            s.takePrefill();
+                            s.stream = null;
+                            devices.releaseStream(stream);
+                        } else if (stream != null) {
+                            UsbNativeBridge.nativeFlush(stream.nativeHandle);
+                        }
+                    }
                     return null;
                 }));
 
@@ -376,8 +413,7 @@ final class UsbExclusiveOutput implements UsbOutput {
                 prio, false, chain -> {
                     VirtualSession s = activeSession(chain.getThisObject());
                     if (s == null) return chain.proceed();
-                    s.playState = AudioTrack.PLAYSTATE_STOPPED;
-                    if (s.stream != null) UsbNativeBridge.nativeStop(s.stream.nativeHandle);
+                    releaseSession(s, false);
                     refresh();
                     return null;
                 }));
@@ -388,9 +424,7 @@ final class UsbExclusiveOutput implements UsbOutput {
                     Object recv = chain.getThisObject();
                     VirtualSession s = recv instanceof AudioTrack ? sessions.remove(recv) : null;
                     if (s != null) {
-                        UsbAudioDeviceController.ActiveStream stream = s.stream;
-                        s.stream = null;
-                        if (stream != null) devices.releaseStream(stream);
+                        releaseSession(s, true);
                         refresh();
                     }
                     return chain.proceed();
@@ -408,9 +442,10 @@ final class UsbExclusiveOutput implements UsbOutput {
                 prio, false, chain -> {
                     VirtualSession s = activeSession(chain.getThisObject());
                     if (s == null) return chain.proceed();
-                    if (s.stream == null) return 0;
+                    UsbAudioDeviceController.ActiveStream stream = s.stream;
+                    if (stream == null || stream.released.get()) return 0;
                     long[] snap = new long[5];
-                    UsbNativeBridge.nativeGetClockSnapshot(s.stream.nativeHandle, snap);
+                    UsbNativeBridge.nativeGetClockSnapshot(stream.nativeHandle, snap);
                     return (int) snap[0];
                 }));
 
@@ -419,11 +454,12 @@ final class UsbExclusiveOutput implements UsbOutput {
                 prio, false, chain -> {
                     VirtualSession s = activeSession(chain.getThisObject());
                     if (s == null) return chain.proceed();
-                    if (s.stream == null) return Boolean.FALSE;
+                    UsbAudioDeviceController.ActiveStream stream = s.stream;
+                    if (stream == null || stream.released.get()) return Boolean.FALSE;
                     Object arg = chain.getArg(0);
                     if (!(arg instanceof AudioTimestamp)) return Boolean.FALSE;
                     long[] snap = new long[5];
-                    UsbNativeBridge.nativeGetClockSnapshot(s.stream.nativeHandle, snap);
+                    UsbNativeBridge.nativeGetClockSnapshot(stream.nativeHandle, snap);
                     if (snap[1] <= 0) return Boolean.FALSE;
                     AudioTimestamp ts = (AudioTimestamp) arg;
                     ts.framePosition = snap[1];
@@ -436,9 +472,10 @@ final class UsbExclusiveOutput implements UsbOutput {
                 prio, false, chain -> {
                     VirtualSession s = activeSession(chain.getThisObject());
                     if (s == null) return chain.proceed();
-                    if (s.stream == null) return 0;
+                    UsbAudioDeviceController.ActiveStream stream = s.stream;
+                    if (stream == null || stream.released.get()) return 0;
                     long[] snap = new long[5];
-                    UsbNativeBridge.nativeGetClockSnapshot(s.stream.nativeHandle, snap);
+                    UsbNativeBridge.nativeGetClockSnapshot(stream.nativeHandle, snap);
                     return (int) snap[4];
                 }));
 
@@ -450,7 +487,8 @@ final class UsbExclusiveOutput implements UsbOutput {
                     Object arg = chain.getArg(0);
                     float gain = arg instanceof Float ? (Float) arg : 1.0f;
                     s.gain = gain;
-                    if (s.stream != null) UsbNativeBridge.nativeSetSoftwareGain(s.stream.nativeHandle, gain);
+                    UsbAudioDeviceController.ActiveStream stream = s.stream;
+                    if (stream != null) UsbNativeBridge.nativeSetSoftwareGain(stream.nativeHandle, gain);
                     return AudioTrack.SUCCESS;
                 }));
 
@@ -463,7 +501,8 @@ final class UsbExclusiveOutput implements UsbOutput {
                     float right = chain.getArg(1) instanceof Float ? (Float) chain.getArg(1) : 1.0f;
                     float gain = 0.5f * (left + right);
                     s.gain = gain;
-                    if (s.stream != null) UsbNativeBridge.nativeSetSoftwareGain(s.stream.nativeHandle, gain);
+                    UsbAudioDeviceController.ActiveStream stream = s.stream;
+                    if (stream != null) UsbNativeBridge.nativeSetSoftwareGain(stream.nativeHandle, gain);
                     return AudioTrack.SUCCESS;
                 }));
 
@@ -472,9 +511,10 @@ final class UsbExclusiveOutput implements UsbOutput {
             hooks.add(ph.intercept(getLatency, prio, false, chain -> {
                 VirtualSession s = activeSession(chain.getThisObject());
                 if (s == null) return chain.proceed();
-                if (s.stream == null) return 0;
+                UsbAudioDeviceController.ActiveStream stream = s.stream;
+                if (stream == null || stream.released.get()) return 0;
                 long[] snap = new long[5];
-                UsbNativeBridge.nativeGetClockSnapshot(s.stream.nativeHandle, snap);
+                UsbNativeBridge.nativeGetClockSnapshot(stream.nativeHandle, snap);
                 return (int) Math.max(0L, (snap[3] * 1000L) / Math.max(1, s.sampleRate));
             }));
         } catch (NoSuchMethodException ignored) {}
@@ -494,28 +534,44 @@ final class UsbExclusiveOutput implements UsbOutput {
         ByteBuffer src = (ByteBuffer) a0;
         int requested = Math.min((Integer) a1, src.remaining());
         if (requested <= 0) return 0;
+        if (requested < s.frameBytes) return AudioTrack.ERROR_BAD_VALUE;
+        if (s.stream == null && s.playState != AudioTrack.PLAYSTATE_PLAYING) {
+            int staged = s.stageBeforePlay(src, requested);
+            if (staged != -1) return staged;
+        }
         boolean blocking = ((Integer) a2) == AudioTrack.WRITE_BLOCKING;
 
         writing.set(Boolean.TRUE);
         try {
             UsbAudioDeviceController.ActiveStream stream = ensureStreamOpen(s);
-            if (stream == null) return chain.proceed();
-            if (UsbNativeBridge.nativeIsDisconnected(stream.nativeHandle)) {
+            if (stream == null) {
+                if (!s.fallbackToAndroid) return s.retired ? AudioTrack.ERROR_DEAD_OBJECT : 0;
+                if (s.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                    AudioTrack track = (AudioTrack) chain.getThisObject();
+                    track.setVolume(s.gain);
+                    track.play();
+                    s.restorePrefill(track);
+                }
+                return chain.proceed();
+            }
+            if (stream.released.get() || UsbNativeBridge.nativeIsDisconnected(stream.nativeHandle)) {
+                devices.onStreamFailure(stream);
                 return AudioTrack.ERROR_DEAD_OBJECT;
             }
             int pos = src.position();
             int written;
-            if (src.isDirect() && src.order() == ByteOrder.LITTLE_ENDIAN) {
+            if (src.isDirect()) {
                 written = UsbNativeBridge.nativeWriteDirect(
                         stream.nativeHandle, src, pos, requested, s.encoding, blocking);
-            } else if (src.hasArray() && src.order() == ByteOrder.LITTLE_ENDIAN) {
+            } else if (src.hasArray()) {
                 written = UsbNativeBridge.nativeWriteArray(
                         stream.nativeHandle, src.array(), src.arrayOffset() + pos, requested, s.encoding, blocking);
             } else {
-                ByteBuffer leCopy = s.ensureLittleEndianDirectCopy(src, requested, s.encoding);
-                if (leCopy.remaining() <= 0) return 0;
-                written = UsbNativeBridge.nativeWriteDirect(
-                        stream.nativeHandle, leCopy, 0, leCopy.remaining(), s.encoding, blocking);
+                synchronized (s.copyLock) {
+                    ByteBuffer copy = s.copyPcmBytes(src, requested);
+                    written = UsbNativeBridge.nativeWriteDirect(
+                            stream.nativeHandle, copy, 0, copy.remaining(), s.encoding, blocking);
+                }
             }
             if (written > 0) {
                 src.position(Math.min(src.limit(), pos + written));
@@ -540,50 +596,86 @@ final class UsbExclusiveOutput implements UsbOutput {
         byte[] arr = (byte[]) a0;
         int offset = (Integer) a1;
         int length = (Integer) a2;
-        if (length <= 0) return 0;
+        if (length == 0) return 0;
+        if (offset < 0 || length < s.frameBytes || offset > arr.length - length) return AudioTrack.ERROR_BAD_VALUE;
+        if (s.stream == null && s.playState != AudioTrack.PLAYSTATE_PLAYING) {
+            int staged = s.stageBeforePlay(ByteBuffer.wrap(arr, offset, length), length);
+            if (staged != -1) return staged;
+        }
 
         writing.set(Boolean.TRUE);
         try {
             UsbAudioDeviceController.ActiveStream stream = ensureStreamOpen(s);
-            if (stream == null) return chain.proceed();
-            if (UsbNativeBridge.nativeIsDisconnected(stream.nativeHandle)) {
+            if (stream == null) {
+                if (!s.fallbackToAndroid) return s.retired ? AudioTrack.ERROR_DEAD_OBJECT : 0;
+                if (s.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                    AudioTrack track = (AudioTrack) chain.getThisObject();
+                    track.setVolume(s.gain);
+                    track.play();
+                    s.restorePrefill(track);
+                }
+                return chain.proceed();
+            }
+            if (stream.released.get() || UsbNativeBridge.nativeIsDisconnected(stream.nativeHandle)) {
+                devices.onStreamFailure(stream);
                 return AudioTrack.ERROR_DEAD_OBJECT;
             }
             return UsbNativeBridge.nativeWriteArray(
-                    stream.nativeHandle, arr, offset, length, s.encoding, true);
+                    stream.nativeHandle, arr, offset, length, s.encoding,
+                    chain.getArgs().length == 3 || (Integer) chain.getArg(3) == AudioTrack.WRITE_BLOCKING);
         } finally {
             writing.remove();
         }
     }
 
     private VirtualSession activeSession(Object receiver) {
-        if (closed || !(receiver instanceof AudioTrack)) return null;
+        if (!enabled || closed || !(receiver instanceof AudioTrack)) return null;
         VirtualSession s = sessions.get(receiver);
         if (s == null || s.fallbackToAndroid) return null;
         return s;
     }
 
-    private UsbAudioDeviceController.ActiveStream ensureStreamOpen(VirtualSession s) {
-        UsbAudioDeviceController.ActiveStream current = s.stream;
-        if (current != null && !current.released.get()) return current;
-        if (s.fallbackToAndroid) return null;
-
+    private void releaseSession(VirtualSession s, boolean retire) {
         synchronized (s) {
-            current = s.stream;
-            if (current != null && !current.released.get()) return current;
-            if (s.fallbackToAndroid) return null;
-            UsbAudioDeviceController.ActiveStream opened =
-                    devices.openStream(s.sampleRate, s.channels, s.encoding, config);
+            s.retired |= retire;
+            s.playState = AudioTrack.PLAYSTATE_STOPPED;
+            s.takePrefill();
+            UsbAudioDeviceController.ActiveStream stream = s.stream;
+            s.stream = null;
+            if (stream != null) {
+                if (!retire && !stream.released.get()) UsbNativeBridge.nativeStop(stream.nativeHandle);
+                devices.releaseStream(stream);
+            }
+        }
+    }
+
+    private UsbAudioDeviceController.ActiveStream ensureStreamOpen(VirtualSession s) {
+        synchronized (s) {
+            if (s.retired || closed || !enabled || s.fallbackToAndroid) return null;
+            if (s.stream != null) return s.stream;
+            UsbAudioDeviceController.ActiveStream opened;
+            try {
+                opened = devices.openStream(s.sampleRate, s.channels, s.encoding, config);
+            } catch (UsbAudioDeviceController.Busy busy) {
+                // Another deck still owns the DAC. Let ExoPlayer retry without
+                // consuming PCM, opening Android output or closing the first deck.
+                return null;
+            }
             if (opened == null) {
                 s.fallbackToAndroid = true;
                 return null;
             }
-            UsbNativeBridge.nativeSetSoftwareGain(opened.nativeHandle, s.gain);
-            if (s.playState == AudioTrack.PLAYSTATE_PLAYING) {
-                UsbNativeBridge.nativeStart(opened.nativeHandle);
-            }
             s.stream = opened;
-            refresh();
+            UsbNativeBridge.nativeSetSoftwareGain(opened.nativeHandle, s.gain);
+            ByteBuffer staged = s.takePrefill();
+            if (staged != null && staged.hasRemaining()) {
+                int bytes = staged.remaining();
+                if (UsbNativeBridge.nativeWriteDirect(opened.nativeHandle, staged, 0, bytes, s.encoding, false) != bytes) {
+                    devices.releaseStream(opened);
+                    return opened; // subsequent write reports ERROR_DEAD_OBJECT
+                }
+            }
+            if (s.playState == AudioTrack.PLAYSTATE_PLAYING) UsbNativeBridge.nativeStart(opened.nativeHandle);
             return opened;
         }
     }
@@ -621,8 +713,8 @@ final class UsbExclusiveOutput implements UsbOutput {
         }
 
         VirtualSession playing = findPlayingSession();
-        if (playing != null && playing.stream != null) {
-            UsbAudioDeviceController.ActiveStream stream = playing.stream;
+        UsbAudioDeviceController.ActiveStream stream = playing != null ? playing.stream : null;
+        if (stream != null && !stream.released.get() && !UsbNativeBridge.nativeIsDisconnected(stream.nativeHandle)) {
             double[] diag = new double[2];
             UsbNativeBridge.nativeGetDiagnostics(stream.nativeHandle, diag);
             long[] clock = new long[5];
@@ -633,7 +725,7 @@ final class UsbExclusiveOutput implements UsbOutput {
                     : "";
             String volNote = stream.hardwareVolumeActive
                     ? " · 硬件音量 " + stream.hardwareVolumeLabel
-                    : "";
+                    : " · 软件音量";
             String underrunNote = clock[4] > 0 ? " · 欠载 " + clock[4] : "";
             observers.publish(new UsbOutput.Status(true,
                     "独占直出中 · " + stream.deviceName + " (" + uacTag + ") · "
@@ -642,6 +734,11 @@ final class UsbExclusiveOutput implements UsbOutput {
             return;
         }
 
+        String failure = devices.lastOpenError;
+        if (failure != null) {
+            observers.publish(new UsbOutput.Status(true, failure));
+            return;
+        }
         String caps = snap.maxRateHz > 0
                 ? String.format(java.util.Locale.ROOT, "（UAC %d.0，最高 %d Hz / %d-bit）",
                         snap.uacVersion, snap.maxRateHz, snap.maxBits)

@@ -339,7 +339,7 @@ final class UsbAudioDescriptorParser {
                             currentAlt.synchEp = raw[off + 8] & 0xFF;
                         }
                         lastEpAddr = epAddr;
-                    } else if (isIn && (usage == 1 || usage == 2 || epAddr == currentAlt.synchEp)) {
+                    } else if (isIn && (usage == 1 || (usage == 0 && epAddr == currentAlt.synchEp))) {
                         currentAlt.fbEp = epAddr;
                         currentAlt.fbMaxPkt = maxPkt;
                         lastEpAddr = epAddr;
@@ -369,6 +369,7 @@ final class UsbAudioDescriptorParser {
 
         for (AltDraft draft : drafts) {
             if (!draft.formatOk || draft.outEp == 0 || draft.channels <= 0) continue;
+            if (draft.bitRes < 16 || draft.bitRes > draft.subslotBytes * 8 || draft.bInterval > 7) continue;
             if (draft.subslotBytes != 2 && draft.subslotBytes != 3 && draft.subslotBytes != 4) continue;
             Entity term = entities.get(draft.terminalLink);
             if (term != null && (term.subtype != AC_INPUT_TERMINAL || term.terminalType != TERMINAL_USB_STREAMING)) {
@@ -401,6 +402,7 @@ final class UsbAudioDescriptorParser {
             Map<Integer, Integer> clockSources,
             Map<Integer, ClockSelector> clockSelectors,
             Map<Integer, ClockMultiplier> clockMultipliers) {
+        if (len < 4 || (subtype == AC_INPUT_TERMINAL && len < 8)) return;
         int id = raw[off + 3] & 0xFF;
         if (subtype == AC_INPUT_TERMINAL) {
             int wTerm = u16(raw, off + 4);

@@ -603,6 +603,12 @@ def verify_plugin_zip(zip_path: Path):
                 bits, machine = expected_libs[n]
                 elf_bytes = z.read(n)
                 verify_elf_16kb(elf_bytes, bits, machine, n)
+                for method in ("Open", "Start", "Pause", "Stop", "Flush", "Close",
+                               "WriteDirect", "WriteArray", "SetSystemGain", "SetSoftwareGain",
+                               "GetClockSnapshot", "IsDisconnected", "GetDiagnostics"):
+                    symbol = "Java_com_excent_audioenhancer_UsbNativeBridge_native" + method
+                    if symbol.encode("ascii") + b"\0" not in elf_bytes:
+                        raise AssertionError(f"{n} missing JNI symbol {symbol}")
                 found_libs[n] = len(elf_bytes)
                 continue
             if n.lower().endswith((".so", ".aar", ".apk", ".mnn", ".onnx", ".bin", ".vinet", ".ort")):

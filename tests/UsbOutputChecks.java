@@ -252,6 +252,7 @@ public final class UsbOutputChecks {
         checkMalformedDescriptors();
         checkVolumeMath();
         checkExclusiveConfig();
+        checkExclusiveTransport();
 
         System.out.println(count + " USB output checks passed");
     }
@@ -392,6 +393,41 @@ public final class UsbOutputChecks {
         check("-12.0 dB".equals(UsbAudioDescriptorParser.UsbVolumeMath.uacRawToDbString(half)), "dB formatting");
         check("静音".equals(UsbAudioDescriptorParser.UsbVolumeMath.uacRawToDbString(
                 UsbAudioDescriptorParser.UsbVolumeMath.RAW_MUTE)), "mute formatting");
+    }
+
+    private static void checkExclusiveTransport() {
+        for (int encoding : new int[]{2, 4, 21, 22}) {
+            var deck = new UsbExclusiveOutput.VirtualSession(48000, 2, encoding);
+            int bytes = deck.frameBytes * 7;
+            ByteBuffer original = ByteBuffer.allocateDirect(bytes + 5).order(ByteOrder.LITTLE_ENDIAN);
+            for (int i = 0; i < original.capacity(); ++i) original.put((byte) (i * 31 + 7));
+            original.flip().position(3).limit(bytes + 3);
+            ByteBuffer view = original.slice().asReadOnlyBuffer();
+            check(view.order() == ByteOrder.BIG_ENDIAN, "view reset byte order");
+            check(deck.copyPcmBytes(view, bytes).equals(original), "raw PCM preserved for " + encoding);
+            check(view.position() == 0, "copy did not consume source");
+            check(deck.stageBeforePlay(view, bytes) == bytes && !view.hasRemaining(), "prefill consumed once");
+            check(deck.takePrefill().equals(original), "prefill preserved channel and byte order");
+            check(deck.takePrefill() == null, "prefill not replayed");
+        }
+        var a = new UsbExclusiveOutput.VirtualSession(44100, 2, 2);
+        var b = new UsbExclusiveOutput.VirtualSession(96000, 2, 4);
+        ByteBuffer large = ByteBuffer.allocate(9000);
+        check(a.stageBeforePlay(large, 9000) == 8192, "prefill bounded by native capacity");
+        check(a.stageBeforePlay(large, 808) == 0 && large.position() == 8192, "backpressure leaves remaining bytes");
+        check(b.stageBeforePlay(large, 17) == 16, "other deck stages complete frames independently");
+        check(b.takePrefill().remaining() == 16 && a.takePrefill().remaining() == 8192, "no cross-deck flush");
+        a.retired = true;
+        check(a.stageBeforePlay(large, 4) == -6, "released track cannot reacquire DAC");
+        byte[] rate = {(byte)0x80, (byte)0xbb, 0};
+        check(UsbAudioDeviceController.matchesRate(rate, 3, 48000), "UAC1 readback");
+        check(!UsbAudioDeviceController.matchesRate(rate, 2, 48000), "reject short rate transfer");
+        check(!UsbAudioDeviceController.matchesRate(rate, 3, 44100), "reject mismatched rate");
+        check(UsbAudioDeviceController.matchesRate(new byte[]{0, 119, 1, 0}, 4, 96000), "UAC2 readback");
+        check(UsbAudioDeviceController.softwareVolume(0, 15) == 0, "mute fallback");
+        check(UsbAudioDeviceController.softwareVolume(1, 0) == 0, "unknown volume range");
+        check(UsbAudioDeviceController.softwareVolume(5, 10) == .25f, "software gain follows volume");
+        check(UsbAudioDeviceController.softwareVolume(20, 15) == 1f, "gain bounded");
     }
 
     private static void checkExclusiveConfig() throws IOException {

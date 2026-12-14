@@ -42,10 +42,10 @@ final class UsbNativeBridge {
             int sampleRate,
             int channels,
             int subslotBytes,
+            int validBits,
             int maxPacketSize,
             int bInterval,
             int syncType,
-            boolean isHighSpeed,
             int ringFramesHint);
 
     static native void nativeStart(long handle);
@@ -63,6 +63,8 @@ final class UsbNativeBridge {
 
     static native int nativeWriteArray(
             long handle, byte[] array, int offset, int length, int srcEncoding, boolean blocking);
+
+    static native void nativeSetSystemGain(long handle, float gain);
 
     static native void nativeSetSoftwareGain(long handle, float gain);
 

@@ -4,8 +4,8 @@
   "id": "com.excent.audioenhancer",
   "name": "音质增强",
   "author": "Excent",
-  "versionName": "1.5.2",
-  "versionCode": 26,
+  "versionName": "1.5.3",
+  "versionCode": 27,
   "entryClass": "com.excent.audioenhancer.QualityPlugin",
   "minAndroidApi": 26,
   "description": "按网络和下载场景设置音质优先级，在播放器中切换音轨或调节人声与伴奏，支持音频输出（USB 独占直出与实验性逐比特输出）、音轨提示和歌词页播放控件。"
