@@ -8,6 +8,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.inputmethod.InputMethodManager
@@ -41,7 +42,12 @@ internal class MenuOverlayHost(
     val isOpen: Boolean get() = activeSession != null
     val resolvedMaterialTier: MenuMaterialTier get() = lastResolvedTier
 
-    fun currentMenuBounds(): MenuBounds? = activeMenuBounds
+    fun currentMenuBounds(): MenuBounds? {
+        val base = activeMenuBounds ?: return null
+        val side = activeSession?.ratePanelBounds ?: return base
+        // Include the crossing corridor for hover feedback, never as a selectable target.
+        return MenuBounds(base.left, minOf(base.top, side.top), side.right, maxOf(base.bottom, side.bottom))
+    }
 
     fun currentHitTargets(): List<MenuHitTarget> = hitTargets.values.toList()
 
@@ -233,6 +239,34 @@ internal class MenuOverlayHost(
             ),
         )
 
+        var ratePanelBounds: MenuBounds? = null
+            private set
+
+        private val rateDwell = MenuRateDwell(
+            schedule = { main.postDelayed(it, ViewConfiguration.getLongPressTimeout().toLong()) },
+            unschedule = { main.removeCallbacks(it) },
+            open = { id ->
+                val state = uiState.value
+                if (state.dragging && state.hoveredItemId == MenuRateDwell.arrowId(id)) showRates(id)
+            },
+        )
+
+        private fun showRates(id: String?) {
+            val state = uiState.value
+            if (destroyed || !state.visible || id == state.expandedId) return
+            if (id != null && (!state.snapshot.canSwitchTrack || state.snapshot.orderedCandidates.none {
+                    it.id == id && it.available && it.rateOptions.isNotEmpty()
+                })) return
+            state.expandedCandidate?.rateOptions?.forEach { hitTargets.remove(it.id) }
+            ratePanelBounds = null
+            uiState.value = state.copy(expandedId = id)
+        }
+
+        private fun handleBack() {
+            rateDwell.cancel()
+            if (uiState.value.expandedId != null) showRates(null) else requestDismiss()
+        }
+
         private val anchorDetachListener = object : View.OnAttachStateChangeListener {
             override fun onViewAttachedToWindow(v: View) = Unit
             override fun onViewDetachedFromWindow(v: View) {
@@ -247,7 +281,7 @@ internal class MenuOverlayHost(
         // the soft keyboard when the overlay is removed.
         private val island = SettingsHostView(
             context = activity,
-            onBackPressed = if (Build.VERSION.SDK_INT >= 33) null else ({ requestDismiss() }),
+            onBackPressed = if (Build.VERSION.SDK_INT >= 33) null else ({ handleBack() }),
         )
 
         fun mount() {
@@ -271,8 +305,13 @@ internal class MenuOverlayHost(
                     resources = resources,
                     onMenuBoundsChanged = { bounds -> activeMenuBounds = bounds },
                     onItemBoundsChanged = { id, bounds, enabled ->
-                        hitTargets[id] = MenuHitTarget(id, bounds, enabled)
+                        if (activeSession === this@Session && !destroyed) {
+                            if (bounds != null && bounds.isValid()) hitTargets[id] = MenuHitTarget(id, bounds, enabled)
+                            else hitTargets.remove(id)
+                        }
                     },
+                    onRatePanelBoundsChanged = { ratePanelBounds = it },
+                    onToggleRates = { id -> showRates(id.takeUnless { it == uiState.value.expandedId }) },
                     onSelectCandidate = { candidate -> handleCandidateSelection(candidate) },
                     onExitTakeover = { handleExitTakeover() },
                     onOpenSettings = { handleOpenSettings() },
@@ -311,6 +350,10 @@ internal class MenuOverlayHost(
                 dismissInternal(immediate = true)
                 return
             }
+            val expanded = uiState.value.expandedId
+            if (expanded != null && (!snapshot.canSwitchTrack || snapshot.orderedCandidates.none {
+                    it.id == expanded && it.available && it.rateOptions.isNotEmpty()
+                })) showRates(null)
             uiState.value = uiState.value.copy(snapshot = snapshot)
         }
 
@@ -365,7 +408,8 @@ internal class MenuOverlayHost(
         }
 
         fun updateDrag(hoveredItemId: String?, inCancelZone: Boolean) {
-            if (destroyed) return
+            if (destroyed || !uiState.value.visible) return
+            rateDwell.hover(hoveredItemId.takeUnless { inCancelZone })
             uiState.value = uiState.value.copy(
                 dragging = true,
                 hoveredItemId = hoveredItemId,
@@ -375,6 +419,7 @@ internal class MenuOverlayHost(
 
         fun transitionToPersistent() {
             if (destroyed) return
+            rateDwell.cancel()
             uiState.value = uiState.value.copy(
                 dragging = false,
                 hoveredItemId = null,
@@ -383,13 +428,16 @@ internal class MenuOverlayHost(
         }
 
         fun commitItemById(itemId: String) {
-            if (destroyed) return
+            if (destroyed || !uiState.value.visible) return
+            rateDwell.cancel()
             if (itemId == MENU_ITEM_EXIT_TAKEOVER_ID) {
                 handleExitTakeover()
                 return
             }
-            val candidate = uiState.value.snapshot.orderedCandidates.firstOrNull { it.id == itemId }
-            if (candidate != null) {
+            val state = uiState.value
+            val candidate = state.snapshot.orderedCandidates.firstOrNull { it.id == itemId }
+                ?: state.expandedCandidate?.rateOptions?.firstOrNull { it.id == itemId }
+            if (state.snapshot.canSwitchTrack && candidate?.available == true) {
                 handleCandidateSelection(candidate)
             } else {
                 requestDismiss()
@@ -398,7 +446,10 @@ internal class MenuOverlayHost(
 
         fun requestDismiss() {
             if (destroyed || !uiState.value.visible) return
-            uiState.value = uiState.value.copy(visible = false, dragging = false, hoveredItemId = null, inCancelZone = false)
+            rateDwell.cancel()
+            uiState.value = uiState.value.copy(
+                visible = false, dragging = false, hoveredItemId = null, inCancelZone = false, expandedId = null,
+            )
             // Safety timeout in case animation cannot tick (e.g., animator duration scale = 0 or detached).
             main.postDelayed({ finishDismiss() }, maxOf(260L, exitAnimationDurationMs + 80L))
         }
@@ -415,6 +466,7 @@ internal class MenuOverlayHost(
         fun destroyImmediate() {
             if (destroyed) return
             destroyed = true
+            rateDwell.cancel()
             unregisterBackCallback()
             runCatching { anchorView.removeOnAttachStateChangeListener(anchorDetachListener) }
             backdropSession?.close()
@@ -521,7 +573,7 @@ internal class MenuOverlayHost(
         private fun registerBackCallback() {
             if (Build.VERSION.SDK_INT < 33) return
             runCatching {
-                val cb = OnBackInvokedCallback { requestDismiss() }
+                val cb = OnBackInvokedCallback { handleBack() }
                 activity.onBackInvokedDispatcher.registerOnBackInvokedCallback(
                     OnBackInvokedDispatcher.PRIORITY_OVERLAY,
                     cb,

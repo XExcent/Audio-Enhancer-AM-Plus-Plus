@@ -2,7 +2,7 @@
 
 为 Android 版 Apple Music 设置播放和下载的音质优先级，在播放器中临时切换音轨，或在歌词页单独调节人声与伴奏。
 
-**[下载 AudioEnhancer-1.5.3.zip](https://github.com/XExcent/Audio-Enhancer-AM-Plus-Plus/releases/download/v1.5.3/AudioEnhancer-1.5.3.zip)** · [更新日志](CHANGELOG.md) · [AM++ 宿主](https://github.com/Zennmn/AM-plus-plus/releases) · [反馈问题](https://github.com/XExcent/Audio-Enhancer-AM-Plus-Plus/issues)
+**[下载 AudioEnhancer-1.5.4.zip](https://github.com/XExcent/Audio-Enhancer-AM-Plus-Plus/releases/download/v1.5.4/AudioEnhancer-1.5.4.zip)** · [更新日志](CHANGELOG.md) · [AM++ 宿主](https://github.com/Zennmn/AM-plus-plus/releases) · [反馈问题](https://github.com/XExcent/Audio-Enhancer-AM-Plus-Plus/issues)
 
 > **需要 AM++ 1.7.4 或支持插件 SDK v2（`2/2` 与 Native `.so`）的更新版本。** 从 1.4.0 升级可直接覆盖导入，既有音质排序与功能开关继续生效；原「USB 音频输出」已调整为「音频输出」。
 
@@ -39,6 +39,8 @@
 
 音质菜单可以单独启用。点按播放器中的音质标识查看候选音轨，或长按后滑到目标档位，松手切换。可另行开启「扩展音质标识」和「液态玻璃菜单」。
 
+同一音质档位有多个采样率时，点按右侧箭头展开列表，再选目标采样率。长按操作时，滑到箭头上稍作停留，展开后滑到目标采样率再松手。列表只显示当前歌曲提供的音轨。
+
 本次手动选择优先于自动排序。选「恢复默认音质」或切换歌曲后，播放器重新使用生效中的自动排序或 Apple Music 原生策略。刚启用菜单时，如果播放器尚未提供音轨信息，请重播或切换歌曲。
 
 ### 使用人声分离（Sing）
@@ -58,7 +60,8 @@
 - **音轨提示**会在切歌或切换音轨时短暂显示音质和音频规格。关闭后仍会显示设置保存反馈和播放错误。
 - **操作时保持播放控件显示**会在原生或 tcrrry 翻译菜单打开、按住或拖动 Sing 滑块期间暂停自动隐藏。菜单关闭或手指松开后，从头计算原有的隐藏时间。仍可手动收起面板。
 - **USB 独占直出（UAC 1.0 / 2.0）** 直接接管已授权的 USB DAC（支持 Root 及免 Root 嵌入版 AM++，Android 8.0+），绕过 Android SRC，并支持硬件 Feature Unit 音量直控；首次使用时请在「音频输出」内授予 USB 设备访问权限（若未自动弹窗可点击「USB DAC 授权与设备重检」）。
-- 独占模式下，预加载音轨会等待当前音轨释放 DAC，AutoMix 过渡可能出现短暂间隔。若无法确认采样率或 USB 速度，插件会回退到系统输出。硬件音量无法确认时，插件会使用软件音量。
+- **USB 独占音量**可在独占播放时调节。页面会显示联动状态。联动时，拖动滑块会改变对应输出的系统媒体音量。显示「未与系统联动」时，滑块只控制当前 USB 设备。
+- 独占模式下，预加载音轨会等待当前音轨释放 DAC，AutoMix 过渡可能出现短暂间隔。若无法确认采样率或 USB 速度，插件会回退到系统输出。关闭「DAC 硬件音量直控」或无法验证硬件音量时，插件会使用软件音量。软件衰减会改变 PCM 样本，无法保持逐比特输出。
 - **逐比特输出（Bit-perfect · 实验性）** 继续保留在「音频输出」内，依赖 Android 14+ 系统 HAL 开放支持，开启「USB 独占直出」后将优先由 USB 独占接管；遇到无声或音量异常时请关闭实验性选项或改用 USB 独占。
 
 ## 兼容性与反馈
@@ -71,7 +74,7 @@
 | Apple Music 7.1.0-beta（1629） | 使用模拟宿主测试混淆类名及结构变化 |
 | AM++ 1.7.4 独立版、嵌入版 | 核对插件引用的类型、方法和字段 |
 
-1.5.3 已通过 1,226 项本地检查和插件包校验，其中包含 161 项 USB 检查。原生 PCM 转换测试也已通过。**尚未使用真实 DAC 验证噪音是否消失。** 反馈问题时，请附上 Apple Music 构建号、AM++ 版本、Android 版本、设备型号和复现步骤。涉及音频时请注明输出设备。涉及 Sing 时请附上模型版本和实际引擎。
+1.5.4 已通过 1,359 项本地检查和插件包校验，其中包含 218 项 USB 检查。新增的 USB 反馈重试测试已用 Android NDK 编译通过，尚未运行。**仍需用真实 DAC 验证播放噪音、音量联动和反馈恢复。** 反馈问题时，请附上 Apple Music 构建号、AM++ 版本、Android 版本、设备型号和复现步骤。涉及音频时请注明输出设备。涉及 Sing 时请附上模型版本和实际引擎。
 
 ## 本地构建与验证
 
@@ -80,7 +83,7 @@ Windows 环境需要 JDK 21、Python 3、Android SDK 的 `platforms/android-37.0
 ```powershell
 $cache = Join-Path $HOME '.gradle/caches/modules-2/files-2.1'
 python build.py --sdk $env:ANDROID_HOME --gradle-cache $cache --output-dir build/dist
-python tests/run.py --sdk $env:ANDROID_HOME --gradle-cache $cache --plugin-zip build/dist/AudioEnhancer-1.5.3.zip
+python tests/run.py --sdk $env:ANDROID_HOME --gradle-cache $cache --plugin-zip build/dist/AudioEnhancer-1.5.4.zip
 ```
 
 可向测试命令追加以下参数。未提供 APK 时会跳过对应的实包检查。

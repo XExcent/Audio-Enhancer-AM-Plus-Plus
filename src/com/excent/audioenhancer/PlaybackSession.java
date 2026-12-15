@@ -135,6 +135,7 @@ final class PlaybackSession {
         final Item item;
         final List<Mode> availableModes;
         final Map<Mode, FormatInfo> candidateFormats;
+        final Map<Mode, List<FormatInfo>> rateFormats;
         final ControlMode controlMode;
         final boolean automaticApplied;
         final Mode automaticMode;
@@ -157,7 +158,7 @@ final class PlaybackSession {
             this(sessionId, revision, item, availableModes, candidateFormats, controlMode,
                     automaticApplied, automaticMode, manualMode, nativeBypassed, switching,
                     actualFormat, selectedFormat, switchable, switchUnavailableReason,
-                    lastSelectionRecord, false);
+                    lastSelectionRecord, false, Collections.emptyMap());
         }
 
         Snapshot(long sessionId, long revision, Item item,
@@ -167,11 +168,25 @@ final class PlaybackSession {
                  FormatInfo actualFormat, FormatInfo selectedFormat,
                  boolean switchable, String switchUnavailableReason, String lastSelectionRecord,
                  boolean singStereoOnly) {
+            this(sessionId, revision, item, availableModes, candidateFormats, controlMode,
+                    automaticApplied, automaticMode, manualMode, nativeBypassed, switching,
+                    actualFormat, selectedFormat, switchable, switchUnavailableReason,
+                    lastSelectionRecord, singStereoOnly, Collections.emptyMap());
+        }
+
+        Snapshot(long sessionId, long revision, Item item,
+                 List<Mode> availableModes, Map<Mode, FormatInfo> candidateFormats,
+                 ControlMode controlMode, boolean automaticApplied, Mode automaticMode,
+                 Mode manualMode, boolean nativeBypassed, boolean switching,
+                 FormatInfo actualFormat, FormatInfo selectedFormat,
+                 boolean switchable, String switchUnavailableReason, String lastSelectionRecord,
+                 boolean singStereoOnly, Map<Mode, List<FormatInfo>> rateFormats) {
             this.sessionId = sessionId;
             this.revision = revision;
             this.item = item;
             this.availableModes = availableModes;
             this.candidateFormats = candidateFormats;
+            this.rateFormats = rateFormats;
             this.controlMode = controlMode;
             this.automaticApplied = automaticApplied;
             this.automaticMode = automaticMode;
@@ -242,6 +257,7 @@ final class PlaybackSession {
         final long reloadToken;
         final ControlMode decision;
         final Mode manualTarget;
+        final int manualRateHz; // Zero preserves the original tier-only policy.
         final boolean excludeAtmos;
         final Mode singPreferredStereo;
 
@@ -253,6 +269,13 @@ final class PlaybackSession {
         SelectionPlan(boolean activeSession, long sessionId, long reloadToken,
                       ControlMode decision, Mode manualTarget,
                       boolean excludeAtmos, Mode singPreferredStereo) {
+            this(activeSession, sessionId, reloadToken, decision, manualTarget, excludeAtmos, singPreferredStereo, 0);
+        }
+
+        SelectionPlan(boolean activeSession, long sessionId, long reloadToken,
+                      ControlMode decision, Mode manualTarget,
+                      boolean excludeAtmos, Mode singPreferredStereo, int manualRateHz) {
+            this.manualRateHz = manualRateHz;
             this.activeSession = activeSession;
             this.sessionId = sessionId;
             this.reloadToken = reloadToken;
@@ -285,6 +308,7 @@ final class PlaybackSession {
     static final class OverrideSnapshot {
         final ControlMode override;
         final Mode manualMode;
+        final int manualRateHz;
         final ControlMode controlMode;
         final boolean automaticApplied;
         final Mode automaticMode;
@@ -295,12 +319,13 @@ final class PlaybackSession {
         final Mode singTargetStereoMode;
         final OverrideSnapshot preSingOverride;
 
-        OverrideSnapshot(ControlMode override, Mode manualMode, ControlMode controlMode,
+        OverrideSnapshot(ControlMode override, Mode manualMode, int manualRateHz, ControlMode controlMode,
                          boolean automaticApplied, Mode automaticMode,
                          boolean switching, boolean awaitingReloadSelection,
                          boolean singStereoOnly, boolean singForcedStereoOnCurrentSession,
                          Mode singTargetStereoMode, OverrideSnapshot preSingOverride) {
             this.override = override;
+            this.manualRateHz = manualRateHz;
             this.manualMode = manualMode;
             this.controlMode = controlMode;
             this.automaticApplied = automaticApplied;
@@ -348,18 +373,21 @@ final class PlaybackSession {
         final Item item;
         final List<Mode> availableModes;
         final Map<Mode, FormatInfo> candidateFormats;
+        final Map<Mode, List<FormatInfo>> rateFormats;
         final ControlMode controlMode;
         final boolean automaticApplied;
         final Mode automaticMode;
         final FormatInfo selectedFormat;
 
         PreparedPeriod(PeriodKey key, Item item, List<Mode> availableModes,
-                       Map<Mode, FormatInfo> candidateFormats, ControlMode controlMode,
+                       Map<Mode, FormatInfo> candidateFormats, Map<Mode, List<FormatInfo>> rateFormats,
+                       ControlMode controlMode,
                        boolean automaticApplied, Mode automaticMode, FormatInfo selectedFormat) {
             this.key = key;
             this.item = item;
             this.availableModes = availableModes;
             this.candidateFormats = candidateFormats;
+            this.rateFormats = rateFormats;
             this.controlMode = controlMode;
             this.automaticApplied = automaticApplied;
             this.automaticMode = automaticMode;
@@ -388,10 +416,12 @@ final class PlaybackSession {
     private Item currentItem;
     private List<Mode> availableModes = Collections.emptyList();
     private Map<Mode, FormatInfo> candidateFormats = Collections.emptyMap();
+    private Map<Mode, List<FormatInfo>> rateFormats = Collections.emptyMap();
 
     // Explicit per-play override: NATIVE (none), MANUAL, or NATIVE_BYPASS.
     private ControlMode overrideState = ControlMode.NATIVE;
     private Mode manualMode;
+    private int manualRateHz;
 
     // Transient (never persisted) Sing stereo-only guard state.
     private boolean singStereoOnly;
@@ -437,6 +467,7 @@ final class PlaybackSession {
                 overrideState = ControlMode.NATIVE;
                 controlMode = ControlMode.NATIVE;
                 manualMode = null;
+                manualRateHz = 0;
                 switching = false;
                 awaitingReloadSelection = false;
                 activeReloadToken++;
@@ -555,7 +586,7 @@ final class PlaybackSession {
             if (isActive) {
                 if (overrideState == ControlMode.MANUAL && manualMode != null) {
                     return new SelectionPlan(true, sessionId, activeReloadToken,
-                            ControlMode.MANUAL, manualMode, excludeAtmos, singStereo);
+                            ControlMode.MANUAL, manualMode, excludeAtmos, singStereo, manualRateHz);
                 }
                 if (overrideState == ControlMode.NATIVE_BYPASS) {
                     return new SelectionPlan(true, sessionId, activeReloadToken,
@@ -581,28 +612,44 @@ final class PlaybackSession {
                               ControlMode effectiveControl, boolean effectiveAutomatic,
                               Mode effectiveAutomaticMode, FormatInfo chosenFormat,
                               String selectionRecordUpdate) {
+        onSelectionCompleted(plan, item, queueId, windowSeq, discoveredModes, discoveredFormats,
+                Collections.emptyMap(), effectiveControl, effectiveAutomatic, effectiveAutomaticMode,
+                chosenFormat, selectionRecordUpdate);
+    }
+
+    boolean onSelectionCompleted(SelectionPlan plan, Item item, long queueId, long windowSeq,
+                              List<Mode> discoveredModes, Map<Mode, FormatInfo> discoveredFormats,
+                              Map<Mode, List<FormatInfo>> discoveredRates,
+                              ControlMode effectiveControl, boolean effectiveAutomatic,
+                              Mode effectiveAutomaticMode, FormatInfo chosenFormat,
+                              String selectionRecordUpdate) {
         Snapshot notify = null;
+        boolean matchesActive;
         synchronized (lock) {
+            // Do not let late reloads replace the active choices or the cached period for a repeat.
+            matchesActive = plan != null && plan.activeSession && plan.sessionId == this.sessionId
+                    && queueId == this.activeQueueId && plan.reloadToken == this.activeReloadToken;
+            if (plan != null && plan.activeSession && !matchesActive) return false;
             List<Mode> cleanModes = Collections.unmodifiableList(new ArrayList<>(discoveredModes));
             Map<Mode, FormatInfo> cleanFormats = discoveredFormats.isEmpty()
                     ? Collections.emptyMap()
                     : Collections.unmodifiableMap(new EnumMap<>(discoveredFormats));
+            EnumMap<Mode, List<FormatInfo>> rates = new EnumMap<>(Mode.class);
+            for (Map.Entry<Mode, List<FormatInfo>> entry : discoveredRates.entrySet()) {
+                rates.put(entry.getKey(), Collections.unmodifiableList(new ArrayList<>(entry.getValue())));
+            }
+            Map<Mode, List<FormatInfo>> cleanRates = Collections.unmodifiableMap(rates);
             PeriodKey key = new PeriodKey(queueId, windowSeq);
-            PreparedPeriod prepared = new PreparedPeriod(key, item, cleanModes, cleanFormats,
+            PreparedPeriod prepared = new PreparedPeriod(key, item, cleanModes, cleanFormats, cleanRates,
                     effectiveControl, effectiveAutomatic, effectiveAutomaticMode, chosenFormat);
             putPreparedLocked(prepared);
-
-            // Reject stale callbacks from superseded sessions or superseded reloads.
-            boolean matchesActive = plan != null && plan.activeSession
-                    && plan.sessionId == this.sessionId
-                    && queueId == this.activeQueueId
-                    && (!awaitingReloadSelection || plan.reloadToken == this.activeReloadToken);
 
             if (matchesActive) {
                 this.activeWindowSeq = windowSeq;
                 if (item != null) this.currentItem = item;
                 this.availableModes = cleanModes;
                 this.candidateFormats = cleanFormats;
+                this.rateFormats = cleanRates;
                 this.controlMode = effectiveControl;
                 this.automaticApplied = effectiveAutomatic;
                 this.automaticMode = effectiveAutomatic ? effectiveAutomaticMode : null;
@@ -612,6 +659,7 @@ final class PlaybackSession {
                         // Manual target could not be satisfied on reload (never pretend success).
                         overrideState = ControlMode.NATIVE;
                         manualMode = null;
+                        manualRateHz = 0;
                     }
                 }
                 if (awaitingReloadSelection && plan.reloadToken == this.activeReloadToken) {
@@ -637,18 +685,20 @@ final class PlaybackSession {
             }
         }
         if (notify != null) dispatch(notify);
+        return matchesActive;
     }
 
     /**
-     * Called when ExoMediaPlayer reports onAudioInputFormatChanged(periodUid, format).
+     * Returns the snapshot to warn about only when a known rendered format contradicts a pin.
      */
-    void onAudioInputFormatChanged(long queueId, FormatInfo format) {
-        if (queueId < 0 || format == null) return;
+    Snapshot onAudioInputFormatChanged(long queueId, FormatInfo format) {
+        if (queueId < 0 || format == null) return null;
         Snapshot notify = null;
+        boolean missedRate = false;
         synchronized (lock) {
             if (queueId == activeQueueId && awaitingReloadSelection) {
                 // Ignore stale decoder callback from the previous period before our reload selected tracks.
-                return;
+                return null;
             }
             FormatInfo effective = format;
             if (queueId == activeQueueId) {
@@ -659,13 +709,24 @@ final class PlaybackSession {
                 boolean changed = !Objects.equals(this.actualFormat, effective) || this.switching;
                 this.actualFormat = effective;
                 this.switching = false;
-                if (changed) {
+                if (manualRateHz > 0 && !(singStereoOnly && manualMode == Mode.ATMOS)
+                        && format.sampleRate > 0 && (format.sampleRate != manualRateHz
+                        || (effective.mode != null && effective.mode != manualMode))) {
+                    missedRate = true;
+                    overrideState = ControlMode.NATIVE;
+                    controlMode = ControlMode.NATIVE;
+                    manualMode = null;
+                    manualRateHz = 0;
+                    lastSelectionRecord = "所选采样率未生效，实际播放：" + effective.summary();
+                }
+                if (changed || missedRate) {
                     revision++;
                     notify = buildSnapshotLocked();
                 }
             }
         }
         if (notify != null) dispatch(notify);
+        return missedRate ? notify : null;
     }
 
     private FormatInfo normalizeIncomingFormatLocked(FormatInfo incoming) {
@@ -810,6 +871,10 @@ final class PlaybackSession {
     }
 
     ReloadRequest requestManualMode(long expectedSessionId, Mode mode) {
+        return requestManualMode(expectedSessionId, mode, 0);
+    }
+
+    ReloadRequest requestManualMode(long expectedSessionId, Mode mode, int rateHz) {
         Snapshot notify = null;
         ReloadRequest req;
         synchronized (lock) {
@@ -825,24 +890,35 @@ final class PlaybackSession {
             if (mode == null || !availableModes.contains(mode)) {
                 return rejected(SwitchResult.Status.MODE_UNAVAILABLE, "这首歌没有所选音质的音轨");
             }
+            if (rateHz != 0 && (rateHz < 0 || !rateFormats.containsKey(mode)
+                    || rateFormats.get(mode).stream().noneMatch(f -> f.sampleRate == rateHz))) {
+                return rejected(SwitchResult.Status.MODE_UNAVAILABLE, "所选采样率已不可用，请重新打开音质菜单");
+            }
             if (!hostSwitchAvailable) {
                 return rejected(SwitchResult.Status.HOST_UNAVAILABLE, hostSwitchUnavailableReason);
             }
-            if (overrideState == ControlMode.MANUAL && manualMode == mode && !switching) {
+            FormatInfo playing = actualFormat != null ? actualFormat : selectedFormat;
+            boolean alreadyPlaying = !switching && playing != null && playing.mode == mode
+                    && (rateHz == 0 || playing.sampleRate == rateHz);
+            if (overrideState == ControlMode.MANUAL && manualMode == mode && !switching
+                    && manualRateHz == rateHz && (rateHz == 0 || alreadyPlaying)) {
                 Snapshot snap = buildSnapshotLocked();
                 return new ReloadRequest(sessionId, activeReloadToken, activeQueueId, false,
                         new SwitchResult(SwitchResult.Status.NO_OP, sessionId, snap, "当前已使用此音质"), null);
             }
 
             OverrideSnapshot rollback = captureOverrideLocked();
-            boolean alreadyPlayingExactMode = !switching
-                    && ((actualFormat != null && actualFormat.mode == mode)
-                        || (actualFormat == null && selectedFormat != null && selectedFormat.mode == mode));
-
-            if (alreadyPlayingExactMode) {
+            // A tier tap after a pinned rate restores its ordinary best candidate.
+            boolean resetToDefault = rateHz == 0 && manualRateHz > 0 && manualMode == mode
+                    && candidateFormats.containsKey(mode) && candidateFormats.get(mode).sampleRate != manualRateHz;
+            // A native adaptive group can currently render this Hz without being pinned.
+            // Make the first explicit rate request a fixed selection, even when the badge matches.
+            boolean firstPin = rateHz > 0 && manualRateHz != rateHz;
+            if (alreadyPlaying && !resetToDefault && !firstPin) {
                 // Already playing the exact candidate: pin manual override atomically without audio glitch.
                 overrideState = ControlMode.MANUAL;
                 manualMode = mode;
+                manualRateHz = rateHz;
                 controlMode = ControlMode.MANUAL;
                 automaticApplied = false;
                 automaticMode = null;
@@ -858,6 +934,7 @@ final class PlaybackSession {
                 long token = ++reloadTokenSequence;
                 overrideState = ControlMode.MANUAL;
                 manualMode = mode;
+                manualRateHz = rateHz;
                 controlMode = ControlMode.MANUAL;
                 automaticApplied = false;
                 automaticMode = null;
@@ -904,6 +981,7 @@ final class PlaybackSession {
             long token = ++reloadTokenSequence;
             overrideState = ControlMode.NATIVE_BYPASS;
             manualMode = null;
+            manualRateHz = 0;
             controlMode = ControlMode.NATIVE_BYPASS;
             automaticApplied = false;
             automaticMode = null;
@@ -1037,6 +1115,7 @@ final class PlaybackSession {
                 if (restoreTarget != null) {
                     overrideState = restoreTarget.override;
                     manualMode = restoreTarget.manualMode;
+                    manualRateHz = restoreTarget.manualRateHz;
                 }
                 if (shouldRestoreAtmos) {
                     long token = ++reloadTokenSequence;
@@ -1108,6 +1187,7 @@ final class PlaybackSession {
                 OverrideSnapshot prev = req.rollbackState;
                 this.overrideState = prev.override;
                 this.manualMode = prev.manualMode;
+                this.manualRateHz = prev.manualRateHz;
                 this.controlMode = prev.controlMode;
                 this.automaticApplied = prev.automaticApplied;
                 this.automaticMode = prev.automaticMode;
@@ -1135,7 +1215,7 @@ final class PlaybackSession {
     }
 
     private OverrideSnapshot captureOverrideLocked() {
-        return new OverrideSnapshot(overrideState, manualMode, controlMode,
+        return new OverrideSnapshot(overrideState, manualMode, manualRateHz, controlMode,
                 automaticApplied, automaticMode, switching, awaitingReloadSelection,
                 singStereoOnly, singForcedStereoOnCurrentSession, singTargetStereoMode, preSingOverride);
     }
@@ -1147,8 +1227,10 @@ final class PlaybackSession {
         this.currentItem = item;
         this.availableModes = Collections.emptyList();
         this.candidateFormats = Collections.emptyMap();
+        this.rateFormats = Collections.emptyMap();
         this.overrideState = ControlMode.NATIVE;
         this.manualMode = null;
+        this.manualRateHz = 0;
         this.controlMode = ControlMode.NATIVE;
         this.automaticApplied = false;
         this.automaticMode = null;
@@ -1172,8 +1254,10 @@ final class PlaybackSession {
         this.currentItem = null;
         this.availableModes = Collections.emptyList();
         this.candidateFormats = Collections.emptyMap();
+        this.rateFormats = Collections.emptyMap();
         this.overrideState = ControlMode.NATIVE;
         this.manualMode = null;
+        this.manualRateHz = 0;
         this.controlMode = ControlMode.NATIVE;
         this.automaticApplied = false;
         this.automaticMode = null;
@@ -1191,6 +1275,7 @@ final class PlaybackSession {
         if (prepared.item != null) this.currentItem = prepared.item;
         this.availableModes = prepared.availableModes;
         this.candidateFormats = prepared.candidateFormats;
+        this.rateFormats = prepared.rateFormats;
         this.controlMode = prepared.controlMode;
         this.automaticApplied = prepared.automaticApplied;
         this.automaticMode = prepared.automaticApplied ? prepared.automaticMode : null;
@@ -1273,7 +1358,8 @@ final class PlaybackSession {
                 canSwitch,
                 reason,
                 lastSelectionRecord,
-                singStereoOnly
+                singStereoOnly,
+                rateFormats
         );
     }
 

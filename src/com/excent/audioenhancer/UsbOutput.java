@@ -18,7 +18,10 @@ interface UsbOutput extends AutoCloseable {
     final class Status {
         final boolean supported;
         final String message;
-        Status(boolean supported, String message) {
+        final UsbVolume.View volume;
+        Status(boolean supported, String message) { this(supported, message, null); }
+        Status(boolean supported, String message, UsbVolume.View volume) {
+            this.volume = volume;
             this.supported = supported;
             this.message = message;
         }
@@ -26,9 +29,9 @@ interface UsbOutput extends AutoCloseable {
             if (this == other) return true;
             if (!(other instanceof Status)) return false;
             Status status = (Status)other;
-            return supported == status.supported && Objects.equals(message, status.message);
+            return supported == status.supported && volume == status.volume && Objects.equals(message, status.message);
         }
-        @Override public int hashCode() { return Objects.hash(supported, message); }
+        @Override public int hashCode() { return Objects.hash(supported, message, volume); }
         @Override public String toString() { return (supported ? "supported: " : "unsupported: ") + message; }
     }
 

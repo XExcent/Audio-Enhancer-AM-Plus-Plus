@@ -38,6 +38,10 @@ final class UsbAudioDeviceController implements AutoCloseable {
     static final String ACTION_USB_PERMISSION = "com.excent.audioenhancer.USB_PERMISSION";
     private static final String ACTION_VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION";
 
+    // Both broadcasts are optional hints. Public AudioManager state remains authoritative.
+    private static final String ACTION_MUTE_CHANGED = "android.media.STREAM_MUTE_CHANGED_ACTION";
+    private static final String ACTION_ROUTE_CHANGED = "android.media.STREAM_DEVICES_CHANGED_ACTION";
+
     private static final int USB_DIR_OUT = 0x00;
     private static final int USB_DIR_IN = 0x80;
     private static final int USB_TYPE_CLASS = 0x20;
@@ -50,15 +54,9 @@ final class UsbAudioDeviceController implements AutoCloseable {
 
     private static final int UAC2_CUR = 0x01;
     private static final int UAC2_RANGE = 0x02;
-    private static final int UAC1_SET_CUR = 0x01;
-    private static final int UAC1_GET_MIN = 0x82;
-    private static final int UAC1_GET_MAX = 0x83;
-    private static final int UAC1_GET_RES = 0x84;
 
     private static final int CS_SAM_FREQ_CONTROL = 0x01;
     private static final int CX_CLOCK_SELECTOR_CONTROL = 0x01;
-    private static final int FU_MUTE_CONTROL = 0x01;
-    private static final int FU_VOLUME_CONTROL = 0x02;
 
     static final class DeviceSnapshot {
         final boolean hasDevice;
@@ -89,6 +87,9 @@ final class UsbAudioDeviceController implements AutoCloseable {
         final int sourceEncoding;
         final int uacVersion;
         final String deviceName;
+        volatile UsbVolume.View volume;
+        UsbVolume volumeState;
+        UsbAudioDescriptorParser.FeatureUnitInfo playbackUnit;
         volatile boolean hardwareVolumeActive;
         final int bufferDurationMs;
         final long nativeHandle;
@@ -116,10 +117,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
         final UsbDevice device;
         final UsbAudioDescriptorParser.DeviceProfile profile;
         List<Integer> clockRates;
-        int volMinRaw = -15360;
-        int volMaxRaw = 0;
-        int volResRaw = 256;
-        boolean volRangeQueried;
+        final UsbVolume volume = new UsbVolume();
 
         CachedDevice(UsbDevice device, UsbAudioDescriptorParser.DeviceProfile profile, List<Integer> clockRates) {
             this.device = device;
@@ -131,7 +129,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
     private final PluginContext runtime;
     private final Application app;
     private final UsbManager usbManager;
-    private final AudioManager audioManager;
+    private final UsbVolumeWorker volumes;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final PowerManager.WakeLock wakeLock;
     private final Object stateLock = new Object();
@@ -143,7 +141,6 @@ final class UsbAudioDeviceController implements AutoCloseable {
     private int openDeviceId = -1;
     private final List<UsbInterface> claimedInterfaces = new ArrayList<>();
     private ActiveStream activeStream;
-    private boolean preferHardwareVolume;
     volatile String lastOpenError;
     static final class Busy extends Exception {}
     private boolean registered;
@@ -180,8 +177,9 @@ final class UsbAudioDeviceController implements AutoCloseable {
                     }
                 }
                 notifyStateChanged();
-            } else if (ACTION_VOLUME_CHANGED.equals(action)) {
-                syncLiveHardwareVolume();
+            } else if (ACTION_VOLUME_CHANGED.equals(action) || ACTION_MUTE_CHANGED.equals(action)
+                    || ACTION_ROUTE_CHANGED.equals(action)) {
+                volumes.hint();
             }
         }
     };
@@ -190,7 +188,8 @@ final class UsbAudioDeviceController implements AutoCloseable {
         this.runtime = runtime;
         this.app = runtime.getApplication();
         this.usbManager = (UsbManager) app.getSystemService(Context.USB_SERVICE);
-        this.audioManager = (AudioManager) app.getSystemService(Context.AUDIO_SERVICE);
+        this.volumes = new UsbVolumeWorker((AudioManager) app.getSystemService(Context.AUDIO_SERVICE),
+                this::notifyStateChanged);
         this.onStateChanged = onStateChanged;
 
         PowerManager.WakeLock wl = null;
@@ -220,6 +219,8 @@ final class UsbAudioDeviceController implements AutoCloseable {
             filter.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED);
             filter.addAction(ACTION_USB_PERMISSION);
             filter.addAction(ACTION_VOLUME_CHANGED);
+            filter.addAction(ACTION_MUTE_CHANGED);
+            filter.addAction(ACTION_ROUTE_CHANGED);
             try {
                 if (Build.VERSION.SDK_INT >= 33) {
                     app.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
@@ -402,9 +403,6 @@ final class UsbAudioDeviceController implements AutoCloseable {
                 }
             }
             CachedDevice cached = new CachedDevice(dev, profile, clockRates);
-            if (profile.featureUnit != null && profile.featureUnit.supportsVolume()) {
-                queryFeatureUnitRange(conn, profile.uacVersion, profile.featureUnit, cached);
-            }
             synchronized (stateLock) {
                 probedCache.put(dev.getDeviceId(), cached);
             }
@@ -486,10 +484,6 @@ final class UsbAudioDeviceController implements AutoCloseable {
             return null;
         }
         if (alt.uacVersion == 2 && !openConnection.setInterface(target)) return null;
-        if (!cached.volRangeQueried && cached.profile.featureUnit != null
-                && cached.profile.featureUnit.supportsVolume()) {
-            queryFeatureUnitRange(openConnection, cached.profile.uacVersion, cached.profile.featureUnit, cached);
-        }
 
         int ringFrames = Math.max(2048, (sampleRate * effectiveCfg.bufferDurationMs) / 1000);
         int fbBytes = alt.feedbackMaxPacketSize >= 4 ? 4 : 3;
@@ -528,27 +522,28 @@ final class UsbAudioDeviceController implements AutoCloseable {
                 effectiveCfg.bufferDurationMs,
                 handle,
                 "");
+        stream.volumeState = cached.volume;
+        stream.playbackUnit = alt.featureUnit;
         activeStream = stream;
-        preferHardwareVolume = effectiveCfg.hardwareVolume;
-        try {
-            updateVolumeLocked(stream, cached);
-        } catch (RuntimeException | LinkageError error) {
-            closeActiveLocked();
-            throw error;
-        }
+        volumes.setHardware(effectiveCfg.hardwareVolume);
         notifyStateChanged();
         return stream;
     }
 
     // Serialize claims and teardown. The I/O thread must exit before its fd is released.
     private void closeActiveLocked() {
+        volumes.stop();
         ActiveStream old = activeStream;
         activeStream = null;
         if (old != null && old.released.compareAndSet(false, true)) {
             UsbNativeBridge.nativeClose(old.nativeHandle);
         }
-        releaseClaimedInterfacesLocked();
-        closeConnectionLocked();
+        if (openConnection != null) {
+            synchronized (openConnection) {
+                releaseClaimedInterfacesLocked();
+                closeConnectionLocked();
+            }
+        }
         releaseWakeLockLocked();
     }
 
@@ -562,8 +557,16 @@ final class UsbAudioDeviceController implements AutoCloseable {
     }
 
     void releaseStream(ActiveStream stream) {
+        releaseStream(stream, false);
+    }
+
+    void releaseStream(ActiveStream stream, boolean stop) {
         synchronized (stateLock) {
             if (stream == null || activeStream != stream) return;
+            if (stop && !stream.released.get()) {
+                volumes.stop();
+                UsbNativeBridge.nativeStop(stream.nativeHandle);
+            }
             closeActiveLocked();
         }
         notifyStateChanged();
@@ -577,53 +580,34 @@ final class UsbAudioDeviceController implements AutoCloseable {
         notifyStateChanged();
     }
 
-    void syncLiveHardwareVolume(boolean preferHardware) {
+    void play(ActiveStream stream) {
         synchronized (stateLock) {
-            preferHardwareVolume = preferHardware;
-            syncLiveHardwareVolume();
+            if (stream != activeStream || openConnection == null || closed) return;
+            volumes.start(stream, openConnection, stream.volumeState, stream.playbackUnit);
         }
     }
 
-    private void syncLiveHardwareVolume() {
+    void pause(ActiveStream stream) {
         synchronized (stateLock) {
-            if (activeStream == null || openConnection == null) return;
-            CachedDevice cached = probedCache.get(activeStream.deviceId);
-            if (cached != null) updateVolumeLocked(activeStream, cached);
+            if (stream != activeStream) return;
+            volumes.stop();
+            UsbNativeBridge.nativePause(stream.nativeHandle);
         }
         notifyStateChanged();
+    }
+
+    void syncLiveHardwareVolume(boolean preferHardware) {
+        volumes.setHardware(preferHardware);
+    }
+
+    void setVolume(UsbVolume.View origin, int index) {
+        volumes.gesture(origin, index);
     }
 
     static float softwareVolume(int current, int max) {
         if (current <= 0 || max <= 0) return 0f;
         float ratio = Math.min(1f, (float) current / max);
         return ratio * ratio;
-    }
-
-    private void updateVolumeLocked(ActiveStream stream, CachedDevice cached) {
-        UsbAudioDescriptorParser.FeatureUnitInfo fu = cached.profile.featureUnit;
-        String label = null;
-        float gain = 0f;
-        try {
-            int max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
-            int cur = audioManager.isStreamMute(AudioManager.STREAM_MUSIC) ? 0
-                    : audioManager.getStreamVolume(AudioManager.STREAM_MUSIC);
-            gain = softwareVolume(cur, max);
-            if (gain == 0) UsbNativeBridge.nativeSetSystemGain(stream.nativeHandle, 0f);
-            if (gain > 0 && preferHardwareVolume && fu != null && fu.supportsVolume()
-                    && cached.volRangeQueried && cached.volMinRaw < cached.volMaxRaw
-                    && cached.volMinRaw <= 0) {
-                label = applySystemVolumeToFeatureUnit(openConnection, cached, fu, (float) cur / max);
-                if (label != null && fu.hasMasterMute) {
-                    setFeatureMute(openConnection, cached.profile.uacVersion, fu, false);
-                }
-            }
-        } catch (RuntimeException error) {
-            runtime.log("USB volume control unavailable", error);
-            label = null;
-        }
-        stream.hardwareVolumeActive = label != null;
-        stream.hardwareVolumeLabel = label == null ? "" : label;
-        UsbNativeBridge.nativeSetSystemGain(stream.nativeHandle, label == null ? gain : 1f);
     }
 
     private void handleDetached(int deviceId) {
@@ -743,74 +727,6 @@ final class UsbAudioDeviceController implements AutoCloseable {
         return false;
     }
 
-    private static void queryFeatureUnitRange(
-            UsbDeviceConnection conn, int uacVersion,
-            UsbAudioDescriptorParser.FeatureUnitInfo fu, CachedDevice cached) {
-        if (cached.volRangeQueried) return;
-        int channel = fu.hasMasterVolume ? 0 : 1;
-        int wValue = (FU_VOLUME_CONTROL << 8) | channel;
-        int wIndex = ((fu.unitId & 0xFF) << 8) | (fu.controlInterface & 0xFF);
-        if (uacVersion == 2) {
-            byte[] buf = new byte[14];
-            int n = conn.controlTransfer(REQ_GET_IF_IN, UAC2_RANGE, wValue, wIndex, buf, buf.length, 400);
-            if (n >= 8) {
-                cached.volMinRaw = (short) ((buf[2] & 0xFF) | ((buf[3] & 0xFF) << 8));
-                cached.volMaxRaw = (short) ((buf[4] & 0xFF) | ((buf[5] & 0xFF) << 8));
-                cached.volResRaw = (buf[6] & 0xFF) | ((buf[7] & 0xFF) << 8);
-                cached.volRangeQueried = true;
-            }
-        } else {
-            byte[] minB = new byte[2], maxB = new byte[2], resB = new byte[2];
-            int n1 = conn.controlTransfer(REQ_GET_IF_IN, UAC1_GET_MIN, wValue, wIndex, minB, 2, 400);
-            int n2 = conn.controlTransfer(REQ_GET_IF_IN, UAC1_GET_MAX, wValue, wIndex, maxB, 2, 400);
-            int n3 = conn.controlTransfer(REQ_GET_IF_IN, UAC1_GET_RES, wValue, wIndex, resB, 2, 400);
-            if (n1 == 2 && n2 == 2) {
-                cached.volMinRaw = (short) ((minB[0] & 0xFF) | ((minB[1] & 0xFF) << 8));
-                cached.volMaxRaw = (short) ((maxB[0] & 0xFF) | ((maxB[1] & 0xFF) << 8));
-                cached.volResRaw = n3 == 2 ? ((resB[0] & 0xFF) | ((resB[1] & 0xFF) << 8)) : 256;
-                cached.volRangeQueried = true;
-            }
-        }
-    }
-
-    private static void setFeatureMute(
-            UsbDeviceConnection conn, int uacVersion,
-            UsbAudioDescriptorParser.FeatureUnitInfo fu, boolean mute) {
-        int req = uacVersion == 2 ? UAC2_CUR : UAC1_SET_CUR;
-        byte[] val = new byte[]{(byte) (mute ? 1 : 0)};
-        int wIndex = ((fu.unitId & 0xFF) << 8) | (fu.controlInterface & 0xFF);
-        conn.controlTransfer(REQ_SET_IF_OUT, req, (FU_MUTE_CONTROL << 8), wIndex, val, 1, 300);
-    }
-
-    private String applySystemVolumeToFeatureUnit(UsbDeviceConnection conn, CachedDevice cached,
-            UsbAudioDescriptorParser.FeatureUnitInfo fu, float ratio) {
-        int raw = UsbAudioDescriptorParser.UsbVolumeMath.volumeRatioToUacRaw(
-                ratio, cached.volMinRaw, Math.min(0, cached.volMaxRaw), cached.volResRaw);
-        byte[] payload = new byte[]{(byte) (raw & 0xFF), (byte) ((raw >> 8) & 0xFF)};
-        boolean uac2 = cached.profile.uacVersion == 2;
-        int wIndex = ((fu.unitId & 0xFF) << 8) | (fu.controlInterface & 0xFF);
-
-        boolean ok = fu.hasMasterVolume && writeVolume(conn, uac2, wIndex, 0, payload);
-        if (!ok && fu.hasPerChannelVolume && fu.channels > 0) {
-            ok = true;
-            for (int ch = 1; ch <= fu.channels; ch++) {
-                if (!writeVolume(conn, uac2, wIndex, ch, payload)) ok = false;
-            }
-        }
-        return ok ? UsbAudioDescriptorParser.UsbVolumeMath.uacRawToDbString(raw) : null;
-    }
-
-    private static boolean writeVolume(UsbDeviceConnection conn, boolean uac2, int index,
-                                       int channel, byte[] volume) {
-        int value = (FU_VOLUME_CONTROL << 8) | channel;
-        if (conn.controlTransfer(REQ_SET_IF_OUT, uac2 ? UAC2_CUR : UAC1_SET_CUR,
-                value, index, volume, 2, 100) != 2) return false;
-        byte[] actual = new byte[2];
-        return conn.controlTransfer(REQ_GET_IF_IN, uac2 ? UAC2_CUR : 0x81,
-                value, index, actual, 2, 100) == 2
-                && actual[0] == volume[0] && actual[1] == volume[1];
-    }
-
     private void notifyStateChanged() {
         if (onStateChanged != null && !closed) {
             main.post(onStateChanged);
@@ -822,6 +738,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
         closed = true;
         stopListening();
         resetAllStreams();
+        volumes.close();
         synchronized (stateLock) {
             probedCache.clear();
             permissionDeniedOrAsked.clear();

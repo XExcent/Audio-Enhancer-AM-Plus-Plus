@@ -154,6 +154,10 @@ final class UsbExclusiveOutput implements UsbOutput {
         }
     }
 
+    void setVolume(UsbVolume.View origin, int index) {
+        if (enabled && !closed) devices.setVolume(origin, index);
+    }
+
     boolean requestPermission() {
         if (closed) return false;
         boolean prompted = devices.requestPermission(true);
@@ -348,7 +352,7 @@ final class UsbExclusiveOutput implements UsbOutput {
             UsbAudioDeviceController.ActiveStream stream;
             synchronized (s) {
                 stream = ensureStreamOpen(s);
-                if (stream != null) UsbNativeBridge.nativeStart(stream.nativeHandle);
+                if (stream != null) devices.play(stream);
                 if (!s.fallbackToAndroid) s.playState = AudioTrack.PLAYSTATE_PLAYING;
             }
             if (stream == null && s.fallbackToAndroid) {
@@ -384,7 +388,7 @@ final class UsbExclusiveOutput implements UsbOutput {
                     synchronized (s) {
                         s.playState = AudioTrack.PLAYSTATE_PAUSED;
                         UsbAudioDeviceController.ActiveStream stream = s.stream;
-                        if (stream != null) UsbNativeBridge.nativePause(stream.nativeHandle);
+                        if (stream != null) devices.pause(stream);
                     }
                     return null;
                 }));
@@ -643,8 +647,7 @@ final class UsbExclusiveOutput implements UsbOutput {
             UsbAudioDeviceController.ActiveStream stream = s.stream;
             s.stream = null;
             if (stream != null) {
-                if (!retire && !stream.released.get()) UsbNativeBridge.nativeStop(stream.nativeHandle);
-                devices.releaseStream(stream);
+                devices.releaseStream(stream, !retire);
             }
         }
     }
@@ -675,7 +678,7 @@ final class UsbExclusiveOutput implements UsbOutput {
                     return opened; // subsequent write reports ERROR_DEAD_OBJECT
                 }
             }
-            if (s.playState == AudioTrack.PLAYSTATE_PLAYING) UsbNativeBridge.nativeStart(opened.nativeHandle);
+            if (s.playState == AudioTrack.PLAYSTATE_PLAYING) devices.play(opened);
             return opened;
         }
     }
@@ -686,6 +689,31 @@ final class UsbExclusiveOutput implements UsbOutput {
             observers.publish(new UsbOutput.Status(false, "系统不支持 USB Host 模式"));
             return;
         }
+        VirtualSession playing = findPlayingSession();
+        UsbAudioDeviceController.ActiveStream stream = playing != null ? playing.stream : null;
+        if (enabled && stream != null && !stream.released.get() && !UsbNativeBridge.nativeIsDisconnected(stream.nativeHandle)) {
+            double[] diag = new double[2];
+            UsbNativeBridge.nativeGetDiagnostics(stream.nativeHandle, diag);
+            long[] clock = new long[5];
+            UsbNativeBridge.nativeGetClockSnapshot(stream.nativeHandle, clock);
+            String uacTag = "UAC " + stream.uacVersion + ".0";
+            String fbNote = diag[0] > 0.0
+                    ? String.format(java.util.Locale.ROOT, " · 异步时钟 %.1f Hz", diag[0])
+                    : "";
+            UsbVolume.View volume = stream.volume;
+            String volNote = volume == null ? "" : volume.muted || volume.value == 0
+                    ? " · 静音" : stream.hardwareVolumeActive
+                    ? " · 硬件音量 " + stream.hardwareVolumeLabel
+                    : " · 软件音量";
+            String underrunNote = clock[4] > 0 ? " · 欠载 " + clock[4] : "";
+            observers.publish(new UsbOutput.Status(true,
+                    (playing.playState == AudioTrack.PLAYSTATE_PAUSED ? "独占已暂停 · " : "独占直出中 · ")
+                            + stream.deviceName + " (" + uacTag + ") · "
+                            + stream.sampleRate + " Hz / " + stream.targetBits + "-bit"
+                            + fbNote + volNote + underrunNote, volume));
+            return;
+        }
+
         UsbAudioDeviceController.DeviceSnapshot snap = devices.snapshot();
         if (!snap.hasDevice) {
             observers.publish(new UsbOutput.Status(false, "未检测到 USB 音频设备，请插入小尾巴或 DAC"));
@@ -709,28 +737,6 @@ final class UsbExclusiveOutput implements UsbOutput {
         if (!snap.authorized) {
             observers.publish(new UsbOutput.Status(true,
                     "已检测到 " + snap.productName + "（未授权），播放时或点击下方设备项申请 USB 权限"));
-            return;
-        }
-
-        VirtualSession playing = findPlayingSession();
-        UsbAudioDeviceController.ActiveStream stream = playing != null ? playing.stream : null;
-        if (stream != null && !stream.released.get() && !UsbNativeBridge.nativeIsDisconnected(stream.nativeHandle)) {
-            double[] diag = new double[2];
-            UsbNativeBridge.nativeGetDiagnostics(stream.nativeHandle, diag);
-            long[] clock = new long[5];
-            UsbNativeBridge.nativeGetClockSnapshot(stream.nativeHandle, clock);
-            String uacTag = "UAC " + stream.uacVersion + ".0";
-            String fbNote = diag[0] > 0.0
-                    ? String.format(java.util.Locale.ROOT, " · 异步时钟 %.1f Hz", diag[0])
-                    : "";
-            String volNote = stream.hardwareVolumeActive
-                    ? " · 硬件音量 " + stream.hardwareVolumeLabel
-                    : " · 软件音量";
-            String underrunNote = clock[4] > 0 ? " · 欠载 " + clock[4] : "";
-            observers.publish(new UsbOutput.Status(true,
-                    "独占直出中 · " + stream.deviceName + " (" + uacTag + ") · "
-                            + stream.sampleRate + " Hz / " + stream.targetBits + "-bit"
-                            + fbNote + volNote + underrunNote));
             return;
         }
 

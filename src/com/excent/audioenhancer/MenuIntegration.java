@@ -368,6 +368,25 @@ public final class MenuIntegration implements AutoCloseable {
                 boolean isSelected = (s.controlMode == PlaybackSession.ControlMode.MANUAL && s.manualMode == mode)
                         || (currentMode == mode);
                 String subtitle = cf != null ? formatCandidateSubtitle(cf) : modeSubtitleFallback(mode);
+                List<PlaybackSession.FormatInfo> rates = s.rateFormats.get(mode);
+                List<MenuTrackCandidate> options = Collections.emptyList();
+                if (rates != null && rates.size() > 1) {
+                    options = new ArrayList<>(rates.size());
+                    List<String> labels = new ArrayList<>(rates.size());
+                    for (PlaybackSession.FormatInfo rate : rates) {
+                        String label = java.math.BigDecimal.valueOf(rate.sampleRate, 3).stripTrailingZeros().toPlainString();
+                        labels.add(label);
+                        options.add(new MenuTrackCandidate(
+                                mode.name() + ":" + rate.sampleRate,
+                                AudioFormatUtil.adaptMode(mode, rate.mimeType, rate.codecs, rate.sampleRate, rate.bitrate),
+                                label + " kHz", formatCandidateSubtitle(rate),
+                                rate.sampleRate, rate.bitDepth, rate.bitrate,
+                                AudioFormatUtil.displayCodec(rate.mimeType, rate.codecs, "alac"),
+                                currentMode == mode && fmt.sampleRate == rate.sampleRate,
+                                true, null, Collections.emptyList(), mode.name()));
+                    }
+                    subtitle = "多采样率 · " + String.join(" / ", labels) + " kHz";
+                }
                 String tag = null;
                 if (s.controlMode == PlaybackSession.ControlMode.MANUAL && s.manualMode == mode) {
                     tag = s.switching ? "切换中" : "本次手动";
@@ -386,7 +405,7 @@ public final class MenuIntegration implements AutoCloseable {
                         cf != null ? AudioFormatUtil.displayCodec(cf.mimeType, cf.codecs, "alac") : null,
                         isSelected,
                         true,
-                        tag));
+                        tag, options));
             }
         }
 
@@ -490,11 +509,12 @@ public final class MenuIntegration implements AutoCloseable {
             }
             Mode target;
             try {
-                target = Mode.valueOf(candidate.id);
+                target = Mode.valueOf(candidate.parentId != null ? candidate.parentId : candidate.id);
             } catch (IllegalArgumentException e) {
                 return MenuActionResult.rejected("无法识别目标音质：" + candidate.title);
             }
-            PlaybackSession.SwitchResult res = sel.selectMode(sessionId, target);
+            PlaybackSession.SwitchResult res = sel.selectMode(sessionId, target,
+                    candidate.parentId != null ? candidate.sampleRateHz : 0);
             MenuPlaybackSnapshot updated = res.snapshot != null
                     ? adaptSessionSnapshot(res.snapshot, isNativeDolbyAllowed()) : null;
             return res.isAccepted()

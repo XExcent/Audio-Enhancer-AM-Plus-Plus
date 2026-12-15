@@ -66,6 +66,7 @@ import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.preference.ArrowPreference
 import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
+import top.yukonga.miuix.kmp.preference.SliderPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
@@ -435,6 +436,39 @@ internal fun QualityModulePage(
 }
 
 @Composable
+private fun UsbVolumeSlider(plugin: QualityPlugin, volume: UsbVolume.View?, enabled: Boolean) {
+    val max = volume?.max ?: 100
+    val note = when {
+        volume == null -> "USB 独占播放时可调节"
+        !volume.following -> if (volume.muted) "未与系统联动 · 已静音，拖动仅调节 USB"
+            else "未与系统联动 · 仅调节当前 USB 设备"
+        else -> {
+            val state = if (volume.verified) "已与系统联动" else "跟随系统媒体音量"
+            "$state（${volume.target}）· 拖动会更改该输出的系统媒体音量"
+        }
+    }
+    key(volume?.token) {
+        SliderPreference(
+            title = "USB 独占音量",
+            summary = note,
+            valueText = when {
+                volume == null -> "—"
+                volume.following -> "${volume.value} / $max"
+                else -> "${volume.value}%"
+            },
+            value = volume?.value?.toFloat() ?: 0f,
+            valueRange = 0f..max.toFloat(),
+            enabled = enabled && volume != null,
+            onValueChange = { position ->
+                if (enabled && volume != null && position.isFinite()) {
+                    plugin.setUsbExclusiveVolume(volume, Math.round(position).coerceIn(0, max))
+                }
+            },
+        )
+    }
+}
+
+@Composable
 internal fun UsbModulePage(
     plugin: QualityPlugin,
     toast: SettingsToastPresenter,
@@ -514,9 +548,14 @@ internal fun UsbModulePage(
                     )
                 },
             )
+            UsbVolumeSlider(
+                plugin = plugin,
+                volume = exclusiveStatus.volume,
+                enabled = usbEnabled && exclusiveChecked && !runner.busy,
+            )
             SwitchPreference(
                 title = "DAC 硬件音量直控",
-                summary = "将手机媒体音量按键同步至 DAC 硬件 Feature Unit 衰减（不支持硬件音量的设备保持数字直出），防止满音量输出。",
+                summary = "优先使用 DAC 硬件衰减。关闭或无法验证时使用软件音量，软件衰减时不再是逐比特输出。",
                 checked = exclusiveConfig.hardwareVolume,
                 enabled = usbEnabled && exclusiveChecked && !runner.busy,
                 onCheckedChange = { next ->

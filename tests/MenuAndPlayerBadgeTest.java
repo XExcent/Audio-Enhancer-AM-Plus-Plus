@@ -47,6 +47,8 @@ public final class MenuAndPlayerBadgeTest {
         testRenderedFormatAndTakeover();
         testExtendedBadgePolicy();
         testQuickActionsGestureStateMachine();
+        testRateDwellAndSlide();
+        testRatePanelGeometry();
         testMaterialPriorityAndAmppBackdropAbi(args.length > 0 ? args[0] : null);
         testSharedElementTransitions();
         testAnchorLayoutPlacement();
@@ -593,6 +595,95 @@ public final class MenuAndPlayerBadgeTest {
                 longOnly, MenuPresentationMode.LONG_PRESS_QUICK, anchor, menu, 0.5f, 16f, true);
         assertTrue(!afterFailure.getActive() && afterFailure.getFallbackToNativeAnimation(),
                 "previous runtime failure keeps native fallback");
+    }
+
+    private static void testRateDwellAndSlide() {
+        List<Runnable> scheduled = new ArrayList<>();
+        List<String> opened = new ArrayList<>();
+        MenuRateDwell dwell = new MenuRateDwell(
+                task -> { scheduled.add(task); return kotlin.Unit.INSTANCE; },
+                task -> { scheduled.remove(task); return kotlin.Unit.INSTANCE; },
+                id -> { opened.add(id); return kotlin.Unit.INSTANCE; });
+        String arrow = MenuRateDwell.Companion.arrowId("LOSSLESS");
+        String other = MenuRateDwell.Companion.arrowId("HI_RES");
+        dwell.hover("LOSSLESS");
+        assertTrue(scheduled.isEmpty(), "tier itself never schedules a submenu");
+        dwell.hover(arrow);
+        Runnable first = scheduled.get(0);
+        dwell.hover(arrow);
+        assertTrue(scheduled.size() == 1 && scheduled.get(0) == first,
+                "jitter on the same arrow does not restart its timeout");
+        dwell.hover(null);
+        first.run();
+        assertTrue(scheduled.isEmpty() && opened.isEmpty(), "passing arrow cancels even an already queued callback");
+        dwell.hover(arrow);
+        Runnable superseded = scheduled.get(0);
+        dwell.hover(other);
+        superseded.run();
+        assertTrue(scheduled.size() == 1 && opened.isEmpty(), "different arrow replaces the pending open");
+        Runnable duringDismiss = scheduled.get(0);
+        dwell.cancel();
+        duringDismiss.run();
+        assertTrue(opened.isEmpty(), "cancel or song change invalidates dwell");
+
+        PlayerBadgeGestureState gesture = new PlayerBadgeGestureState(8f, 12f);
+        MenuBounds badge = new MenuBounds(95, 250, 150, 275);
+        MenuBounds main = new MenuBounds(10, 30, 180, 230);
+        MenuBounds both = new MenuBounds(10, 30, 295, 230);
+        List<MenuHitTarget> targets = new ArrayList<>();
+        targets.add(new MenuHitTarget("LOSSLESS", new MenuBounds(10, 80, 132, 130), true));
+        targets.add(new MenuHitTarget(arrow, new MenuBounds(132, 80, 180, 130), true));
+        gesture.onDown(125, 265, true, true);
+        gesture.onLongPressTimeout(true);
+        var enter = (PlayerBadgeGestureEffect.HoverChanged) gesture.onMove(132, 105, badge, main, targets);
+        assertEquals(arrow, enter.getHoveredId(), "arrow wins its shared edge with tier");
+        dwell.hover(enter.getHoveredId());
+        assertTrue(opened.isEmpty(), "no panel before timeout");
+        scheduled.remove(0).run();
+        assertEquals(List.of("LOSSLESS"), opened, "stationary dwell opens without lifting the finger");
+        targets.add(new MenuHitTarget("LOSSLESS:48000", new MenuBounds(186, 55, 295, 105), true));
+        targets.add(new MenuHitTarget("LOSSLESS:44100", new MenuBounds(186, 105, 295, 155), true));
+        var gap = (PlayerBadgeGestureEffect.HoverChanged) gesture.onMove(183, 108, badge, both, targets);
+        dwell.hover(gap.getHoveredId());
+        assertTrue(!gap.getInCancelZone() && gap.getHoveredId() == null && opened.size() == 1,
+                "crossing empty gap keeps panel open and highlights no row");
+        var rate = (PlayerBadgeGestureEffect.HoverChanged) gesture.onMove(230, 115, badge, both, targets);
+        assertEquals("LOSSLESS:44100", rate.getHoveredId(), "side row is a separate hover target");
+        var commit = (PlayerBadgeGestureEffect.CommitItem) gesture.onUp(230, 115, badge, both, targets, true);
+        assertEquals("LOSSLESS:44100", commit.getItemId(), "release on child commits exact Hz");
+        gesture.onDown(125, 265, true, true);
+        gesture.onLongPressTimeout(true);
+        assertTrue(gesture.onUp(167, 110, badge, main, targets, true) instanceof PlayerBadgeGestureEffect.KeepMenuOpenForTap,
+                "release on arrow does not commit a tier");
+        gesture.onDown(125, 265, true, true);
+        gesture.onLongPressTimeout(true);
+        assertTrue(gesture.onUp(183, 110, badge, both, targets, true) instanceof PlayerBadgeGestureEffect.CancelMenu,
+                "release in the gap never selects a tier");
+        gesture.onDown(125, 265, true, true);
+        gesture.onLongPressTimeout(true);
+        var tier = (PlayerBadgeGestureEffect.CommitItem) gesture.onUp(80, 110, badge, main, targets, true);
+        assertEquals("LOSSLESS", tier.getItemId(), "left side keeps the original tier action");
+    }
+
+    private static void testRatePanelGeometry() {
+        for (int width : new int[]{240, 320, 360, 412, 768}) {
+            MenuBounds safe = new MenuBounds(8, 40, 8 + width, 600);
+            MenuRateLayout noPanel = MenuRateLayout.Companion.reserve(safe, 12, 6, 0);
+            assertEquals(safe, noPanel.getMainWindow(), "no reserve without multi-rate tracks");
+            MenuRateLayout layout = MenuRateLayout.Companion.reserve(safe, 12, 6, 112);
+            int mainWidth = Math.min(320, (int) layout.getMainWindow().getWidth() - 24);
+            MenuBounds rightBadge = new MenuBounds(width - 50, 500, width, 525);
+            MenuPlacementResult pos = MenuAnchorLayout.INSTANCE.calculate(
+                    rightBadge, layout.getMainWindow(), mainWidth, 320, 10, 12);
+            int panelX = pos.getOffsetX() + mainWidth + layout.getGap();
+            assertTrue(pos.getOffsetX() >= 20 && panelX > pos.getOffsetX() + mainWidth,
+                    "panel is strictly right of primary menu at width " + width);
+            assertTrue(layout.getPanelWidth() > 0 && panelX + layout.getPanelWidth() <= safe.getRight() - 12,
+                    "both menus fit even by the right edge at width " + width);
+            assertEquals(52, layout.panelTop(45, 120, 12), "side panel clamps to upper inset");
+            assertEquals(468, layout.panelTop(595, 120, 12), "side panel clamps to lower inset");
+            assertEquals(175, layout.panelTop(235, 120, 12), "side panel follows its arrow's center");
+        }
     }
 
     private static void testAnchorLayoutPlacement() {

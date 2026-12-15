@@ -251,6 +251,8 @@ public final class UsbOutputChecks {
         checkUac1DescriptorParser();
         checkMalformedDescriptors();
         checkVolumeMath();
+        checkUsbVolume();
+        checkVerifiedDacVolume();
         checkExclusiveConfig();
         checkExclusiveTransport();
 
@@ -428,6 +430,198 @@ public final class UsbOutputChecks {
         check(UsbAudioDeviceController.softwareVolume(1, 0) == 0, "unknown volume range");
         check(UsbAudioDeviceController.softwareVolume(5, 10) == .25f, "software gain follows volume");
         check(UsbAudioDeviceController.softwareVolume(20, 15) == 1f, "gain bounded");
+    }
+
+
+    private static final class MediaVolume implements UsbVolume.SystemVolume {
+        int value = 5, max = 15, min, writes;
+        long route = 1;
+        boolean mute, refuse, readError, ignore, swapOnWrite;
+        Runnable onRead = () -> {};
+        @Override public UsbVolume.Reading read() {
+            onRead.run();
+            if (readError) throw new SecurityException();
+            return new UsbVolume.Reading(route, "扬声器", min, max, value, mute);
+        }
+        @Override public void write(int index, java.util.function.BooleanSupplier current) {
+            check(current.getAsBoolean(), "only write during current exclusive playback");
+            writes++;
+            if (refuse) throw new SecurityException();
+            if (swapOnWrite) route++;
+            if (!ignore) {
+                value = index;
+                mute = index == 0;
+            }
+        }
+    }
+
+    private static void checkUsbVolume() {
+        MediaVolume media = new MediaVolume();
+        UsbVolume volume = new UsbVolume();
+        UsbVolume.View view = volume.update(media, null, 0, () -> true);
+        check(view.following && !view.verified && view.value == 5 && view.max == 15
+                && media.writes == 0, "open follows but does not write or claim two-way sync");
+        check(view.matches(volume.update(media, null, 0, () -> true)), "unchanged poll = no I/O update");
+        media.value = 7;
+        view = volume.update(media, null, 0, () -> true);
+        check(view.value == 7 && media.writes == 0, "key or system slider is authoritative");
+        view = volume.update(media, view, 9, () -> true);
+        check(view.verified && media.writes == 1 && view.value == 9 && media.value == 9,
+                "one explicit slider write confirmed by readback");
+        volume.update(media, null, 0, () -> true);
+        volume.update(media, view, 9, () -> true);
+        check(media.writes == 1, "neither hint nor duplicate gesture echoes to Android");
+        media.mute = true;
+        view = volume.update(media, null, 0, () -> true);
+        check(view.muted && view.value == 0 && view.ratio() == 0f, "mute with unchanged underlying index");
+        media.mute = false;
+        view = volume.update(media, null, 0, () -> true);
+        check(!view.muted && view.value == 9, "unmute with unchanged index");
+        view = volume.update(media, view, 0, () -> true);
+        check(view.verified && view.muted && media.value == 0, "slider to zero");
+        view = volume.update(media, view, 4, () -> true);
+        check(view.verified && !view.muted && media.value == 4, "user can unmute through media slider");
+        volume.newSession();
+        view = volume.update(media, view, 14, () -> true);
+        check(media.writes == 3 && media.value == 4 && view.value == 4, "late gesture after pause/reopen ignored");
+        check(volume.update(media, view, 12, () -> false) == null && media.writes == 3,
+                "retired stream cannot write");
+        boolean[] live = {true};
+        media.onRead = () -> live[0] = false;
+        check(volume.update(media, view, 12, () -> live[0]) == null && media.writes == 3,
+                "unplug during Android read cancels pending command");
+        media.onRead = () -> {};
+        media.route++;
+        media.value = 15;
+        view = volume.update(media, view, 12, () -> true);
+        check(media.writes == 3 && !view.following && view.ratio() <= 4f / 15,
+                "new route cannot inherit a write or jump to maximum");
+        view = volume.update(media, null, 0, () -> true);
+        check(!view.following && view.ratio() < 1f, "repeated fixed maximum does not bypass guard");
+        media.value = 3;
+        view = volume.update(media, null, 0, () -> true);
+        check(view.following && view.value == 3 && !view.verified, "new route can establish a safe level");
+        media.ignore = true;
+        view = volume.update(media, view, 11, () -> true);
+        check(!view.following && !view.verified && view.ratio() <= .2f, "silent write denial holds safe level");
+        view = volume.update(media, view, 31, () -> true);
+        media.value = 11;
+        media.mute = true;
+        view = volume.update(media, null, 0, () -> true);
+        check(!view.following && view.value == 31 && view.ratio() == .31f && media.writes == 4,
+                "late echo/mute cannot overwrite an explicit local choice");
+        volume.newSession();
+        view = volume.update(media, null, 0, () -> true);
+        check(view.value == 31 && !view.following, "same DAC retains local choice across tracks");
+        view = volume.update(media, view, 0, () -> true);
+        check(view.ratio() == 0 && view.muted && media.writes == 4, "local mute does not write Android");
+        view = volume.update(media, view, 16, () -> true);
+        check(view.ratio() == .16f && !view.muted && media.writes == 4, "local unmute is independent");
+
+        media = new MediaVolume();
+        volume = new UsbVolume();
+        media.value = 0;
+        view = volume.update(media, null, 0, () -> true);
+        media.value = media.max;
+        view = volume.update(media, null, 0, () -> true);
+        check(!view.following && view.ratio() < 1f, "unmute cannot jump to an unproven full-scale level");
+        media.value = 0;
+        view = volume.update(media, null, 0, () -> true);
+        view = volume.update(media, view, media.max, () -> true);
+        check(view.following && view.verified && view.ratio() == 1f && media.writes == 1,
+                "an explicit max gesture with confirmed readback is distinguishable from a stale max");
+
+        for (int problem = 0; problem < 6; problem++) {
+            media = new MediaVolume();
+            volume = new UsbVolume();
+            if (problem == 0) media.route = 0;
+            if (problem == 1) media.value = media.max;
+            if (problem == 2) media.max = 0;
+            if (problem == 3) media.readError = true;
+            if (problem == 4) media.min = 2;
+            if (problem == 5) media.value = -1;
+            view = volume.update(media, null, 0, () -> true);
+            check(!view.following && view.ratio() <= .2f && view.max == 100,
+                    "unknown, invalid, fixed or unconfirmed maximum starts conservatively " + problem);
+            view = volume.update(media, view, 23, () -> true);
+            check(view.ratio() == .23f && media.writes == 0, "fallback still adjustable " + problem);
+        }
+        volume = new UsbVolume();
+        media = new MediaVolume();
+        media.route = 0;
+        media.mute = true;
+        view = volume.update(media, null, 0, () -> true);
+        check(view.muted && view.ratio() == 0f, "honor initial mute even when not linked");
+        view = volume.update(media, view, 12, () -> true);
+        check(!view.muted && view.ratio() == .12f && media.writes == 0, "explicit override of fixed silent route");
+        for (boolean refusal : new boolean[]{true, false}) {
+            media = new MediaVolume();
+            volume = new UsbVolume();
+            view = volume.update(media, null, 0, () -> true);
+            media.refuse = refusal;
+            media.swapOnWrite = !refusal;
+            view = volume.update(media, view, 3, () -> true);
+            check(!view.following && !view.verified && view.ratio() <= .2f,
+                    "denial or changed route fails closed");
+            volume.update(media, null, 0, () -> true);
+            check(media.writes == 1, "no background retries");
+        }
+        check(UsbMediaVolume.localTarget(android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) != null
+                && UsbMediaVolume.localTarget(android.media.AudioDeviceInfo.TYPE_USB_HEADSET) != null,
+                "single local media route may be labeled");
+        check(UsbMediaVolume.localTarget(android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP) == null
+                && UsbMediaVolume.localTarget(android.media.AudioDeviceInfo.TYPE_REMOTE_SUBMIX) == null
+                && UsbMediaVolume.localTarget(android.media.AudioDeviceInfo.TYPE_UNKNOWN) == null,
+                "exclude remote, Bluetooth and unknown routes");
+    }
+
+    private static final class Dac implements UsbHardwareVolume.Control {
+        int min = -60 * 256, max = 0, res = 256, writes, badChannel = -1;
+        int[] levels = new int[3];
+        @Override public int transfer(boolean read, int request, int value, int index, byte[] p) {
+            int ch = value & 255;
+            if (index != 0x0201 || (value >> 8) != 2) throw new AssertionError("wrong playback control");
+            ByteBuffer b = ByteBuffer.wrap(p).order(ByteOrder.LITTLE_ENDIAN);
+            if (!read) {
+                writes++;
+                levels[ch] = b.getShort();
+            } else if (request == 2) {
+                b.putShort((short) 1).putShort((short) min).putShort((short) max).putShort((short) res);
+            } else if (request == 0x82) b.putShort((short) min);
+            else if (request == 0x83) b.putShort((short) max);
+            else if (request == 0x84) b.putShort((short) res);
+            else b.putShort((short) (levels[ch] + (badChannel == ch ? 1 : 0)));
+            return p.length;
+        }
+    }
+
+    private static void checkVerifiedDacVolume() {
+        var master = new UsbAudioDescriptorParser.FeatureUnitInfo(2, 1, 2, true, true, true);
+        var channels = new UsbAudioDescriptorParser.FeatureUnitInfo(2, 1, 2, false, false, true);
+        Dac fake = new Dac();
+        UsbHardwareVolume dac = new UsbHardwareVolume(master, 2, fake);
+        check(dac.apply(0f) == null && fake.writes == 0, "mute is digital without master unmute");
+        check(dac.apply(.5f) != null && fake.writes == 1 && fake.levels[0] <= -12 * 256
+                && dac.residualGain() == 1f, "UAC2 verified master attenuation only");
+        dac.apply(.5f);
+        check(fake.writes == 1, "coalesce the same hardware step");
+        check(dac.apply(.01f) != null && fake.levels[0] == fake.min
+                && Math.abs(dac.residualGain() - .1f) < .0001f, "DAC floor + safe residual attenuation");
+        check(dac.apply(.7f) != null && dac.residualGain() == 1f && fake.levels[0] < 0,
+                "return to hardware when back in range");
+        fake = new Dac();
+        fake.min = 0;
+        fake.max = 12 * 256;
+        check(new UsbHardwareVolume(master, 2, fake).apply(.5f) == null && fake.writes == 0,
+                "cannot mistake a boost-only DAC for verified attenuation");
+        fake = new Dac();
+        fake.max = 12 * 256;
+        dac = new UsbHardwareVolume(channels, 1, fake);
+        check(dac.apply(1f) != null && fake.writes == 2 && fake.levels[1] == 0 && fake.levels[2] == 0,
+                "UAC1 per-channel readback and no positive gain");
+        fake.badChannel = 2;
+        check(dac.apply(.5f) == null && dac.apply(.7f) == null && fake.writes == 4,
+                "partial channel failures fail to software, never trust half a write");
     }
 
     private static void checkExclusiveConfig() throws IOException {

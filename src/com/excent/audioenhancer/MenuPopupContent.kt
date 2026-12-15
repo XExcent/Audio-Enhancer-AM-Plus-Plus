@@ -34,7 +34,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -43,6 +46,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -53,11 +57,13 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.disabled
@@ -73,6 +79,7 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
+import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.theme.ColorSchemeMode
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.theme.ThemeController
@@ -193,6 +200,28 @@ internal object MenuAnchorLayout {
     }
 }
 
+/** Reserve the flyout before the first frame, so opening it never moves the finger's target. */
+internal data class MenuRateLayout(
+    val mainWindow: MenuBounds,
+    val gap: Int,
+    val panelWidth: Int,
+) {
+    fun panelTop(centerY: Float, height: Int, margin: Int): Int {
+        val minTop = (mainWindow.top + margin).roundToInt()
+        val maxTop = (mainWindow.bottom - margin).roundToInt() - height
+        return (centerY - height * 0.5f).roundToInt().coerceIn(minTop, maxTop.coerceAtLeast(minTop))
+    }
+
+    companion object {
+        fun reserve(safe: MenuBounds, margin: Int, gap: Int, preferredWidth: Int): MenuRateLayout {
+            val usable = (safe.width.roundToInt() - 2 * margin - gap).coerceAtLeast(0)
+            val width = minOf(preferredWidth, usable / 3)
+            if (width <= 0) return MenuRateLayout(safe, 0, 0)
+            return MenuRateLayout(safe.copy(right = safe.right - width - gap), gap, width)
+        }
+    }
+}
+
 internal data class MenuOverlayUiState(
     val visible: Boolean,
     val mode: MenuPresentationMode,
@@ -206,7 +235,11 @@ internal data class MenuOverlayUiState(
     val hoveredItemId: String?,
     val inCancelZone: Boolean,
     val feedbackMessage: String?,
-)
+    val expandedId: String? = null,
+) {
+    val expandedCandidate: MenuTrackCandidate?
+        get() = snapshot.orderedCandidates.firstOrNull { it.id == expandedId && it.rateOptions.isNotEmpty() }
+}
 
 private data class MenuPalette(
     val scrimColor: Color,
@@ -229,7 +262,9 @@ internal fun MenuAnchoredOverlayContent(
     hostContext: Context,
     resources: PlayerBadgeResources,
     onMenuBoundsChanged: (MenuBounds) -> Unit,
-    onItemBoundsChanged: (String, MenuBounds, Boolean) -> Unit,
+    onItemBoundsChanged: (String, MenuBounds?, Boolean) -> Unit,
+    onRatePanelBoundsChanged: (MenuBounds) -> Unit,
+    onToggleRates: (String) -> Unit,
     onSelectCandidate: (MenuTrackCandidate) -> Unit,
     onExitTakeover: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -245,6 +280,7 @@ internal fun MenuAnchoredOverlayContent(
     val dimProgress = remember { Animatable(0f) }
     var measuredSize by remember { mutableStateOf(IntSize.Zero) }
     var measuredMenuBounds by remember { mutableStateOf<MenuBounds?>(null) }
+    val arrowBounds = remember { mutableStateMapOf<String, MenuBounds>() }
     var sharedElementFailed by remember { mutableStateOf(false) }
 
     val isQuickCompact = state.mode == MenuPresentationMode.LONG_PRESS_QUICK
@@ -295,10 +331,15 @@ internal fun MenuAnchoredOverlayContent(
         val fullMaxWidthDp = if (isGlass) KifraneiMenuVisualSpec.FULL_MAX_WIDTH_DP.dp else 320.dp
         val gapPx = with(density) { 10.dp.roundToPx() }
         val marginPx = with(density) { 12.dp.roundToPx() }
-        val placement = remember(state.anchorBounds, state.safeWindowBounds, measuredSize, gapPx, marginPx) {
+        val hasRates = state.snapshot.orderedCandidates.any { it.rateOptions.isNotEmpty() }
+        val rateLayout = with(density) {
+            MenuRateLayout.reserve(state.safeWindowBounds, marginPx, 6.dp.roundToPx(), if (hasRates) 112.dp.roundToPx() else 0)
+        }
+        val mainWindow = rateLayout.mainWindow
+        val placement = remember(state.anchorBounds, mainWindow, measuredSize, gapPx, marginPx) {
             MenuAnchorLayout.calculate(
                 anchor = state.anchorBounds,
-                safeWindow = state.safeWindowBounds,
+                safeWindow = mainWindow,
                 popupWidth = measuredSize.width.coerceAtLeast(1),
                 popupHeight = measuredSize.height.coerceAtLeast(1),
                 gapPx = gapPx,
@@ -308,6 +349,35 @@ internal fun MenuAnchoredOverlayContent(
         val shape = remember(cornerDp) { RoundedCornerShape(cornerDp.dp) }
         val settingsLabel = remember(hostContext) { resources.settingsButtonLabel(hostContext) }
         val okLabel = remember(hostContext) { resources.okButtonLabel(hostContext) }
+
+        val strokeColor = if (isAppleNative) {
+            remember(hostContext, isDark) { resources.nativeSurfaceStrokeColor(hostContext) }
+        } else 0
+        fun menuSurface(baseSurfaceModifier: Modifier): Modifier = when {
+            isGlass -> {
+                MenuMaterialResolver.applyAmppBottomBarGlassModifier(
+                    modifier = baseSurfaceModifier,
+                    session = activeBackdrop,
+                    shape = shape,
+                    density = density,
+                    panelBlurDp = state.materialDecision.panelBlurDp,
+                    isDark = isDark,
+                    diffusionPercent = state.materialDecision.diffusionPercent,
+                    clearMaterial = state.materialDecision.clearMaterial,
+                    kifraneiPopupGlassStyle = state.materialDecision.kifraneiPopupGlassStyle,
+                    onFailure = onAmppBackdropRuntimeFailed,
+                ) ?: miuixSurfaceModifier(baseSurfaceModifier, shape, palette.surfaceContainer)
+            }
+            isAppleNative && state.materialDecision.appleMusicSurfaceColor != null -> {
+                MenuMaterialResolver.appleMusicBottomBarModifier(
+                    modifier = baseSurfaceModifier,
+                    shape = shape,
+                    surfaceColorArgb = state.materialDecision.appleMusicSurfaceColor,
+                    dividerColorArgb = strokeColor,
+                )
+            }
+            else -> miuixSurfaceModifier(baseSurfaceModifier, shape, palette.surfaceContainer)
+        }
 
         fun evaluateSharedFrame(progress: Float): MenuSharedElementFrame =
             if (sharedElementFailed) {
@@ -352,9 +422,8 @@ internal fun MenuAnchoredOverlayContent(
                         val maxPopupWLimit = with(density) {
                             (if (isQuickCompact) QUICK_MENU_MAX_WIDTH else fullMaxWidthDp).roundToPx()
                         }.coerceAtMost(constraints.maxWidth)
-                        val maxPopupWidth = (state.safeWindowBounds.width - marginPx * 2f)
-                            .roundToInt()
-                            .coerceIn(minPopupW, maxPopupWLimit.coerceAtLeast(minPopupW))
+                        val maxPopupWidth = (mainWindow.width - marginPx * 2f)
+                            .roundToInt().coerceIn(0, maxPopupWLimit)
                         val maxPopupHeight = (state.safeWindowBounds.height - marginPx * 2f)
                             .roundToInt()
                             .coerceIn(
@@ -373,7 +442,7 @@ internal fun MenuAnchoredOverlayContent(
                         if (measuredSize != newSize) measuredSize = newSize
                         val pos = MenuAnchorLayout.calculate(
                             anchor = state.anchorBounds,
-                            safeWindow = state.safeWindowBounds,
+                            safeWindow = mainWindow,
                             popupWidth = placeable.width,
                             popupHeight = placeable.height,
                             gapPx = gapPx,
@@ -415,32 +484,7 @@ internal fun MenuAnchoredOverlayContent(
                         }
                     }
 
-                val materialModifier = when {
-                    isGlass -> {
-                        MenuMaterialResolver.applyAmppBottomBarGlassModifier(
-                            modifier = baseSurfaceModifier,
-                            session = activeBackdrop,
-                            shape = shape,
-                            density = density,
-                            panelBlurDp = state.materialDecision.panelBlurDp,
-                            isDark = isDark,
-                            diffusionPercent = state.materialDecision.diffusionPercent,
-                            clearMaterial = state.materialDecision.clearMaterial,
-                            kifraneiPopupGlassStyle = state.materialDecision.kifraneiPopupGlassStyle,
-                            onFailure = onAmppBackdropRuntimeFailed,
-                        ) ?: miuixSurfaceModifier(baseSurfaceModifier, shape, palette.surfaceContainer)
-                    }
-                    isAppleNative && state.materialDecision.appleMusicSurfaceColor != null -> {
-                        val strokeColor = remember(hostContext, isDark) { resources.nativeSurfaceStrokeColor(hostContext) }
-                        MenuMaterialResolver.appleMusicBottomBarModifier(
-                            modifier = baseSurfaceModifier,
-                            shape = shape,
-                            surfaceColorArgb = state.materialDecision.appleMusicSurfaceColor,
-                            dividerColorArgb = strokeColor,
-                        )
-                    }
-                    else -> miuixSurfaceModifier(baseSurfaceModifier, shape, palette.surfaceContainer)
-                }
+                val materialModifier = menuSurface(baseSurfaceModifier)
 
                 val contentAlphaModifier = if (state.config.sharedElementEnabled(state.mode)) {
                     Modifier.graphicsLayer {
@@ -529,22 +573,40 @@ internal fun MenuAnchoredOverlayContent(
                                 } else {
                                     state.hoveredItemId == candidate.id
                                 }
-                                MenuCandidateRow(
-                                    candidate = candidate,
-                                    compactMode = isQuickCompact,
-                                    isGlass = isGlass,
-                                    enabled = rowEnabled,
-                                    isHovered = isHighlighted,
-                                    isFirst = index == 0,
-                                    isLast = index == totalRows - 1,
-                                    contentColor = palette.contentColor,
-                                    summaryColor = palette.summaryColor,
-                                    disabledColor = palette.disabledColor,
-                                    accentColor = palette.accentColor,
-                                    hoverFill = palette.hoverFill,
-                                    onBoundsChanged = { bounds -> onItemBoundsChanged(candidate.id, bounds, rowEnabled) },
-                                    onClick = { onSelectCandidate(candidate) },
-                                )
+                                val arrowId = MenuRateDwell.arrowId(candidate.id)
+                                val multi = candidate.rateOptions.isNotEmpty()
+                                DisposableEffect(candidate.id, multi, rowEnabled) {
+                                    onDispose {
+                                        onItemBoundsChanged(candidate.id, null, false)
+                                        onItemBoundsChanged(arrowId, null, false)
+                                        arrowBounds.remove(candidate.id)
+                                    }
+                                }
+                                key(candidate.id, multi, rowEnabled) {
+                                    MenuCandidateRow(
+                                        candidate = candidate,
+                                        compactMode = isQuickCompact,
+                                        isGlass = isGlass,
+                                        enabled = rowEnabled,
+                                        isHovered = isHighlighted,
+                                        isFirst = index == 0,
+                                        isLast = index == totalRows - 1,
+                                        contentColor = palette.contentColor,
+                                        summaryColor = palette.summaryColor,
+                                        disabledColor = palette.disabledColor,
+                                        accentColor = palette.accentColor,
+                                        hoverFill = palette.hoverFill,
+                                        expanded = state.expandedId == candidate.id,
+                                        arrowHovered = state.hoveredItemId == arrowId,
+                                        onBoundsChanged = { bounds -> onItemBoundsChanged(candidate.id, bounds, rowEnabled) },
+                                        onArrowBoundsChanged = { bounds ->
+                                            arrowBounds[candidate.id] = bounds
+                                            onItemBoundsChanged(arrowId, bounds, rowEnabled)
+                                        },
+                                        onToggle = { onToggleRates(candidate.id) },
+                                        onClick = { onSelectCandidate(candidate) },
+                                    )
+                                }
                             }
                             if (!isQuickCompact && !state.snapshot.canSwitchTrack && !state.snapshot.switchUnavailableReason.isNullOrBlank()) {
                                 MenuLabel(
@@ -639,6 +701,39 @@ internal fun MenuAnchoredOverlayContent(
                             onDismiss = onDismissRequest,
                         )
                     }
+                }
+            }
+
+            // A sibling in this same window, not a Popup: the original badge retains the pointer.
+            val expanded = state.expandedCandidate
+            val mainBounds = measuredMenuBounds
+            if (expanded != null && mainBounds != null && rateLayout.panelWidth > 0) {
+                val centerY = arrowBounds[expanded.id]?.takeIf { it.isValid() }?.centerY ?: mainBounds.centerY
+                Box(
+                    Modifier.fillMaxSize().layout { measurable, constraints ->
+                        val x = mainBounds.right.roundToInt() + rateLayout.gap
+                        val available = (state.safeWindowBounds.right.roundToInt() - marginPx - x).coerceAtLeast(0)
+                        val width = minOf(rateLayout.panelWidth, available, constraints.maxWidth)
+                        val height = (mainWindow.height.roundToInt() - 2 * marginPx).coerceIn(0, constraints.maxHeight)
+                        val panel = measurable.measure(
+                            constraints.copy(minWidth = width, maxWidth = width, minHeight = 0, maxHeight = height),
+                        )
+                        val y = rateLayout.panelTop(centerY, panel.height, marginPx)
+                        layout(constraints.maxWidth, constraints.maxHeight) { panel.place(x, y) }
+                    },
+                ) {
+                    MenuRatePanel(
+                        modifier = menuSurface(Modifier.onGloballyPositioned { coords ->
+                            val b = coords.boundsInWindow()
+                            onRatePanelBoundsChanged(MenuBounds(b.left, b.top, b.right, b.bottom))
+                        }),
+                        candidate = expanded,
+                        palette = palette,
+                        hoveredId = state.hoveredItemId,
+                        enabled = state.snapshot.canSwitchTrack && expanded.available,
+                        onBoundsChanged = onItemBoundsChanged,
+                        onSelect = onSelectCandidate,
+                    )
                 }
             }
         }
@@ -1018,6 +1113,61 @@ private fun MenuHeaderSection(
 }
 
 @Composable
+private fun MenuRatePanel(
+    modifier: Modifier,
+    candidate: MenuTrackCandidate,
+    palette: MenuPalette,
+    hoveredId: String?,
+    enabled: Boolean,
+    onBoundsChanged: (String, MenuBounds?, Boolean) -> Unit,
+    onSelect: (MenuTrackCandidate) -> Unit,
+) {
+    Column(
+        modifier.pointerInput(Unit) { detectTapGestures {} }
+            .verticalScroll(rememberScrollState())
+            .padding(vertical = 6.dp),
+    ) {
+        candidate.rateOptions.forEach { rate ->
+            val selectable = enabled && rate.available
+            key(rate.id, selectable) {
+                DisposableEffect(Unit) { onDispose { onBoundsChanged(rate.id, null, false) } }
+                val hovered = hoveredId == rate.id
+                val color = when {
+                    !selectable -> palette.disabledColor
+                    rate.selected || hovered -> palette.accentColor
+                    else -> palette.contentColor
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .onGloballyPositioned { coords ->
+                            val b = coords.boundsInWindow()
+                            onBoundsChanged(rate.id, MenuBounds(b.left, b.top, b.right, b.bottom), selectable)
+                        }
+                        .background(if (hovered) palette.hoverFill else Color.Transparent)
+                        .selectable(rate.selected, enabled = selectable, role = Role.RadioButton, onClick = { onSelect(rate) })
+                        .semantics { contentDescription = candidate.title + "，" + rate.title }
+                        .padding(horizontal = 6.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (rate.selected) {
+                        CheckmarkIcon(tint = color, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(3.dp))
+                    }
+                    MenuLabel(
+                        text = rate.title, color = color, fontSize = 14.sp,
+                        fontWeight = if (rate.selected || hovered) FontWeight.SemiBold else FontWeight.Medium,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun MenuCandidateRow(
     candidate: MenuTrackCandidate,
     compactMode: Boolean,
@@ -1031,16 +1181,23 @@ private fun MenuCandidateRow(
     disabledColor: Color,
     accentColor: Color,
     hoverFill: Color,
+    expanded: Boolean,
+    arrowHovered: Boolean,
     onBoundsChanged: (MenuBounds) -> Unit,
+    onArrowBoundsChanged: (MenuBounds) -> Unit,
+    onToggle: () -> Unit,
     onClick: () -> Unit,
 ) {
+    val multi = candidate.rateOptions.isNotEmpty()
     val startPad = when {
+        multi -> 10.dp
         isGlass && compactMode -> 10.dp
         isGlass -> 14.dp
         compactMode -> QUICK_MENU_START_PAD
         else -> MENU_INSIDE_H_PAD
     }
     val endPad = when {
+        multi -> 0.dp
         isGlass && compactMode -> 16.dp
         isGlass -> 14.dp
         compactMode -> QUICK_MENU_END_PAD
@@ -1073,7 +1230,7 @@ private fun MenuCandidateRow(
     }
     val rowDesc = buildString {
         append(candidate.title)
-        if (!compactMode && !candidate.subtitle.isNullOrBlank()) {
+        if ((!compactMode || multi) && !candidate.subtitle.isNullOrBlank()) {
             append("，")
             append(candidate.subtitle)
         }
@@ -1086,12 +1243,11 @@ private fun MenuCandidateRow(
         isGlass && !compactMode && candidate.selected && enabled -> Color.White.copy(alpha = 0.11f)
         else -> Color.Transparent
     }
-    val baseModifier = Modifier
-        .fillMaxWidth()
-        .onGloballyPositioned { coords ->
-            val b = coords.boundsInWindow()
-            onBoundsChanged(MenuBounds(b.left, b.top, b.right, b.bottom))
-        }
+    val tierBounds = Modifier.onGloballyPositioned { coords ->
+        val b = coords.boundsInWindow()
+        onBoundsChanged(MenuBounds(b.left, b.top, b.right, b.bottom))
+    }
+    val baseModifier = Modifier.fillMaxWidth().then(if (multi) Modifier else tierBounds)
     val styledModifier = if (isGlass) {
         baseModifier
             .padding(horizontal = if (compactMode) 6.dp else 10.dp, vertical = 2.dp)
@@ -1101,66 +1257,125 @@ private fun MenuCandidateRow(
         baseModifier.background(rowBackground)
     }
 
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
-        modifier = styledModifier
-            .selectable(
-                selected = candidate.selected,
-                enabled = enabled,
-                role = Role.RadioButton,
-                onClick = onClick,
-            )
-            .semantics {
-                contentDescription = rowDesc
-                selected = candidate.selected
-                if (!enabled) disabled()
-            }
-            .padding(
-                start = startPad,
-                end = endPad,
-                top = topPad,
-                bottom = bottomPad,
-            ),
-    ) {
-        Column(Modifier.weight(1f)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                MenuLabel(
-                    text = candidate.title,
-                    fontSize = if (compactMode) 14.sp else if (isGlass) 16.sp else MENU_BODY1_SIZE,
-                    fontWeight = if (showAccent || isHovered) FontWeight.SemiBold else FontWeight.Medium,
-                    color = titleColor,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+    Row(modifier = styledModifier, verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier.weight(1f)
+                .then(if (multi) tierBounds else Modifier)
+                .selectable(
+                    selected = candidate.selected,
+                    enabled = enabled,
+                    role = Role.RadioButton,
+                    onClick = onClick,
                 )
-                if (!candidate.badgeTag.isNullOrBlank()) {
-                    Spacer(Modifier.width(6.dp))
+                .semantics {
+                    contentDescription = rowDesc
+                    selected = candidate.selected
+                    if (!enabled) disabled()
+                }
+                .padding(
+                    start = startPad,
+                    end = endPad,
+                    top = topPad,
+                    bottom = bottomPad,
+                ),
+        ) {
+            Column(Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
                     MenuLabel(
-                        text = candidate.badgeTag,
-                        fontSize = 11.sp,
-                        color = if (isGlass) Color.White.copy(alpha = if (showAccent) 0.88f else 0.70f) else if (showAccent) accentColor else summaryColor,
+                        text = candidate.title,
+                        fontSize = if (compactMode) 14.sp else if (isGlass) 16.sp else MENU_BODY1_SIZE,
+                        fontWeight = if (showAccent || isHovered) FontWeight.SemiBold else FontWeight.Medium,
+                        color = titleColor,
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (!candidate.badgeTag.isNullOrBlank() && !(multi && compactMode)) {
+                        Spacer(Modifier.width(6.dp))
+                        MenuLabel(
+                            text = candidate.badgeTag,
+                            fontSize = 11.sp,
+                            color = if (isGlass) Color.White.copy(alpha = if (showAccent) 0.88f else 0.70f) else if (showAccent) accentColor else summaryColor,
+                            maxLines = 1,
+                        )
+                    }
+                }
+                if ((!compactMode || multi) && !candidate.subtitle.isNullOrBlank()) {
+                    MenuLabel(
+                        text = if (compactMode) "多采样率 · " + candidate.rateOptions.size + " 档" else candidate.subtitle,
+                        fontSize = if (compactMode) 11.sp else MENU_BODY2_SIZE,
+                        color = subColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
-            if (!compactMode && !candidate.subtitle.isNullOrBlank()) {
-                MenuLabel(
-                    text = candidate.subtitle,
-                    fontSize = MENU_BODY2_SIZE,
-                    color = subColor,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+            if (!compactMode && !multi && candidate.selected) {
+                CheckmarkIcon(
+                    tint = if (!enabled) disabledColor else if (isGlass) Color.White else accentColor,
+                    modifier = Modifier
+                        .padding(start = MENU_CHECK_START_PAD)
+                        .size(MENU_CHECK_SIZE),
                 )
             }
         }
-        if (!compactMode && candidate.selected) {
-            CheckmarkIcon(
-                tint = if (!enabled) disabledColor else if (isGlass) Color.White else accentColor,
+        if (multi) {
+            val description = (if (expanded) "收起" else "展开") + candidate.title + "采样率"
+            Box(
                 modifier = Modifier
-                    .padding(start = MENU_CHECK_START_PAD)
-                    .size(MENU_CHECK_SIZE),
-            )
+                    .size(48.dp)
+                    .onGloballyPositioned { coords ->
+                        val b = coords.boundsInWindow()
+                        onArrowBoundsChanged(MenuBounds(b.left, b.top, b.right, b.bottom))
+                    }
+                    .clip(CircleShape)
+                    .background(if (arrowHovered) hoverFill else Color.Transparent)
+                    .clickable(enabled = enabled, role = Role.Button, onClick = onToggle)
+                    .semantics { contentDescription = description },
+                contentAlignment = Alignment.Center,
+            ) {
+                MenuRateDisclosureIcon(expanded, if (expanded || arrowHovered) titleColor else subColor)
+            }
         }
+    }
+}
+
+// The tagged host keeps the Miuix variable symbol but strips the older Basic ArrowRight.
+// Keep that optional ABI out of the plugin's direct DEX references.
+private val menuRateChevron: ImageVector? by lazy {
+    runCatching {
+        val loader = MenuRateLayout::class.java.classLoader
+        val group = Class.forName("top.yukonga.miuix.kmp.icon.MiuixIcons\$Symbol", false, loader)
+        val getter = Class.forName("top.yukonga.miuix.kmp.icon.symbol.ExpandMore1Kt", false, loader)
+        val symbol = getter.getMethod("getExpandMore1", group).invoke(null, group.getField("INSTANCE").get(null))
+            ?: return@runCatching null
+        val weight = symbol.javaClass.getMethod("getDefaultWeight").invoke(symbol) as Float
+        val converter = Class.forName("top.yukonga.miuix.kmp.symbol.SymbolKt", false, loader)
+        val convert = converter.methods.singleOrNull {
+            it.name.startsWith("toImageVector-") &&
+                it.returnType == ImageVector::class.java &&
+                it.parameterTypes.contentEquals(arrayOf(symbol.javaClass, java.lang.Float.TYPE, java.lang.Float.TYPE))
+        } ?: return@runCatching null
+        convert.invoke(null, symbol, weight, 24f) as? ImageVector
+    }.getOrNull()
+}
+
+@Composable
+private fun MenuRateDisclosureIcon(expanded: Boolean, tint: Color) {
+    val vector = menuRateChevron
+    if (vector != null) {
+        Icon(
+            imageVector = vector,
+            contentDescription = null,
+            modifier = Modifier.size(20.dp).rotate(if (expanded) 180f else 0f),
+            tint = tint,
+        )
+    } else {
+        val context = LocalContext.current
+        val res = if (expanded) android.R.drawable.arrow_up_float else android.R.drawable.arrow_down_float
+        val drawable = remember(context, res) { context.getDrawable(res)?.mutate() }
+        if (drawable != null) NativeDrawableIcon(drawable, tint, Modifier.size(20.dp))
     }
 }
 

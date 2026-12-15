@@ -156,6 +156,10 @@ final class StreamSelection implements AutoCloseable {
     }
 
     PlaybackSession.SwitchResult selectMode(long expectedSessionId, Mode mode) {
+        return selectMode(expectedSessionId, mode, 0);
+    }
+
+    PlaybackSession.SwitchResult selectMode(long expectedSessionId, Mode mode, int rateHz) {
         refreshHostSwitchAvailability(activePlayer());
         if (mode == Mode.ATMOS && !dolbyCapability.isNativeDolbySupported(activeSelectorAudioCapabilities())) {
             return new PlaybackSession.SwitchResult(
@@ -164,7 +168,7 @@ final class StreamSelection implements AutoCloseable {
                     session.snapshot(),
                     "当前设备或音频路径不支持原生 Dolby Atmos");
         }
-        PlaybackSession.ReloadRequest req = session.requestManualMode(expectedSessionId, mode);
+        PlaybackSession.ReloadRequest req = session.requestManualMode(expectedSessionId, mode, rateHz);
         if (!req.needsHostReload) {
             return req.result;
         }
@@ -667,7 +671,8 @@ final class StreamSelection implements AutoCloseable {
                     }
                     Object selector = player != null ? t.exoTrackSelector.get(player) : null;
                     PlaybackSession.FormatInfo info = toFormatInfo(t, selector, fmt);
-                    session.onAudioInputFormatChanged(queueId, info);
+                    PlaybackSession.Snapshot mismatch = session.onAudioInputFormatChanged(queueId, info);
+                    if (mismatch != null) warnRateChange(mismatch.sessionId, mismatch.lastSelectionRecord);
                 } catch (Throwable error) {
                     runtime.log("监听解码格式变化失败", error);
                 }
@@ -920,6 +925,9 @@ final class StreamSelection implements AutoCloseable {
 
         PlaybackSession.SelectionPlan plan = session.planSelection(item, queueId, windowSeq);
         EnumMap<Mode, TrackCandidate> candidates = new EnumMap<>(Mode.class);
+        // Host objects live only for this pass. Keep one winner for each known, supported Hz.
+        EnumMap<Mode, Map<Integer, TrackCandidate>> byRate = new EnumMap<>(Mode.class);
+        EnumMap<Mode, List<PlaybackSession.FormatInfo>> discoveredRates = new EnumMap<>(Mode.class);
         List<Mode> discoveredModes = Collections.emptyList();
         EnumMap<Mode, PlaybackSession.FormatInfo> discoveredFormats = new EnumMap<>(Mode.class);
         boolean deviceAtmos = false;
@@ -960,8 +968,15 @@ final class StreamSelection implements AutoCloseable {
                         int bits = t.formatBitDepth == null ? 0 : t.formatBitDepth.getInt(f);
                         int bps = t.formatBitrate.getInt(f);
                         TrackCandidate existing = candidates.get(mode);
-                        if (existing == null || existing.shouldReplace(hz, bits, bps, rendererIdle, preferIdle, rendererClass)) {
-                            candidates.put(mode, new TrackCandidate(r, tg, ti, f, hz, bits, bps, rendererIdle, rendererClass));
+                        Map<Integer, TrackCandidate> rates = byRate.computeIfAbsent(mode, k -> new TreeMap<>(Collections.reverseOrder()));
+                        TrackCandidate atRate = rates.get(hz);
+                        boolean best = existing == null || existing.shouldReplace(hz, bits, bps, rendererIdle, preferIdle, rendererClass);
+                        boolean bestAtRate = hz > 0 && (atRate == null
+                                || atRate.shouldReplace(hz, bits, bps, rendererIdle, preferIdle, rendererClass));
+                        if (best || bestAtRate) {
+                            TrackCandidate choice = new TrackCandidate(r, tg, ti, f, hz, bits, bps, rendererIdle, rendererClass);
+                            if (best) candidates.put(mode, choice);
+                            if (bestAtRate) rates.put(hz, choice);
                         }
                     }
                 }
@@ -972,7 +987,13 @@ final class StreamSelection implements AutoCloseable {
                 TrackCandidate c = candidates.get(tier);
                 if (c != null) {
                     ordered.add(tier);
-                    discoveredFormats.put(tier, toFormatInfo(t, selector, c.format));
+                    PlaybackSession.FormatInfo best = toFormatInfo(t, selector, c.format);
+                    discoveredFormats.put(tier, best);
+                    List<PlaybackSession.FormatInfo> rates = new ArrayList<>();
+                    for (TrackCandidate choice : byRate.get(tier).values()) {
+                        rates.add(choice == c ? best : toFormatInfo(t, selector, choice.format));
+                    }
+                    discoveredRates.put(tier, rates);
                 }
             }
             discoveredModes = ordered;
@@ -995,9 +1016,15 @@ final class StreamSelection implements AutoCloseable {
                 singStereoEnforced = targetManual != null;
             }
             TrackCandidate manualCandidate = targetManual == null ? null : candidates.get(targetManual);
+            if (manualCandidate != null && plan.manualRateHz > 0 && !singStereoEnforced) {
+                manualCandidate = byRate.get(targetManual).get(plan.manualRateHz);
+            }
             if (manualCandidate != null) {
                 plannedMode = targetManual;
                 plannedCandidate = manualCandidate;
+            } else if (plan.manualRateHz > 0) {
+                // The fresh manifest no longer offers that rate. Don't silently pick the tier winner.
+                effectiveDecision = PlaybackSession.ControlMode.NATIVE;
             } else if (automaticEnabled && item.isStreamingAutoEligible()) {
                 effectiveDecision = PlaybackSession.ControlMode.AUTOMATIC;
             } else {
@@ -1040,7 +1067,7 @@ final class StreamSelection implements AutoCloseable {
         }
 
         return new SelectionFrame(selector, periodId, pc, songObj, item, queueId, windowSeq, plan,
-                effectiveDecision, autoRoute, discoveredModes, discoveredFormats,
+                effectiveDecision, autoRoute, discoveredModes, discoveredFormats, discoveredRates,
                 plannedMode, plannedCandidate, excludeAtmos, singStereoEnforced, deviceAtmos);
     }
 
@@ -1135,6 +1162,7 @@ final class StreamSelection implements AutoCloseable {
                         if (!t.scoreWithinConstraints.getBoolean(score)) continue;
                     }
                     int hz = t.formatSampleRate.getInt(f);
+                    if (frame.requiresExactRate() && hz != frame.plan.manualRateHz) continue;
                     int bits = t.formatBitDepth == null ? 0 : t.formatBitDepth.getInt(f);
                     int bps = t.formatBitrate.getInt(f);
                     TrackCandidate existing = mappedCandidates.get(matchedTier);
@@ -1208,28 +1236,25 @@ final class StreamSelection implements AutoCloseable {
             PlaybackSession.FormatInfo fmtInfo = toFormatInfo(t, owner, effective);
             String record = "最近一次选轨：" + formatDetail(frame.selectedTier, fmtInfo);
             session.onSelectionCompleted(frame.plan, frame.item, frame.queueId, frame.windowSeq,
-                    frame.discoveredModes, frame.discoveredFormats,
+                    frame.discoveredModes, frame.discoveredFormats, frame.discoveredRates,
                     PlaybackSession.ControlMode.AUTOMATIC, true, frame.selectedTier, fmtInfo, record);
             return;
         }
 
         if (frame.effectiveDecision == PlaybackSession.ControlMode.MANUAL) {
             if (!multipleOrAdaptive && effective != null && frame.selectedTier != null
-                    && matchesMode(t, frame.selectedTier, owner, effective)) {
+                    && matchesMode(t, frame.selectedTier, owner, effective)
+                    && (!frame.requiresExactRate() || t.formatSampleRate.getInt(effective) == frame.plan.manualRateHz)) {
                 updateTargetedFormat(t, owner, frame.songObj, effective);
                 PlaybackSession.FormatInfo fmtInfo = toFormatInfo(t, owner, effective);
                 String record = "手动选轨：" + formatDetail(frame.selectedTier, fmtInfo);
                 session.onSelectionCompleted(frame.plan, frame.item, frame.queueId, frame.windowSeq,
-                        frame.discoveredModes, frame.discoveredFormats,
+                        frame.discoveredModes, frame.discoveredFormats, frame.discoveredRates,
                         PlaybackSession.ControlMode.MANUAL, false, null, fmtInfo, record);
                 return;
             }
             // Fall back to reporting actual host-chosen track without pretending manual succeeded.
-            PlaybackSession.FormatInfo observed = effective == null ? null : toFormatInfo(t, owner, effective);
-            session.onSelectionCompleted(frame.plan, frame.item, frame.queueId, frame.windowSeq,
-                    frame.discoveredModes, frame.discoveredFormats,
-                    PlaybackSession.ControlMode.NATIVE, false, null, observed, null);
-            return;
+            frame.effectiveDecision = PlaybackSession.ControlMode.NATIVE;
         }
 
         // NATIVE, NATIVE_BYPASS, or Sing temporary stereo enforcement on top of native playback.
@@ -1241,9 +1266,22 @@ final class StreamSelection implements AutoCloseable {
                 ? "人声分离临时立体声：" + observed.summary()
                 : (frame.effectiveDecision == PlaybackSession.ControlMode.NATIVE_BYPASS && observed != null
                 ? "本次已恢复原生：" + observed.summary() : null);
-        session.onSelectionCompleted(frame.plan, frame.item, frame.queueId, frame.windowSeq,
-                frame.discoveredModes, frame.discoveredFormats,
-                frame.effectiveDecision, false, null, observed, record);
+        boolean missedRate = frame.plan.manualRateHz > 0 && !frame.singStereoEnforced;
+        String warning = "所选采样率已不可用，已恢复原生选轨";
+        boolean current = session.onSelectionCompleted(frame.plan, frame.item, frame.queueId, frame.windowSeq,
+                frame.discoveredModes, frame.discoveredFormats, frame.discoveredRates,
+                frame.effectiveDecision, false, null, observed, missedRate ? warning : record);
+        if (current && missedRate) warnRateChange(frame.plan.sessionId, warning);
+    }
+
+    private void warnRateChange(long expectedSession, String warning) {
+        // The menu has already dismissed by the time host re-selection finishes.
+        new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+            PlaybackSession.Snapshot latest = session.snapshot();
+            if (latest.sessionId == expectedSession && warning.equals(latest.lastSelectionRecord)) {
+                android.widget.Toast.makeText(runtime.getApplication(), warning, android.widget.Toast.LENGTH_SHORT).show();
+            }
+        });
     }
 
     private void rejectNoTrack(HostTargets t, PluginCall call) throws Exception {
@@ -1402,12 +1440,18 @@ final class StreamSelection implements AutoCloseable {
         final Settings.Route autoRoute;
         final List<Mode> discoveredModes;
         final Map<Mode, PlaybackSession.FormatInfo> discoveredFormats;
+        final Map<Mode, List<PlaybackSession.FormatInfo>> discoveredRates;
         final Mode plannedMode;
         final TrackCandidate plannedCandidate;
         final boolean excludeAtmos;
         final boolean singStereoEnforced;
         final boolean deviceAtmos;
         Mode selectedTier;
+
+        boolean requiresExactRate() {
+            return effectiveDecision == PlaybackSession.ControlMode.MANUAL
+                    && !singStereoEnforced && plan.manualRateHz > 0;
+        }
 
         SelectionFrame(Object selector, Object periodId, Object playerContext, Object songObj,
                        PlaybackSession.Item item, long queueId, long windowSeq,
@@ -1416,6 +1460,7 @@ final class StreamSelection implements AutoCloseable {
                        Settings.Route autoRoute,
                        List<Mode> discoveredModes,
                        Map<Mode, PlaybackSession.FormatInfo> discoveredFormats,
+                       Map<Mode, List<PlaybackSession.FormatInfo>> discoveredRates,
                        Mode plannedMode, TrackCandidate plannedCandidate,
                        boolean excludeAtmos, boolean singStereoEnforced, boolean deviceAtmos) {
             this.selector = selector;
@@ -1430,6 +1475,7 @@ final class StreamSelection implements AutoCloseable {
             this.autoRoute = autoRoute;
             this.discoveredModes = discoveredModes;
             this.discoveredFormats = discoveredFormats;
+            this.discoveredRates = discoveredRates;
             this.plannedMode = plannedMode;
             this.plannedCandidate = plannedCandidate;
             this.excludeAtmos = excludeAtmos;

@@ -34,6 +34,45 @@ data class MenuHitTarget(
     val enabled: Boolean,
 )
 
+/** A delayed open, not an action target. Leaving the arrow only cancels the pending open;
+ * an already opened panel must survive the trip through the gap to its rows. */
+internal class MenuRateDwell(
+    private val schedule: (Runnable) -> Unit,
+    private val unschedule: (Runnable) -> Unit,
+    private val open: (String) -> Unit,
+) {
+    private var pending: Runnable? = null
+    private var currentArrow: String? = null
+
+    fun hover(id: String?) {
+        if (id == currentArrow) return
+        cancel()
+        if (id == null || !isArrow(id)) return
+        currentArrow = id
+        val task = object : Runnable {
+            override fun run() {
+                if (pending !== this) return
+                pending = null
+                open(id.removePrefix(PREFIX))
+            }
+        }
+        pending = task
+        schedule(task)
+    }
+
+    fun cancel() {
+        pending?.let(unschedule)
+        pending = null
+        currentArrow = null
+    }
+
+    companion object {
+        private const val PREFIX = "__ampp_rate_arrow__:"
+        fun arrowId(tierId: String) = PREFIX + tierId
+        fun isArrow(id: String) = id.startsWith(PREFIX)
+    }
+}
+
 enum class PlayerBadgeHaptic {
     NONE,
     LONG_PRESS_OPEN,
@@ -91,6 +130,17 @@ class PlayerBadgeGestureState(
     private var downY: Float = 0f
     private var everEnteredMenu: Boolean = false
 
+    // Bounds include their edges. On the one shared pixel never turn a disclosure into a tier tap.
+    private fun hitAt(targets: List<MenuHitTarget>, x: Float, y: Float): MenuHitTarget? {
+        var row: MenuHitTarget? = null
+        for (target in targets) {
+            if (!target.bounds.contains(x, y)) continue
+            if (MenuRateDwell.isArrow(target.id)) return target
+            if (row == null) row = target
+        }
+        return row
+    }
+
     fun onDown(x: Float, y: Float, shortPressMenuEnabled: Boolean, longPressMenuEnabled: Boolean): Boolean {
         if (!shortPressMenuEnabled && !longPressMenuEnabled) {
             reset()
@@ -137,7 +187,7 @@ class PlayerBadgeGestureState(
                 PlayerBadgeGestureEffect.None
             }
             PlayerBadgeGesturePhase.LONG_PRESS_ACTIVE -> {
-                val hit = targets.firstOrNull { it.bounds.contains(x, y) }
+                val hit = hitAt(targets, x, y)
                 val insideMenu = hit != null || (menuBounds?.contains(x, y) == true)
                 val insideAnchor = anchorBounds.contains(x, y, margin = anchorTolerancePx)
                 if (insideMenu) everEnteredMenu = true
@@ -186,9 +236,9 @@ class PlayerBadgeGestureState(
                 }
             }
             PlayerBadgeGesturePhase.LONG_PRESS_ACTIVE -> {
-                val hit = targets.firstOrNull { it.bounds.contains(x, y) }
+                val hit = hitAt(targets, x, y)
                 val enabledHit = hit?.takeIf { it.enabled }
-                if (enabledHit != null) {
+                if (enabledHit != null && !MenuRateDwell.isArrow(enabledHit.id)) {
                     reset()
                     return PlayerBadgeGestureEffect.CommitItem(enabledHit.id, PlayerBadgeHaptic.CONFIRM)
                 }
@@ -201,8 +251,8 @@ class PlayerBadgeGestureState(
                     inCancelZone = false
                     return PlayerBadgeGestureEffect.KeepMenuOpenForTap
                 }
-                // Released on disabled row or non-item menu padding -> keep open rather than unexpectedly closing if inside menu.
-                if (insideMenu && hit != null && !hit.enabled) {
+                // Releasing on an arrow never commits the tier, even before the dwell expires.
+                if (insideMenu && hit != null && (!hit.enabled || MenuRateDwell.isArrow(hit.id))) {
                     phase = PlayerBadgeGesturePhase.OPEN_PERSISTENT
                     hoveredItemId = null
                     inCancelZone = false

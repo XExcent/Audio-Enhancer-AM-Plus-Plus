@@ -154,6 +154,7 @@ public final class StreamSelectionChecks {
             HostSuiteRunner r = new HostSuiteRunner();
             r.testConfigureLifecycleAndRollback(loader);
             r.testNativeInteractiveDiscoveryWithoutPreferenceMutation(loader);
+            r.testSelectableRatesAndExactReload(loader);
             r.testAutomaticPriorityAndFailureStopHandler(loader);
             r.testManualAndRestoreNativeAndPauseSeekRepeatAndPreload(loader);
             r.testDownloadedLocalTracks(loader);
@@ -330,6 +331,120 @@ public final class StreamSelectionChecks {
             ok(midSnap2.actualFormat != null && midSnap2.actualFormat.mode == Mode.ATMOS,
                     "non-Long periodUid fell back to live playbackQueueId");
             midSongNonLong.close();
+        }
+
+        private void testSelectableRatesAndExactReload(ClassLoader loader) throws Exception {
+            FakeRuntime rt = new FakeRuntime(loader);
+            HostWorld world = new HostWorld(loader, rt);
+            world.setNativePrefs("HIGH_QUALITY", "OFF", false);
+            world.setDeviceCapabilities(true, true);
+            world.setWifi(true);
+            Settings base = Settings.defaults()
+                    .withSwitch(Settings.Feature.QUALITY, true)
+                    .withSwitch(Settings.Feature.MENU, true)
+                    .withSwitch(Settings.Feature.QUICK_MENU, true)
+                    .withSwitch(Settings.Feature.FAST_MENU, true);
+            Settings cfg = base.withRoute(Settings.Scene.WIFI,
+                    base.stored(Settings.Scene.WIFI).toggle(Mode.HI_RES, true).toggle(Mode.LOSSLESS, true));
+            StreamSelection ss = new StreamSelection(rt.contextProxy(), () -> cfg);
+            ss.start();
+            Object song = world.newSongItem("1801", "Multi-rate", "Artist", false);
+            Object low16 = world.newCustomFormat("audio/alac", "alac", 44100, 16, 0, 2);
+            Object low24 = world.newCustomFormat("audio/alac", "alac", 44100, 24, 0, 2);
+            Object medium = world.newCustomFormat("audio/alac", "alac", 96000, 24, 0, 2);
+            Object unknown = world.newCustomFormat("audio/mp4a-latm", "mp4a.40.2", -1, 0, 256000, 2);
+            List<Object> formats = new ArrayList<>(world.allFiveFormats());
+            formats.addAll(List.of(low16, medium, low24, unknown));
+            world.playSong(181L, song, formats);
+            PlaybackSession.Snapshot initial = ss.snapshot();
+            long sid = initial.sessionId;
+            ok(initial.automaticApplied && initial.actualFormat.sampleRate == 192000,
+                    "auto still uses the best eligible rate");
+            ok(initial.availableModes.size() == 5 && initial.candidateFormats.get(Mode.LOSSLESS).sampleRate == 48000,
+                    "five tier actions preserved, best candidate unchanged");
+            List<PlaybackSession.FormatInfo> lossless = initial.rateFormats.get(Mode.LOSSLESS);
+            ok(lossless.size() == 2 && lossless.get(0).sampleRate == 48000
+                    && lossless.get(1).sampleRate == 44100 && lossless.get(1).bitDepth == 24,
+                    "one best supported variant per Hz, ordered high to low");
+            MenuPlaybackSnapshot menu = MenuIntegration.adaptSessionSnapshot(initial);
+            MenuTrackCandidate highRes = menu.orderedCandidates.get(0);
+            MenuTrackCandidate loss = menu.orderedCandidates.get(1);
+            ok(loss.rateOptions.size() == 2 && "多采样率 · 48 / 44.1 kHz".equals(loss.subtitle),
+                    "lossless shows both actual sample rates");
+            ok(highRes.rateOptions.size() == 2 && highRes.rateOptions.get(0).selected
+                    && !highRes.rateOptions.get(1).selected, "rendered Hz marks only its actual child");
+            ok(menu.orderedCandidates.get(2).rateOptions.isEmpty(),
+                    "unknown Hz and duplicates across renderers do not create disclosures");
+            MenuTrackCandidate chosen = loss.rateOptions.get(1);
+            ok(chosen.id.equals("LOSSLESS:44100") && chosen.title.equals("44.1 kHz")
+                    && chosen.parentId.equals(loss.id) && chosen.sampleRateHz == 44100,
+                    "child carries distinct drag id, parent tier and precise integer Hz");
+            try {
+                loss.rateOptions.clear();
+                throw new AssertionError("rate options are mutable");
+            } catch (UnsupportedOperationException expected) {
+                ok(true, "rate options immutable");
+            }
+
+            ok(ss.selectMode(sid, Mode.HI_RES, 96000).isAccepted(), "same-tier lower Hz accepted");
+            world.drainEventHandler();
+            ok(world.reloadPrepareCount() == 1 && ss.snapshot().actualFormat.sampleRate == 96000
+                    && world.targetedFormatFor("1801") == medium, "reloaded and targeted exact Hi-Res track");
+            ok(ss.selectMode(sid, Mode.HI_RES, 96000).status == PlaybackSession.SwitchResult.Status.NO_OP,
+                    "same exact choice is a no-op");
+            ok(ss.selectMode(sid, Mode.HI_RES, 192000).isAccepted(), "same manual tier higher Hz accepted");
+            world.drainEventHandler();
+            ok(world.reloadPrepareCount() == 2 && ss.snapshot().actualFormat.sampleRate == 192000,
+                    "same manual tier different Hz triggers another reload");
+            ok(ss.selectMode(sid, Mode.valueOf(chosen.parentId), chosen.sampleRateHz).isAccepted(),
+                    "lossless child selected");
+            world.drainEventHandler();
+            ok(ss.snapshot().actualFormat.sampleRate == 44100 && world.targetedFormatFor("1801") == low24,
+                    "wins exact 44.1 kHz / 24 bit instead of highest rate or first duplicate");
+            ok(ss.selectMode(sid, Mode.LOSSLESS, 96000).status == PlaybackSession.SwitchResult.Status.MODE_UNAVAILABLE,
+                    "rate must be available in the requested tier");
+            world.failHandlerPost = true;
+            ok(!ss.selectMode(sid, Mode.LOSSLESS, 48000).isAccepted(), "failed rate reload rejected");
+            world.failHandlerPost = false;
+            ok(ss.selectMode(sid, Mode.LOSSLESS, 44100).status == PlaybackSession.SwitchResult.Status.NO_OP,
+                    "failed reload rolls back exact rate pin");
+            ok(ss.selectMode(sid, Mode.LOSSLESS).isAccepted(), "tier label still selects the default");
+            world.drainEventHandler();
+            ok(ss.snapshot().actualFormat.sampleRate == 48000, "tier action unpins lower rate and restores winner");
+
+            ok(ss.selectMode(sid, Mode.LOSSLESS, 44100).isAccepted(), "request accepted before manifest update");
+            world.formatsByQueueId.put(181L, world.allFiveFormats());
+            world.drainEventHandler();
+            PlaybackSession.Snapshot missing = ss.snapshot();
+            ok(missing.controlMode == PlaybackSession.ControlMode.NATIVE && missing.manualMode == null
+                    && missing.actualFormat.mode == Mode.HIGH, "vanished rate never reported as manual success");
+            ok(missing.lastSelectionRecord.contains("采样率已不可用") && world.lastToast().contains("采样率已不可用"),
+                    "asynchronous disappearance is surfaced, not silently substituted");
+            ok(ss.selectMode(sid, Mode.LOSSLESS, 44100).status == PlaybackSession.SwitchResult.Status.MODE_UNAVAILABLE,
+                    "stale child rejected against refreshed choices");
+            Object next = world.newSongItem("1802", "Next", "Artist", false);
+            world.preloadPeriod(182L, 50L, next, formats);
+            world.switchCurrentItemWithoutReselect(182L, next, 0);
+            ok(ss.snapshot().rateFormats.get(Mode.LOSSLESS).size() == 2 && ss.snapshot().manualMode == null,
+                    "preloaded period hydrates full rate list without leaking old override");
+            ok(ss.selectMode(sid, Mode.LOSSLESS, 44100).status == PlaybackSession.SwitchResult.Status.STALE_SESSION,
+                    "old menu cannot apply the same Hz to a different song");
+            world.setNativePrefs("LOSSLESS", "OFF", true);
+            ok(ss.restoreNative(ss.snapshot().sessionId).isAccepted(), "return to native for adaptive pin");
+            world.drainEventHandler();
+            long nextId = ss.snapshot().sessionId;
+            int prepares = world.reloadPrepareCount();
+            ok(ss.snapshot().actualFormat.sampleRate == 48000, "native playback currently at 48 kHz");
+            ok(ss.selectMode(nextId, Mode.LOSSLESS, 48000).isAccepted(), "explicit pin of native current Hz");
+            world.drainEventHandler();
+            ok(world.reloadPrepareCount() == prepares + 1 && ss.snapshot().manualMode == Mode.LOSSLESS,
+                    "matching native badge alone does not prove a fixed selection");
+            world.fireAudioInputFormatChanged(182L, low24);
+            ok(ss.snapshot().manualMode == null && ss.snapshot().actualFormat.sampleRate == 44100
+                    && world.lastToast().contains("采样率未生效"),
+                    "contradictory decoder event clears the pin and identifies actual format");
+            ok(world.prefMutationCount() == 0, "rate choices never change global settings");
+            ss.close();
         }
 
         private void testAutomaticPriorityAndFailureStopHandler(ClassLoader loader) throws Exception {

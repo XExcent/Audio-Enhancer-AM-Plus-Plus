@@ -214,7 +214,7 @@ class MenuRenderedFormat(
 /**
  * Single ordered track candidate exposed by the coordinator for the current playback.
  */
-class MenuTrackCandidate(
+class MenuTrackCandidate @JvmOverloads constructor(
     @JvmField val id: String,
     @JvmField val tier: MenuQualityTier,
     @JvmField val title: String,
@@ -226,8 +226,15 @@ class MenuTrackCandidate(
     @JvmField val selected: Boolean,
     @JvmField val available: Boolean,
     @JvmField val badgeTag: String?,
+    rateOptions: List<MenuTrackCandidate> = emptyList(),
+    /** Non-null only for a specific Hz child; a tier's representative Hz is not a pin. */
+    @JvmField val parentId: String? = null,
 ) {
+    @JvmField val rateOptions: List<MenuTrackCandidate> =
+        if (rateOptions.isEmpty()) emptyList() else Collections.unmodifiableList(ArrayList(rateOptions))
+
     init {
+        require(parentId == null || (sampleRateHz > 0 && rateOptions.isEmpty()))
         require(id.isNotBlank()) { "MenuTrackCandidate.id must not be blank" }
         require(title.isNotBlank()) { "MenuTrackCandidate.title must not be blank" }
     }
@@ -245,7 +252,9 @@ class MenuTrackCandidate(
             codec == other.codec &&
             selected == other.selected &&
             available == other.available &&
-            badgeTag == other.badgeTag
+            badgeTag == other.badgeTag &&
+            rateOptions == other.rateOptions &&
+            parentId == other.parentId
     }
 
     override fun hashCode(): Int {
@@ -260,6 +269,8 @@ class MenuTrackCandidate(
         result = 31 * result + selected.hashCode()
         result = 31 * result + available.hashCode()
         result = 31 * result + (badgeTag?.hashCode() ?: 0)
+        result = 31 * result + rateOptions.hashCode()
+        result = 31 * result + (parentId?.hashCode() ?: 0)
         return result
     }
 }

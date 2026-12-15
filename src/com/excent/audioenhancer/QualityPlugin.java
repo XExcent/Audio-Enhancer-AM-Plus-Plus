@@ -137,6 +137,10 @@ public final class QualityPlugin extends AmppPlugin {
         }
     }
 
+    synchronized void setUsbExclusiveVolume(UsbVolume.View origin, int index) {
+        if (!closed && usb != null) usb.setExclusiveVolume(origin, index);
+    }
+
     synchronized boolean requestUsbPermission() {
         return usb != null && usb.requestUsbPermission();
     }

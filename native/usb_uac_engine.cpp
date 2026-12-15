@@ -35,6 +35,13 @@ constexpr int kMaxOutUrbs = 8;
 constexpr int kMaxFeedbackUrbs = 2;
 constexpr int kMaxPacketsPerUrb = 8;
 
+// Feedback shares the existing I/O thread. Never sleep between OUT completions.
+constexpr int64_t kFeedbackRetryMinNs = 10'000'000;
+constexpr int64_t kFeedbackRetryMaxNs = 160'000'000;
+constexpr int64_t kFeedbackMissingNs = 250'000'000;
+// We know the OUT interval, not the IN refresh interval. A queued IN may be slow.
+constexpr int64_t kFeedbackQuietNs = 5'000'000'000LL;
+
 constexpr jint kErrDeadObject = -6;
 constexpr jint kErrInvalidOp = -3;
 constexpr jint kErrBadValue = -2;
@@ -93,6 +100,8 @@ struct FeedbackUrbSlot {
     struct usbdevfs_urb* urb = nullptr;
     uint8_t buffer[8] = {};
     bool active = false;
+    int64_t retryAtNs = 0;
+    int64_t retryDelayNs = kFeedbackRetryMinNs;
 };
 
 struct UsbStreamSession {
@@ -134,6 +143,8 @@ struct UsbStreamSession {
     std::atomic<float> softwareGain{1.0f};
     std::atomic<double> measuredFeedbackHz{0.0};
     std::atomic<double> activeTargetHz{48000.0};
+    std::atomic<int64_t> lastGoodFeedbackNs{0};
+    std::atomic<int64_t> feedbackMissingSinceNs{0};
 
     std::atomic<bool> paused{true};
     std::atomic<bool> closing{false};
@@ -161,8 +172,33 @@ int64_t monotonicNanos() {
     return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + static_cast<int64_t>(ts.tv_nsec);
 }
 
-void decodeAndApplyFeedback(UsbStreamSession* s, const uint8_t* data, int actualLength) {
-    if (actualLength < 3) return;
+bool feedbackFresh(const UsbStreamSession* s, int64_t nowNs) {
+    const int64_t last = s->lastGoodFeedbackNs.load(std::memory_order_acquire);
+    const int64_t missing = s->feedbackMissingSinceNs.load(std::memory_order_relaxed);
+    return last != 0 && nowNs - last < kFeedbackQuietNs &&
+           (missing == 0 || nowNs - missing < kFeedbackMissingNs);
+}
+
+// Only the I/O thread modifies packet cadence. Keep the fractional OUT phase.
+void useNominalFeedbackClock(UsbStreamSession* s) {
+    s->lastGoodFeedbackNs.store(0, std::memory_order_release);
+    s->measuredFeedbackHz.store(0.0, std::memory_order_relaxed);
+    s->framesPerPkt16_16 = s->nominalFramesPerPkt16_16;
+    s->activeTargetHz.store(static_cast<double>(s->sampleRate), std::memory_order_relaxed);
+}
+
+void beginFeedback(UsbStreamSession* s) {
+    useNominalFeedbackClock(s);
+    s->feedbackMissingSinceNs.store(0, std::memory_order_relaxed);
+    for (auto& slot : s->fbUrbs) {
+        slot.retryAtNs = 0;
+        slot.retryDelayNs = kFeedbackRetryMinNs;
+    }
+}
+
+void decodeAndApplyFeedback(UsbStreamSession* s, const uint8_t* data, int actualLength,
+                            int64_t nowNs) {
+    if (actualLength != 3 && actualLength != 4) return;
     uint32_t raw3 = static_cast<uint32_t>(data[0]) |
                     (static_cast<uint32_t>(data[1]) << 8) |
                     (static_cast<uint32_t>(data[2]) << 16);
@@ -198,13 +234,14 @@ void decodeAndApplyFeedback(UsbStreamSession* s, const uint8_t* data, int actual
     }
     if (detectedHz <= 0.0) return;
 
-    s->measuredFeedbackHz.store(detectedHz, std::memory_order_relaxed);
     uint64_t target16 = static_cast<uint64_t>(llround((detectedHz * 65536.0) / pps));
     if (target16 == 0) return;
+    s->measuredFeedbackHz.store(detectedHz, std::memory_order_relaxed);
     s->framesPerPkt16_16 = (s->framesPerPkt16_16 * 3ULL + target16) / 4ULL;
     s->activeTargetHz.store(
             static_cast<double>(s->framesPerPkt16_16) * pps / 65536.0,
             std::memory_order_relaxed);
+    s->lastGoodFeedbackNs.store(nowNs, std::memory_order_release);
 }
 
 void discardAllActiveUrbs(UsbStreamSession* s) {
@@ -341,11 +378,23 @@ bool submitOutUrb(UsbStreamSession* s, int slotIdx) {
     return true;
 }
 
-bool submitFeedbackUrb(UsbStreamSession* s, int slotIdx) {
-    if (s->feedbackEp == 0 || s->syncType != 1) return true;
+enum class FeedbackSubmit { Skipped, Submitted, Retry, Fatal };
+
+bool feedbackEnabled(const UsbStreamSession* s) {
+    return s->feedbackEp != 0 && s->syncType == 1 &&
+           !s->paused.load(std::memory_order_acquire) &&
+           !s->closing.load(std::memory_order_acquire) &&
+           !s->disconnected.load(std::memory_order_acquire);
+}
+
+FeedbackSubmit submitFeedbackUrb(UsbStreamSession* s, int slotIdx, int64_t nowNs) {
     FeedbackUrbSlot& slot = s->fbUrbs[slotIdx];
+    if (slot.active || nowNs < slot.retryAtNs || !feedbackEnabled(s)) return FeedbackSubmit::Skipped;
     struct usbdevfs_urb* urb = slot.urb;
-    if (!urb) return false;
+    if (!urb) {
+        s->disconnected.store(true, std::memory_order_release);
+        return FeedbackSubmit::Fatal;
+    }
 
     const int len = s->feedbackBytes >= 4 ? 4 : 3;
     memset(slot.buffer, 0, sizeof(slot.buffer));
@@ -355,6 +404,7 @@ bool submitFeedbackUrb(UsbStreamSession* s, int slotIdx) {
     urb->status = 0;
     urb->buffer = slot.buffer;
     urb->buffer_length = len;
+    urb->error_count = 0;
     urb->actual_length = 0;
     urb->number_of_packets = 1;
     urb->usercontext = reinterpret_cast<void*>(static_cast<uintptr_t>(slotIdx));
@@ -365,12 +415,51 @@ bool submitFeedbackUrb(UsbStreamSession* s, int slotIdx) {
     if (ioctl(s->fd, USBDEVFS_SUBMITURB, urb) < 0) {
         if (errno == ENODEV || errno == ESHUTDOWN || errno == EBADF) {
             s->disconnected.store(true, std::memory_order_release);
-            return false;
+            return FeedbackSubmit::Fatal;
         }
-        return true;
+        // Failed SUBMITURB cannot produce a completion. Rearm from the normal poll
+        // loop even if both IN slots failed; repeated errors have bounded cost.
+        slot.retryAtNs = nowNs + slot.retryDelayNs;
+        if (slot.retryDelayNs < kFeedbackRetryMaxNs) slot.retryDelayNs *= 2;
+        return FeedbackSubmit::Retry;
     }
     slot.active = true;
+    slot.retryAtNs = 0;
+    slot.retryDelayNs = kFeedbackRetryMinNs;
+    return FeedbackSubmit::Submitted;
+}
+
+// False means the existing disconnect/teardown path must run. Transient IN
+// failure never blocks or tears down a healthy OUT stream.
+bool serviceFeedback(UsbStreamSession* s, int64_t nowNs) {
+    if (!feedbackEnabled(s)) return !s->disconnected.load(std::memory_order_acquire);
+    if (s->lastGoodFeedbackNs.load(std::memory_order_relaxed) && !feedbackFresh(s, nowNs)) {
+        useNominalFeedbackClock(s);
+    }
+    bool queued = false;
+    for (int i = 0; i < kMaxFeedbackUrbs; ++i) {
+        auto& slot = s->fbUrbs[i];
+        if (!slot.active && nowNs >= slot.retryAtNs &&
+            submitFeedbackUrb(s, i, nowNs) == FeedbackSubmit::Fatal) return false;
+        queued |= slot.active;
+    }
+    const int64_t missing = s->feedbackMissingSinceNs.load(std::memory_order_relaxed);
+    if (queued && missing) s->feedbackMissingSinceNs.store(0, std::memory_order_relaxed);
+    if (!queued && !missing) s->feedbackMissingSinceNs.store(nowNs, std::memory_order_relaxed);
     return true;
+}
+
+bool completeFeedback(UsbStreamSession* s, int slotIdx, int64_t nowNs) {
+    auto& slot = s->fbUrbs[slotIdx];
+    auto* urb = slot.urb;
+    slot.active = false; // REAP returned ownership to us.
+    if (!feedbackEnabled(s)) return !s->disconnected.load(std::memory_order_acquire);
+    if (urb->status == 0 && urb->error_count == 0 && urb->number_of_packets == 1 &&
+        urb->iso_frame_desc[0].status == 0) {
+        decodeAndApplyFeedback(s, slot.buffer,
+                               static_cast<int>(urb->iso_frame_desc[0].actual_length), nowNs);
+    }
+    return serviceFeedback(s, nowNs);
 }
 
 void* ioThreadLoop(void* arg) {
@@ -399,13 +488,8 @@ void* ioThreadLoop(void* arg) {
         pthread_mutex_unlock(&s->lifecycleMutex);
         if (s->closing.load() || s->disconnected.load()) break;
         s->frameAccum16_16 = 0;
-        s->framesPerPkt16_16 = s->nominalFramesPerPkt16_16;
-        s->activeTargetHz.store(static_cast<double>(s->sampleRate), std::memory_order_relaxed);
-
-        bool submitOk = true;
-        for (int i = 0; i < kMaxFeedbackUrbs && submitOk; ++i) {
-            if (!submitFeedbackUrb(s, i)) submitOk = false;
-        }
+        beginFeedback(s);
+        bool submitOk = serviceFeedback(s, monotonicNanos());
         for (int i = 0; i < kMaxOutUrbs && submitOk; ++i) {
             if (!submitOutUrb(s, i)) submitOk = false;
         }
@@ -440,6 +524,7 @@ void* ioThreadLoop(void* arg) {
             }
 
             int64_t workStart = monotonicNanos();
+            if (!serviceFeedback(s, workStart)) break;
             for (;;) {
                 void* reaped = nullptr;
                 if (ioctl(s->fd, USBDEVFS_REAPURBNDELAY, &reaped) < 0) {
@@ -486,17 +571,7 @@ void* ioThreadLoop(void* arg) {
                 } else if (s->feedbackEp != 0 &&
                            urb->endpoint == static_cast<uint8_t>(s->feedbackEp) &&
                            slotIdx < kMaxFeedbackUrbs) {
-                    FeedbackUrbSlot& slot = s->fbUrbs[slotIdx];
-                    slot.active = false;
-                    if (urb->status == 0 && urb->number_of_packets > 0 &&
-                        urb->iso_frame_desc[0].status == 0) {
-                        decodeAndApplyFeedback(s, slot.buffer,
-                                               static_cast<int>(urb->iso_frame_desc[0].actual_length));
-                    }
-                    if (!s->closing.load(std::memory_order_acquire) &&
-                        !s->paused.load(std::memory_order_acquire)) {
-                        submitFeedbackUrb(s, static_cast<int>(slotIdx));
-                    }
+                    if (!completeFeedback(s, static_cast<int>(slotIdx), monotonicNanos())) break;
                 }
             }
             int64_t workEnd = monotonicNanos();
@@ -961,8 +1036,9 @@ Java_com_excent_audioenhancer_UsbNativeBridge_nativeGetDiagnostics(
     SessionRef ref(handle);
     UsbStreamSession* s = ref.ptr;
     if (s) {
-        vals[0] = static_cast<jdouble>(s->measuredFeedbackHz.load(std::memory_order_relaxed));
-        vals[1] = static_cast<jdouble>(s->activeTargetHz.load(std::memory_order_relaxed));
+        const bool fresh = feedbackEnabled(s) && feedbackFresh(s, monotonicNanos());
+        vals[0] = fresh ? s->measuredFeedbackHz.load(std::memory_order_relaxed) : 0.0;
+        vals[1] = fresh ? s->activeTargetHz.load(std::memory_order_relaxed) : s->sampleRate;
     }
     env->SetDoubleArrayRegion(out, 0, 2, vals);
 }

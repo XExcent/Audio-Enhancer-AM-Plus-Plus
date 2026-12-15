@@ -60,6 +60,10 @@ final class AudioOutputController implements AutoCloseable {
         return exclusive.updateConfig(next);
     }
 
+    void setExclusiveVolume(UsbVolume.View origin, int index) {
+        if (!closed) exclusive.setVolume(origin, index);
+    }
+
     boolean requestUsbPermission() {
         return exclusive.requestPermission();
     }
