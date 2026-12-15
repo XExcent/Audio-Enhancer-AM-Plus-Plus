@@ -116,6 +116,38 @@ public final class NativeQualityPageChecks {
             ok("请在「音质增强」插件中调整此设置".equals(toggleCls.getField("d").get(dlAtmosRow)), "download atmos shows takeover notice");
             ok(!toggleCls.getField("e").getBoolean(dlAtmosRow), "download atmos toggle disabled");
 
+            int[] probes = {0};
+            NativeQualityPage failing = new NativeQualityPage(rt.contextProxy(), active::get, () -> {
+                probes[0]++;
+                throw new IllegalStateException("probe unavailable");
+            });
+            Object unrelated = catCls.getConstructors()[0].newInstance("下载", List.of(crossFadeRow), null, 0);
+            ok(failing.transformTopLevelCategory(unrelated, true) == null && probes[0] == 0,
+                    "no Dolby probe without the matching download toggle");
+            Object originalAudio = audioCatMethod.invoke(topVm, action, action, action, "", true, true);
+            Object partialAudio = failing.transformTopLevelCategory(originalAudio, false);
+            List<?> partialRows = (List<?>) catCls.getField("c").get(partialAudio);
+            ok(probes[0] == 1 && !linkCls.getField("d").getBoolean(partialRows.get(0)),
+                    "failed visible-row check does not prevent Audio Quality takeover");
+            ok(toggleCls.getField("e").getBoolean(partialRows.get(1))
+                            && "自动".equals(toggleCls.getField("d").get(partialRows.get(1))),
+                    "failed probe leaves the original spatial toggle intact");
+            failing.close();
+
+            // Apple Music 1631 Sound Check is a separate state-backed row, not a literal toggle.
+            // It must not abort takeover even when mixed into the same category as supported rows.
+            Object soundCheck = loader.loadClass(MODEL + "b$b$i")
+                    .getConstructor(Object.class, String.class, String.class, Object.class, int.class)
+                    .newInstance(new Object(), "音量平衡", "音量平衡描述", null, 24);
+            List<?> mixedResult = (List<?>) catCls.getField("c").get(page.transformTopLevelCategory(
+                    catCls.getConstructors()[0].newInstance("音频", List.of(soundCheck,
+                            ((List<?>) catCls.getField("c").get(originalAudio)).get(1),
+                            ((List<?>) catCls.getField("c").get(originalAudio)).get(0)), null, 0), false));
+            ok(mixedResult.get(0) == soundCheck, "1st-level unknown state-backed row preserved by identity");
+            ok(!toggleCls.getField("e").getBoolean(mixedResult.get(1))
+                    && !linkCls.getField("d").getBoolean(mixedResult.get(2)),
+                    "1st-level known rows are still disabled in a mixed category");
+
             // 2. Active 2nd-level takeover (Lossless ON: 1 toggle + 3 links)
             Object subVm = loader.loadClass(MODEL + "AudioQualitySettingsViewModel").getDeclaredConstructor().newInstance();
             Method subMethod = subVm.getClass().getDeclaredMethod("getPreferenceItems", actionCls, actionCls, actionCls);
@@ -130,6 +162,16 @@ public final class NativeQualityPageChecks {
                     "2nd-level category footer shows takeover notice");
             List<?> subRowsOn = (List<?>) catCls.getField("c").get(subCatOn);
             ok(subRowsOn.size() == 4, "2nd-level Lossless-ON has 4 disabled rows");
+
+            Object mixedSecond = catCls.getConstructors()[0].newInstance("音频质量",
+                    Arrays.asList(soundCheck, null, subRowsOn.get(0), subRowsOn.get(1)), null, 0);
+            Object mixedSecondResult = page.transformAudioQualityItems(List.of(mixedSecond)).get(0);
+            List<?> mixedSecondRows = (List<?>) catCls.getField("c").get(mixedSecondResult);
+            ok(mixedSecondRows.get(0) == soundCheck && mixedSecondRows.get(1) == null,
+                    "2nd-level unknown and null rows preserved in order");
+            ok(mixedSecondRows.get(2) != subRowsOn.get(0) && mixedSecondRows.get(3) != subRowsOn.get(1)
+                            && NativeQualityPage.NOTICE.equals(catCls.getField("d").get(mixedSecondResult)),
+                    "2nd-level known rows still transformed with takeover notice");
 
             Object losslessToggle = subRowsOn.get(0);
             ok("无损音频".equals(toggleCls.getField("c").get(losslessToggle)), "lossless toggle title preserved");
@@ -483,6 +525,14 @@ public final class NativeQualityPageChecks {
               + "  public b_b_e(boolean checked, String title, String summary, boolean enabled, l onValueChanged) {\n"
               + "    if (title == null || onValueChanged == null) throw new NullPointerException(\"toggle\");\n"
               + "    this.b = checked; this.c = title; this.d = summary; this.e = enabled; this.f = onValueChanged;\n"
+              + "  }\n"
+              + "}");
+        s.put("com.apple.android.music.settings2.model.b$b$i",
+                "package com.apple.android.music.settings2.model;\n"
+              + "public final class b$b$i extends b {\n"
+              + "  public final Object b; public final String c, d; public final Object e;\n"
+              + "  public b$b$i(Object state, String title, String summary, Object callback, int mask) {\n"
+              + "    this.b = state; this.c = title; this.d = summary; this.e = callback;\n"
               + "  }\n"
               + "}");
         s.put("com.apple.android.music.settings2.model.SettingsViewModel",

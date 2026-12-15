@@ -156,6 +156,8 @@ public final class StreamSelectionChecks {
             r.testNativeInteractiveDiscoveryWithoutPreferenceMutation(loader);
             r.testSelectableRatesAndExactReload(loader);
             r.testAutomaticPriorityAndFailureStopHandler(loader);
+            r.testAtmosOnlyNativePreflight(loader);
+            r.testAtmosOnlyDownloadHooks(loader);
             r.testManualAndRestoreNativeAndPauseSeekRepeatAndPreload(loader);
             r.testDownloadedLocalTracks(loader);
             r.testUnavailablePlayerStateAndReloadFailureRollback(loader);
@@ -500,6 +502,147 @@ public final class StreamSelectionChecks {
             ok(world.lastToast().contains("无可选择的音轨"), "stopHandler posted toast");
 
             ss.close();
+        }
+
+        private void testAtmosOnlyNativePreflight(ClassLoader loader) throws Throwable {
+            FakeRuntime rt = new FakeRuntime(loader);
+            HostWorld world = new HostWorld(loader, rt);
+            world.setNativePrefs("HIGH_RES_LOSSLESS", "AUTOMATIC", true);
+            world.setDeviceCapabilities(true, false);
+            Settings.Route only = Settings.defaults().stored(Settings.Scene.WIFI).toggle(Mode.ATMOS, true);
+            Settings cfg = Settings.defaults().withSwitch(Settings.Feature.QUALITY, true)
+                    .withRoute(Settings.Scene.WIFI, only)
+                    .withRoute(Settings.Scene.CELLULAR, only.toggle(Mode.HIGH, true));
+            Class<?> host = loader.loadClass("com.apple.android.music.util.AudioDeviceCapabilities");
+            try (DolbyCapabilityManager mgr = DolbyCapabilityManager.forTesting(
+                        new DolbyCapabilityManager.ReflectiveHostProbe(loader));
+                 StreamSelection ss = new StreamSelection(rt.contextProxy(), () -> cfg, mgr)) {
+                ss.start();
+                for (boolean unknown : new boolean[]{false, true}) {
+                    host.getField("probeFails").setBoolean(null, unknown);
+                    mgr.onAudioRouteChanged();
+                    ok(mgr.currentSnapshot().isUnknown() == unknown, "unavailable vs unknown capability");
+                    ok("HIGH_RES_LOSSLESS".equals(world.callGetAudioQualitySetting()) && world.callIsLosslessEnabled(),
+                            "unavailable Atmos-only must not lower the native quality ceiling or switch off lossless");
+                    ok("AUTOMATIC".equals(world.callGetDolbyAtmosState()), "host space preference preserved");
+                    for (boolean flag : new boolean[]{false, true}) {
+                        ok(world.callGetHlsVariant(flag) == 5 && world.callGetPreferredVariant(flag) == 5,
+                                "native streaming variants in both directions");
+                    }
+                    ok(!world.callShouldStreamHlsAlways()
+                            && "cache".equals(world.callGetDedicateDownloadedPlaylist("cache", false)),
+                            "automatic alone neither forces HLS nor evicts the cached playlist");
+                    long id = unknown ? 206L : 205L;
+                    world.playSong(id, world.newSongItem("20" + id, "Native", "Artist", false), world.allFiveFormats());
+                    ok(ss.snapshot().controlMode == PlaybackSession.ControlMode.NATIVE
+                            && ss.snapshot().actualFormat.mode == Mode.HI_RES && world.stopCount() == 0,
+                            "native selection survives unavailable Atmos-only");
+                }
+                host.getField("probeFails").setBoolean(null, false);
+                mgr.onAudioRouteChanged();
+                world.setWifi(false);
+                ok("HIGH_QUALITY".equals(world.callGetAudioQualitySetting()) && !world.callIsLosslessEnabled()
+                        && world.callShouldStreamHlsAlways() && world.callGetDedicateDownloadedPlaylist("cache", false) == null,
+                        "mixed cellular route still requests stereo and discovery");
+                world.setWifi(true);
+                ss.configure(true, true, false);
+                ok(world.callShouldStreamHlsAlways() && world.callGetDedicateDownloadedPlaylist("cache", false) == null
+                        && world.callIsLosslessEnabled(), "menu discovery stays independent of unavailable auto route");
+                ok(ss.selectMode(ss.snapshot().sessionId, Mode.HIGH).isAccepted(), "manual stereo allowed");
+                world.drainEventHandler();
+                ok("HIGH_QUALITY".equals(world.callGetAudioQualitySetting()) && !world.callIsLosslessEnabled()
+                        && world.callGetHlsVariant(false) == 2, "manual policy has priority over fallback");
+                ss.configure(true, false, true);
+                ok(world.callShouldStreamHlsAlways() && world.callGetDedicateDownloadedPlaylist("cache", false) == null
+                        && "download".equals(world.callGetDedicateDownloadedPlaylist("download", true))
+                        && world.callGetHlsVariant(false) == 5, "idle Sing can discover without mutating preferences");
+                ss.setSingStereoOnly(true);
+                ok("OFF".equals(world.callGetDolbyAtmosState()) && world.callGetPreferredVariant(true) == 3,
+                        "active Sing guard keeps independent stereo policy");
+                world.playSong(207L, world.newSongItem("2070", "Sing", "Artist", false), world.allFiveFormats());
+                ok(ss.snapshot().actualFormat.mode == Mode.HI_RES && !ss.snapshot().automaticApplied,
+                        "Sing can choose stereo without attributing it to the unavailable automatic route");
+                ss.setSingStereoOnly(false);
+                ss.configure(true, false, false);
+                world.setDeviceCapabilities(true, true);
+                mgr.onAudioRouteChanged();
+                ok(world.callShouldStreamHlsAlways() && world.callGetHlsVariant(false) == 4
+                        && "ALWAYS_ON".equals(world.callGetDolbyAtmosState()), "confirmed route resumes Atmos");
+                world.playSong(208L, world.newSongItem("2080", "Atmos", "Artist", false), world.allFiveFormats());
+                ok(ss.snapshot().automaticMode == Mode.ATMOS, "supported Atmos-only still selects Atmos");
+
+                world.setDeviceCapabilities(false, true);
+                ok("HIGH_RES_LOSSLESS".equals(world.callGetAudioQualitySetting())
+                        && "AUTOMATIC".equals(world.callGetDolbyAtmosState()) && !world.callIsLosslessEnabled()
+                        && world.callGetHlsVariant(false) == 5 && world.callGetPreferredVariant(true) == 5,
+                        "disabled enhanced audio leaves native quality and variants despite native Dolby capability");
+                ok(!world.callShouldStreamHlsAlways()
+                        && "cache".equals(world.callGetDedicateDownloadedPlaylist("cache", false)),
+                        "disabled enhanced audio alone does not force HLS or evict the manifest");
+                world.playSong(209L, world.newSongItem("2090", "Enhanced off", "Artist", false), world.allFiveFormats());
+                ok(ss.snapshot().controlMode == PlaybackSession.ControlMode.NATIVE
+                        && ss.snapshot().actualFormat.mode == Mode.HIGH && world.stopCount() == 0,
+                        "disabled enhanced audio preserves native stereo despite an Atmos candidate");
+
+                world.setDeviceCapabilities(true, true);
+                world.setEnhancedAudioProbeFails(true);
+                ok("HIGH_RES_LOSSLESS".equals(world.callGetAudioQualitySetting()) && world.callIsLosslessEnabled()
+                        && "AUTOMATIC".equals(world.callGetDolbyAtmosState())
+                        && world.callGetHlsVariant(false) == 5 && world.callGetPreferredVariant(true) == 5
+                        && !world.callShouldStreamHlsAlways()
+                        && "cache".equals(world.callGetDedicateDownloadedPlaylist("cache", false)),
+                        "failed enhanced-audio probe leaves all preflight calls native");
+                world.setEnhancedAudioProbeFails(false);
+
+                host.getField("routeBlocked").setBoolean(null, true);
+                ok(!world.callShouldStreamHlsAlways() && world.callGetHlsVariant(false) == 5
+                        && world.callIsLosslessEnabled(), "active selector can veto general device support");
+                HostWorld other = new HostWorld(loader, rt);
+                ok(other.callShouldStreamHlsAlways() && other.callGetHlsVariant(false) == 4,
+                        "another context is not rejected using this selector's caps");
+                ok(world.prefMutationCount() == 0 && cfg.effective(Settings.Scene.WIFI) == only,
+                        "no host or saved-route mutation");
+            } finally {
+                host.getField("probeFails").setBoolean(null, false);
+                host.getField("routeBlocked").setBoolean(null, false);
+            }
+        }
+
+        private void testAtmosOnlyDownloadHooks(ClassLoader loader) throws Throwable {
+            FakeRuntime rt = new FakeRuntime(loader);
+            HostResolver resolver = new HostResolver(loader, List.of(), null, 1626L);
+            var sel = resolver.resolveDownloadSelector();
+            var flavor = resolver.resolveDownloadFlavor();
+            var fmt = loader.loadClass("com.apple.android.music.playback.player.HlsFormat").getConstructor(String.class);
+            Map<String, Object> offered = Map.of("atmos", fmt.newInstance("ec-3"), "stereo", fmt.newInstance("alac"));
+            Settings.Route only = Settings.defaults().stored(Settings.Scene.DOWNLOAD).toggle(Mode.ATMOS, true);
+            AtomicReference<Settings.Route> route = new AtomicReference<>(only);
+            AtomicReference<Boolean> supported = new AtomicReference<>(false);
+            try (DownloadPolicy dl = new DownloadPolicy(rt.contextProxy(), resolver, route::get, () -> {
+                if (supported.get() == null) throw new IllegalStateException("unknown");
+                return supported.get();
+            })) {
+                dl.install();
+                for (int scenario = 0; scenario < 4; scenario++) {
+                    // Unsupported, probe failure, supported, and mixed stereo on an unsupported route.
+                    supported.set(scenario == 1 ? null : Boolean.valueOf(scenario == 2));
+                    route.set(scenario == 3 ? only.toggle(Mode.LOSSLESS, true) : only);
+                    boolean nativeOnly = scenario < 2;
+                    Object quality = rt.dispatch(sel.qualityMethod, null, null, () -> sel.qualityMethod.invoke(null));
+                    ok(quality.equals(nativeOnly ? 1 : 3), "download quality hook: " + scenario);
+                    Object config = flavor.ctor.newInstance();
+                    Object initial = flavor.audioFlavorField.get(config);
+                    rt.dispatch(flavor.ctor, config, null, () -> null);
+                    Object audio = flavor.audioFlavorField.get(config);
+                    ok(nativeOnly ? audio == initial : List.of("HLS").equals(audio), "download flavor hook: " + scenario);
+                    var original = new kotlin.Pair<>("native", 1);
+                    Object result = rt.dispatch(sel.chooseMethod, null, new Object[]{quality, offered}, () -> original);
+                    ok(nativeOnly ? result == original : result.equals(scenario == 2
+                            ? new kotlin.Pair<>("atmos", 4) : new kotlin.Pair<>("stereo", 2)),
+                            "download native proceed vs supported/mixed selection: " + scenario);
+                }
+            }
+            ok(rt.activeCount() == 0, "download hooks unregistered");
         }
 
         private void testManualAndRestoreNativeAndPauseSeekRepeatAndPreload(ClassLoader loader) throws Exception {
@@ -1043,8 +1186,10 @@ public final class StreamSelectionChecks {
                     }
                     @Override public dev.amenhancer.plugin.api.PluginRegistration intercept(
                             Executable target, boolean exclusive, dev.amenhancer.plugin.api.PluginInterceptor callback) {
-                        if (exclusive) throw new AssertionError("exclusive selection");
-                        var registration = register(target, false, null, null);
+                        if (exclusive && !"F8.k".equals(target.getDeclaringClass().getName())) {
+                            throw new AssertionError("exclusive selection");
+                        }
+                        var registration = register(target, exclusive, null, null);
                         active.get(active.size()-1).interceptor = callback;
                         return registration;
                     }
@@ -1261,6 +1406,10 @@ public final class StreamSelectionChecks {
                 setField(playerContext, "enhancedAudio", enhanced);
                 Field f = cls("com.apple.android.music.util.AudioDeviceCapabilities").getField("atmosAvailable");
                 f.setBoolean(null, deviceAtmos);
+            }
+
+            void setEnhancedAudioProbeFails(boolean fails) throws Exception {
+                setField(playerContext, "enhancedAudioProbeFails", fails);
             }
 
             void setWifi(boolean wifi) throws Exception {
@@ -1855,6 +2004,23 @@ public final class StreamSelectionChecks {
                 "package android.util;\n"
               + "public class Pair<F, S> { public final F first; public final S second; public Pair(F f, S s) { first = f; second = s; } }");
 
+        s.put("F8.k", """
+                package F8;
+                public final class k {
+                    public static int f() { return 1; }
+                    public static kotlin.Pair<?, ?> g(int quality, java.util.Map<?, ?> offered) { return null; }
+                }
+                """);
+        s.put("z8.b", "package z8; public class b { public java.util.List<String> e = java.util.List.of(\"HQ\"); }");
+        s.put("com.apple.android.music.playback.player.HlsFormat", """
+                package com.apple.android.music.playback.player;
+                public record HlsFormat(String getCodecs) {
+                    public int getSampleRate() { return 48000; }
+                    public int getBitrate() { return 768000; }
+                    public String getAudioGroupId() { return null; }
+                }
+                """);
+
         // 1626 Apple Music playback model & utilities
         s.put("com.apple.android.music.playback.model.AudioQuality",
                 "package com.apple.android.music.playback.model;\n"
@@ -1872,9 +2038,9 @@ public final class StreamSelectionChecks {
                 "package com.apple.android.music.util;\n"
               + "import com.google.android.exoplayer2.audio.AudioCapabilities;\n"
               + "public final class AudioDeviceCapabilities {\n"
-              + "  public static boolean atmosAvailable = true;\n"
-              + "  public static boolean isDolbyAtmosAvailable() { return atmosAvailable; }\n"
-              + "  public static boolean isDolbyAtmosAvailable(AudioCapabilities c) { return atmosAvailable; }\n"
+              + "  public static boolean atmosAvailable = true, probeFails, routeBlocked;\n"
+              + "  public static boolean isDolbyAtmosAvailable() { if (probeFails) throw new IllegalStateException(); return atmosAvailable; }\n"
+              + "  public static boolean isDolbyAtmosAvailable(AudioCapabilities c) { return !routeBlocked && isDolbyAtmosAvailable(); }\n"
               + "}");
         s.put("com.apple.android.music.playback.model.PlayerMediaItem",
                 "package com.apple.android.music.playback.model;\n"
@@ -1915,7 +2081,8 @@ public final class StreamSelectionChecks {
               + "  public int prefMutations = 0;\n"
               + "  public boolean isConnectedToWifi() { return wifi; }\n"
               + "  public boolean canMakeNetworkRequestWithCurrentConditions() { return canMakeNetworkRequest; }\n"
-              + "  public boolean isEnhancedAudioEnabled() { return enhancedAudio; }\n"
+              + "  public boolean enhancedAudioProbeFails;\n"
+              + "  public boolean isEnhancedAudioEnabled() { if (enhancedAudioProbeFails) throw new IllegalStateException(); return enhancedAudio; }\n"
               + "  public AudioQuality getAudioQualitySetting() { return nativeQuality; }\n"
               + "  public DolbyAtmosState getDolbyAtmosState() { return nativeAtmos; }\n"
               + "  public boolean isLosslessEnabled() { return nativeLossless && enhancedAudio; }\n"

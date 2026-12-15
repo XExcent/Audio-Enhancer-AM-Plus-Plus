@@ -107,6 +107,18 @@ public final class DolbyCapabilityChecks {
         check(s2.status == DolbyCapabilityManager.Status.UNSUPPORTED, "refreshed UNSUPPORTED");
         check(!s2.isNativeDolbySupported() && s2.isKnownUnsupported(), "UNSUPPORTED flags");
 
+        // A visible native setting can be newer than a cached unsupported/unknown route.
+        int beforeVisible = capCls.getField("noArgCalls").getInt(null);
+        capCls.getField("noArgResult").setBoolean(null, true);
+        check(!mgr.isNativeDolbySupported(), "ordinary consumers still use negative cache");
+        check(mgr.isNativeDolbySupportedForVisibleSetting(), "visible setting retries stale negative");
+        check(mgr.isNativeDolbySupportedForVisibleSetting(), "second visible setting shares positive");
+        check(capCls.getField("noArgCalls").getInt(null) == beforeVisible + 1,
+                "one fresh host decision for both visible settings");
+        capCls.getField("noArgResult").setBoolean(null, false);
+        mgr.refresh();
+        check(!mgr.isNativeDolbySupportedForVisibleSetting(), "visible row cannot override native unsupported");
+
         // Scenario 6a: Native method throws exception -> UNKNOWN, never throws
         capCls.getField("throwOnCall").setBoolean(null, true);
         DolbyCapabilityManager.Snapshot sErr = mgr.refresh();
@@ -117,6 +129,10 @@ public final class DolbyCapabilityChecks {
         DolbyCapabilityManager.Snapshot sCapsErr = mgr.evaluateForAudioCapabilities(capsTrue);
         check(sCapsErr.status == DolbyCapabilityManager.Status.UNKNOWN, "withCaps exception maps to UNKNOWN");
         check(!mgr.isNativeDolbySupported(capsTrue), "withCaps UNKNOWN returns false");
+        check(!mgr.isNativeDolbySupportedForVisibleSetting(), "repeated native failure stays fail-open");
+        capCls.getField("throwOnCall").setBoolean(null, false);
+        capCls.getField("noArgResult").setBoolean(null, true);
+        check(mgr.isNativeDolbySupportedForVisibleSetting(), "visible setting retries stale unknown");
         mgr.close();
 
         // Scenario 6b: Missing AudioDeviceCapabilities class (host version change) -> UNKNOWN, never crashes

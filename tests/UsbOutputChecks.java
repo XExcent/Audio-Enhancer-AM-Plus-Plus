@@ -253,6 +253,7 @@ public final class UsbOutputChecks {
         checkVolumeMath();
         checkUsbVolume();
         checkVerifiedDacVolume();
+        checkPlaybackVolumeRouting();
         checkExclusiveConfig();
         checkExclusiveTransport();
 
@@ -271,7 +272,7 @@ public final class UsbOutputChecks {
         // AudioControl IF 0, Alt 0, UAC2 (protocol=0x20)
         desc(out, 0x04, 0, 0, 0, 0x01, 0x01, 0x20, 0);
         // AC HEADER UAC2 bcdADC=0x0200
-        desc(out, 0x24, 0x01, 0x00, 0x02, 0x02, 0x40, 0x00, 0x00);
+        desc(out, 0x24, 0x01, 0x00, 0x02, 0x02, 0x73, 0x00, 0x00);
         // CLOCK_SOURCE ID 10, bmAttributes=0x03 (internal programmable)
         desc(out, 0x24, 0x0A, 10, 0x03, 0x03, 0, 0);
         // CLOCK_SELECTOR ID 11 -> input pin 1 = ClockSource 10
@@ -309,7 +310,10 @@ public final class UsbOutputChecks {
         desc(out, 0x24, 0x02, 1, 2, 16);
         desc(out, 0x05, 0x82, 0x05, 0x64, 0x00, 1);
 
-        UsbAudioDescriptorParser.DeviceProfile p = UsbAudioDescriptorParser.parse(out.toByteArray());
+        byte[] descriptors = out.toByteArray();
+        descriptors[2] = (byte) descriptors.length;
+        descriptors[3] = (byte) (descriptors.length >> 8);
+        UsbAudioDescriptorParser.DeviceProfile p = UsbAudioDescriptorParser.parse(descriptors);
         check(p != null && p.uacVersion == 2 && p.controlInterface == 0, "UAC2 parsed header");
         check(p.playbackAlts.size() == 2, "UAC2 captures skipped, 2 playback alts found");
         check(p.featureUnit != null && p.featureUnit.unitId == 2 && p.featureUnit.hasMasterMute
@@ -349,7 +353,7 @@ public final class UsbOutputChecks {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         desc(out, 0x02, 0x00, 0x00, 0x02, 0x01, 0x00, 0x80, 50);
         desc(out, 0x04, 0, 0, 0, 0x01, 0x01, 0x00, 0);
-        desc(out, 0x24, 0x01, 0x00, 0x01, 0x30, 0x00, 0x01, 0x01); // UAC 1.0
+        desc(out, 0x24, 0x01, 0x00, 0x01, 0x28, 0x00, 0x01, 0x01); // UAC 1.0
         desc(out, 0x24, 0x02, 1, 0x01, 0x01, 0, 2, 3, 0, 0, 0);
         desc(out, 0x24, 0x06, 2, 1, 1, 0x03, 0x00, 0x00, 0); // master Mute+Volume (bControlSize=1)
         desc(out, 0x24, 0x03, 3, 0x02, 0x03, 0, 2, 0);
@@ -364,7 +368,10 @@ public final class UsbOutputChecks {
         desc(out, 0x25, 0x01, 0x01, 0, 0, 0); // SamplingFreqControl=1
         desc(out, 0x05, 0x82, 0x11, 0x03, 0x00, 1, 0, 0); // FB IN EP 0x82, 3 bytes
 
-        UsbAudioDescriptorParser.DeviceProfile p = UsbAudioDescriptorParser.parse(out.toByteArray());
+        byte[] descriptors = out.toByteArray();
+        descriptors[2] = (byte) descriptors.length;
+        descriptors[3] = (byte) (descriptors.length >> 8);
+        UsbAudioDescriptorParser.DeviceProfile p = UsbAudioDescriptorParser.parse(descriptors);
         check(p != null && p.uacVersion == 1 && p.playbackAlts.size() == 1, "UAC1 parsed");
         check(p.featureUnit != null && p.featureUnit.unitId == 2 && p.featureUnit.hasMasterVolume,
                 "UAC1 FeatureUnit parsed");
@@ -373,6 +380,18 @@ public final class UsbOutputChecks {
                 && alt.discreteRates.equals(List.of(44100, 96000)), "UAC1 discrete rates & EP");
         check(UsbAudioDescriptorParser.selectBestAltSetting(p, null, 96000, 2, 24) == alt, "UAC1 accepts 96kHz");
         check(UsbAudioDescriptorParser.selectBestAltSetting(p, null, 48000, 2, 24) == null, "UAC1 rejects unlisted 48kHz");
+        descriptors[26] = 2; // AC Header baInterfaceNr(1) no longer names AS interface 1.
+        softwareOnly(descriptors, "unassociated UAC1 stream");
+        descriptors[26] = 1;
+        byte[] bypass = {9, 0x24, 3, 4, 3, 6, 0, 1, 0};
+        out.reset();
+        out.write(descriptors, 0, 58);
+        out.writeBytes(bypass);
+        out.write(descriptors, 58, descriptors.length - 58);
+        descriptors = out.toByteArray();
+        descriptors[2] += bypass.length;
+        descriptors[23] += bypass.length;
+        softwareOnly(descriptors, "UAC1 line-out bypasses headphone volume");
     }
 
     private static void checkMalformedDescriptors() {
@@ -593,6 +612,118 @@ public final class UsbOutputChecks {
             else b.putShort((short) (levels[ch] + (badChannel == ch ? 1 : 0)));
             return p.length;
         }
+    }
+
+    // Build raw UAC2 graphs. Each int[] starts with bDescriptorSubtype; lengths
+    // (including the AudioControl total) are derived from the actual fixture.
+    private static final int[] MASTER = {6, 2, 1, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    private static final int[] HEADPHONES = {3, 3, 2, 3, 0, 2, 10, 0, 0, 0};
+    private static final int[] LINE_OUT = {3, 4, 3, 6, 0, 2, 10, 0, 0, 0};
+
+    private static byte[] playbackGraph(int[]... units) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        desc(out, 4, 1, 0, 0, 1, 1, 0x20, 0);
+        int header = out.size();
+        desc(out, 0x24, 1, 0, 2, 2, 0, 0, 0);
+        desc(out, 0x24, 10, 10, 3, 3, 0, 0);
+        desc(out, 0x24, 2, 1, 1, 1, 0, 10, 2, 3, 0, 0, 0, 0, 0, 0, 0);
+        for (int[] unit : units) {
+            out.write(unit.length + 2);
+            out.write(0x24);
+            for (int b : unit) out.write(b);
+        }
+        int total = out.size() - header;
+        addStream(out, 1, 1, 24);
+        byte[] bytes = out.toByteArray();
+        bytes[header + 6] = (byte) total;
+        bytes[header + 7] = (byte) (total >> 8);
+        return bytes;
+    }
+
+    private static void addStream(ByteArrayOutputStream out, int alt, int link, int bits) {
+        desc(out, 4, 2, alt, 1, 1, 2, 0x20, 0);
+        desc(out, 0x24, 1, link, 0, 1, 1, 0, 0, 0, 2, 3, 0, 0, 0, 0);
+        desc(out, 0x24, 2, 1, bits / 8, bits);
+        desc(out, 5, 1, 0x0d, 0, 1, 1);
+    }
+
+    private static void softwareOnly(byte[] raw, String name) {
+        var profile = UsbAudioDescriptorParser.parse(raw);
+        check(profile != null && profile.hasPlayback(), name + ": normal USB still available");
+        check(profile.featureUnit == null, name + ": no general hardware volume claim");
+        for (var alt : profile.playbackAlts) {
+            check(alt.featureUnit == null && !UsbPurePath.suitable(alt),
+                    name + ": no DAC volume target or pure path");
+        }
+    }
+
+    private static void checkPlaybackVolumeRouting() {
+        var single = UsbAudioDescriptorParser.parse(playbackGraph(MASTER, HEADPHONES)).playbackAlts.get(0);
+        check(UsbPurePath.suitable(single) && single.featureUnit.unitId == 2, "single headphone path");
+        var fake = new Dac();
+        var hardware = new UsbHardwareVolume(single.featureUnit, single.uacVersion, fake);
+        check(hardware.apply(.5f) != null && fake.writes == 1 && hardware.residualGain() == 1f,
+                "selected DAC master verified before allowing unity");
+        var shared = UsbAudioDescriptorParser.parse(playbackGraph(MASTER, LINE_OUT, HEADPHONES));
+        check(UsbPurePath.suitable(shared.playbackAlts.get(0)), "one shared master covers both physical outputs");
+
+        int[] bypass = {3, 4, 3, 6, 0, 1, 10, 0, 0, 0};
+        int[] other = MASTER.clone();
+        other[1] = 5;
+        int[] otherOut = LINE_OUT.clone();
+        otherOut[5] = 5;
+        softwareOnly(playbackGraph(MASTER, HEADPHONES, bypass), "bypassing line-out");
+        fake.levels[0] = 0;
+        check(hardware.apply(.5f) == null && fake.writes == 1 && hardware.apply(.4f) == null,
+                "same target after external change must be reverified, then latch to software");
+        softwareOnly(playbackGraph(bypass, HEADPHONES, MASTER), "descriptor order does not change proof");
+        softwareOnly(playbackGraph(MASTER, HEADPHONES, other, otherOut), "independent writable outputs");
+        softwareOnly(playbackGraph(MASTER, otherOut, new int[]{5, 5, 2, 1, 2, 0, 0}), "selectable bypass");
+        softwareOnly(playbackGraph(MASTER, otherOut, new int[]{4, 5, 2, 1, 2, 2, 3, 0, 0, 0, 0, 0, 0, 0}),
+                "mixer with raw and attenuated inputs");
+        softwareOnly(playbackGraph(MASTER, HEADPHONES, new int[]{9, 5, 1, 0, 1, 1, 0}), "unknown extension");
+        softwareOnly(playbackGraph(MASTER, HEADPHONES, new int[]{3, 4, 3, 6, 0, 77, 10, 0, 0, 0}),
+                "unresolved output source");
+        softwareOnly(playbackGraph(MASTER, HEADPHONES, new int[]{3, 4}), "truncated second output");
+        softwareOnly(playbackGraph(MASTER, HEADPHONES, MASTER), "duplicate entity");
+        softwareOnly(playbackGraph(MASTER), "dangling feature unit");
+        softwareOnly(playbackGraph(MASTER, new int[]{3, 3, 1, 1, 0, 2, 10, 0, 0, 0}), "USB loopback only");
+        softwareOnly(playbackGraph(MASTER, new int[]{3, 3, 0, 0, 0, 2, 10, 0, 0, 0}), "unknown terminal");
+        softwareOnly(playbackGraph(new int[]{6, 2, 1, 12, 0, 0, 0, 0}, HEADPHONES), "incomplete controls");
+        int[] perChannel = MASTER.clone();
+        perChannel[3] = 0;
+        perChannel[7] = 12;
+        softwareOnly(playbackGraph(perChannel, HEADPHONES), "only one writable channel");
+        perChannel[11] = 12;
+        var stereo = UsbAudioDescriptorParser.parse(playbackGraph(perChannel, HEADPHONES)).playbackAlts.get(0);
+        check(UsbPurePath.suitable(stereo) && stereo.featureUnit.hasPerChannelVolume,
+                "both channels on one proven path");
+        fake = new Dac();
+        fake.badChannel = 2;
+        hardware = new UsbHardwareVolume(stereo.featureUnit, stereo.uacVersion, fake);
+        check(hardware.apply(.5f) == null && hardware.apply(.25f) == null && fake.writes == 2,
+                "failed channel readback never authorizes hardware gain");
+        byte[] incomplete = playbackGraph(MASTER, HEADPHONES);
+        incomplete[15]++;
+        softwareOnly(incomplete, "shorter than declared control topology");
+        ByteArrayOutputStream combined = new ByteArrayOutputStream();
+        combined.writeBytes(playbackGraph(MASTER, HEADPHONES));
+        desc(combined, 4, 3, 0, 0, 1, 1, 0x20, 0);
+        softwareOnly(combined.toByteArray(), "second control interface");
+        combined.reset();
+        combined.writeBytes(playbackGraph(MASTER, HEADPHONES));
+        addStream(combined, 1, 1, 24);
+        softwareOnly(combined.toByteArray(), "duplicate interface/alternate");
+        combined.reset();
+        combined.writeBytes(playbackGraph(MASTER, HEADPHONES,
+                new int[]{2, 7, 1, 1, 0, 10, 2, 3, 0, 0, 0, 0, 0, 0, 0},
+                new int[]{3, 8, 3, 6, 0, 7, 10, 0, 0, 0}));
+        addStream(combined, 2, 7, 32);
+        var alts = UsbAudioDescriptorParser.parse(combined.toByteArray());
+        check(alts.featureUnit == null && alts.playbackAlts.size() == 2
+                && UsbPurePath.suitable(UsbAudioDescriptorParser.selectBestAltSetting(alts, null, 48000, 2, 24))
+                && !UsbPurePath.suitable(UsbAudioDescriptorParser.selectBestAltSetting(alts, null, 48000, 2, 32)),
+                "selected streaming terminal only, never borrow hardware gain from the other alternate");
     }
 
     private static void checkVerifiedDacVolume() {
