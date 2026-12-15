@@ -202,13 +202,25 @@ final class DolbyCapabilityManager implements AutoCloseable {
         return () -> observers.remove(observer);
     }
 
+    // SettingsViewModel already confirmed availability before building a spatial toggle.
+    // A cached negative/unknown can predate that check and leave a clickable row until the
+    // next composition. Recheck via the host; the presence of a row never grants support.
+    boolean isNativeDolbySupportedForVisibleSetting() {
+        return evaluateNoArg(false, true).isNativeDolbySupported();
+    }
+
     private Snapshot evaluateNoArg(boolean forceRefresh) {
+        return evaluateNoArg(forceRefresh, false);
+    }
+
+    private Snapshot evaluateNoArg(boolean forceRefresh, boolean recheckNegative) {
         long gen = routeGeneration.get();
         long now = System.currentTimeMillis();
         Snapshot previous = cachedNoArg;
         if (!forceRefresh
                 && previous != null
                 && previous.routeGeneration == gen
+                && (!recheckNegative || previous.isNativeDolbySupported())
                 && (now - previous.evaluatedAtMs) < CACHE_TTL_MS) {
             return previous;
         }

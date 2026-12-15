@@ -124,13 +124,15 @@ public final class QualityPlugin extends AmppPlugin {
 
     synchronized String updateUsbExclusiveConfig(UsbExclusiveConfig next) {
         if (closed) return "设置页面已关闭";
+        boolean changedMode = next != null && usbExclusiveConfig().pureDecoder != next.pureDecoder;
+        String saved = changedMode ? "已保存，下次新建播放音轨时生效" : "已更新硬件音量设置";
         if (usb != null) {
-            return usb.updateExclusiveConfig(next) ? "已更新硬件音量设置" : "保存设置失败，请重试";
+            return usb.updateExclusiveConfig(next) ? saved : "保存设置失败，请重试";
         }
         if (runtime == null) return "设置尚未就绪";
         try {
             new UsbExclusiveConfig.Store(runtime.getDataDirectory()).write(next);
-            return "已保存硬件音量设置";
+            return saved;
         } catch (IOException | RuntimeException error) {
             runtime.log("保存 USB 独占设置失败", error);
             return "保存失败，请重试";
@@ -272,10 +274,10 @@ public final class QualityPlugin extends AmppPlugin {
                 break;
             case KEEP_LYRICS_CONTROLS:
                 if (next.checked(KEEP_LYRICS_CONTROLS)) {
-                    if (lyricsControls == null) lyricsControls = LyricsControls.install(runtime, hostResolver);
+                    ensureLyricsTimer().setExtrasEnabled(true);
                 } else if (lyricsControls != null) {
-                    lyricsControls.close();
-                    lyricsControls = null;
+                    lyricsControls.setExtrasEnabled(false);
+                    if (menu == null || !interactive(next)) closeLyricsTimer();
                 }
                 break;
             case SING:
@@ -338,6 +340,17 @@ public final class QualityPlugin extends AmppPlugin {
         }
     }
 
+    private LyricsControls ensureLyricsTimer() {
+        if (lyricsControls == null) lyricsControls = LyricsControls.install(runtime, hostResolver);
+        return lyricsControls;
+    }
+
+    private void closeLyricsTimer() {
+        LyricsControls previous = lyricsControls;
+        lyricsControls = null;
+        if (previous != null) previous.close();
+    }
+
     private void configureMenu(Settings next) throws Exception {
         boolean active = interactive(next) || next.enabled(EXTENDED_BADGE);
         if (!active && menu != null) {
@@ -348,13 +361,22 @@ public final class QualityPlugin extends AmppPlugin {
         if (active) {
             if (menu == null) menu = new MenuIntegration(runtime, hostResolver, dolbyCapability);
             menu.configure(next, selection);
+            LyricsControls timer = null;
+            if (interactive(next)) {
+                try {
+                    timer = ensureLyricsTimer();
+                } catch (Exception | LinkageError unsupported) {
+                    runtime.log("当前宿主不支持音质菜单暂停歌词页计时，保留原菜单", unsupported);
+                }
+            }
+            menu.setLyricsTimer(timer);
         }
+        if (!interactive(next) && !next.checked(KEEP_LYRICS_CONTROLS)) closeLyricsTimer();
     }
 
     private synchronized void close() {
         closed = true;
-        if (lyricsControls != null) lyricsControls.close();
-        lyricsControls = null;
+        closeLyricsTimer();
         if (sing != null) sing.close();
         if (menu != null) menu.close();
         if (quality != null) quality.close();

@@ -52,7 +52,7 @@ final class QualityTakeover implements AutoCloseable {
             NativeQualityPage np = new NativeQualityPage(
                     runtime,
                     () -> active,
-                    dolbyCapability::isNativeDolbySupported);
+                    dolbyCapability::isNativeDolbySupportedForVisibleSetting);
             try {
                 np.install();
                 nativePage = np;

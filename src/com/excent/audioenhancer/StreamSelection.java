@@ -176,14 +176,21 @@ final class StreamSelection implements AutoCloseable {
     }
 
     private Object activeSelectorAudioCapabilities() {
-        HostTargets t = this.targets;
+        return activeSelectorAudioCapabilities(targets, null);
+    }
+
+    private Object activeSelectorAudioCapabilities(HostTargets t, Object playerContext) {
         Object player = activePlayer();
         if (t == null || player == null || t.exoTrackSelector == null || t.selectorAudioCapabilities == null) {
             return null;
         }
         try {
             Object selector = t.exoTrackSelector.get(player);
-            return selector == null ? null : t.selectorAudioCapabilities.get(selector);
+            if (selector == null
+                    || (playerContext != null && t.selectorPlayerContext.get(selector) != playerContext)) {
+                return null;
+            }
+            return t.selectorAudioCapabilities.get(selector);
         } catch (Throwable ignored) {
             return null;
         }
@@ -482,7 +489,7 @@ final class StreamSelection implements AutoCloseable {
         // 1. BaseMediaPlayerContext policy hooks (non-exclusive for coexistence).
         out.add(hooks.hook(t.shouldStreamHlsAlways, false, new PluginHook() {
             @Override public void before(PluginCall call) {
-                if (automaticEnabled || interactiveEnabled || singGuardEnabled) {
+                if (needsHlsDiscovery(t, call.getReceiver())) {
                     call.returnResult(Boolean.TRUE);
                 }
             }
@@ -556,7 +563,8 @@ final class StreamSelection implements AutoCloseable {
                             return;
                         }
                         Object pc = t.hlsFactoryPlayerContext.get(factory);
-                        if (pc == null || !(boolean) t.canMakeNetworkRequest.invoke(pc)) {
+                        if (pc == null || !(boolean) t.canMakeNetworkRequest.invoke(pc)
+                                || !needsHlsDiscovery(t, pc)) {
                             return;
                         }
                         call.returnResult(null);
@@ -829,7 +837,31 @@ final class StreamSelection implements AutoCloseable {
             return EffectivePolicy.manual(override.manualMode);
         }
         if (!automaticEnabled) return EffectivePolicy.NATIVE;
-        return EffectivePolicy.auto(streamingRoute(playerContext));
+        Settings.Route route = streamingRoute(playerContext);
+        // Apply the same fallback before the manifest is fetched as in the selector. Otherwise
+        // requestStereo() would advertise efficient AAC and suppress the host's lossless setting.
+        if (route.hasOnlyAtmosEnabled()) {
+            if (!dolbyCapability.isNativeDolbySupported()
+                    || !(boolean) t.isEnhancedAudioEnabled.invoke(playerContext)) {
+                return EffectivePolicy.NATIVE;
+            }
+            // A preflight call can come from a different context than the active selector.
+            Object caps = activeSelectorAudioCapabilities(t, playerContext);
+            if (caps != null && !dolbyCapability.isNativeDolbySupported(caps)) return EffectivePolicy.NATIVE;
+        }
+        return EffectivePolicy.auto(route);
+    }
+
+    private boolean needsHlsDiscovery(HostTargets t, Object playerContext) {
+        // Menu and Sing discovery are independent of the saved automatic route.
+        if (interactiveEnabled || singGuardEnabled) return true;
+        if (!automaticEnabled) return false;
+        try {
+            return effectivePolicy(t, playerContext) != EffectivePolicy.NATIVE;
+        } catch (Throwable error) {
+            runtime.log("读取 HLS 发现策略失败", error);
+            return false;
+        }
     }
 
     private Object policyAudioQuality(HostTargets t, Object playerContext) throws Exception {
@@ -880,9 +912,6 @@ final class StreamSelection implements AutoCloseable {
             return (int) t.audioQualityGetValue.invoke(t.qualities.get(stereoCeilingFor(policy.manualMode)));
         }
         if (policy.autoRoute != null) {
-            if (!excludeAtmos && !nativeDolby && policy.autoRoute.hasOnlyAtmosEnabled()) {
-                return null;
-            }
             if (!excludeAtmos && nativeDolby && policy.autoRoute.active().contains(Mode.ATMOS) && (hls ? !flag : flag)
                     && (boolean) t.isEnhancedAudioEnabled.invoke(playerContext)) {
                 return 4;
@@ -931,12 +960,13 @@ final class StreamSelection implements AutoCloseable {
         List<Mode> discoveredModes = Collections.emptyList();
         EnumMap<Mode, PlaybackSession.FormatInfo> discoveredFormats = new EnumMap<>(Mode.class);
         boolean deviceAtmos = false;
+        boolean hostEnhanced = false;
 
         if (item != null && item.isSong() && caps != null && trackGroupArray != null) {
             Object params = t.getParameters.invoke(selector);
             Object audioCaps = t.selectorAudioCapabilities.get(selector);
             Object[] renderers = (Object[]) t.selectorRenderers.get(selector);
-            boolean hostEnhanced = (boolean) t.isEnhancedAudioEnabled.invoke(pc);
+            hostEnhanced = (boolean) t.isEnhancedAudioEnabled.invoke(pc);
             deviceAtmos = dolbyCapability.isNativeDolbySupported(audioCaps);
             boolean exceedConstraints = t.exceedAudioConstraints.getBoolean(params);
             boolean preferIdle = shouldPreferIdleRenderer(t, selector);
@@ -1034,27 +1064,27 @@ final class StreamSelection implements AutoCloseable {
 
         if (effectiveDecision == PlaybackSession.ControlMode.AUTOMATIC) {
             autoRoute = streamingRoute(pc);
-            if (!excludeAtmos && !deviceAtmos && autoRoute.hasOnlyAtmosEnabled()) {
-                // Historical Dolby-only route on a device/route without confirmed native Dolby:
-                // preserve Apple Music native playback without forcing Dolby or mutating config.
+            if ((!deviceAtmos || !hostEnhanced) && autoRoute.hasOnlyAtmosEnabled()) {
+                // Let the independent Sing guard below request stereo on top of native playback.
                 effectiveDecision = PlaybackSession.ControlMode.NATIVE;
-            } else {
-                for (Mode tier : autoRoute.active()) {
-                    if ((excludeAtmos || !deviceAtmos) && tier == Mode.ATMOS) continue;
-                    TrackCandidate c = candidates.get(tier);
-                    if (c != null) {
-                        plannedMode = tier;
-                        plannedCandidate = c;
-                        break;
-                    }
+            }
+        }
+        if (effectiveDecision == PlaybackSession.ControlMode.AUTOMATIC) {
+            for (Mode tier : autoRoute.active()) {
+                if ((excludeAtmos || !deviceAtmos) && tier == Mode.ATMOS) continue;
+                TrackCandidate c = candidates.get(tier);
+                if (c != null) {
+                    plannedMode = tier;
+                    plannedCandidate = c;
+                    break;
                 }
-                if (excludeAtmos && plannedCandidate == null) {
-                    Mode fallbackStereo = pickBestStereoCandidateMode(candidates, plan.singPreferredStereo, autoRoute);
-                    if (fallbackStereo != null) {
-                        plannedMode = fallbackStereo;
-                        plannedCandidate = candidates.get(fallbackStereo);
-                        singStereoEnforced = true;
-                    }
+            }
+            if (excludeAtmos && plannedCandidate == null) {
+                Mode fallbackStereo = pickBestStereoCandidateMode(candidates, plan.singPreferredStereo, autoRoute);
+                if (fallbackStereo != null) {
+                    plannedMode = fallbackStereo;
+                    plannedCandidate = candidates.get(fallbackStereo);
+                    singStereoEnforced = true;
                 }
             }
         } else if (excludeAtmos && plannedCandidate == null && item != null && item.isSong()) {

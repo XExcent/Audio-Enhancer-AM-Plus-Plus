@@ -1,9 +1,7 @@
 package com.excent.audioenhancer;
 
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
@@ -13,6 +11,7 @@ import java.util.Set;
 
 /** Pure-Java USB Audio Class 1.0/2.0 raw descriptor parser and UAC volume curve math. */
 final class UsbAudioDescriptorParser {
+    private static final int DESC_CONFIG = 0x02;
     private static final int DESC_INTERFACE = 0x04;
     private static final int DESC_ENDPOINT = 0x05;
     private static final int DESC_CS_INTERFACE = 0x24;
@@ -207,6 +206,7 @@ final class UsbAudioDescriptorParser {
         int ifNum, altSetting, ifClass, ifSub, ifProto;
         int terminalLink, channels, subslotBytes, bitRes;
         boolean formatOk;
+        boolean singleRoute = true;
         List<Integer> rates = new ArrayList<>();
         int outEp, maxPkt, bInterval = 1, syncType, synchEp;
         int fbEp, fbMaxPkt;
@@ -226,6 +226,13 @@ final class UsbAudioDescriptorParser {
         AltDraft currentAlt = null;
         int curIfClass = 0, curIfSub = 0, curIfProto = 0, curIfNum = -1, curUac = 0;
         int lastEpAddr = 0;
+        // PCM playback remains best-effort, but a partial or conflated graph cannot
+        // authorize a gain command. IDs are local to a single AudioControl function.
+        boolean complete = true;
+        int expectedAcBytes = -1, acBytes = 0;
+        Set<Integer> entityIds = new HashSet<>();
+        Set<Integer> interfaceAlts = new HashSet<>();
+        Set<Integer> uac1Streams = new HashSet<>();
 
         int off = 0;
         while (off + 2 <= raw.length) {
@@ -233,15 +240,23 @@ final class UsbAudioDescriptorParser {
             if (len < 2 || off + len > raw.length) break;
             int type = raw[off + 1] & 0xFF;
 
-            if (type == DESC_INTERFACE && len >= 9) {
+            if (type == DESC_CONFIG) {
+                complete &= len >= 9 && acIf < 0 && u16(raw, off + 2) == raw.length - off;
+            } else if ((type == DESC_INTERFACE && len < 9)
+                    || (type == DESC_CS_INTERFACE && len < 3)) {
+                complete = false;
+            } else if (type == DESC_INTERFACE) {
                 curIfNum = raw[off + 2] & 0xFF;
                 int altSetting = raw[off + 3] & 0xFF;
                 curIfClass = raw[off + 5] & 0xFF;
                 curIfSub = raw[off + 6] & 0xFF;
                 curIfProto = raw[off + 7] & 0xFF;
                 lastEpAddr = 0;
+                complete &= interfaceAlts.add(curIfNum << 8 | altSetting);
 
                 if (curIfClass == USB_CLASS_AUDIO && curIfSub == SUBCLASS_AUDIOCONTROL) {
+                    complete &= acIf < 0 && altSetting == 0
+                            && (curIfProto == 0 || curIfProto == PROTOCOL_UAC2);
                     if (acIf < 0) acIf = curIfNum;
                     if (curIfProto == PROTOCOL_UAC2) acUac = 2;
                     else if (acUac == 0) acUac = 1;
@@ -268,6 +283,15 @@ final class UsbAudioDescriptorParser {
                     int effUac = (curIfProto == PROTOCOL_UAC2) ? 2 : (acUac != 0 ? acUac : 1);
                     if (subtype == AC_HEADER && len >= 5) {
                         int bcd = u16(raw, off + 3);
+                        complete &= acBytes == 0 && (effUac == 2
+                                ? bcd == 0x0200 && len == 9
+                                : bcd == 0x0100 && len >= 8 && len == 8 + (raw[off + 7] & 255));
+                        if (complete) {
+                            expectedAcBytes = u16(raw, off + (effUac == 2 ? 6 : 5));
+                            if (effUac == 1) {
+                                for (int i = 8; i < len; i++) uac1Streams.add(raw[off + i] & 255);
+                            }
+                        }
                         if (bcd >= 0x0200) {
                             acUac = 2;
                             effUac = 2;
@@ -275,12 +299,17 @@ final class UsbAudioDescriptorParser {
                             acUac = 1;
                         }
                     } else {
-                        parseAcEntity(raw, off, len, effUac, subtype, entities,
+                        int id = len < 4 ? 0 : raw[off + 3] & 255;
+                        complete &= id != 0 && entityIds.add(id);
+                        complete &= parseAcEntity(raw, off, len, effUac, subtype, entities,
                                 clockSources, clockSelectors, clockMultipliers);
                     }
+                    acBytes += len;
                 } else if (curIfSub == SUBCLASS_AUDIOSTREAMING && currentAlt != null) {
                     int effUac = currentAlt.ifProto == PROTOCOL_UAC2 ? 2 : (acUac != 0 ? acUac : curUac);
                     if (subtype == AS_GENERAL) {
+                        currentAlt.singleRoute &= currentAlt.terminalLink == 0
+                                && len == (effUac == 2 ? 16 : 7) && raw[off + 3] != 0;
                         if (effUac == 2 && len >= 16) {
                             currentAlt.terminalLink = raw[off + 3] & 0xFF;
                             int fmtType = raw[off + 5] & 0xFF;
@@ -334,6 +363,7 @@ final class UsbAudioDescriptorParser {
                     boolean isIn = (epAddr & 0x80) != 0;
 
                     if (!isIn && usage == 0) {
+                        currentAlt.singleRoute &= currentAlt.outEp == 0;
                         currentAlt.outEp = epAddr;
                         currentAlt.maxPkt = maxPkt;
                         currentAlt.bInterval = interval > 0 ? interval : 1;
@@ -366,6 +396,13 @@ final class UsbAudioDescriptorParser {
 
         if (acIf < 0) return null;
         int profileUac = acUac != 0 ? acUac : 1;
+        complete &= off == raw.length && acBytes == expectedAcBytes;
+        for (Entity e : entities.values()) {
+            for (int source : e.sources) {
+                Entity upstream = entities.get(source);
+                if (upstream == null || upstream.subtype == AC_OUTPUT_TERMINAL) complete = false;
+            }
+        }
 
         List<StreamingAltSetting> alts = new ArrayList<>();
         FeatureUnitInfo playbackFu = null;
@@ -382,81 +419,70 @@ final class UsbAudioDescriptorParser {
             if (effUac == 1 && draft.rates.isEmpty()) continue;
 
             ClockInfo clock = resolveClock(term != null ? term.clockId : 0, clockSources, clockSelectors, clockMultipliers);
-            FeatureUnitInfo fu = findPlaybackFeatureUnit(draft.terminalLink, acIf, draft.channels, entities);
+            FeatureUnitInfo fu = complete && draft.singleRoute && draft.ifNum != acIf
+                    && draft.ifProto == (profileUac == 2 ? PROTOCOL_UAC2 : 0)
+                    && (profileUac == 2 || uac1Streams.contains(draft.ifNum))
+                    ? findPlaybackFeatureUnit(term, acIf, draft.channels, entities) : null;
             StreamingAltSetting alt = new StreamingAltSetting(
                     draft.ifNum, draft.altSetting, effUac, draft.terminalLink,
                     draft.channels, draft.subslotBytes, draft.bitRes,
                     draft.outEp, draft.maxPkt, draft.bInterval, draft.syncType,
                     draft.fbEp, draft.fbMaxPkt, draft.uac1RateCtrl, draft.rates, clock, fu);
+            // The device summary must not borrow volume support from a different alt.
+            if (alts.isEmpty()) playbackFu = fu;
+            else if (fu == null || (playbackFu != null && playbackFu.unitId != fu.unitId)) playbackFu = null;
             alts.add(alt);
-
-            if (playbackFu == null) playbackFu = fu;
         }
 
         if (alts.isEmpty()) return null;
         return new DeviceProfile(profileUac, acIf, alts, playbackFu);
     }
 
-    private static void parseAcEntity(
+    private static boolean parseAcEntity(
             byte[] raw, int off, int len, int uac, int subtype,
             Map<Integer, Entity> entities,
             Map<Integer, Integer> clockSources,
             Map<Integer, ClockSelector> clockSelectors,
             Map<Integer, ClockMultiplier> clockMultipliers) {
-        if (len < 4 || (subtype == AC_INPUT_TERMINAL && len < 8)) return;
+        if (len < 4) return false;
         int id = raw[off + 3] & 0xFF;
         if (subtype == AC_INPUT_TERMINAL) {
-            int wTerm = u16(raw, off + 4);
-            if (uac == 2 && len >= 17) {
-                int clkId = raw[off + 7] & 0xFF;
-                int ch = raw[off + 8] & 0xFF;
-                entities.put(id, new Entity(id, subtype, wTerm, ch, clkId, new int[0], false, false, 0));
-            } else if (uac == 1 && len >= 12) {
-                int ch = raw[off + 7] & 0xFF;
-                entities.put(id, new Entity(id, subtype, wTerm, ch, 0, new int[0], false, false, 0));
-            }
+            int required = uac == 2 ? 17 : 12;
+            if (len < required) return false;
+            int clkId = uac == 2 ? raw[off + 7] & 255 : 0;
+            int ch = raw[off + (uac == 2 ? 8 : 7)] & 255;
+            entities.put(id, new Entity(id, subtype, u16(raw, off + 4), ch, clkId, new int[0], false, false, 0));
+            return len == required;
         } else if (subtype == AC_OUTPUT_TERMINAL) {
-            int wTerm = u16(raw, off + 4);
-            int srcId = raw[off + 7] & 0xFF;
-            if ((uac == 2 && len >= 12) || (uac == 1 && len >= 9)) {
-                int clkId = (uac == 2 && len >= 9) ? (raw[off + 8] & 0xFF) : 0;
-                entities.put(id, new Entity(id, subtype, wTerm, 0, clkId, new int[]{srcId}, false, false, 0));
-            }
+            int required = uac == 2 ? 12 : 9;
+            if (len < required) return false;
+            int srcId = raw[off + 7] & 255;
+            int clkId = uac == 2 ? raw[off + 8] & 255 : 0;
+            entities.put(id, new Entity(id, subtype, u16(raw, off + 4), 0, clkId, new int[]{srcId}, false, false, 0));
+            return len == required;
         } else if (subtype == AC_FEATURE_UNIT && len >= 8) {
             int srcId = raw[off + 4] & 0xFF;
-            boolean masterMute = false, masterVol = false;
+            int size = uac == 2 ? 4 : raw[off + 5] & 255;
+            int controls = len - (uac == 2 ? 6 : 7); // exclude header and iFeature
+            if (size == 0 || size > 4 || controls < size || controls % size != 0) return false;
+            int master = off + (uac == 2 ? 5 : 6);
+            int muteMask = uac == 2 ? 3 : 1;
+            int volumeMask = uac == 2 ? 12 : 2;
+            long flags = readSizedLe(raw, master, size);
+            boolean masterMute = (flags & muteMask) == muteMask;
+            boolean masterVol = (flags & volumeMask) == volumeMask;
             int volumeChannels = 0;
-            if (uac == 2 && len >= 10) {
-                int masterCtrl = (int) u32(raw, off + 5);
-                masterMute = (masterCtrl & 0x03) == 0x03;
-                masterVol = ((masterCtrl >> 2) & 0x03) == 0x03;
-                for (int p = off + 9; p + 4 < off + len; p += 4) {
-                    int chCtrl = (int) u32(raw, p);
-                    if (((chCtrl >> 2) & 0x03) != 0x03) break;
-                    volumeChannels++;
-                }
-            } else if (uac == 1 && len >= 7) {
-                int ctrlSz = raw[off + 5] & 0xFF;
-                if (ctrlSz >= 1 && ctrlSz <= 4 && off + 6 + ctrlSz <= off + len) {
-                    long masterCtrl = readSizedLe(raw, off + 6, ctrlSz);
-                    masterMute = (masterCtrl & 0x01L) != 0;
-                    masterVol = (masterCtrl & 0x02L) != 0;
-                    for (int p = off + 6 + ctrlSz; p + ctrlSz < off + len; p += ctrlSz) {
-                        long chCtrl = readSizedLe(raw, p, ctrlSz);
-                        if ((chCtrl & 0x02L) == 0) break;
-                        volumeChannels++;
-                    }
-                }
+            for (int p = master + size; p < master + controls; p += size) {
+                if ((readSizedLe(raw, p, size) & volumeMask) != volumeMask) break;
+                volumeChannels++;
             }
-            entities.put(id, new Entity(id, subtype, 0, 0, 0, new int[]{srcId}, masterMute, masterVol, volumeChannels));
+            entities.put(id, new Entity(id, subtype, 0, controls / size - 1, 0,
+                    new int[]{srcId}, masterMute, masterVol, volumeChannels));
         } else if ((subtype == AC_MIXER_UNIT || subtype == AC_SELECTOR_UNIT) && len >= 6) {
             int nPins = raw[off + 4] & 0xFF;
-            List<Integer> srcs = new ArrayList<>();
-            for (int i = 0; i < nPins && off + 5 + i < off + len; i++) {
-                srcs.add(raw[off + 5 + i] & 0xFF);
-            }
-            int[] arr = new int[srcs.size()];
-            for (int i = 0; i < srcs.size(); i++) arr[i] = srcs.get(i);
+            if (nPins == 0 || len < nPins + (uac == 2 ? 7 : 6)) return false;
+            int[] arr = new int[nPins];
+            for (int i = 0; i < nPins; i++) arr[i] = raw[off + 5 + i] & 255;
             entities.put(id, new Entity(id, subtype, 0, 0, 0, arr, false, false, 0));
         } else if (uac == 2 && subtype == AC_CLOCK_SOURCE && len >= 8) {
             clockSources.put(id, raw[off + 4] & 0xFF);
@@ -467,7 +493,10 @@ final class UsbAudioDescriptorParser {
             clockSelectors.put(id, new ClockSelector(id, pins));
         } else if (uac == 2 && subtype == AC_CLOCK_MULTIPLIER && len >= 7) {
             clockMultipliers.put(id, new ClockMultiplier(id, raw[off + 4] & 0xFF));
+        } else {
+            return false; // An unparsed entity may hide another path to an output.
         }
+        return true;
     }
 
     private static ClockInfo resolveClock(
@@ -512,36 +541,40 @@ final class UsbAudioDescriptorParser {
         return startId > 0 ? new ClockInfo(startId, selectorId, selectorPin) : null;
     }
 
+    /**
+     * Allow only a provable route: this streaming input -> one writable Feature Unit
+     * -> one or more physical outputs. Never infer the live pin of a selector/mixer,
+     * or use readback from one branch as evidence that another branch is attenuated.
+     */
     private static FeatureUnitInfo findPlaybackFeatureUnit(
-            int startTerminalId, int controlIf, int channels, Map<Integer, Entity> entities) {
-        Map<Integer, List<Entity>> downstream = new HashMap<>();
+            Entity input, int controlIf, int channels, Map<Integer, Entity> entities) {
+        if (input == null || input.subtype != AC_INPUT_TERMINAL
+                || input.terminalType != TERMINAL_USB_STREAMING || input.channels != channels) return null;
+        Entity unit = null;
         for (Entity e : entities.values()) {
-            for (int src : e.sources) {
-                downstream.computeIfAbsent(src, k -> new ArrayList<>()).add(e);
+            for (int source : e.sources) {
+                if (source != input.id) continue;
+                if (unit != null || e.subtype != AC_FEATURE_UNIT || e.channels != channels) return null;
+                unit = e;
             }
         }
-        Deque<Entity> queue = new ArrayDeque<>();
-        Set<Integer> seen = new HashSet<>();
-        Entity root = entities.get(startTerminalId);
-        // Never send gain commands to an unrelated (possibly capture) unit.
-        if (root == null) return null;
-        queue.add(root);
-        seen.add(root.id);
-        FeatureUnitInfo candidate = null;
-        while (!queue.isEmpty()) {
-            Entity cur = queue.poll();
-            if (cur.subtype == AC_FEATURE_UNIT && (cur.hasMasterMute || cur.hasMasterVol || cur.volumeChannels >= channels)) {
-                FeatureUnitInfo fu = new FeatureUnitInfo(
-                        cur.id, controlIf, Math.max(1, channels),
-                        cur.hasMasterMute, cur.hasMasterVol, cur.volumeChannels >= channels);
-                if (fu.supportsVolume()) return fu;
-                if (candidate == null) candidate = fu;
-            }
-            for (Entity next : downstream.getOrDefault(cur.id, Collections.emptyList())) {
-                if (seen.add(next.id)) queue.add(next);
+        if (unit == null || (!unit.hasMasterVol && unit.volumeChannels != channels)) return null;
+        boolean hasSink = false;
+        for (Entity e : entities.values()) {
+            for (int source : e.sources) {
+                if (source != unit.id) continue;
+                if (e.subtype != AC_OUTPUT_TERMINAL || !physicalOutput(e.terminalType)) return null;
+                hasSink = true;
             }
         }
-        return candidate;
+        return hasSink ? new FeatureUnitInfo(unit.id, controlIf, channels,
+                unit.hasMasterMute, unit.hasMasterVol, unit.volumeChannels == channels) : null;
+    }
+
+    private static boolean physicalOutput(int type) {
+        return (type >= 0x0301 && type <= 0x0307)  // speakers and headphones
+                || (type >= 0x0401 && type <= 0x0405)  // bidirectional, e.g. headset
+                || (type >= 0x0601 && type <= 0x0607); // external connectors
     }
 
     /** Parses UAC 2.0 GET_RANGE Clock Source Sampling Frequency layout into sorted supported Hz rates. */
