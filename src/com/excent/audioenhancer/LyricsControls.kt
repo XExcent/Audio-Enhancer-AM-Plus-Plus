@@ -20,7 +20,22 @@ internal class LyricsInteractions<T : Any>(
 ) {
     private var menu: T? = null
     private var slider: T? = null
-    val held: Boolean get() = menu != null || slider != null
+    private var quality: T? = null
+    val held: Boolean get() = menu != null || slider != null || quality != null
+
+    // One token for the entire overlay, not its transient rows or child panels.
+    fun qualityMenu(overlay: T) {
+        if (quality === overlay) return
+        quality?.let(unwatch)
+        quality = overlay
+        watch(overlay)
+        pause()
+    }
+
+    fun clearExtras() {
+        menu?.let(::release)
+        slider?.let(::release)
+    }
 
     fun timerStarted() {
         if (held) pause()
@@ -43,7 +58,8 @@ internal class LyricsInteractions<T : Any>(
     }
 
     fun release(view: T) {
-        if (view !== slider && view !== menu) return
+        if (view !== slider && view !== menu && view !== quality) return
+        if (view === quality) quality = null
         if (view === slider) slider = null
         if (view === menu) menu = null
         unwatch(view)
@@ -54,6 +70,8 @@ internal class LyricsInteractions<T : Any>(
         if (!held) return
         menu?.let(unwatch)
         slider?.let(unwatch)
+        quality?.let(unwatch)
+        quality = null
         menu = null
         slider = null
         if (resume) restart()
@@ -63,7 +81,7 @@ internal class LyricsInteractions<T : Any>(
 /** Scoped to the lyrics fragment. Never replaces click, touch or PopupWindow dismiss listeners. */
 internal class LyricsControls private constructor(
     private val runtime: PluginContext,
-    targets: HostResolver.LyricsTargets,
+    private val targets: HostResolver.LyricsTargets,
 ) : AutoCloseable, View.OnAttachStateChangeListener {
     companion object {
         @JvmStatic
@@ -81,24 +99,28 @@ internal class LyricsControls private constructor(
     }
 
     private val hooks = HookGroup()
+    private val extraHooks = HookGroup()
+    @Volatile private var extrasEnabled = false
     private val main = Handler(Looper.getMainLooper())
     private val loader = runtime.hostClassLoader
     private val pageClass = loader.loadClass(HostResolver.LYRICS_PAGE)
     private val timerOwner = checkNotNull(pageClass.superclass)
     private val start = timerOwner.getDeclaredMethod(checkNotNull(targets.start)).apply { isAccessible = true }
     private val cancel = timerOwner.getDeclaredMethod(checkNotNull(targets.cancel)).apply { isAccessible = true }
-    private val clickClass = loader.loadClass(checkNotNull(targets.click))
-    private val touchClass = loader.loadClass(checkNotNull(targets.touch))
-    private val clickPage = clickClass.declaredFields.single { it.type == pageClass }.apply { isAccessible = true }
-    private val popup = pageClass.declaredFields.single { PopupWindow::class.java.isAssignableFrom(it.type) }
-        .apply { isAccessible = true }
+    // Optional extras must not be a prerequisite for a quality menu to keep controls up.
+    private val popup by lazy {
+        pageClass.declaredFields.single { PopupWindow::class.java.isAssignableFrom(it.type) }
+            .apply { isAccessible = true }
+    }
+    private val isResumed = pageClass.getMethod("isResumed")
+    private val isHidden = pageClass.getMethod("isHidden")
     private val getView = pageClass.getMethod("getView")
     private val buttonId = id("translations_button")
     private val fragmentTag = id("fragment_container_view_tag")
     private fun id(name: String) = runtime.application.resources.getIdentifier(name, "id", runtime.hostPackageName)
 
     init {
-        check(buttonId != 0 && targets.timerId != 0 && id("message_start_player_controls_fade_timer") == targets.timerId)
+        check(targets.timerId != 0 && id("message_start_player_controls_fade_timer") == targets.timerId)
         check(start != cancel && start.returnType == Void.TYPE && cancel.returnType == Void.TYPE)
     }
 
@@ -111,10 +133,11 @@ internal class LyricsControls private constructor(
         unwatch = { it.removeOnAttachStateChangeListener(this) },
     )
 
-    private fun after(method: Method, action: (Any, PluginObservation) -> Unit) {
-        hooks.add(runtime.hooks.observe(method, object : PluginObserver {
+    private fun after(method: Method, group: HookGroup = hooks, action: (Any, PluginObservation) -> Unit) {
+        group.add(runtime.hooks.observe(method, object : PluginObserver {
             override fun after(call: PluginObservation) {
                 if (closed || call.throwable != null || Looper.myLooper() != main.looper) return
+                if (group === extraHooks && !extrasEnabled) return
                 val receiver = call.receiver ?: return
                 runCatching { action(receiver, call) }.onFailure {
                     runtime.log("歌词页播放控件交互处理失败", it)
@@ -126,7 +149,7 @@ internal class LyricsControls private constructor(
     private fun register() {
         after(pageClass.getDeclaredMethod("onResume")) { page, _ ->
             bind(page)
-            if ((popup.get(page) as? PopupWindow)?.isShowing == true) translation(page)
+            if (extrasEnabled && (popup.get(page) as? PopupWindow)?.isShowing == true) translation(page)
         }
         after(pageClass.getDeclaredMethod("onHiddenChanged", Boolean::class.javaPrimitiveType)) { page, call ->
             if (call.arguments[0] == true) forget(page) else bind(page)
@@ -140,14 +163,44 @@ internal class LyricsControls private constructor(
             if (current.get() == null) bind(page)
             if (current.get() === page) interactions.timerStarted()
         }
-        after(clickClass.getDeclaredMethod("onClick", View::class.java)) { listener, call ->
+    }
+
+    // Existing setting applies only to translation and Sing. Do not observe these
+    // listeners when only a quality menu is enabled.
+    fun setExtrasEnabled(enabled: Boolean) {
+        if (extrasEnabled == enabled) return
+        if (!enabled) {
+            extrasEnabled = false
+            try {
+                extraHooks.close()
+            } finally {
+                main.post { if (!closed && !extrasEnabled) interactions.clearExtras() }
+            }
+            return
+        }
+        try {
+            registerExtras()
+            extrasEnabled = true
+        } catch (failure: Throwable) {
+            extraHooks.close()
+            throw failure
+        }
+    }
+
+    private fun registerExtras() {
+        check(buttonId != 0)
+        val clickClass = loader.loadClass(checkNotNull(targets.click))
+        val touchClass = loader.loadClass(checkNotNull(targets.touch))
+        val clickPage = clickClass.declaredFields.single { it.type == pageClass }.apply { isAccessible = true }
+        popup // Validate the host field before registering observers.
+        after(clickClass.getDeclaredMethod("onClick", View::class.java), extraHooks) { listener, call ->
             val button = call.arguments.firstOrNull() as? View ?: return@after
             if (button.id != buttonId) return@after
             val page = clickPage.get(listener) ?: return@after
             bind(page)
             translation(page)
         }
-        after(touchClass.getDeclaredMethod("onTouch", View::class.java, MotionEvent::class.java)) { _, call ->
+        after(touchClass.getDeclaredMethod("onTouch", View::class.java, MotionEvent::class.java), extraHooks) { _, call ->
             val view = call.arguments[0] as? View ?: return@after
             when ((call.arguments[1] as? MotionEvent)?.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
@@ -158,6 +211,19 @@ internal class LyricsControls private constructor(
         }
     }
 
+    fun holdQualityMenu(anchor: View, overlay: View) {
+        if (closed || !anchor.isShown || !overlay.isAttachedToWindow) return
+        runCatching {
+            if (!belongsToLyrics(anchor)) return
+            val page = current.get() ?: return
+            if (active(page)) interactions.qualityMenu(overlay)
+        }.onFailure { runtime.log("音质菜单无法暂停歌词页播放控件计时", it) }
+    }
+
+    private fun active(page: Any): Boolean =
+        isResumed.invoke(page) == true && isHidden.invoke(page) == false &&
+            (getView.invoke(page) as? View)?.isShown == true
+
     private fun belongsToLyrics(view: View): Boolean {
         // The setting can be switched on while the fragment is already resumed.
         val root = current.get()?.let { getView.invoke(it) }
@@ -166,7 +232,7 @@ internal class LyricsControls private constructor(
             if (parent === root) return true
             if (fragmentTag != 0) {
                 val page = parent.getTag(fragmentTag)
-                if (page != null && pageClass.isInstance(page)) {
+                if (page != null && pageClass.isInstance(page) && getView.invoke(page) === parent) {
                     bind(page)
                     return true
                 }
@@ -193,7 +259,7 @@ internal class LyricsControls private constructor(
         val page = current.get() ?: return
         runCatching {
             cancel.invoke(page)
-            if (resume && (getView.invoke(page) as? View)?.isShown == true) start.invoke(page)
+            if (resume && active(page)) start.invoke(page)
         }.onFailure { runtime.log("无法更新歌词页播放控件计时", it) }
     }
 
@@ -217,7 +283,7 @@ internal class LyricsControls private constructor(
     override fun close() {
         closed = true
         try {
-            hooks.close()
+            try { extraHooks.close() } finally { hooks.close() }
         } finally {
             main.post {
                 interactions.clear(true)

@@ -133,25 +133,24 @@ final class NativeQualityPage implements AutoCloseable {
         if (!categoryClass.isInstance(elem)) return null;
         List<?> rows = (List<?>) categoryItems.get(elem);
         if (rows == null || rows.isEmpty()) return null;
-        boolean allowSpatialTakeover = false;
-        try {
-            allowSpatialTakeover = nativeDolbySupported.getAsBoolean();
-        } catch (Throwable ignored) {
-            allowSpatialTakeover = false;
-        }
-        String spatialTitle = allowSpatialTakeover
-                ? stringOrNull(downloads ? downloadSpatialId : spatialId)
-                : null;
+        String spatialTitle = stringOrNull(downloads ? downloadSpatialId : spatialId);
         String audioQualityTitle = downloads ? null : stringOrNull(qualityId);
         List<Object> changedRows = null;
         for (int rowIndex = 0; rowIndex < rows.size(); rowIndex++) {
             Object row = rows.get(rowIndex);
             if (row == null) continue;
             RowAdapter adapter = adapterFor(row.getClass());
-            if (adapter == null) continue;
+            if (adapter == RowAdapter.UNSUPPORTED) continue;
             String title = adapter.readTitle(row);
             Object replacement = null;
             if (adapter.kind == RowAdapter.Kind.TOGGLE && spatialTitle != null && spatialTitle.equals(title)) {
+                // The host omits these rows when unavailable. Only recheck a visible matching row;
+                // a failed Dolby probe must not prevent the separate Audio Quality link takeover.
+                try {
+                    if (!nativeDolbySupported.getAsBoolean()) continue;
+                } catch (Throwable ignored) {
+                    continue;
+                }
                 replacement = adapter.copyDisabled(row, title, NOTICE);
             } else if (!downloads && adapter.kind == RowAdapter.Kind.LINK
                     && audioQualityTitle != null && audioQualityTitle.equals(title)) {
@@ -177,8 +176,8 @@ final class NativeQualityPage implements AutoCloseable {
             if (rows == null) continue;
             List<Object> disabledRows = new ArrayList<>(rows.size());
             for (Object row : rows) {
-                RowAdapter adapter = row == null ? null : adapterFor(row.getClass());
-                if (adapter != null) {
+                RowAdapter adapter = row == null ? RowAdapter.UNSUPPORTED : adapterFor(row.getClass());
+                if (adapter != RowAdapter.UNSUPPORTED) {
                     String title = adapter.readTitle(row);
                     if (title != null) {
                         Object copy = adapter.copyDisabled(row, title, adapter.readSummary(row));

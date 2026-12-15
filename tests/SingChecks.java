@@ -199,6 +199,46 @@ public final class SingChecks {
         int before = pauses[0];
         controls.timerStarted();
         check(pauses[0] == before, "idle host timer remains untouched");
+
+        // Short tap and long press share the same overlay root for the entire session.
+        Object full = new Object(), quick = new Object(), child = new Object();
+        controls.qualityMenu(full);
+        controls.qualityMenu(full);
+        check(controls.getHeld() && pauses[0] == before + 1 && watched.equals(Set.of(full)),
+                "tap menu pauses independently of translation or Sing");
+        controls.timerStarted();
+        controls.release(child);
+        check(pauses[0] == before + 2 && restarts[0] == 4 && controls.getHeld(),
+                "native rearm is cancelled; closing a child is not final dismissal");
+        controls.release(full);
+        controls.release(full);
+        check(!controls.getHeld() && watched.isEmpty() && restarts[0] == 5,
+                "final dismissal restarts exactly once");
+        controls.qualityMenu(quick);
+        controls.translation(nativeMenu);
+        controls.press(slider);
+        controls.clearExtras();
+        check(controls.getHeld() && watched.equals(Set.of(quick)) && restarts[0] == 5,
+                "disabling optional interactions cannot release long-press overlay");
+        controls.release(quick);
+        check(watched.isEmpty() && restarts[0] == 6, "drag cancellation releases the overlay");
+        controls.qualityMenu(full);
+        controls.qualityMenu(quick);
+        controls.release(full);
+        check(watched.equals(Set.of(quick)) && restarts[0] == 6, "ignore detach from previous menu");
+        controls.press(slider);
+        controls.release(quick);
+        check(controls.getHeld() && restarts[0] == 6, "still dragging a slider after menu close");
+        controls.release(slider);
+        check(watched.isEmpty() && restarts[0] == 7, "last simultaneous hold restarts once");
+        controls.qualityMenu(full);
+        controls.clear(false);
+        controls.release(full);
+        check(watched.isEmpty() && restarts[0] == 7, "leaving fragment cannot restart previous timer");
+        controls.qualityMenu(quick);
+        controls.clear(true);
+        controls.release(quick);
+        check(watched.isEmpty() && restarts[0] == 8, "plugin unload resumes a live page only once");
     }
 
     private static void testLyricsSlider() throws Throwable {

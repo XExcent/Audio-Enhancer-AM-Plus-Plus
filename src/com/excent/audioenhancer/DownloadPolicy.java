@@ -36,6 +36,20 @@ final class DownloadPolicy implements AutoCloseable {
         return Class.forName(name, false, runtime.getHostClassLoader());
     }
 
+    // Null means leave the entire download path to the host, not an explicitly empty order.
+    // Re-evaluate on each hook so changes to the route or output device take effect immediately.
+    private List<Mode> downloadOrder() {
+        Settings.Route snapshot = route.get();
+        boolean allowDolby;
+        try {
+            allowDolby = nativeDolbySupported.getAsBoolean();
+        } catch (Throwable ignored) {
+            allowDolby = false;
+        }
+        if (!allowDolby && snapshot.hasOnlyAtmosEnabled()) return null;
+        return snapshot.active(allowDolby);
+    }
+
     void install() throws Exception {
         HostResolver.DownloadSelectorTarget selector = resolver.resolveDownloadSelector();
         if (selector == null) {
@@ -50,20 +64,10 @@ final class DownloadPolicy implements AutoCloseable {
         Constructor<?> pair = type("kotlin.Pair").getConstructor(Object.class, Object.class);
 
         registrations.add(runtime.getHooks().intercept(selector.chooseMethod, true, chain -> {
+            List<Mode> order = downloadOrder();
+            if (order == null) return chain.proceed();
             Map<?, ?> offered = (Map<?, ?>) chain.getArg(1);
-            Settings.Route snapshot = route.get();
-            boolean allowDolby;
-            try {
-                allowDolby = nativeDolbySupported.getAsBoolean();
-            } catch (Throwable ignored) {
-                allowDolby = false;
-            }
-            // Preserve Apple Music native download behavior if the user's saved route only had
-            // Mode.ATMOS enabled and native Dolby is unavailable/unknown on this device.
-            if (!allowDolby && snapshot.hasOnlyAtmosEnabled()) {
-                return chain.proceed();
-            }
-            for (Mode tier : snapshot.active(allowDolby)) {
+            for (Mode tier : order) {
                 Object uri = null;
                 int bestRate = -1, bestBitrate = -1;
                 for (Map.Entry<?, ?> entry : offered.entrySet()) {
@@ -95,7 +99,7 @@ final class DownloadPolicy implements AutoCloseable {
         if (selector.qualityMethod != null) {
             registrations.add(runtime.getHooks().hook(selector.qualityMethod, true, new PluginHook() {
                 @Override public void before(PluginCall call) {
-                    call.returnResult(3);
+                    if (downloadOrder() != null) call.returnResult(3);
                 }
             }));
         }
@@ -105,7 +109,7 @@ final class DownloadPolicy implements AutoCloseable {
         if (flavor != null) {
             registrations.add(runtime.getHooks().hook(flavor.ctor, true, new PluginHook() {
                 @Override public void after(PluginCall call) throws Exception {
-                    if (call.getThrowable() != null) return;
+                    if (call.getThrowable() != null || downloadOrder() == null) return;
                     flavor.requestHls(call.getReceiver());
                 }
             }));

@@ -2,7 +2,7 @@
 
 为 Android 版 Apple Music 设置播放和下载的音质优先级，在播放器中临时切换音轨，或在歌词页单独调节人声与伴奏。
 
-**[下载 AudioEnhancer-1.5.4.zip](https://github.com/XExcent/Audio-Enhancer-AM-Plus-Plus/releases/download/v1.5.4/AudioEnhancer-1.5.4.zip)** · [更新日志](CHANGELOG.md) · [AM++ 宿主](https://github.com/Zennmn/AM-plus-plus/releases) · [反馈问题](https://github.com/XExcent/Audio-Enhancer-AM-Plus-Plus/issues)
+**[下载 AudioEnhancer-1.5.5.zip](https://github.com/XExcent/Audio-Enhancer-AM-Plus-Plus/releases/download/v1.5.5/AudioEnhancer-1.5.5.zip)** · [更新日志](CHANGELOG.md) · [AM++ 宿主](https://github.com/Zennmn/AM-plus-plus/releases) · [反馈问题](https://github.com/XExcent/Audio-Enhancer-AM-Plus-Plus/issues)
 
 > **需要 AM++ 1.7.4 或支持插件 SDK v2（`2/2` 与 Native `.so`）的更新版本。** 从 1.4.0 升级可直接覆盖导入，既有音质排序与功能开关继续生效；原「USB 音频输出」已调整为「音频输出」。
 
@@ -37,7 +37,7 @@
 
 ### 临时切换当前歌曲
 
-音质菜单可以单独启用。点按播放器中的音质标识查看候选音轨，或长按后滑到目标档位，松手切换。可另行开启「扩展音质标识」和「液态玻璃菜单」。
+音质菜单可以单独启用。歌词页上，点按或长按打开音质菜单（包括采样率子菜单）时，已显示的播放控件暂停自动隐藏。关闭整个菜单后重新计时，无需开启「其他设置」中的播放控件选项。点按播放器中的音质标识查看候选音轨，或长按后滑到目标档位，松手切换。可另行开启「扩展音质标识」和「液态玻璃菜单」。
 
 同一音质档位有多个采样率时，点按右侧箭头展开列表，再选目标采样率。长按操作时，滑到箭头上稍作停留，展开后滑到目标采样率再松手。列表只显示当前歌曲提供的音轨。
 
@@ -83,7 +83,7 @@ Windows 环境需要 JDK 21、Python 3、Android SDK 的 `platforms/android-37.0
 ```powershell
 $cache = Join-Path $HOME '.gradle/caches/modules-2/files-2.1'
 python build.py --sdk $env:ANDROID_HOME --gradle-cache $cache --output-dir build/dist
-python tests/run.py --sdk $env:ANDROID_HOME --gradle-cache $cache --plugin-zip build/dist/AudioEnhancer-1.5.4.zip
+python tests/run.py --sdk $env:ANDROID_HOME --gradle-cache $cache --plugin-zip build/dist/AudioEnhancer-1.5.5.zip
 ```
 
 可向测试命令追加以下参数。未提供 APK 时会跳过对应的实包检查。

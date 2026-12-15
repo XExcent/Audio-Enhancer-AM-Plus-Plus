@@ -291,6 +291,7 @@ internal class SingPipelineHooks(
             installFadeObserver(cl)
             installPlaybackControllerHooks(cl)
             installVocalControlLongPressHook(cl)
+            SingTabletBadgeGuard.install(runtime, hooks)
             installBadgeAvoidanceHooks(cl)
             badgeStateSub = SingBadgeState.addListener(Runnable {
                 val active = SingBadgeState.isSingBadgeAvoidanceActive

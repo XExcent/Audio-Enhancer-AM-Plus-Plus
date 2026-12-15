@@ -36,6 +36,7 @@ internal class MenuOverlayHost(
     @Volatile private var lastResolvedTier: MenuMaterialTier = MenuMaterialTier.UNAVAILABLE
     @Volatile private var lastLoggedMaterialReason: String? = null
 
+    @Volatile var lyricsTimer: LyricsControls? = null
     private var activeSession: Session? = null
     private var lifecycleCallbacks: Application.ActivityLifecycleCallbacks? = null
 
@@ -342,6 +343,9 @@ internal class MenuOverlayHost(
                 island.requestFocus()
             }
             registerBackCallback()
+            // Both press modes own this same island until the final exit animation ends.
+            // Its detach releases the hold even on immediate dismiss, rotation or cancellation.
+            if (!destroyed && activeSession === this) lyricsTimer?.holdQualityMenu(anchorView, island)
         }
 
         fun updateSnapshot(snapshot: MenuPlaybackSnapshot) {

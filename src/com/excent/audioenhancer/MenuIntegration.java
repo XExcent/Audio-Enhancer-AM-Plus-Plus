@@ -207,6 +207,10 @@ public final class MenuIntegration implements AutoCloseable {
         return overlayHost.getResolvedMaterialTier();
     }
 
+    void setLyricsTimer(LyricsControls timer) {
+        overlayHost.setLyricsTimer(timer);
+    }
+
     public boolean isMenuOpen() {
         return overlayHost.isOpen();
     }

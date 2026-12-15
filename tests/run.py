@@ -52,6 +52,8 @@ def verify_apk_contract(apk_path: Path, aapt2_path: Path, build=1626):
         "layout/player_progress_seek_bar",
         "layout/dialog_quality_disclosure",
     ]
+    if build == 1631:
+        required_resources += ["id/controls", "id/karaoke_badge"]
     res_dump = subprocess.check_output([str(aapt2_path), "dump", "resources", str(apk_path)], text=True, encoding="utf8", errors="replace")
     missing_res = [r for r in required_resources if f" {r}\n" not in res_dump and f" {r}\r\n" not in res_dump]
     if missing_res:
@@ -210,6 +212,7 @@ def verify_1631_members(apk_path: Path):
     play = app + "playback/"
     exo = "Lcom/google/android/exoplayer2/"
     control = app + "common/views/VocalAttenuationControl"
+    karaoke_gradient = app + "common/views/FullWidthAlphaGradientFlexboxLayout"
     fragment = app + "player/fragment/"
     holder = exo + "MediaPeriodHolder;"
     event = "Landroid/view/MotionEvent;"
@@ -219,7 +222,8 @@ def verify_1631_members(apk_path: Path):
         control + ";": {("setSliderFraction", "(F)V")},
         control + "$g;": {("onScroll", f"({event}{event}FF)Z"), ("onTouch", f"(Landroid/view/View;{event})Z")},
         fragment + "PlayerLyricsViewFragment;": {(name, "()V") for name in ("onPause", "onResume", "onDestroyView")}
-            | {("onHiddenChanged", "(Z)V")},
+            | {("onHiddenChanged", "(Z)V"), ("C2", f"({control}$d;)V")},
+        karaoke_gradient + "$a;": {("b", "([I[FLjava/lang/Float;)V")},
         fragment + "b;": {("P1", "()V"), ("b2", "()V")},
         fragment + "q;": {("onClick", "(Landroid/view/View;)V")},
         play + "controller/LocalMediaPlayerController;": {("setVocalAttenuationLevel", "(F)V"), ("setVocalAttenuationMode", "(I)V")},
@@ -237,6 +241,7 @@ def verify_1631_members(apk_path: Path):
         "Ldxf;": {("k", "()V")},
     }
     fields = {
+        control + "$d;": {(state, control + "$d;") for state in ("ON", "OFF")},
         control + "$g;": {("c", control + ";")},
         fragment + "PlayerLyricsViewFragment;": {("h1", "Landroid/widget/PopupWindow;")},
         fragment + "q;": {("a", fragment + "PlayerLyricsViewFragment;")},
@@ -245,6 +250,27 @@ def verify_1631_members(apk_path: Path):
         play + "player/ExoMediaPlayer;": {("playbackQueueId", "J"), ("playbackState", "I"), ("playWhenReady", "Z")},
         source: {("snapshotProvider", snapshot)},
     }
+    audio = exo + "audio/"
+    sink = audio + "DefaultAudioSink;"
+    cfg = audio + "DefaultAudioSink$Configuration;"
+    renderer = play + "renderer/SVAudioRendererV2;"
+    methods[renderer] |= {("initializeAudioSink", f"({exo}Format;)V"), ("render", "(JJ)V")}
+    methods[sink] = {("initialize", "(J)V"), ("handleBuffer", "(Ljava/nio/ByteBuffer;J)Z")}
+    methods[cfg] = {("<init>", f"(ZIIIIIIIZZ[{audio}AudioProcessor;)V"),
+                    ("buildAudioTrack", f"(Z{audio}AudioAttributes;I)Landroid/media/AudioTrack;"),
+                    ("canReuseAudioTrack", f"({cfg})Z")}
+    methods[audio + "AudioTrackPositionTracker;"] = {("setAudioTrack", "(Landroid/media/AudioTrack;III)V")}
+    methods[audio + "FloatResamplingAudioProcessor;"] = {("<init>", "()V")}
+    fields[renderer] = {("audioSink", audio + "AudioSink;"), ("isSoundCheckEnabled", "Z"),
+                        ("decoderOutputNumOfChannels", "I"), ("decoderOutputSampleRate", "I"),
+                        ("decoderOutputBitsPerChannel", "I")}
+    fields[exo + "Format;"] = {("sampleMimeType", "Ljava/lang/String;"), ("bitDepth", "I"),
+                              ("encoderDelay", "I"), ("encoderPadding", "I")}
+    fields[sink] = {("configuration", cfg), ("pendingConfiguration", cfg),
+                    ("volume", "F"), ("tunneling", "Z")}
+    fields[cfg] = {("isInputPcm", "Z"), ("availableAudioProcessors", "[" + audio + "AudioProcessor;")} | {
+        (key, "I") for key in ("inputPcmFrameSize", "inputSampleRate", "outputPcmFrameSize",
+                               "outputSampleRate", "outputChannelConfig", "outputEncoding")}
     found_methods, found_fields = {}, {}
     with zipfile.ZipFile(apk_path) as apk:
         for name in apk.namelist():
@@ -263,7 +289,72 @@ def verify_1631_members(apk_path: Path):
                 raise AssertionError(f"1631 missing {cls} {missing}")
     if not any(name == "<init>" and proto.endswith(snapshot + ")V") for name, proto in found_methods.get(source, ())):
         raise AssertionError("1631 queue source constructor snapshot provider missing")
-    print("    1631 lyrics, Sing, transitions, playback, download and player badge signatures verified.")
+    print("    1631 lyrics, Sing, transitions, playback, download, pure PCM and player badge signatures verified.")
+
+
+def verify_1635_sing_tablet_badge(apk_path: Path, aapt2_path: Path):
+    """Verify only the host surface used by the tablet Sing fix, not the full plugin."""
+    def dump(what, *extra):
+        return subprocess.check_output(
+            [str(aapt2_path), "dump", what, str(apk_path), *extra], text=True, encoding="utf8")
+
+    if "package: name='com.apple.android.music' versionCode='1635' versionName='7.1.0'" not in dump("badging"):
+        raise AssertionError("Expected Apple Music 7.1.0 (1635) base APK")
+
+    app = "Lcom/apple/android/music/"
+    state = app + "common/views/VocalAttenuationControl$d;"
+    badge = app + "common/views/FullWidthAlphaGradientFlexboxLayout"
+    methods = {
+        app + "player/fragment/PlayerLyricsViewFragment;": {("C2", f"({state})V")},
+        badge + "$a;": {("b", "([I[FLjava/lang/Float;)V")},
+        "Landroidx/fragment/app/g;": {("getId", "()I"), ("getView", "()Landroid/view/View;")},
+    }
+    declared, fields, parents = {}, {}, {}
+    with zipfile.ZipFile(apk_path) as apk:
+        for name in apk.namelist():
+            if re.fullmatch(r"classes\d*\.dex", name):
+                _, supers, _, dm, df, *_ = parse_dex(apk.read(name))
+                declared.update(dm)
+                fields.update(df)
+                parents.update(supers)
+    for owner, expected in methods.items():
+        missing = expected - declared.get(owner, set())
+        if missing:
+            raise AssertionError(f"1635 missing {owner} {missing}")
+    if (parents.get(state) != "Ljava/lang/Enum;"
+            or not {("OFF", state), ("ON", state)} <= fields.get(state, set())):
+        raise AssertionError("1635 missing expected Sing state enum")
+
+    resources = {name: addr for addr, name in re.findall(r"resource (0x[\da-f]+) (\S+)", dump("resources"))}
+
+    def xml(name):
+        # (indentation, element name, android:id reference, include-layout reference).
+        elements = []
+        for line in dump("xmltree", "--file", f"res/layout/{name}.xml").splitlines():
+            if match := re.match(r"(\s*)E:\s+(\S+)", line):
+                elements.append([len(match[1]), match[2], "", ""])
+            elif elements and (match := re.search(r"\bandroid:id\(0x010100d0\)=@(0x[\da-f]+)", line)) is not None:
+                elements[-1][2] = match[1]
+            elif elements and (match := re.search(r"\bA: layout=@(0x[\da-f]+)", line)) is not None:
+                elements[-1][3] = match[1]
+        return elements
+
+    def find(elements, name, res):
+        expected = resources[res]
+        return next(i for i, e in enumerate(elements) if e[1] == name and e[2] == expected)
+
+    sheet = xml("fragment_player_lyrics_sheet")
+    controls = find(sheet, "FrameLayout", "id/controls")
+    control = find(sheet, "com.apple.android.music.common.views.VocalAttenuationControl", "id/vocal_ctrl")
+    if sheet[controls][0] != sheet[control][0]:
+        raise AssertionError("1635 mic must remain outside the hidden controls")
+    if sheet[controls + 1][1:] != ["include", resources["id/player_controls"], resources["layout/constraint_player_media_controls"]]:
+        raise AssertionError("1635 controls no longer include the expected media controls")
+    if not any(e[1:] == ["include", resources["id/seek_bar_controls"], resources["layout/player_progress_seek_bar"]]
+               for e in xml("constraint_player_media_controls")):
+        raise AssertionError("1635 media controls missing the included progress layout")
+    find(xml("player_progress_seek_bar"), "com.apple.android.music.common.views.FullWidthAlphaGradientFlexboxLayout", "id/karaoke_badge")
+    print("    1635 focused Sing tablet badge DEX and layout contract verified.")
 
 
 def build_synthetic_1629_apk(out: Path, javac_exe: str, java_exe: str, d8_jar: Path, android_jar: Path, kotlin_jars: list[Path]):
@@ -752,6 +843,7 @@ def main():
     parser.add_argument("--jdk-bin", type=Path, default=None)
     parser.add_argument("--apk", type=Path, default=None)
     parser.add_argument("--apk-1631", type=Path, help="Apple Music 7.1.0-beta (1631) original base APK")
+    parser.add_argument("--apk-1635", type=Path, help="Apple Music 7.1.0 (1635) base APK for the focused Sing tablet guard checks")
     parser.add_argument("--backdrop-host-jar", type=Path, default=None)
     parser.add_argument("--plugin-zip", type=Path, default=None)
     parser.add_argument("--ampp-apk", action="append", type=Path, default=[])
@@ -760,6 +852,8 @@ def main():
     repo = Path(__file__).resolve().parent.parent
     jdk_bin = args.jdk_bin or Path(shutil.which("javac")).parent
     java_exe = str(jdk_bin / ("java.exe" if os.name == "nt" else "java"))
+    subprocess.run([sys.executable, str(repo / "tests/sing_tablet_badge.py"),
+                    "--jdk-bin", str(jdk_bin)], check=True)
     javac_exe = str(jdk_bin / ("javac.exe" if os.name == "nt" else "javac"))
 
     with tempfile.TemporaryDirectory(prefix="audioenhancer-menu-verify-") as tmp:
@@ -933,6 +1027,22 @@ def main():
         for suite in ("SettingsChecks", "StreamSelectionChecks", "NativeQualityPageChecks", "UsbOutputChecks", "SingChecks", "DolbyCapabilityChecks"):
             run_java(["-cp", run_cp, "com.excent.audioenhancer." + suite], suite)
 
+        # Isolate synthetic Exo/AudioTrack doubles: they must never shadow the normal suites or the ZIP.
+        pure = out / "pure-classes"
+        pure.mkdir()
+        subprocess.run([javac_exe, "--release", "21", "-encoding", "UTF-8", "-cp", run_cp, "-d", str(pure),
+                        *map(str, sorted((repo / "tests/pure").rglob("*.java")))], check=True)
+        run_java(["-cp", str(pure) + os.pathsep + run_cp,
+                  "com.excent.audioenhancer.PureDecoderChecks"], "pure-decoder")
+
+        # JNI and Android USB stand-ins belong only to this controller/volume-worker regression.
+        drain = out / "usb-drain-classes"
+        drain.mkdir()
+        subprocess.run([javac_exe, "--release", "21", "-encoding", "UTF-8", "-cp", run_cp, "-d", str(drain),
+                        *map(str, sorted((repo / "tests/usb_drain").glob("*.java")))], check=True)
+        run_java(["-cp", str(drain) + os.pathsep + run_cp,
+                  "com.excent.audioenhancer.UsbDrainChecks"], "usb-drain")
+
         d8_jar = args.sdk / "build-tools/37.0.0/lib/d8.jar"
         kotlin_jars = [f for f in refs if "kotlin-stdlib" in f.name]
         synth_apk, synth_classes = build_synthetic_1629_apk(out, javac_exe, java_exe, d8_jar, android, kotlin_jars)
@@ -949,6 +1059,8 @@ def main():
             verify_apk_contract(args.apk, aapt2)
         if args.apk_1631:
             verify_apk_contract(args.apk_1631, aapt2, 1631)
+        if args.apk_1635:
+            verify_1635_sing_tablet_badge(args.apk_1635, aapt2)
 
         manifest_ver = json.loads((repo / "plugin.json").read_text(encoding="utf8"))["versionName"]
         cand_zip = repo / f"AudioEnhancer-{manifest_ver}.zip"

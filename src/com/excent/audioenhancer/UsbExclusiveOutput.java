@@ -26,7 +26,7 @@ import java.util.function.Consumer;
  * Intercepts AudioTrack construction, PCM writes, transport controls, hardware clock queries, and
  * volume when USB Exclusive UAC 1.0/2.0 direct output is enabled, bypassing Android SRC.
  */
-final class UsbExclusiveOutput implements UsbOutput {
+final class UsbExclusiveOutput implements UsbOutput, UsbPureDecoder.Target {
     private static final class BuilderState {
         AudioAttributes attributes;
         AudioFormat format;
@@ -47,6 +47,8 @@ final class UsbExclusiveOutput implements UsbOutput {
         private ByteBuffer prefill;
         final int frameBytes;
         volatile boolean retired;
+        volatile UsbPurePath pure;
+        volatile String pureReason;
 
         VirtualSession(int sampleRate, int channels, int encoding) {
             this.sampleRate = sampleRate;
@@ -118,6 +120,8 @@ final class UsbExclusiveOutput implements UsbOutput {
     private volatile UsbExclusiveConfig config;
     private volatile boolean enabled, closed;
     private boolean hookFailed;
+    private volatile UsbPureDecoder pureDecoder;
+    private volatile String pureFailure, pureFallback;
 
     UsbExclusiveOutput(PluginContext runtime, UsbExclusiveConfig.Store configStore) {
         this.runtime = runtime;
@@ -140,17 +144,61 @@ final class UsbExclusiveOutput implements UsbOutput {
         return config;
     }
 
-    boolean updateConfig(UsbExclusiveConfig next) {
+    synchronized boolean updateConfig(UsbExclusiveConfig next) {
         if (next == null) return false;
         try {
             configStore.write(next);
+            UsbExclusiveConfig previous = config;
             config = next;
-            devices.syncLiveHardwareVolume(next.hardwareVolume);
+            if (next.pureDecoder != previous.pureDecoder) {
+                pureFallback = null;
+                // Do not remove a playing track's clock hook or reopen its stream on a setting change.
+                if (next.pureDecoder && enabled && !hookFailed) attachPure();
+            }
+            if (previous.hardwareVolume != next.hardwareVolume) {
+                if (!next.hardwareVolume) {
+                    synchronized (sessions) {
+                        for (VirtualSession s : sessions.values()) {
+                            if (s.pure != null) s.pure.reject("已关闭 DAC 硬件音量直控");
+                        }
+                    }
+                }
+                devices.syncLiveHardwareVolume(next.hardwareVolume);
+            }
             refresh();
             return true;
         } catch (Exception | LinkageError error) {
             runtime.log("Failed to save USB exclusive config", error);
             return false;
+        }
+    }
+
+    @Override public boolean requested() {
+        return enabled && !closed && config.pureDecoder && pureDecoder != null;
+    }
+
+    @Override public boolean wantsHardware() { return config.hardwareVolume; }
+    @Override public int deviceId(int rate) { return devices.pureDeviceId(rate); }
+    @Override public VirtualSession lookup(AudioTrack track) { return sessions.get(track); }
+
+    @Override public void fallback(String reason) {
+        pureFallback = reason;
+        devices.notifyStateChanged();
+    }
+
+    private void attachPure() {
+        if (pureDecoder != null || !config.pureDecoder || !devices.isUsbHostAvailable()) return;
+        if (Build.VERSION.SDK_INT < 31) {
+            pureFailure = "需要 Android 12 或更高版本";
+            return;
+        }
+        try {
+            pureDecoder = new UsbPureDecoder(runtime, this);
+            pureFailure = null;
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
+            // This optional path must never disable standard USB output.
+            pureFailure = "仅支持 Apple Music 1631，或当前宿主接口不匹配";
+            runtime.log("USB integer PCM experiment unavailable", error);
         }
     }
 
@@ -192,6 +240,7 @@ final class UsbExclusiveOutput implements UsbOutput {
             deoptimizeHotTargets();
             installCreationHooks();
             installMethodInterceptors();
+            attachPure();
         } catch (Exception | LinkageError error) {
             runtime.log("USB exclusive hook setup failed", error);
             detachHooks();
@@ -201,6 +250,13 @@ final class UsbExclusiveOutput implements UsbOutput {
 
     private void detachHooks() {
         hookFailed = false;
+        UsbPureDecoder pure = pureDecoder;
+        pureDecoder = null;
+        pureFailure = pureFallback = null;
+        if (pure != null) {
+            try { pure.close(); }
+            catch (RuntimeException error) { runtime.log("USB integer PCM hook cleanup failed", error); }
+        }
         try {
             hooks.close();
         } catch (RuntimeException error) {
@@ -389,6 +445,7 @@ final class UsbExclusiveOutput implements UsbOutput {
                         s.playState = AudioTrack.PLAYSTATE_PAUSED;
                         UsbAudioDeviceController.ActiveStream stream = s.stream;
                         if (stream != null) devices.pause(stream);
+                        if (s.pure != null) devices.notifyStateChanged();
                     }
                     return null;
                 }));
@@ -450,6 +507,7 @@ final class UsbExclusiveOutput implements UsbOutput {
                     if (stream == null || stream.released.get()) return 0;
                     long[] snap = new long[5];
                     UsbNativeBridge.nativeGetClockSnapshot(stream.nativeHandle, snap);
+                    noteTransfer(stream, snap[0]);
                     return (int) snap[0];
                 }));
 
@@ -465,6 +523,7 @@ final class UsbExclusiveOutput implements UsbOutput {
                     long[] snap = new long[5];
                     UsbNativeBridge.nativeGetClockSnapshot(stream.nativeHandle, snap);
                     if (snap[1] <= 0) return Boolean.FALSE;
+                    noteTransfer(stream, snap[1]);
                     AudioTimestamp ts = (AudioTimestamp) arg;
                     ts.framePosition = snap[1];
                     ts.nanoTime = snap[2];
@@ -490,6 +549,7 @@ final class UsbExclusiveOutput implements UsbOutput {
                     if (s == null) return chain.proceed();
                     Object arg = chain.getArg(0);
                     float gain = arg instanceof Float ? (Float) arg : 1.0f;
+                    if (s.pure != null && s.pure.playerGain(gain, gain)) devices.notifyStateChanged();
                     s.gain = gain;
                     UsbAudioDeviceController.ActiveStream stream = s.stream;
                     if (stream != null) UsbNativeBridge.nativeSetSoftwareGain(stream.nativeHandle, gain);
@@ -504,6 +564,11 @@ final class UsbExclusiveOutput implements UsbOutput {
                     float left = chain.getArg(0) instanceof Float ? (Float) chain.getArg(0) : 1.0f;
                     float right = chain.getArg(1) instanceof Float ? (Float) chain.getArg(1) : 1.0f;
                     float gain = 0.5f * (left + right);
+                    if (s.pure != null) {
+                        // The native engine exposes only a common multiplier: never boost a muted side.
+                        if (s.pure.playerGain(left, right)) devices.notifyStateChanged();
+                        gain = Math.min(left, right);
+                    }
                     s.gain = gain;
                     UsbAudioDeviceController.ActiveStream stream = s.stream;
                     if (stream != null) UsbNativeBridge.nativeSetSoftwareGain(stream.nativeHandle, gain);
@@ -538,7 +603,8 @@ final class UsbExclusiveOutput implements UsbOutput {
         ByteBuffer src = (ByteBuffer) a0;
         int requested = Math.min((Integer) a1, src.remaining());
         if (requested <= 0) return 0;
-        if (requested < s.frameBytes) return AudioTrack.ERROR_BAD_VALUE;
+        if (requested < s.frameBytes || (s.pure != null && requested % s.frameBytes != 0))
+            return AudioTrack.ERROR_BAD_VALUE;
         if (s.stream == null && s.playState != AudioTrack.PLAYSTATE_PLAYING) {
             int staged = s.stageBeforePlay(src, requested);
             if (staged != -1) return staged;
@@ -577,6 +643,7 @@ final class UsbExclusiveOutput implements UsbOutput {
                             stream.nativeHandle, copy, 0, copy.remaining(), s.encoding, blocking);
                 }
             }
+            if (written < 0 && s.pure != null) devices.onStreamFailure(stream);
             if (written > 0) {
                 src.position(Math.min(src.limit(), pos + written));
             }
@@ -601,7 +668,8 @@ final class UsbExclusiveOutput implements UsbOutput {
         int offset = (Integer) a1;
         int length = (Integer) a2;
         if (length == 0) return 0;
-        if (offset < 0 || length < s.frameBytes || offset > arr.length - length) return AudioTrack.ERROR_BAD_VALUE;
+        if (offset < 0 || length < s.frameBytes || offset > arr.length - length
+                || (s.pure != null && length % s.frameBytes != 0)) return AudioTrack.ERROR_BAD_VALUE;
         if (s.stream == null && s.playState != AudioTrack.PLAYSTATE_PLAYING) {
             int staged = s.stageBeforePlay(ByteBuffer.wrap(arr, offset, length), length);
             if (staged != -1) return staged;
@@ -624,9 +692,11 @@ final class UsbExclusiveOutput implements UsbOutput {
                 devices.onStreamFailure(stream);
                 return AudioTrack.ERROR_DEAD_OBJECT;
             }
-            return UsbNativeBridge.nativeWriteArray(
+            int written = UsbNativeBridge.nativeWriteArray(
                     stream.nativeHandle, arr, offset, length, s.encoding,
                     chain.getArgs().length == 3 || (Integer) chain.getArg(3) == AudioTrack.WRITE_BLOCKING);
+            if (written < 0 && s.pure != null) devices.onStreamFailure(stream);
+            return written;
         } finally {
             writing.remove();
         }
@@ -658,29 +728,62 @@ final class UsbExclusiveOutput implements UsbOutput {
             if (s.stream != null) return s.stream;
             UsbAudioDeviceController.ActiveStream opened;
             try {
-                opened = devices.openStream(s.sampleRate, s.channels, s.encoding, config);
+                opened = devices.openStream(s.sampleRate, s.channels, s.encoding, config, s.pure);
             } catch (UsbAudioDeviceController.Busy busy) {
                 // Another deck still owns the DAC. Let ExoPlayer retry without
                 // consuming PCM, opening Android output or closing the first deck.
                 return null;
             }
             if (opened == null) {
+                if (s.pure != null) {
+                    // A preloaded deck may already have accepted audio. Do not replay that data
+                    // to a speaker, reopen another device, or let a later write continue the tail.
+                    s.retired = true;
+                    s.takePrefill();
+                    fallback(UsbPurePath.DISCONNECTED);
+                    return null;
+                }
                 s.fallbackToAndroid = true;
                 return null;
             }
             s.stream = opened;
+            if (s.pure != null) s.pure.playerGain(s.gain, s.gain);
             UsbNativeBridge.nativeSetSoftwareGain(opened.nativeHandle, s.gain);
             ByteBuffer staged = s.takePrefill();
             if (staged != null && staged.hasRemaining()) {
                 int bytes = staged.remaining();
                 if (UsbNativeBridge.nativeWriteDirect(opened.nativeHandle, staged, 0, bytes, s.encoding, false) != bytes) {
-                    devices.releaseStream(opened);
+                    if (s.pure != null) devices.onStreamFailure(opened);
+                    else devices.releaseStream(opened);
                     return opened; // subsequent write reports ERROR_DEAD_OBJECT
                 }
             }
             if (s.playState == AudioTrack.PLAYSTATE_PLAYING) devices.play(opened);
             return opened;
         }
+    }
+
+    private void noteTransfer(UsbAudioDeviceController.ActiveStream stream, long frames) {
+        if (stream.pure != null && !stream.transferred && frames > 0) {
+            stream.transferred = true;
+            devices.notifyStateChanged();
+        }
+    }
+
+    private String pureDetail(VirtualSession s, UsbAudioDeviceController.ActiveStream stream) {
+        UsbPurePath route = s == null ? null : s.pure;
+        if (route == null) {
+            if (!config.pureDecoder) return "";
+            String reason = pureFailure != null ? pureFailure : s != null ? s.pureReason : pureFallback;
+            if (reason == null && !config.hardwareVolume) reason = "未开启 DAC 硬件音量直控";
+            return reason == null ? "等待新建兼容音轨" : "未生效：" + reason;
+        }
+        if (stream == null || stream.released.get() || s.retired) return UsbPurePath.DISCONNECTED;
+        UsbVolume.View volume = stream.volume;
+        boolean verified = volume != null && !volume.muted && stream.hardwareVolumeActive
+                && stream.systemGain == 1f && s.gain == 1f && config.hardwareVolume;
+        return route.status(s.playState == AudioTrack.PLAYSTATE_PLAYING, verified,
+                stream.transferred, config.pureDecoder);
     }
 
     private void refresh() {
@@ -710,10 +813,14 @@ final class UsbExclusiveOutput implements UsbOutput {
                     (playing.playState == AudioTrack.PLAYSTATE_PAUSED ? "独占已暂停 · " : "独占直出中 · ")
                             + stream.deviceName + " (" + uacTag + ") · "
                             + stream.sampleRate + " Hz / " + stream.targetBits + "-bit"
-                            + fbNote + volNote + underrunNote, volume));
+                            + fbNote + volNote + underrunNote, volume, pureDetail(playing, stream)));
             return;
         }
 
+        if (playing != null && playing.pure != null && stream != null) {
+            observers.publish(new UsbOutput.Status(false, UsbPurePath.DISCONNECTED, null, UsbPurePath.DISCONNECTED));
+            return;
+        }
         UsbAudioDeviceController.DeviceSnapshot snap = devices.snapshot();
         if (!snap.hasDevice) {
             observers.publish(new UsbOutput.Status(false, "未检测到 USB 音频设备，请插入小尾巴或 DAC"));
@@ -742,7 +849,7 @@ final class UsbExclusiveOutput implements UsbOutput {
 
         String failure = devices.lastOpenError;
         if (failure != null) {
-            observers.publish(new UsbOutput.Status(true, failure));
+            observers.publish(new UsbOutput.Status(true, failure, null, pureDetail(null, null)));
             return;
         }
         String caps = snap.maxRateHz > 0
@@ -750,7 +857,8 @@ final class UsbExclusiveOutput implements UsbOutput {
                         snap.uacVersion, snap.maxRateHz, snap.maxBits)
                 : "";
         observers.publish(new UsbOutput.Status(true,
-                "已就绪 · " + snap.productName + caps + "，下次播放或切歌时进入 USB 独占直出"));
+                "已就绪 · " + snap.productName + caps + "，下次播放或切歌时进入 USB 独占直出",
+                null, pureDetail(null, null)));
     }
 
     private VirtualSession findPlayingSession() {

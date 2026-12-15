@@ -91,6 +91,9 @@ final class UsbAudioDeviceController implements AutoCloseable {
         UsbVolume volumeState;
         UsbAudioDescriptorParser.FeatureUnitInfo playbackUnit;
         volatile boolean hardwareVolumeActive;
+        volatile float systemGain;
+        UsbPurePath pure;
+        volatile boolean transferred;
         final int bufferDurationMs;
         final long nativeHandle;
         final AtomicBoolean released = new AtomicBoolean();
@@ -372,6 +375,18 @@ final class UsbAudioDeviceController implements AutoCloseable {
                 cached.profile, cached.clockRates, sampleRate, channels, bits) != null;
     }
 
+    // Preflight only: actual rate, endpoint and gain are checked again before reporting active.
+    int pureDeviceId(int rate) {
+        if (closed || usbManager == null || !UsbNativeBridge.ensureLoaded()) return -1;
+        UsbDevice dev = findPrimaryUsbAudioDevice();
+        if (dev == null || !usbManager.hasPermission(dev)) return -1;
+        CachedDevice cached = ensureProbed(dev);
+        if (cached == null || cached.profile == null) return -1;
+        UsbAudioDescriptorParser.StreamingAltSetting alt = UsbAudioDescriptorParser.selectBestAltSetting(
+                cached.profile, cached.clockRates, rate, 2, 24);
+        return UsbPurePath.suitable(alt) ? dev.getDeviceId() : -1;
+    }
+
     private CachedDevice ensureProbed(UsbDevice dev) {
         synchronized (stateLock) {
             CachedDevice existing = probedCache.get(dev.getDeviceId());
@@ -419,7 +434,8 @@ final class UsbAudioDeviceController implements AutoCloseable {
         }
     }
 
-    ActiveStream openStream(int sampleRate, int channels, int sourceEncoding, UsbExclusiveConfig config) throws Busy {
+    ActiveStream openStream(int sampleRate, int channels, int sourceEncoding, UsbExclusiveConfig config,
+                            UsbPurePath pure) throws Busy {
         if (closed || !UsbNativeBridge.ensureLoaded()) return null;
         int srcBits = UsbAudioDescriptorParser.sourceBitDepth(sourceEncoding);
         if (srcBits <= 0) return null;
@@ -438,6 +454,8 @@ final class UsbAudioDeviceController implements AutoCloseable {
                 UsbAudioDescriptorParser.selectBestAltSetting(
                         cached.profile, cached.clockRates, sampleRate, channels, srcBits);
         if (alt == null) return null;
+        if (pure != null && (!UsbPurePath.suitable(alt) || !pure.matches(dev.getDeviceId(),
+                sampleRate, channels, alt.bitResolution, sourceEncoding))) return null;
 
         UsbExclusiveConfig effectiveCfg = config != null ? config : UsbExclusiveConfig.defaults();
         synchronized (stateLock) {
@@ -448,7 +466,9 @@ final class UsbAudioDeviceController implements AutoCloseable {
                 openConnection = usbManager.openDevice(dev);
                 if (openConnection == null) return null;
                 openDeviceId = dev.getDeviceId();
-                return startStreamLocked(dev, cached, alt, sampleRate, sourceEncoding, effectiveCfg);
+                ActiveStream stream = startStreamLocked(dev, cached, alt, sampleRate, sourceEncoding, effectiveCfg);
+                if (stream != null) stream.pure = pure;
+                return stream;
             } catch (RuntimeException | LinkageError error) {
                 runtime.log("USB exclusive setup failed", error);
                 return null;
@@ -457,7 +477,8 @@ final class UsbAudioDeviceController implements AutoCloseable {
                     releaseClaimedInterfacesLocked();
                     closeConnectionLocked();
                     releaseWakeLockLocked();
-                    if (lastOpenError == null) lastOpenError = "USB 独占启动失败，已回退系统输出";
+                    if (pure != null) lastOpenError = "USB 直出启动失败，请检查 DAC 后重新播放";
+                    else if (lastOpenError == null) lastOpenError = "USB 独占启动失败，已回退系统输出";
                     notifyStateChanged();
                 }
             }
@@ -563,11 +584,15 @@ final class UsbAudioDeviceController implements AutoCloseable {
     void releaseStream(ActiveStream stream, boolean stop) {
         synchronized (stateLock) {
             if (stream == null || activeStream != stream) return;
-            if (stop && !stream.released.get()) {
-                volumes.stop();
-                UsbNativeBridge.nativeStop(stream.nativeHandle);
+            try {
+                // MODE_STREAM stop drains; pause/flush, release and route loss discard.
+                // USB applies system gain at packet submission, not at ring write time.
+                if (stop && !closed && volumes.freezeForDrain(stream)) {
+                    UsbNativeBridge.nativeStop(stream.nativeHandle);
+                }
+            } finally {
+                closeActiveLocked(); // mute only after drain, even on an interrupted stop
             }
-            closeActiveLocked();
         }
         notifyStateChanged();
     }
@@ -727,7 +752,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
         return false;
     }
 
-    private void notifyStateChanged() {
+    void notifyStateChanged() {
         if (onStateChanged != null && !closed) {
             main.post(onStateChanged);
         }

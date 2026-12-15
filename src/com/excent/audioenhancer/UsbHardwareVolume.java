@@ -9,6 +9,7 @@ final class UsbHardwareVolume {
     }
 
     private static final int VOLUME = 2 << 8;
+    private static final long VERIFY_INTERVAL_NS = 1_000_000_000L;
     private final Control control;
     private final boolean uac2;
     private final int index, first, last;
@@ -16,6 +17,7 @@ final class UsbHardwareVolume {
     private boolean failed;
     private Integer applied;
     private float residual = 1f;
+    private long lastVerifiedAt;
 
     float residualGain() { return residual; }
 
@@ -59,13 +61,29 @@ final class UsbHardwareVolume {
         return true;
     }
 
-    private boolean setAndVerify(int channel, int raw) {
+    private boolean setAndVerify(int channel, int raw, boolean write) {
         int value = VOLUME | channel;
         byte[] pair = {(byte) raw, (byte) (raw >> 8)};
-        if (control.transfer(false, 1, value, index, pair) != 2) return false;
+        if (write && control.transfer(false, 1, value, index, pair) != 2) return false;
         byte[] check = new byte[2];
         return control.transfer(true, uac2 ? 1 : 0x81, value, index, check) == 2
                 && signed(check, 0) == raw;
+    }
+
+    boolean verificationDue() {
+        return !failed && applied != null && System.nanoTime() - lastVerifiedAt >= VERIFY_INTERVAL_NS;
+    }
+
+    /** Do not rewrite a level the DAC changed itself. Demote even on short readback. */
+    boolean verifyCurrent() {
+        if (failed || applied == null) return false;
+        failed = true;
+        for (int ch = first; ch <= last; ch++) {
+            if (!setAndVerify(ch, applied, false)) return false;
+        }
+        lastVerifiedAt = System.nanoTime();
+        failed = false;
+        return true;
     }
 
     /** No master unmute commands: system mute is an immediate digital zero, not a DAC override. */
@@ -85,14 +103,16 @@ final class UsbHardwareVolume {
         // mode switch. The next in-range step can return to pure hardware.
         int raw = min + (Math.max(min, Math.min(max, target)) - min) / step * step;
         if (raw == Short.MIN_VALUE) return null;
-        if (applied == null || raw != applied) {
-            for (int ch = first; ch <= last; ch++) {
-                if (!setAndVerify(ch, raw)) return null;
-            }
-            applied = raw;
+        // Coalesce writes, not verification: returning from software mode or mute
+        // may request the same step after the device has changed its own setting.
+        boolean write = applied == null || raw != applied;
+        for (int ch = first; ch <= last; ch++) {
+            if (!setAndVerify(ch, raw, write)) return null;
         }
+        applied = raw;
         residual = target >= min ? 1f
                 : (float) Math.min(1.0, ratio * ratio / Math.pow(10.0, raw / (256.0 * 20)));
+        lastVerifiedAt = System.nanoTime();
         failed = false;
         return UsbAudioDescriptorParser.UsbVolumeMath.uacRawToDbString(raw);
     }
