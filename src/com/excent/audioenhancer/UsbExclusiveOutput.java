@@ -15,6 +15,7 @@ import dev.amenhancer.plugin.api.PluginObservation;
 import dev.amenhancer.plugin.api.PluginObserver;
 
 import java.lang.reflect.Method;
+import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import android.os.Build;
 import java.util.Collections;
@@ -348,9 +349,35 @@ final class UsbExclusiveOutput implements UsbOutput {
                 }));
     }
 
+    // ExoPlayer normally smooths AudioTrack samples against elapsed time. That
+    // estimate can keep moving while a USB transfer is stalled. Keep the sink's
+    // own media offset, speed mapping, and end-of-stream clock intact.
+    private void installUsbClock(PluginHooks ph, int priority) {
+        try {
+            Class<?> tracker = runtime.getHostClassLoader().loadClass(
+                    "com.google.android.exoplayer2.audio.AudioTrackPositionTracker");
+            Field track = tracker.getDeclaredField("audioTrack");
+            Method position = tracker.getDeclaredMethod("getCurrentPositionUs", boolean.class);
+            if (track.getType() != AudioTrack.class || position.getReturnType() != long.class) return;
+            track.setAccessible(true);
+            hooks.add(ph.intercept(position, priority, false, chain -> {
+                VirtualSession session = activeSession(track.get(chain.getThisObject()));
+                if (session == null || session.playState == AudioTrack.PLAYSTATE_STOPPED)
+                    return chain.proceed();
+                UsbAudioDeviceController.ActiveStream stream = session.stream;
+                if (stream == null) return 0L;
+                if (stream.retiring || stream.released.get()) return chain.proceed();
+                return stream.positionUs();
+            }));
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
+            runtime.log("USB clock using AudioTrack playback head", e);
+        }
+    }
+
     private void installMethodInterceptors() throws NoSuchMethodException {
         PluginHooks ph = runtime.getHooks();
         int prio = PluginHooks.PRIORITY_HIGH;
+        installUsbClock(ph, prio);
 
         hooks.add(ph.intercept(AudioTrack.class.getDeclaredMethod("play"), prio, false, chain -> {
             VirtualSession s = activeSession(chain.getThisObject());
@@ -501,9 +528,8 @@ final class UsbExclusiveOutput implements UsbOutput {
             hooks.add(ph.intercept(getLatency, prio, false, chain -> {
                 VirtualSession s = activeSession(chain.getThisObject());
                 if (s == null) return chain.proceed();
-                UsbAudioDeviceController.ActiveStream stream = s.stream;
-                if (stream == null || stream.released.get()) return 0;
-                return stream.latencyMs();
+                // Do not subtract the unsent USB queue a second time.
+                return 0;
             }));
         } catch (NoSuchMethodException ignored) {}
     }

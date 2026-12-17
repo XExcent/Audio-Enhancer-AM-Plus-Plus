@@ -213,9 +213,15 @@ class NeriSession {
         lastUnderrunBytes = bytes;
     }
     int underruns() { return count; }
-    int latencyMs() {
-        long h = handle;
-        return h == 0 || !ready || released.get() ? 0 :
-                (int) Math.min(Integer.MAX_VALUE, USB.queuedPlayerFrames(h) * 1000L / sampleRate);
+    long positionUs() {
+        // Only confirmed transfers count. The ring and outstanding packets are
+        // already excluded from head(), including while a new DAC is opening.
+        long frames = head();
+        return frames / sampleRate * 1_000_000L + frames % sampleRate * 1_000_000L / sampleRate;
+    }
+
+    boolean compatibleWith(NeriSession next) {
+        return next.sampleRate == sampleRate && next.channels == channels
+                && next.sourceEncoding == sourceEncoding;
     }
 }

@@ -230,7 +230,7 @@ internal class SingPipelineHooks(
             null
         }
     }
-    private val sinkSingState = Collections.synchronizedMap(WeakHashMap<Any, Boolean>())
+    private val sinkSingState = Collections.synchronizedMap(WeakHashMap<Any, WeakReference<Any>>())
     private val trackedBadges = Collections.synchronizedMap(WeakHashMap<View, TrackedBadgeViews>())
     private val sinkProxies = Collections.synchronizedMap(WeakHashMap<Any, SingProxyAudioProcessor>())
     private val allProxyHolders = Collections.synchronizedList(ArrayList<WeakReference<SingProxyAudioProcessor>>())
@@ -415,14 +415,38 @@ internal class SingPipelineHooks(
         }
     }
 
+    // Direct float PCM bypasses processBuffers entirely in the host. Give this
+    // sink a private, processing-enabled configuration with the same layout.
+    // Never run the stale integer processors from the previous song on floats.
+    private fun floatConfiguration(cfg: Any, type: Class<*>, spec: IntArray): Any? {
+        if (getField(cfg, "isInputPcm") != true || spec[1] != 2 ||
+            spec[2] != PcmOutput.ENCODING_PCM_FLOAT || getField(cfg, "inputPcmFrameSize") != 8 ||
+            getField(cfg, "outputPcmFrameSize") != 8 || getField(cfg, "inputSampleRate") != spec[0] ||
+            getField(cfg, "outputChannelConfig") != 12 || getField(cfg, "canApplyPlaybackParameters") != false
+        ) return null
+        val size = getField(cfg, "bufferSize") as? Int ?: return null
+        if (size <= 0) return null
+        val empty = java.lang.reflect.Array.newInstance(type, 0)
+        val i = Integer.TYPE
+        val b = java.lang.Boolean.TYPE
+        return cfg.javaClass.getDeclaredConstructor(b, i, i, i, i, i, i, i, b, b, empty.javaClass)
+            .apply { isAccessible = true }
+            .newInstance(true, 8, spec[0], 8, spec[0], 12, spec[2], size, true, false, empty)
+    }
+
     // Use only the format already committed by the host. Its next track may have a
     // pending configuration while the old track is still draining.
     private fun attachToActiveChain(sink: Any) {
-        if (!processor.isEnabled || sinkSingState[sink] == true) return
+        if (!processor.isEnabled) return
         val type = audioProcessorClass ?: return
         try {
-            val cfg = getField(sink, "configuration") ?: return
-            if (getField(cfg, "processingEnabled") == false || getField(cfg, "isInputPcm") == false) return
+            val mounted = sinkSingState[sink]?.get()
+            if (mounted != null && mounted === getField(sink, "activeAudioProcessors")) return
+            // A preloading deck must not prime the shared model before play().
+            if (getField(sink, "playing") == false) return
+            val configField = findField(sink.javaClass, "configuration") ?: return
+            val cfg = configField.get(sink) ?: return
+            if (getField(cfg, "isInputPcm") == false) return
             if (getField(sink, "inputBuffer") != null || getField(sink, "outputBuffer") != null) return
             if ((getField(sink, "drainingAudioProcessorIndex") as? Int ?: -1) >= 0) return
             val activeField = findField(sink.javaClass, "activeAudioProcessors") ?: return
@@ -433,10 +457,12 @@ internal class SingPipelineHooks(
             // A late attachment cannot infer output encoding from a compressed input format.
             if (getField(cfg, "outputEncoding") == null) return
             val spec = extractFormatSpecFromConfiguration(cfg) ?: return
+            val replacement = if (getField(cfg, "processingEnabled") == false)
+                floatConfiguration(cfg, type, spec) ?: return else null
             val holder = proxyHolderForSink(sink) ?: return
             if (!holder.configureRaw(spec[0], spec[1], spec[2])) return
-            if (active.none { it === holder.proxyInstance }) {
-                val next = withProcessor(type, active, holder.proxyInstance)
+            if (replacement != null || active.none { it === holder.proxyInstance }) {
+                val next = withProcessor(type, if (replacement == null) active else emptyArray<Any>(), holder.proxyInstance)
                 // Never re-run setup/flush on a live sink. Keep each existing processor's
                 // output buffer at its new index, including AutoMix's pass-through buffer.
                 val nextBuffers = Array(next.size) { i ->
@@ -446,12 +472,14 @@ internal class SingPipelineHooks(
                 buffersField.set(sink, nextBuffers)
                 try {
                     activeField.set(sink, next)
+                    if (replacement != null) configField.set(sink, replacement)
                 } catch (t: Throwable) {
                     buffersField.set(sink, buffers)
+                    activeField.set(sink, active)
                     throw t
                 }
             }
-            sinkSingState[sink] = true
+            sinkSingState[sink] = WeakReference(activeField.get(sink))
             runtime.log("Sing PCM ${spec[0]} Hz, encoding=${spec[2]}", null)
         } catch (t: Throwable) {
             runtime.log("Sing PCM attach failed", t)
@@ -460,6 +488,17 @@ internal class SingPipelineHooks(
 
     private fun installAudioSinkHooks(cl: ClassLoader) {
         val cls = findClass(DEFAULT_AUDIO_SINK, cl) ?: return
+        for (name in listOf("flush", "reset")) {
+            val method = findMethod(cls, name) ?: continue
+            hooks.add(runtime.hooks.observe(method, object : PluginObserver {
+                override fun after(call: PluginObservation) {
+                    val sink = call.receiver ?: return
+                    if (call.throwable != null) return
+                    sinkSingState.remove(sink)
+                    sinkProxies[sink]?.flushStream()
+                }
+            }))
+        }
         findMethod(cls, "setupAudioProcessors")?.let { method ->
             hooks.add(runtime.hooks.observe(method, object : PluginObserver {
                 override fun after(call: PluginObservation) {

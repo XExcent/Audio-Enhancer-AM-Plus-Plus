@@ -100,6 +100,10 @@ final class UsbAudioDeviceController implements AutoCloseable {
     private volatile boolean hardware;
     private volatile ActiveStream activeStream;
     private volatile ActiveStream drainingStream;
+    // Accessed only on the USB lane. Keep a muted, empty interface briefly
+    // across AudioTrack recreation, never the previous track's Java clock.
+    private ActiveStream parked;
+    private ScheduledFuture<?> parkTimeout;
     private final AtomicBoolean refreshPosted = new AtomicBoolean();
     private final AtomicBoolean disabled = new AtomicBoolean(true);
 
@@ -403,9 +407,74 @@ final class UsbAudioDeviceController implements AutoCloseable {
                 && verifiedRate(report.getUacVersion(), report.getRateControl());
     }
 
+    private void discardParked() {
+        ActiveStream old = parked;
+        parked = null;
+        if (parkTimeout != null) parkTimeout.cancel(false);
+        parkTimeout = null;
+        if (old != null) dispose(old);
+    }
+
+    private boolean park(ActiveStream s) {
+        if (closed || disabled.get() || s.failed || s.detached || s.cancelDrain || !s.ready
+                || s.handle == 0 || s.fallback || parked != null || s.softwareOnly) return false;
+        long h = s.handle;
+        if (!USB.setPlayerFocusMuted(h, true) || !USB.flushPlayerPcm(h)
+                || USB.completedAudioFrames(h) != 0 || USB.queuedPlayerFrames(h) != 0) return false;
+        s.ready = s.started = s.playing = false;
+        s.startRequest = null;
+        s.volume = null;
+        releaseWakeLockLocked();
+        synchronized (stateLock) {
+            if (closed || disabled.get() || s.detached || lane.isShutdown()) return false;
+            parkTimeout = lane.schedule(this::discardParked, 750, TimeUnit.MILLISECONDS);
+            parked = s;
+        }
+        return true;
+    }
+
+    private boolean inheritInterface(ActiveStream s) {
+        ActiveStream old = parked;
+        if (old == null) return false;
+        if (old.deviceId != s.deviceId || old.volumeState != s.volumeState || old.detached
+                || old.durationMs != s.durationMs || !old.compatibleWith(s)) {
+            discardParked();
+            return false;
+        }
+        parkTimeout.cancel(false);
+        parkTimeout = null;
+        parked = null;
+        s.connection = old.connection;
+        old.connection = null;
+        s.handle = old.handle;
+        old.handle = 0;
+        old.released.set(true);
+        s.hardwareFloor = old.hardwareFloor;
+        s.hardwareAvailable = old.hardwareAvailable;
+        s.hardwareDirty = old.hardwareDirty;
+        s.capacityFrames = old.capacityFrames;
+        s.uacVersion = old.uacVersion;
+        s.targetBits = old.targetBits;
+        return true;
+    }
+
     private boolean prepare(ActiveStream s) {
         s.nativeOpenStatus = null;
         if (!owns(s) || !permitted(s.device)) return false;
+        if (inheritInterface(s)) {
+            NeriPolicy.Report report = NeriPolicy.parseReport(USB.runtimeReport(s.handle));
+            if (report.getValid() && !report.getTransportFailed()
+                    && report.getSampleRate() == s.sampleRate && report.getNegotiatedRate() == s.sampleRate
+                    && report.getChannelCount() == s.channels && report.getBitDepth() == s.targetBits
+                    && verifiedRate(report.getUacVersion(), report.getRateControl())) {
+                s.volumeState.newSession();
+                if (!level(s, null, 0, true) || !owns(s)) return false;
+                s.ready = true;
+                return s.applySystemGain(s.systemGain, s.hardwareVolumeActive);
+            }
+            closeHandle(s);
+            s.hardwareDirty = false;
+        }
         s.connection = usbManager.openDevice(s.device);
         if (s.connection == null || s.connection.getFileDescriptor() < 0) return false;
         String reason = "";
@@ -542,15 +611,17 @@ final class UsbAudioDeviceController implements AutoCloseable {
             activeStream = null;
             if (stop) drainingStream = s;
             lane.execute(() -> {
+                boolean retained = false;
                 try {
                     cancelChecks(s);
                     boolean clear = s.suspendWrites();
                     if (clear && stop && s.playing && s.ready && !s.failed) drain(s);
+                    if (clear) retained = park(s);
                 } catch (RuntimeException | LinkageError error) {
                     runtime.log("USB drain interrupted", error);
                 } finally {
                     if (drainingStream == s) drainingStream = null;
-                    dispose(s);
+                    if (!retained) dispose(s);
                     notifyStateChanged();
                 }
             });
@@ -629,6 +700,9 @@ final class UsbAudioDeviceController implements AutoCloseable {
         if (s != null) releaseStream(s, false);
         ActiveStream d = drainingStream;
         if (d != null) d.cancelDrain = true;
+        synchronized (stateLock) {
+            if (!lane.isShutdown()) lane.execute(this::discardParked);
+        }
         lastOpenError = null;
         notifyStateChanged();
     }
@@ -820,6 +894,12 @@ final class UsbAudioDeviceController implements AutoCloseable {
 
     private void handleDetached(int id) {
         synchronized (stateLock) {
+            if (!lane.isShutdown()) lane.execute(() -> {
+                if (parked != null && parked.deviceId == id) {
+                    parked.detached = true;
+                    discardParked();
+                }
+            });
             clearOpenError(id);
             levels.remove(id);
             permissionDeniedOrAsked.remove(id);

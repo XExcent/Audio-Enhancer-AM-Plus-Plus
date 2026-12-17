@@ -84,6 +84,8 @@ class SingAudioProcessor {
 
     @Volatile var totalProcessedFrames: Long = 0L
         private set
+    @Volatile var separatedFrames: Long = 0L
+        private set
     @Volatile var activePathLabel: String = "未接管"
         private set
 
@@ -93,10 +95,18 @@ class SingAudioProcessor {
 
     @Volatile var onFallback: (() -> Unit)? = null
     private var reportedFallback = false
+    @Volatile var fallbackGeneration = 0L
+        private set
+
+    @Synchronized
+    fun stillBypassing(generation: Long): Boolean =
+        isEnabled && reportedFallback && !resumeAfterDrain && fallbackGeneration == generation &&
+            aiEngine?.bypass == true
 
     private fun reportFallback() {
         if (!reportedFallback && !resumeAfterDrain && isEnabled) {
             reportedFallback = true
+            fallbackGeneration++
             onFallback?.invoke()
         }
     }
@@ -158,7 +168,7 @@ class SingAudioProcessor {
         val inactiveOrEnded = engine != null && (!engine.active || isEnded())
         val canHandoff = current == null || inactiveOrEnded || (nowMs - activeOwnerLastFeedMs) >= OWNER_HANDOFF_IDLE_MS
         if (!canHandoff) return false
-        if (current != null && engine?.active == true) {
+        if (engine?.active == true && (current != null || activeOwnerRef != null)) {
             reset()
         }
         activeOwnerRef = WeakReference(owner)
@@ -268,7 +278,9 @@ class SingAudioProcessor {
             val popped = engine.popAndBlend(resampledOutFloats, framesModel, smoothedVocal, smoothedAccompaniment)
             if (popped == 0) 0 else upResampler!!.resample(resampledOutFloats, popped, outFloats)
         }
-        return writePcmOutput(allocator, produced, encoding)
+        val written = writePcmOutput(allocator, produced, encoding)
+        if (!engine.bypass && !resumeAfterDrain) separatedFrames += written
+        return written
     }
 
     /**
@@ -292,6 +304,10 @@ class SingAudioProcessor {
             val engine = aiEngine
             val bytesPerSample = PcmOutput.bytesPerSample(encoding)
             val invalidFormat = channelCount != 2 || sampleRate !in 8000..384000 || bytesPerSample <= 0
+            // A retired sink can disappear without another flush. Do not let
+            // its bypass flag or buffered PCM leak into a new track.
+            if (owner != null && activeOwnerRef != null && activeOwnerRef?.get() == null) reset()
+            if (engine?.active == true && sourceEnded && !isCurrentOwner(owner) && isEnded()) reset()
             if (engine != null && !invalidFormat && isCurrentOwner(owner) && engine.active) {
                 if (resumeAfterDrain || engine.bypass) {
                     if (engine.bypass) reportFallback()

@@ -49,7 +49,7 @@
 2. 进入「分离模型」，选择版本并点下载。模型及额外依赖按需获取。模型推荐会参考芯片与加速偏好，实际使用的引擎可在「运行详情」中查看。
 3. 引擎就绪后点歌词页的麦克风开始跟唱。长按麦克风可分别调节人声和伴奏。
 
-1.5.2 在推理失败或超时时会提示并恢复原声。关闭再开启麦克风可重试。如果反复出现，请记录模型版本和「运行详情」中的引擎名称。
+**麦克风已开启，为什么仍能听到原声？** 开启 5 秒后，若插件还没收到音频、仍在等待模型输出，或人声和伴奏均为 100%，页面会提示原因。推理失败或超时时，插件会自动关闭麦克风并恢复原声。再次点按麦克风可重试。如果反复出现，请记录提示内容、模型版本和「运行详情」中的引擎名称。
 
 开启「双向音量滑块」后，滑块居中时保留人声和伴奏，向上降低伴奏，向下降低人声。开启「允许将人声音量调至 0%」后，拖到底可静音分离出的人声。分离效果因歌曲和模型而异，伴奏中可能仍有原唱残留。
 
@@ -74,16 +74,16 @@
 | Apple Music 7.1.0-beta（1629） | 使用模拟宿主测试混淆类名及结构变化 |
 | AM++ 1.7.4 独立版、嵌入版 | 核对插件引用的类型、方法和字段 |
 
-1.5.4 已通过 1,359 项本地检查和插件包校验，其中包含 218 项 USB 检查。新增的 USB 反馈重试测试已用 Android NDK 编译通过，尚未运行。**仍需用真实 DAC 验证播放噪音、音量联动和反馈恢复。** 反馈问题时，请附上 Apple Music 构建号、AM++ 版本、Android 版本、设备型号和复现步骤。涉及音频时请注明输出设备。涉及 Sing 时请附上模型版本和实际引擎。
+1.5.7 已通过 2,117 项本地检查和插件包校验。**USB 切歌同步和人声分离效果仍需真机验证。** 反馈问题时，请附上 Apple Music 构建号、AM++ 版本、Android 版本、设备型号和复现步骤。涉及 USB 切歌时，请注明 DAC 型号、切歌前后的采样率，以及声音和歌词哪边更慢。涉及 Sing 时请附上模型版本和实际引擎。
 
 ## 本地构建与验证
 
-Windows 环境需要 JDK 21、Python 3、Android SDK 的 `platforms/android-37.0`、`build-tools/37.0.0`、Android NDK（用于编译 `libaudioenhancer_usb.so`），以及包含 [固定版本依赖](build-dependencies.json) 的 Gradle 缓存。请将 `javac` 加入 PATH，并设置 `ANDROID_HOME`。
+Windows 环境需要 JDK 21、Python 3、Android SDK 的 `platforms/android-37.0`、`build-tools/37.0.0`、Android NDK、CMake 3.22.1 或更高版本、Ninja，以及包含 [固定版本依赖](build-dependencies.json) 的 Gradle 缓存。请将 `javac`、`cmake` 和 `ninja` 加入 PATH，并设置 `ANDROID_HOME`。
 
 ```powershell
 $cache = Join-Path $HOME '.gradle/caches/modules-2/files-2.1'
 python build.py --sdk $env:ANDROID_HOME --gradle-cache $cache --output-dir build/dist
-python tests/run.py --sdk $env:ANDROID_HOME --gradle-cache $cache --plugin-zip build/dist/AudioEnhancer-1.5.6.zip
+python tests/run.py --sdk $env:ANDROID_HOME --gradle-cache $cache --plugin-zip build/dist/AudioEnhancer-1.5.7.zip
 ```
 
 可向测试命令追加以下参数。未提供 APK 时会跳过对应的实包检查。

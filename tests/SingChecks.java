@@ -772,8 +772,13 @@ public final class SingChecks {
                     }
                 }
                 check(notifications[0] == (mode == 1 ? 1 : 0), "fallback notice only on failure");
+                if (mode != 2) check(core.getSeparatedFrames() == (mode == 0 ? frames : 0),
+                        "processed input alone never counts as separated output");
+                check(core.stillBypassing(core.getFallbackGeneration()) == (mode == 1),
+                    "only an actual failure can turn off the mic");
                 check(proxy.isEnded() && count == frames, "all frames once, in order, mode " + mode);
                 proxy.flush();
+                check(!core.stillBypassing(core.getFallbackGeneration()), "old failure cannot disable next track");
                 check(core.activeOwner() == null, "flush retires stream after mode " + mode);
             } finally {
                 core.release();
@@ -1304,7 +1309,14 @@ public final class SingChecks {
           + "    public int outputPcmFrameSize = 8;\n"
           + "    public int inputPcmFrameSize = 8;\n"
           + "    public int outputMode = 0;\n"
+          + "    public boolean isInputPcm = true, processingEnabled = true, canApplyPlaybackParameters;\n"
+          + "    public int bufferSize = 4096;\n"
+          + "    public Configuration() {}\n"
+          + "    public Configuration(boolean pcm,int inBytes,int inRate,int outBytes,int outRate,int mask,int encoding,int size,boolean enabled,boolean params,AudioProcessor[] chain) {\n"
+          + "      isInputPcm=pcm; inputPcmFrameSize=inBytes; inputSampleRate=inRate; outputPcmFrameSize=outBytes; outputSampleRate=outRate; outputChannelConfig=mask; outputEncoding=encoding; bufferSize=size; processingEnabled=enabled; canApplyPlaybackParameters=params; availableAudioProcessors=chain; }\n"
           + "  }\n"
+          + "  public boolean playing = true;\n"
+          + "  public void flush() {}\n"
           + "  public AudioProcessor[] toIntPcmAvailableAudioProcessors;\n"
           + "  public AudioProcessor[] toFloatPcmAvailableAudioProcessors = new AudioProcessor[0];\n"
           + "  public AudioProcessor[] activeAudioProcessors = new AudioProcessor[0];\n"
@@ -1502,6 +1514,30 @@ public final class SingChecks {
                 check(second.length == 1 && second[0] != mounted[0], "distinct proxy per sink");
                 observers.get(setup).after(otherSetup);
                 check(proc.activeOwner() == mounted[0], "preload flush preserves stream owner");
+                observers.get(sinkCls.getDeclaredMethod("flush")).after(setupCall);
+                check(proc.activeOwner() == null, "abandoned sink cannot keep the shared engine");
+                Object direct = cfgCls.getConstructor().newInstance();
+                cfgCls.getField("processingEnabled").setBoolean(direct, false);
+                sinkCls.getField("configuration").set(sink, direct);
+                sinkCls.getField("activeAudioProcessors").set(sink, initArr);
+                sinkCls.getField("outputBuffers").set(sink, new ByteBuffer[]{ByteBuffer.allocate(0)});
+                sinkCls.getField("playing").setBoolean(sink, false);
+                observers.get(setup).after(setupCall);
+                check(sinkCls.getField("activeAudioProcessors").get(sink) == initArr, "no processing on preload");
+                sinkCls.getField("playing").setBoolean(sink, true);
+                cfgCls.getField("isInputPcm").setBoolean(direct, false);
+                observers.get(handle).before(feed);
+                check(sinkCls.getField("configuration").get(sink) == direct, "compressed passthrough untouched");
+                cfgCls.getField("isInputPcm").setBoolean(direct, true);
+                observers.get(handle).before(feed);
+                Object replacement = sinkCls.getField("configuration").get(sink);
+                Object[] floatChain = (Object[]) sinkCls.getField("activeAudioProcessors").get(sink);
+                check(replacement != direct && cfgCls.getField("processingEnabled").getBoolean(replacement)
+                      && !cfgCls.getField("processingEnabled").getBoolean(direct),
+                      "direct float enters the processing loop with an isolated configuration");
+                check(floatChain.length == 1 && floatChain[0] == mounted[0]
+                      && sinkCls.getField("pendingConfiguration").get(sink) == pending,
+                      "float skips stale integer chain, keeps pending configuration");
             } finally {
                 hooks.close();
             }

@@ -157,7 +157,32 @@ public final class NeriSessionChecks {
                 "return to hardware never erases prior digital processing");
     }
 
+    private static void trackClock() {
+        var old = ready(AudioFormat.ENCODING_PCM_16BIT);
+        old.acceptedFrames = 176400 * 4;
+        JNI.queued = 176400;
+        JNI.completed = 176400 * 3;
+        check(old.positionUs() == 3000000L, "queued samples do not subtract additional latency");
+        var next = new NeriSession(176400, 2, AudioFormat.ENCODING_PCM_16BIT);
+        check(old.compatibleWith(next) && next.positionUs() == 0, "same format starts at zero before open");
+        check(!old.compatibleWith(new NeriSession(44100, 2, AudioFormat.ENCODING_PCM_16BIT))
+                && !old.compatibleWith(new NeriSession(176400, 2, AudioFormat.ENCODING_PCM_FLOAT))
+                && !old.compatibleWith(new NeriSession(176400, 1, AudioFormat.ENCODING_PCM_16BIT)),
+                "rate, encoding and channel changes require fresh negotiation");
+        next.playing = next.ready = next.started = true;
+        next.handle = 1;
+        JNI.completed = 0;
+        next.acceptedFrames = 44100;
+        check(next.positionUs() == 0, "priming queue never advances the clock");
+        JNI.completed = 1764;
+        check(next.positionUs() == 10000, "track clock follows new completions only");
+        next.playing = false;
+        JNI.completed = 3528;
+        check(next.positionUs() == 10000, "pause freezes USB clock");
+    }
+
     public static void main(String[] args) {
+        trackClock();
         writesAndClock();
         gainBeforeFirstFrame();
         liveGain();

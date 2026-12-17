@@ -63,6 +63,7 @@ internal class SingController(
     private val audioProcessor = SingAudioProcessor()
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var activationCheck: Runnable? = null
     private val initExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "AM++_SingInit").apply { isDaemon = true }
     }
@@ -123,9 +124,12 @@ internal class SingController(
             sliderConfig = { config }
         )
         audioProcessor.onFallback = {
+            val generation = audioProcessor.fallbackGeneration
             mainHandler.post {
-                if (!closed && separationActive) {
-                    lastError = "人声分离推理失败或超时，已恢复原声。可关闭后重新开启。"
+                if (!closed && separationActive && audioProcessor.stillBypassing(generation)) {
+                    lastError = "人声分离推理失败或超时，已关闭麦克风并恢复原声。"
+                    deactivateSeparationInternal(lastError, restoreSelection = true)
+                    pipelineHooks?.notifyHostSeparationState(false)
                     showToast(lastError)
                     publishState()
                 }
@@ -425,7 +429,25 @@ internal class SingController(
         audioProcessor.vocalVolume = config.vocalVolume
         audioProcessor.accompanimentVolume = config.accompanimentVolume
         separationActive = true
+        val inputAtStart = audioProcessor.totalProcessedFrames
+        val outputAtStart = audioProcessor.separatedFrames
         audioProcessor.isEnabled = true
+        val check = Runnable {
+            if (closed || !separationActive || !audioProcessor.isEnabled) return@Runnable
+            val message = when {
+                audioProcessor.totalProcessedFrames == inputAtStart ->
+                    "人声分离尚未收到音频。请确认正在播放立体声音轨。"
+                audioProcessor.separatedFrames == outputAtStart ->
+                    "人声分离正在等待模型输出。"
+                config.vocalVolume == 1f && config.accompanimentVolume == 1f ->
+                    "人声与伴奏均为 100%，当前听到的是原声。请调低人声音量。"
+                else -> return@Runnable
+            }
+            runtime.log(message, null)
+            showToast(message)
+        }
+        activationCheck = check
+        mainHandler.postDelayed(check, 5000L)
         SingBadgeState.onSingModeChanged(true)
         runtime.log(
             "Sing 实时人声分离已启动 (provider=${audioProcessor.activeProviderShort}, vocal=${config.vocalVolume}, inst=${config.accompanimentVolume})",
@@ -443,6 +465,8 @@ internal class SingController(
         immediateBadgeRestore: Boolean = false
     ) {
         separationActive = false
+        activationCheck?.let { mainHandler.removeCallbacks(it) }
+        activationCheck = null
         audioProcessor.isEnabled = false
         if (immediateBadgeRestore) {
             SingBadgeState.resetImmediate()
