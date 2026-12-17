@@ -18,15 +18,9 @@ final class UsbExclusiveConfig {
     static final int MAX_BUFFER_MS = 400;
 
     final boolean hardwareVolume;
-    final boolean pureDecoder;
     final int bufferDurationMs;
 
     UsbExclusiveConfig(boolean hardwareVolume, int bufferDurationMs) {
-        this(hardwareVolume, bufferDurationMs, false);
-    }
-
-    private UsbExclusiveConfig(boolean hardwareVolume, int bufferDurationMs, boolean pureDecoder) {
-        this.pureDecoder = pureDecoder;
         this.hardwareVolume = hardwareVolume;
         this.bufferDurationMs = clampBufferMs(bufferDurationMs);
     }
@@ -40,21 +34,16 @@ final class UsbExclusiveConfig {
     }
 
     UsbExclusiveConfig withHardwareVolume(boolean enabled) {
-        return new UsbExclusiveConfig(enabled, bufferDurationMs, pureDecoder);
-    }
-
-    UsbExclusiveConfig withPureDecoder(boolean enabled) {
-        return new UsbExclusiveConfig(hardwareVolume, bufferDurationMs, enabled);
+        return new UsbExclusiveConfig(enabled, bufferDurationMs);
     }
 
     UsbExclusiveConfig withBufferDurationMs(int ms) {
-        return new UsbExclusiveConfig(hardwareVolume, ms, pureDecoder);
+        return new UsbExclusiveConfig(hardwareVolume, ms);
     }
 
     byte[] encode() throws IOException {
         Properties props = new Properties();
         props.setProperty("version", "1");
-        props.setProperty("pureDecoder", Boolean.toString(pureDecoder));
         props.setProperty("hardwareVolume", Boolean.toString(hardwareVolume));
         props.setProperty("bufferDurationMs", Integer.toString(bufferDurationMs));
         ByteArrayOutputStream out = new ByteArrayOutputStream();
@@ -74,19 +63,18 @@ final class UsbExclusiveConfig {
                 bufMs = Integer.parseInt(rawMs.trim());
             } catch (NumberFormatException ignored) {}
         }
-        return new UsbExclusiveConfig(hwVol, bufMs, Boolean.parseBoolean(props.getProperty("pureDecoder")));
+        return new UsbExclusiveConfig(hwVol, bufMs);
     }
 
     @Override public boolean equals(Object other) {
         if (this == other) return true;
         if (!(other instanceof UsbExclusiveConfig)) return false;
         UsbExclusiveConfig that = (UsbExclusiveConfig) other;
-        return hardwareVolume == that.hardwareVolume && bufferDurationMs == that.bufferDurationMs
-                && pureDecoder == that.pureDecoder;
+        return hardwareVolume == that.hardwareVolume && bufferDurationMs == that.bufferDurationMs;
     }
 
     @Override public int hashCode() {
-        return Objects.hash(hardwareVolume, bufferDurationMs, pureDecoder);
+        return Objects.hash(hardwareVolume, bufferDurationMs);
     }
 
     static final class Store {

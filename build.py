@@ -1,10 +1,11 @@
 from pathlib import Path
-import zipfile,subprocess,os,re,json,tempfile,sys
+import zipfile,subprocess,os,re,json,tempfile,sys,shutil
 import argparse
 parser=argparse.ArgumentParser()
 parser.add_argument('--sdk',required=True,type=Path)
 parser.add_argument('--ndk',default=None,type=Path,help='Path to Android NDK (default: newest under <sdk>/ndk/)')
 parser.add_argument('--gradle-cache',type=Path,default=Path.home()/'.gradle/caches/modules-2/files-2.1')
+parser.add_argument('--cmake',type=Path,default=None,help='Path to CMake executable (if not on PATH or in SDK)')
 parser.add_argument('--jdk-bin',type=Path,default=None)
 parser.add_argument('--output-dir',type=Path,default=None,help='Directory for the plugin ZIP (default: project root)')
 args=parser.parse_args()
@@ -49,15 +50,29 @@ llvm_bin=prebuilt_root/host_tag/'bin'
 if not llvm_bin.is_dir():
  llvm_bin=next(prebuilt_root.iterdir())/'bin'
 exe_suffix='.exe' if os.name=='nt' else ''
-clang_pp=llvm_bin/('clang++'+exe_suffix)
 strip_bin=llvm_bin/('llvm-strip'+exe_suffix)
-native_src=root/'native/usb_uac_engine.cpp'
+cmake_path=shutil.which('cmake')
+if args.cmake is not None:
+ cmake_bin=args.cmake.resolve()
+elif cmake_path:
+ cmake_bin=Path(cmake_path)
+else:
+ cmake_candidates=sorted((sdk/'cmake').glob('*/bin/cmake'+exe_suffix))
+ if not cmake_candidates:
+  raise SystemExit("Missing CMake; install it, put it on PATH, or pass --cmake")
+ cmake_bin=cmake_candidates[-1].resolve()
+ninja_path=shutil.which('ninja') or cmake_bin.with_name('ninja'+exe_suffix)
 native_libs=[]
-for abi,triple in (('arm64-v8a','aarch64-linux-android26'),('armeabi-v7a','armv7a-linux-androideabi26')):
+for abi in ('arm64-v8a','armeabi-v7a'):
  abi_dir=out/'native'/abi
  abi_dir.mkdir(parents=True,exist_ok=True)
+ native_build=abi_dir/'cmake'
  so_path=abi_dir/'libaudioenhancer_usb.so'
- subprocess.run([str(clang_pp),f'--target={triple}','-O3','-std=c++17','-fno-exceptions','-fno-rtti','-fvisibility=hidden','-Wall','-Wextra','-Werror','-shared','-static-libstdc++','-Wl,-soname,libaudioenhancer_usb.so','-Wl,-z,max-page-size=16384','-Wl,-z,noexecstack','-llog','-o',str(so_path),str(native_src)],check=True)
+ subprocess.run([str(cmake_bin),'-S',str(root/'native'),'-B',str(native_build),'-G','Ninja',
+                 f'-DCMAKE_MAKE_PROGRAM={ninja_path}',f"-DCMAKE_TOOLCHAIN_FILE={ndk.resolve() / 'build' / 'cmake' / 'android.toolchain.cmake'}",
+                 f'-DANDROID_ABI={abi}','-DANDROID_PLATFORM=android-26','-DANDROID_STL=c++_static',
+                 '-DCMAKE_BUILD_TYPE=Release',f'-DCMAKE_LIBRARY_OUTPUT_DIRECTORY={abi_dir}'],check=True)
+ subprocess.run([str(cmake_bin),'--build',str(native_build),'--parallel'],check=True)
  subprocess.run([str(strip_bin),'--strip-unneeded',str(so_path)],check=True)
  native_libs.append((abi,so_path))
 android=sdk/'platforms/android-37.0/android.jar'
@@ -96,6 +111,13 @@ destination=args.output_dir or root
 destination.mkdir(parents=True,exist_ok=True)
 with zipfile.ZipFile(destination/('AudioEnhancer-'+manifest['versionName']+'.zip'),'w',zipfile.ZIP_DEFLATED,compresslevel=9) as z:
  z.write(root/'plugin.json','plugin.json');z.write(out/'code.jar','code.jar');z.write(root/'LICENSE','assets/licenses/LICENSE');z.write(root/'THIRD_PARTY_NOTICES.md','assets/licenses/THIRD_PARTY_NOTICES.md')
+ vendor = root / "vendor" / "neriplayer"
+ for name,relative in {
+     "NERIPLAYER-USB-GPL-3.0.txt":"LICENSE",
+     "NERIPLAYER-USB-LIBUSB-LGPL-2.1.txt":"libusb-LGPL-2.1.txt",
+     "NERIPLAYER-USB-NATIVE-LICENSE.md":"modules/native/src/main/cpp/README.md",
+ }.items():
+  z.write(vendor/relative, "assets/licenses/" + name)
  for abi,so_path in native_libs:
   z.write(so_path,f'lib/{abi}/{so_path.name}',compress_type=zipfile.ZIP_DEFLATED,compresslevel=9)
 print('BUILT')

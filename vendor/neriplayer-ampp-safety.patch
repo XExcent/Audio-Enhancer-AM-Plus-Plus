@@ -1,0 +1,687 @@
+--- a/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_feature_units.cpp
++++ b/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_feature_units.cpp
+@@ -19,6 +19,7 @@
+ namespace {
+
+ using neri::usb::control::FeatureUnitControl;
++using neri::usb::control::kFeatureUnitVolumeSelector;
+ using neri::usb::control::FeatureUnitVolume;
+
+ // 部分 DAC 不支持某些请求会直接 STALL，超时放短避免拖慢打开
+@@ -32,7 +33,6 @@
+ constexpr uint8_t kUac2Cur = 0x01;
+ constexpr uint8_t kUac2Range = 0x02;
+ constexpr uint16_t kUac2RangeBytes = 14;
+-constexpr float kVolumeFractionEpsilon = 0.0001f;
+
+ int audioControlInterfaceFor(const UsbExclusiveHandle* handle) {
+     if (handle->device.audioControlInterface >= 0) return handle->device.audioControlInterface;
+@@ -87,11 +87,6 @@
+     );
+ }
+
+-int setMute(libusb_device_handle* devh, const FeatureUnitControl& control, int interfaceNumber, bool muted) {
+-    uint8_t value = muted ? 1 : 0;
+-    return controlRequest(devh, kLibusbEndpointOut, kSetCur, control, interfaceNumber, &value, 1);
+-}
+-
+ int setVolume(libusb_device_handle* devh, const FeatureUnitControl& control, int interfaceNumber, int16_t volume) {
+     uint8_t value[2] = {};
+     neri::usb::control::encodeLittleEndianInt16(volume, value);
+@@ -132,86 +127,46 @@
+     return true;
+ }
+
+-struct ApplyResult {
+-    std::vector<FeatureUnitVolume> volumes;
+-    std::vector<FeatureUnitControl> mutes;
+-    int failures = 0;
+-    bool deviceGone = false;
+-};
+-
+-void recordFailure(ApplyResult* result, int rc) {
+-    ++result->failures;
+-    result->deviceGone = result->deviceGone || rc == LIBUSB_ERROR_NO_DEVICE;
+-}
+-
+-void applyMute(UsbExclusiveHandle* handle, const FeatureUnitControl& control, ApplyResult* result) {
+-    UsbFeatureUnitState& state = handle->featureUnits;
+-    libusb_device_handle* devh = handle->device.devh;
+-    const uint8_t getCur = handle->device.uacVersion == 2 ? kUac2Cur : kUac1GetCur;
+-    uint8_t current = 0;
+-    const bool known = controlRequest(devh, kLibusbEndpointIn, getCur, control, state.interfaceNumber, &current, 1) == 1;
+-    const int rc = setMute(devh, control, state.interfaceNumber, false);
+-    if (rc != 1) {
+-        recordFailure(result, rc);
+-        return;
+-    }
+-    result->mutes.push_back(control);
+-    state.restore.push_back(FeatureUnitRestoreEntry { control, neri::usb::control::muteRestoreValue(known, current) });
++bool readVolume(UsbExclusiveHandle* handle, const FeatureUnitControl& control, int16_t* value) {
++    const auto request = handle->device.uacVersion == 2 ? kUac2Cur : kUac1GetCur;
++    uint8_t bytes[2] = {};
++    if (controlRequest(handle->device.devh, kLibusbEndpointIn, request, control,
++                       handle->featureUnits.interfaceNumber, bytes, 2) != 2) return false;
++    *value = neri::usb::control::decodeLittleEndianInt16(bytes);
++    return true;
+ }
+
+-void applyVolume(UsbExclusiveHandle* handle, const FeatureUnitControl& control, ApplyResult* result) {
+-    UsbFeatureUnitState& state = handle->featureUnits;
+-    libusb_device_handle* devh = handle->device.devh;
+-    FeatureUnitVolume volume { control, 0, 0 };
+-    if (!readVolumeRange(devh, state.interfaceNumber, handle->device.uacVersion, &volume)) {
+-        ++result->failures;
+-        return;
+-    }
+-    const uint8_t getCur = handle->device.uacVersion == 2 ? kUac2Cur : kUac1GetCur;
+-    uint8_t current[2] = {};
+-    const bool known = controlRequest(devh, kLibusbEndpointIn, getCur, control, state.interfaceNumber, current, 2) == 2;
+-    const int16_t unity = neri::usb::control::quantizeVolumeToResolution(
+-        neri::usb::control::unityVolumeWithinRange(volume.minimum, volume.maximum),
+-        volume.minimum,
+-        volume.maximum,
+-        volume.resolution
+-    );
+-    const int rc = setVolume(devh, control, state.interfaceNumber, unity);
+-    if (rc != 2) {
+-        recordFailure(result, rc);
+-        return;
+-    }
+-    result->volumes.push_back(volume);
+-    if (known) {
+-        state.restore.push_back(FeatureUnitRestoreEntry { control, neri::usb::control::decodeLittleEndianInt16(current) });
+-    }
++bool writeVerifiedVolume(UsbExclusiveHandle* handle, const FeatureUnitControl& control, int16_t value) {
++    int16_t actual = 0;
++    return setVolume(handle->device.devh, control, handle->featureUnits.interfaceNumber, value) == 2 &&
++        readVolume(handle, control, &actual) && actual == value;
+ }
+
+ void resetFeatureUnitStateLocked(UsbFeatureUnitState* state) {
+     state->active = false;
++    state->modified = false;
+     state->restore.clear();
+     state->hardwareVolume.clear();
+-    state->hardwareMute.clear();
+-    state->appliedFraction = 1.0f;
+-    state->mutedForVolume = false;
++    state->appliedFraction = -1.0f;
+ }
+
+-std::vector<FeatureUnitControl> mutesOfUnit(const std::vector<FeatureUnitControl>& mutes, int unitId) {
+-    std::vector<FeatureUnitControl> selected;
+-    for (const auto& mute : mutes) {
+-        if (mute.unitId != unitId) continue;
+-        if (mute.channel == 0) return { mute };
+-        selected.push_back(mute);
+-    }
+-    return selected;
++bool restoreVolumeLocked(UsbExclusiveHandle* handle) {
++    UsbFeatureUnitState& state = handle->featureUnits;
++    if (!state.modified) return true;
++    if (handle->device.devh == nullptr || state.restore.empty()) return false;
++    bool restored = true;
++    for (const auto& entry : state.restore) {
++        restored = writeVerifiedVolume(handle, entry.control, entry.value) && restored;
++    }
++    state.appliedFraction = -1.0f;
++    if (restored) state.modified = false;
++    else LOGW("Feature Unit volume restore incomplete; do not resume software playback");
++    return restored;
+ }
+
+ } // namespace
+
+-/**
+- * 独占时绕过了系统混音器，内核驱动解绑后 DAC 仍保留系统设过的硬件音量甚至静音，
+- * 所以打开时把播放路径上的 Feature Unit 解除静音并设为 0 dB，数字音量全部交给应用
+- */
++// Claiming a DAC must not change gain or mute. Discover only readable volume controls.
+ void applyBitPerfectFeatureUnits(UsbExclusiveHandle* handle) {
+     if (handle == nullptr || handle->device.devh == nullptr) return;
+     UsbFeatureUnitState& state = handle->featureUnits;
+@@ -224,58 +179,108 @@
+     }
+     const std::vector<uint8_t> descriptors = audioControlDescriptors(handle->device.devh, state.interfaceNumber);
+     const auto controls = neri::usb::control::findPlaybackFeatureUnitControls(
+-        descriptors.data(),
+-        descriptors.size(),
+-        handle->device.uacVersion
++        descriptors.data(), descriptors.size(), handle->device.uacVersion
+     );
+-    ApplyResult result;
++    std::vector<FeatureUnitVolume> volumes;
+     for (const auto& control : controls) {
+-        if (control.selector == neri::usb::control::kFeatureUnitMuteSelector) {
+-            applyMute(handle, control, &result);
+-        } else {
+-            applyVolume(handle, control, &result);
++        if (control.selector != kFeatureUnitVolumeSelector) continue;
++        FeatureUnitVolume volume { control, 0, 0 };
++        if (readVolumeRange(handle->device.devh, state.interfaceNumber, handle->device.uacVersion, &volume) &&
++            volume.minimum <= volume.maximum && volume.minimum <= 0) volumes.push_back(volume);
++    }
++    state.hardwareVolume = neri::usb::control::selectHardwareVolumeControls(volumes);
++    if (!state.hardwareVolume.empty() && state.hardwareVolume.front().control.channel != 0) {
++        const int unit = state.hardwareVolume.front().control.unitId;
++        const auto declared = std::count_if(controls.begin(), controls.end(), [unit](const auto& control) {
++            return control.unitId == unit && control.selector == kFeatureUnitVolumeSelector;
++        });
++        if (static_cast<size_t>(declared) != state.hardwareVolume.size()) state.hardwareVolume.clear();
++    }
++    for (const auto& volume : state.hardwareVolume) {
++        int16_t original = 0;
++        if (!readVolume(handle, volume.control, &original)) {
++            state.hardwareVolume.clear();
++            state.restore.clear();
++            break;
+         }
+-        if (result.deviceGone) break;
++        state.restore.push_back({ volume.control, original });
++    }
++    state.active = !state.hardwareVolume.empty();
++    state.status = "preserved:hardware_volume=" + std::to_string(state.hardwareVolume.size());
++    LOGI("feature unit defaults preserved: ac=%d uac=%d %s", state.interfaceNumber, handle->device.uacVersion, state.status.c_str());
++}
++
++// A requested level can be quieter than some channel's quietest step.
++// Report the loudest of those floors; the host applies only the residual.
++float hardwareFloorGain(UsbExclusiveHandle* handle) {
++    UsbFeatureUnitState& state = handle->featureUnits;
++    std::lock_guard<std::mutex> guard(state.lock);
++    if (!state.active || state.hardwareVolume.empty()) return 0.0f;
++    int16_t floor = state.hardwareVolume.front().minimum;
++    for (const auto& volume : state.hardwareVolume) {
++        floor = std::max(floor, volume.minimum);
+     }
+-    state.hardwareVolume = neri::usb::control::selectHardwareVolumeControls(result.volumes);
+-    if (!state.hardwareVolume.empty()) {
+-        state.hardwareMute = mutesOfUnit(result.mutes, state.hardwareVolume.front().control.unitId);
+-    }
+-    state.active = !result.deviceGone;
+-    state.status = "controls=" + std::to_string(controls.size()) +
+-        ":unmuted=" + std::to_string(result.mutes.size()) +
+-        ":unity=" + std::to_string(result.volumes.size()) +
+-        ":hardware_volume=" + std::to_string(state.hardwareVolume.size()) +
+-        ":failures=" + std::to_string(result.failures);
+-    LOGI("feature unit defaults: ac=%d uac=%d %s", state.interfaceNumber, handle->device.uacVersion, state.status.c_str());
++    return static_cast<float>(std::pow(10.0, static_cast<double>(floor) / (256.0 * 20.0)));
+ }
+
+-/** 比特完美时音量键改的是 DAC 硬件音量，PCM 数据保持不变 */
+ bool setHardwareVolumeFraction(UsbExclusiveHandle* handle, float fraction) {
+     UsbFeatureUnitState& state = handle->featureUnits;
+     std::lock_guard<std::mutex> guard(state.lock);
+-    if (!state.active || state.hardwareVolume.empty() || handle->device.devh == nullptr) return false;
+-    const float target = std::isfinite(fraction) ? std::clamp(fraction, 0.0f, 1.0f) : 0.0f;
+-    if (std::fabs(target - state.appliedFraction) < kVolumeFractionEpsilon) return true;
+-    bool applied = false;
++    if (!state.active || state.hardwareVolume.empty() || handle->device.devh == nullptr ||
++        !std::isfinite(fraction)) return false;
++    const float target = std::clamp(fraction, 0.0f, 1.0f);
++    // Hardware steps may change while PCM is running. Never restore an
++    // unknown (possibly much louder) original here, even on a partial write.
++    // Suspend further output immediately and leave restoration to a stopped
++    // and drained handle, or to the normal post-cancellation close path.
++    const auto failMuted = [&]() {
++        state.appliedFraction = -1.0f;
++        handle->player.focusMuted.store(true);
++        handle->player.pcmPipeline.setTargetGain(0.0f);
++        return false;
++    };
++    for (const auto& volume : state.hardwareVolume) {
++        const auto stepFor = [&](float ratio) {
++            return neri::usb::control::hardwareVolumeForFraction(
++                ratio, volume.minimum, volume.maximum, volume.resolution);
++        };
++        const int16_t value = stepFor(target);
++        if (value > 0 || value == INT16_MIN) return failMuted();
++        if (state.appliedFraction >= 0.0f && stepFor(state.appliedFraction) == value) {
++            // Coalesce SETs, not verification. Detect drift or a stale cache.
++            int16_t current = 0;
++            if (!readVolume(handle, volume.control, &current) || current != value) return failMuted();
++        } else {
++            state.modified = true;
++            if (!writeVerifiedVolume(handle, volume.control, value)) return failMuted();
++        }
++    }
++    state.appliedFraction = target;
++    return true;
++}
++
++bool restoreHardwareVolume(UsbExclusiveHandle* handle) {
++    UsbFeatureUnitState& state = handle->featureUnits;
++    std::lock_guard<std::mutex> guard(state.lock);
++    if (handle->transfer.running.load() || handle->transfer.inFlightTransfers.load() != 0) return false;
++    return restoreVolumeLocked(handle);
++}
++
++// Re-arm may change the alternate setting. A DAC can reset its previously
++// programmed hardware gain; do not submit PCM until readback matches again.
++bool verifyAppliedHardwareVolume(UsbExclusiveHandle* handle) {
++    UsbFeatureUnitState& state = handle->featureUnits;
++    std::lock_guard<std::mutex> guard(state.lock);
++    if (!state.modified) return true;
++    if (state.appliedFraction < 0.0f || handle->device.devh == nullptr) return false;
+     for (const auto& volume : state.hardwareVolume) {
+-        const int16_t value = neri::usb::control::hardwareVolumeForFraction(
+-            target,
+-            volume.minimum,
+-            volume.maximum,
+-            volume.resolution
++        const int16_t expected = neri::usb::control::hardwareVolumeForFraction(
++            state.appliedFraction, volume.minimum, volume.maximum, volume.resolution
+         );
+-        const int rc = setVolume(handle->device.devh, volume.control, state.interfaceNumber, value);
+-        if (rc == LIBUSB_ERROR_NO_DEVICE) return false;
+-        applied = applied || rc == 2;
+-    }
+-    const bool muted = target <= 0.0f;
+-    if (applied && muted != state.mutedForVolume) {
+-        for (const auto& mute : state.hardwareMute) setMute(handle->device.devh, mute, state.interfaceNumber, muted);
+-        state.mutedForVolume = muted;
++        int16_t actual = 0;
++        if (!readVolume(handle, volume.control, &actual) || actual != expected) return false;
+     }
+-    if (applied) state.appliedFraction = target;
+-    return applied;
++    return true;
+ }
+
+ bool hasHardwareVolume(UsbExclusiveHandle* handle) {
+@@ -288,24 +293,7 @@
+     if (handle == nullptr) return;
+     UsbFeatureUnitState& state = handle->featureUnits;
+     std::lock_guard<std::mutex> guard(state.lock);
+-    const bool wasActive = state.active;
+-    state.active = false;
+-    if (!wasActive || !restoreDevice || handle->device.devh == nullptr || state.restore.empty()) {
+-        resetFeatureUnitStateLocked(&state);
+-        return;
+-    }
+-    size_t restored = 0;
+-    for (auto entry = state.restore.rbegin(); entry != state.restore.rend(); ++entry) {
+-        const bool mute = entry->control.selector == neri::usb::control::kFeatureUnitMuteSelector;
+-        const int rc = mute
+-            ? setMute(handle->device.devh, entry->control, state.interfaceNumber, entry->value != 0)
+-            : setVolume(handle->device.devh, entry->control, state.interfaceNumber, entry->value);
+-        if (rc == LIBUSB_ERROR_NO_DEVICE) break;
+-        if (rc == (mute ? 1 : 2)) ++restored;
+-    }
+-    if (restored != state.restore.size()) {
+-        LOGW("feature unit restore incomplete: restored=%zu of %zu", restored, state.restore.size());
+-    }
++    if (restoreDevice) restoreVolumeLocked(handle);
+     resetFeatureUnitStateLocked(&state);
+ }
+
+@@ -341,3 +329,28 @@
+     if (holder == nullptr || holder->recovery.closing.load()) return JNI_FALSE;
+     return neri::usb::exclusive::hasHardwareVolume(holder.get()) ? JNI_TRUE : JNI_FALSE;
+ }
++
++
++extern "C"
++JNIEXPORT jboolean JNICALL
++Java_moe_ouom_neriplayer_core_player_usb_transport_UsbExclusiveNativeBridge_nativeRestoreHardwareVolume(
++    JNIEnv*, jclass, jlong handleValue
++) {
++    const auto holder = acquireHandle(handleValue);
++    if (holder == nullptr || holder->recovery.closing.load() || !holder->recovery.deviceOnline.load()) {
++        return JNI_FALSE;
++    }
++    return neri::usb::exclusive::restoreHardwareVolume(holder.get()) ? JNI_TRUE : JNI_FALSE;
++}
++
++extern "C"
++JNIEXPORT jfloat JNICALL
++Java_moe_ouom_neriplayer_core_player_usb_transport_UsbExclusiveNativeBridge_nativeHardwareFloorGain(
++    JNIEnv*, jclass, jlong handleValue
++) {
++    const auto holder = acquireHandle(handleValue);
++    if (holder == nullptr || holder->recovery.closing.load() || !holder->recovery.deviceOnline.load()) {
++        return 0.0f;
++    }
++    return neri::usb::exclusive::hardwareFloorGain(holder.get());
++}
+--- a/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_session_state.h
++++ b/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_session_state.h
+@@ -174,9 +174,8 @@
+     int interfaceNumber = -1;
+     std::vector<FeatureUnitRestoreEntry> restore;
+     std::vector<neri::usb::control::FeatureUnitVolume> hardwareVolume;
+-    std::vector<neri::usb::control::FeatureUnitControl> hardwareMute;
+-    float appliedFraction = 1.0f;
+-    bool mutedForVolume = false;
++    float appliedFraction = -1.0f;
++    bool modified = false;
+     std::string status = "not_attempted";
+ };
+
+--- a/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_session_internal.h
++++ b/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_session_internal.h
+@@ -133,6 +133,7 @@
+ void applyBitPerfectFeatureUnits(UsbExclusiveHandle* handle);
+ void releaseFeatureUnits(UsbExclusiveHandle* handle, bool restoreDevice);
+ bool setHardwareVolumeFraction(UsbExclusiveHandle* handle, float fraction);
++bool verifyAppliedHardwareVolume(UsbExclusiveHandle* handle);
+ bool hasHardwareVolume(UsbExclusiveHandle* handle);
+
+ } // namespace neri::usb::exclusive
+--- a/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_device_session.cpp
++++ b/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_device_session.cpp
+@@ -189,15 +189,18 @@
+             waitForClockSettle(attempt);
+             continue;
+         }
+-        acceptSampleRateReadback(readback, sampleRate, verifiedRate, attempt, negotiatedSampleRate, status);
+-        return true;
+-    }
+-
+-    *negotiatedSampleRate = sampleRate;
+-    *status = getResult < 0
+-        ? std::string("set_cur_unverified:") + libusbErrName(getResult)
+-        : "set_cur_unverified_short_get";
+-    return true;
++        if (readback == SampleRateReadback::Verified) {
++            acceptSampleRateReadback(readback, sampleRate, verifiedRate, attempt, negotiatedSampleRate, status);
++            return true;
++        }
++        if (error != nullptr) *error = "uac1_sample_rate_readback_mismatch:" + std::to_string(verifiedRate);
++        return false;
++    }
++
++    if (error != nullptr) *error = getResult < 0
++        ? std::string("uac1_sample_rate_get_failed:") + libusbErrName(getResult)
++        : "uac1_sample_rate_short_get";
++    return false;
+ }
+
+ bool readUac2SampleRateRanges(
+@@ -524,6 +527,29 @@
+     std::lock_guard<std::mutex> transitionGuard(g_usbInterfaceTransitionLock);
+     const int rc = setStreamingAlternateLocked(handle, 0, operation);
+     return rc != LIBUSB_ERROR_NO_DEVICE;
++}
++
++// UAC2 sets its clock before activation; some DACs reset it on SET_INTERFACE.
++static bool verifyActiveUac2SampleRate(
++    UsbExclusiveHandle* handle, int interfaceNumber, int clockSourceId, int sampleRate,
++    std::string* error
++) {
++    for (int attempt = 0;; ++attempt) {
++        int current = 0;
++        std::string status;
++        if (!readUac2CurrentSampleRate(handle->device.devh, interfaceNumber, clockSourceId, &current, &status)) {
++            if (status.find("LIBUSB_ERROR_NO_DEVICE") != std::string::npos) requestNoDeviceStop(handle);
++            if (error != nullptr) *error = "uac2_active_alt_get_cur_failed:" + status;
++            return false;
++        }
++        if (current == sampleRate) return true;
++        if (neri::usb::control::classifySampleRateReadback(sampleRate, current, attempt) !=
++            SampleRateReadback::Settle) {
++            if (error != nullptr) *error = "uac2_active_alt_rate_mismatch:" + std::to_string(current);
++            return false;
++        }
++        waitForClockSettle(attempt);
++    }
+ }
+
+ bool negotiateStoredSampleRate(
+@@ -637,6 +663,19 @@
+             return false;
+         }
+     }
++    if (handle->device.uacVersion == 2) {
++        if (!verifyActiveUac2SampleRate(handle, handle->device.audioControlInterface,
++                                       handle->device.uacClockSourceId, handle->device.sampleRate, error)) {
++            if (handle->recovery.deviceOnline.load()) setStreamingAlternateLocked(handle, 0, "activation_clock_rollback");
++            return false;
++        }
++        handle->device.sampleRateControlStatus = "active_alt_get_cur_verified";
++    }
++    if (!verifyAppliedHardwareVolume(handle)) {
++        if (error != nullptr) *error = "activation_hardware_volume_unverified";
++        if (handle->recovery.deviceOnline.load()) setStreamingAlternateLocked(handle, 0, "activation_volume_rollback");
++        return false;
++    }
+     handle->device.streamingAlternateStatus = "stream_start:ready";
+     if (error != nullptr) {
+         error->clear();
+@@ -795,6 +834,15 @@
+             }
+             return false;
+         }
++    }
++
++    if (selection.uacVersion == 2) {
++        if (!verifyActiveUac2SampleRate(handle, selection.audioControlInterface,
++                                       selection.uac2.clockSourceId, sampleRate, error)) {
++            parkStreamingAlternate(handle, "reconfigure_clock_rollback");
++            return false;
++        }
++        negotiationStatus = "active_alt_get_cur_verified";
+     }
+
+     handle->device.sampleRate = sampleRate;
+@@ -1265,6 +1313,17 @@
+             }
+         }
+
++        if (selection.uacVersion == 2) {
++            std::string verifyError;
++            if (!verifyActiveUac2SampleRate(handle.get(), handle->device.audioControlInterface,
++                                           handle->device.uacClockSourceId, handle->device.sampleRate, &verifyError)) {
++                rememberLastOpenError(verifyError);
++                setError(handle.get(), verifyError);
++                closeHandleInternal(handle);
++                return 0L;
++            }
++            handle->device.sampleRateControlStatus = "active_alt_get_cur_verified";
++        }
+         if (!configureTransferPlan(handle.get())) {
+             const std::string error = "endpoint_capacity_too_small";
+             rememberLastOpenError(error);
+--- a/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_pcm_playback.cpp
++++ b/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_pcm_playback.cpp
+@@ -158,7 +158,13 @@
+     );
+     const size_t playerBytes = replayBytes + pipelineBytes;
+     if (playerBytes > 0) {
+-        handle->player.pcmPipeline.applyTransportStartRamp(buffer, playerBytes);
++        handle->player.pcmPipeline.applyTransportStartRamp(buffer, playerBytes, replayBytes);
++        // Replayed bytes were prepared before pause/cancel and do not pass
++        // through current PCM gain. Keep their normal sequence and frame
++        // accounting, but never submit their old audible payload on mute.
++        if (handle->player.focusMuted.load() || handle->player.pcmPipeline.targetMuted()) {
++            std::memset(buffer, 0, playerBytes);
++        }
+     }
+     if (userData != nullptr) {
+         const int64_t queuedFrames = static_cast<int64_t>(
+@@ -286,6 +292,11 @@
+         );
+         return JNI_FALSE;
+     }
++    // This plugin promises exact input rate/channel count when taking over AudioTrack.
++    if (inputSampleRate != holder->device.sampleRate || inputChannelCount != holder->device.channelCount) {
++        setError(holder.get(), "non_exact_usb_player_pcm_route");
++        return JNI_FALSE;
++    }
+     const neri::usb::PcmPipelineConfig config {
+         {
+             holder->device.sampleRate,
+--- a/modules/native/src/main/cpp/usb/pcm/usb_pcm_pipeline.cpp
++++ b/modules/native/src/main/cpp/usb/pcm/usb_pcm_pipeline.cpp
+@@ -160,6 +160,7 @@
+     appliedGain_.store(target);
+     gainRampTarget_ = target;
+     gainRampFramesRemaining_ = 0;
++    renderedGainCeiling_ = 0.0f;
+     appliedBalance_ = balanceTargetForOutput();
+     balanceRampTarget_ = appliedBalance_;
+     balanceRampFramesRemaining_ = 0;
+@@ -249,12 +250,12 @@
+             outputFormat_.channelCount * outputFormat_.subslotBytes;
+ }
+
+-// 大端整数只换字节序或加宽时按整数移位，32 位样本经 float 会丢掉低位
+-bool PcmPipeline::canWidenBigEndianIntegerFrames() const {
++// Preserve integer samples through endian conversion and lossless widening.
++bool PcmPipeline::canWidenIntegerFrames() const {
+     const int inputBits = integerPcmBitsForEncoding(inputFormat_.encoding);
+     return inputFormat_.sampleRate == outputFormat_.sampleRate &&
+         inputFormat_.channelCount == outputFormat_.channelCount &&
+-        isBigEndianIntegerPcmEncoding(inputFormat_.encoding) &&
++        (isBigEndianIntegerPcmEncoding(inputFormat_.encoding) || isLittleEndianIntegerPcmEncoding(inputFormat_.encoding)) &&
+         inputBits > 0 &&
+         inputBits <= outputFormat_.bitsPerSample &&
+         outputFormat_.bitsPerSample <= std::min(32, outputFormat_.subslotBytes * 8);
+@@ -432,7 +433,7 @@
+         }
+         return 0;
+     }
+-    const bool widenInteger = canWidenBigEndianIntegerFrames();
++    const bool widenInteger = canWidenIntegerFrames();
+     for (int frame = 0; frame < inputFrames; ++frame) {
+         const uint8_t* source = input + static_cast<size_t>(frame) * static_cast<size_t>(inputFrameBytes);
+         uint8_t* target = conversionBuffer_.data() +
+@@ -590,6 +591,14 @@
+     if (output == nullptr || frames <= 0 || applyBitPerfectGain(output, bytes)) {
+         return;
+     }
++    // Digital mute must not ramp down from a previous loud sample.
++    if (targetGain_.load() <= kGainEpsilon) {
++        std::memset(output, 0, bytes);
++        appliedGain_.store(0.0f);
++        gainRampTarget_ = 0.0f;
++        gainRampFramesRemaining_ = 0;
++        return;
++    }
+     retargetGainRamps();
+     float applied = appliedGain_.load();
+     if (gainRampsAtUnity(applied)) {
+@@ -813,7 +822,11 @@
+         lastChannel0OutputPeak_ = 0.0f;
+         lastChannel1OutputPeak_ = 0.0f;
+     } else {
++        const float beforeGain = appliedGain_.load();
+         applyGain(output, partialUnderrun ? read : bytes);
++        // An already packed replay transfer can contain any point on an old
++        // ramp. Track a conservative bound, not the current endpoint alone.
++        renderedGainCeiling_ = std::max({renderedGainCeiling_, beforeGain, appliedGain_.load()});
+         if (partialUnderrun) {
+             if (!bitPerfect_.load()) {
+                 fadeOutTrailingFrames(output, read);
+@@ -871,6 +884,10 @@
+     targetGain_.store(std::clamp(gain, 0.0f, 1.0f));
+ }
+
++bool PcmPipeline::targetMuted() const {
++    return targetGain_.load() <= kGainEpsilon;
++}
++
+ void PcmPipeline::setChannelBalance(float balance) {
+     channelBalance_.store(normalizedChannelBalance(balance));
+ }
+@@ -885,6 +902,12 @@
+
+ void PcmPipeline::armTransportStartRamp() {
+     std::lock_guard<std::mutex> guard(lock_);
++    // A gain change between prepare and play (or while parked) must not
++    // cause the first resumed frames to ramp down from a stale loud gain.
++    const float target = std::clamp(targetGain_.load(), 0.0f, 1.0f);
++    appliedGain_.store(target);
++    gainRampTarget_ = target;
++    gainRampFramesRemaining_ = 0;
+     transportStartRampFramesTotal_ = std::max(
+         1,
+         outputFormat_.sampleRate * kGainRampDurationMs / 1000
+@@ -892,8 +915,8 @@
+     transportStartRampFramesRemaining_.store(transportStartRampFramesTotal_);
+ }
+
+-void PcmPipeline::applyTransportStartRamp(uint8_t* output, size_t bytes) {
+-    if (output == nullptr || transportStartRampFramesRemaining_.load() <= 0) {
++void PcmPipeline::applyTransportStartRamp(uint8_t* output, size_t bytes, size_t replayBytes) {
++    if (output == nullptr || (replayBytes == 0 && transportStartRampFramesRemaining_.load() <= 0)) {
+         return;
+     }
+     if (bitPerfect_.load()) {
+@@ -902,17 +925,24 @@
+     }
+     std::lock_guard<std::mutex> guard(lock_);
+     int remainingFrames = transportStartRampFramesRemaining_.load();
+-    if (outputFormat_.frameBytes <= 0 || remainingFrames <= 0) {
+-        return;
+-    }
++    if (outputFormat_.frameBytes <= 0) return;
+     const int frames = static_cast<int>(bytes / static_cast<size_t>(outputFormat_.frameBytes));
+-    for (int frame = 0; frame < frames && remainingFrames > 0; ++frame) {
+-        const int completedFrames = transportStartRampFramesTotal_ -
+-            remainingFrames;
+-        const float gain = transportStartRampFramesTotal_ > 1
++    const int replay = static_cast<int>(std::min(bytes, replayBytes) / outputFormat_.frameBytes);
++    // Only the replay prefix bypassed current applyGain(). Limit its envelope
++    // if the requested gain fell while parked. Steady-state PCM is untouched.
++    const float bound = renderedGainCeiling_ > 0.0f ? renderedGainCeiling_ : 1.0f;
++    const float cap = std::min(1.0f, targetGain_.load() / bound);
++    for (int frame = 0; frame < frames && (remainingFrames > 0 || frame < replay); ++frame) {
++        const int completedFrames = transportStartRampFramesTotal_ - remainingFrames;
++        const float ramp = remainingFrames == 0 ? 1.0f : transportStartRampFramesTotal_ > 1
+             ? static_cast<float>(completedFrames) /
+                 static_cast<float>(transportStartRampFramesTotal_ - 1)
+             : 0.0f;
++        const float gain = frame < replay ? std::min(ramp, cap) : ramp;
++        if (gain >= 1.0f) {
++            if (remainingFrames > 0) --remainingFrames;
++            continue; // Never requantize or rewrite an unchanged replay sample.
++        }
+         uint8_t* outputFrame = output + static_cast<size_t>(frame) * outputFormat_.frameBytes;
+         for (int channel = 0; channel < outputFormat_.channelCount; ++channel) {
+             uint8_t* sample = outputFrame + channel * outputFormat_.subslotBytes;
+@@ -927,7 +957,7 @@
+                 ) * gain
+             );
+         }
+-        --remainingFrames;
++        if (remainingFrames > 0) --remainingFrames;
+     }
+     transportStartRampFramesRemaining_.store(remainingFrames);
+ }
+--- a/modules/native/src/main/cpp/usb/pcm/usb_pcm_pipeline.h
++++ b/modules/native/src/main/cpp/usb/pcm/usb_pcm_pipeline.h
+@@ -90,13 +90,14 @@
+     void resetCounters();
+     void addDroppedFrames(int64_t frames);
+     void setTargetGain(float gain);
++    [[nodiscard]] bool targetMuted() const;
+     // -1 只出左声道，1 只出右声道；只作用于双声道输出，比特完美时不生效
+     void setChannelBalance(float balance);
+     // 比特完美：单位增益原样透传，增益为 0 时硬静音，不做任何斜坡和淡入淡出
+     void setBitPerfect(bool enabled);
+     [[nodiscard]] bool bitPerfect() const;
+     void armTransportStartRamp();
+-    void applyTransportStartRamp(uint8_t* output, size_t bytes);
++    void applyTransportStartRamp(uint8_t* output, size_t bytes, size_t replayBytes = 0);
+
+     [[nodiscard]] size_t queuedFrames() const;
+     [[nodiscard]] PcmPipelineSnapshot snapshot() const;
+@@ -107,7 +108,7 @@
+         int inputSampleBytes,
+         int inputFrameBytes
+     ) const;
+-    [[nodiscard]] bool canWidenBigEndianIntegerFrames() const;
++    [[nodiscard]] bool canWidenIntegerFrames() const;
+     void widenIntegerFrame(const uint8_t* source, uint8_t* target, int inputSampleBytes) const;
+     size_t writeResampled(
+         const uint8_t* input,
+@@ -182,6 +183,7 @@
+     float lastChannel1OutputPeak_ = 0.0f;
+     std::atomic<float> targetGain_ { 1.0f };
+     std::atomic<float> appliedGain_ { 1.0f };
++    float renderedGainCeiling_ = 0.0f;
+     std::atomic<bool> bitPerfect_ { false };
+     float gainRampTarget_ = 1.0f;
+     int gainRampFramesRemaining_ = 0;

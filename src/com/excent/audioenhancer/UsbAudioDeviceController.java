@@ -21,19 +21,20 @@ import android.os.PowerManager;
 
 import dev.amenhancer.plugin.api.PluginContext;
 
-import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-/**
- * Manages USB Audio Class 1.0/2.0 device discovery, UsbManager permissions, UAC control transfers
- * (sample rate & hardware Feature Unit volume), WakeLock lifecycle, and native URB stream handles.
- */
+import java.nio.ByteBuffer;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.RejectedExecutionException;
+import static com.excent.audioenhancer.NeriSession.USB;
+
+/** The application owns UsbDeviceConnection. Only NeriPlayer claims USB and owns its duplicated fd. */
 final class UsbAudioDeviceController implements AutoCloseable {
     static final String ACTION_USB_PERMISSION = "com.excent.audioenhancer.USB_PERMISSION";
     private static final String ACTION_VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION";
@@ -42,109 +43,90 @@ final class UsbAudioDeviceController implements AutoCloseable {
     private static final String ACTION_MUTE_CHANGED = "android.media.STREAM_MUTE_CHANGED_ACTION";
     private static final String ACTION_ROUTE_CHANGED = "android.media.STREAM_DEVICES_CHANGED_ACTION";
 
-    private static final int USB_DIR_OUT = 0x00;
-    private static final int USB_DIR_IN = 0x80;
-    private static final int USB_TYPE_CLASS = 0x20;
-    private static final int USB_RECIP_INTERFACE = 0x01;
-    private static final int USB_RECIP_ENDPOINT = 0x02;
-
-    private static final int REQ_SET_IF_OUT = USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE; // 0x21
-    private static final int REQ_GET_IF_IN = USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_INTERFACE;   // 0xA1
-    private static final int REQ_SET_EP_OUT = USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_ENDPOINT;  // 0x22
-
-    private static final int UAC2_CUR = 0x01;
-    private static final int UAC2_RANGE = 0x02;
-
-    private static final int CS_SAM_FREQ_CONTROL = 0x01;
-    private static final int CX_CLOCK_SELECTOR_CONTROL = 0x01;
 
     static final class DeviceSnapshot {
-        final boolean hasDevice;
-        final boolean authorized;
-        final String productName;
-        final int uacVersion;
-        final int maxRateHz;
-        final int maxBits;
-        final boolean supportsHardwareVolume;
-
-        DeviceSnapshot(boolean hasDevice, boolean authorized, String productName,
-                       int uacVersion, int maxRateHz, int maxBits, boolean supportsHardwareVolume) {
-            this.hasDevice = hasDevice;
-            this.authorized = authorized;
-            this.productName = productName;
-            this.uacVersion = uacVersion;
-            this.maxRateHz = maxRateHz;
-            this.maxBits = maxBits;
-            this.supportsHardwareVolume = supportsHardwareVolume;
-        }
-    }
-
-    static final class ActiveStream {
+        final boolean hasDevice, authorized;
         final int deviceId;
-        final int sampleRate;
-        final int channels;
-        final int targetBits;
-        final int sourceEncoding;
-        final int uacVersion;
-        final String deviceName;
-        volatile UsbVolume.View volume;
-        UsbVolume volumeState;
-        UsbAudioDescriptorParser.FeatureUnitInfo playbackUnit;
-        volatile boolean hardwareVolumeActive;
-        volatile float systemGain;
-        UsbPurePath pure;
-        volatile boolean transferred;
-        final int bufferDurationMs;
-        final long nativeHandle;
-        final AtomicBoolean released = new AtomicBoolean();
-        volatile String hardwareVolumeLabel;
-
-        ActiveStream(int deviceId, int sampleRate, int channels, int targetBits, int sourceEncoding,
-                     int uacVersion, String deviceName, boolean hardwareVolumeActive,
-                     int bufferDurationMs, long nativeHandle, String hardwareVolumeLabel) {
-            this.deviceId = deviceId;
-            this.sampleRate = sampleRate;
-            this.channels = channels;
-            this.targetBits = targetBits;
-            this.sourceEncoding = sourceEncoding;
-            this.uacVersion = uacVersion;
-            this.deviceName = deviceName;
-            this.hardwareVolumeActive = hardwareVolumeActive;
-            this.bufferDurationMs = bufferDurationMs;
-            this.nativeHandle = nativeHandle;
-            this.hardwareVolumeLabel = hardwareVolumeLabel;
+        final String productName;
+        DeviceSnapshot(UsbDevice device, boolean authorized) {
+            this.hasDevice = device != null;
+            this.authorized = authorized;
+            this.deviceId = device == null ? -1 : device.getDeviceId();
+            this.productName = deviceDisplayName(device);
         }
     }
 
-    private static final class CachedDevice {
+    static final class ActiveStream extends NeriSession {
         final UsbDevice device;
-        final UsbAudioDescriptorParser.DeviceProfile profile;
-        List<Integer> clockRates;
-        final UsbVolume volume = new UsbVolume();
+        final int deviceId, durationMs;
+        final String deviceName;
+        final UsbVolume volumeState;
+        final NeriPolicy.Recovery recovery = new NeriPolicy.Recovery();
+        volatile UsbVolume.View volume;
+        volatile int targetBits, uacVersion;
+        volatile boolean detached, fallback;
+        volatile ByteBuffer prefill;
+        UsbDeviceConnection connection;
+        String nativeOpenStatus; // Serial USB lane only; refers to this AudioTrack epoch.
+        ScheduledFuture<?> monitor, startTimeout;
+        boolean hardwareAvailable, hardwareDirty, softwareOnly;
+        int freshOpens;
+        long capacityFrames;
+        long lastProgressNs;
+        long lastHead, lastBase;
+        volatile boolean tailMuteRequested, checkTailVolume, cancelDrain;
+        boolean transferAnnounced;
+        float hardwareFloor;
+        long lastVerifiedNs;
+        UsbVolumeUpdates updates;
 
-        CachedDevice(UsbDevice device, UsbAudioDescriptorParser.DeviceProfile profile, List<Integer> clockRates) {
+        ActiveStream(UsbDevice device, int rate, int ch, int encoding, UsbVolume volumeState, int duration) {
+            super(rate, ch, encoding);
             this.device = device;
-            this.profile = profile;
-            this.clockRates = clockRates;
+            this.deviceId = device.getDeviceId();
+            this.deviceName = deviceDisplayName(device);
+            this.volumeState = volumeState;
+            this.durationMs = duration;
         }
     }
+
+    private final ScheduledThreadPoolExecutor lane = new ScheduledThreadPoolExecutor(1, r -> {
+        Thread t = new Thread(r, "AM++ USB session");
+        t.setDaemon(true);
+        return t;
+    });
+    private final UsbVolume.SystemVolume system;
+    private final Map<Integer, UsbVolume> levels = new HashMap<>();
+    private volatile boolean hardware;
+    private volatile ActiveStream activeStream;
+    private volatile ActiveStream drainingStream;
+    private final AtomicBoolean refreshPosted = new AtomicBoolean();
+    private final AtomicBoolean disabled = new AtomicBoolean(true);
 
     private final PluginContext runtime;
     private final Application app;
     private final UsbManager usbManager;
-    private final UsbVolumeWorker volumes;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final PowerManager.WakeLock wakeLock;
     private final Object stateLock = new Object();
-    private final Map<Integer, CachedDevice> probedCache = new HashMap<>();
     private final Set<Integer> permissionDeniedOrAsked = new HashSet<>();
     private final Runnable onStateChanged;
 
-    private UsbDeviceConnection openConnection;
-    private int openDeviceId = -1;
-    private final List<UsbInterface> claimedInterfaces = new ArrayList<>();
-    private ActiveStream activeStream;
-    volatile String lastOpenError;
+    private static final class OpenError {
+        final int deviceId;
+        final String message;
+        OpenError(int deviceId, String message) {
+            this.deviceId = deviceId;
+            this.message = message;
+        }
+    }
+
+    private volatile OpenError lastOpenError;
+
+    String lastOpenError(DeviceSnapshot device) {
+        OpenError error = lastOpenError;
+        return error != null && error.deviceId == device.deviceId ? error.message : null;
+    }
     static final class Busy extends Exception {}
     private boolean registered;
     private volatile boolean closed;
@@ -158,7 +140,8 @@ final class UsbAudioDeviceController implements AutoCloseable {
                 if (dev != null) {
                     synchronized (stateLock) {
                         permissionDeniedOrAsked.remove(dev.getDeviceId());
-                        probedCache.remove(dev.getDeviceId());
+                        levels.remove(dev.getDeviceId());
+                        clearOpenError(dev.getDeviceId());
                     }
                 }
                 notifyStateChanged();
@@ -173,7 +156,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
                     synchronized (stateLock) {
                         if (granted) {
                             permissionDeniedOrAsked.remove(dev.getDeviceId());
-                            probedCache.remove(dev.getDeviceId());
+                            levels.remove(dev.getDeviceId());
                         } else {
                             permissionDeniedOrAsked.add(dev.getDeviceId());
                         }
@@ -182,7 +165,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
                 notifyStateChanged();
             } else if (ACTION_VOLUME_CHANGED.equals(action) || ACTION_MUTE_CHANGED.equals(action)
                     || ACTION_ROUTE_CHANGED.equals(action)) {
-                volumes.hint();
+                volumeHint();
             }
         }
     };
@@ -191,8 +174,12 @@ final class UsbAudioDeviceController implements AutoCloseable {
         this.runtime = runtime;
         this.app = runtime.getApplication();
         this.usbManager = (UsbManager) app.getSystemService(Context.USB_SERVICE);
-        this.volumes = new UsbVolumeWorker((AudioManager) app.getSystemService(Context.AUDIO_SERVICE),
-                this::notifyStateChanged);
+
+        this.system = new UsbMediaVolume((AudioManager) app.getSystemService(Context.AUDIO_SERVICE));
+        lane.setRemoveOnCancelPolicy(true);
+        lane.setKeepAliveTime(1L, TimeUnit.SECONDS);
+        lane.allowCoreThreadTimeOut(true);
+        lane.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
         this.onStateChanged = onStateChanged;
 
         PowerManager.WakeLock wl = null;
@@ -215,6 +202,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
     }
 
     void startListening() {
+        disabled.set(false);
         synchronized (stateLock) {
             if (closed || registered) return;
             IntentFilter filter = new IntentFilter();
@@ -238,6 +226,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
     }
 
     void stopListening() {
+        disabled.set(true);
         synchronized (stateLock) {
             if (registered) {
                 registered = false;
@@ -256,7 +245,11 @@ final class UsbAudioDeviceController implements AutoCloseable {
             if (intf != null
                     && intf.getInterfaceClass() == UsbConstants.USB_CLASS_AUDIO
                     && intf.getInterfaceSubclass() == 2) {
-                return true;
+                for (int j = 0; j < intf.getEndpointCount(); j++) {
+                    android.hardware.usb.UsbEndpoint endpoint = intf.getEndpoint(j);
+                    if (endpoint != null && endpoint.getDirection() == UsbConstants.USB_DIR_OUT
+                            && endpoint.getType() == UsbConstants.USB_ENDPOINT_XFER_ISOC) return true;
+                }
             }
         }
         return false;
@@ -291,7 +284,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
         for (UsbDevice dev : map.values()) {
             if (!isUsbAudioDevice(dev)) continue;
             if (firstCandidate == null) firstCandidate = dev;
-            if (usbManager.hasPermission(dev)) {
+            if (permitted(dev)) {
                 firstAuthorized = dev;
                 break;
             }
@@ -299,37 +292,15 @@ final class UsbAudioDeviceController implements AutoCloseable {
         return firstAuthorized != null ? firstAuthorized : firstCandidate;
     }
 
+
     DeviceSnapshot snapshot() {
         UsbDevice dev = findPrimaryUsbAudioDevice();
-        if (dev == null || usbManager == null) {
-            return new DeviceSnapshot(false, false, "", 0, 0, 0, false);
-        }
-        String name = deviceDisplayName(dev);
-        boolean authorized = false;
-        try {
-            authorized = usbManager.hasPermission(dev);
-        } catch (RuntimeException ignored) {}
-        if (!authorized) {
-            return new DeviceSnapshot(true, false, name, 0, 0, 0, false);
-        }
-        CachedDevice cached = ensureProbed(dev);
-        if (cached == null || cached.profile == null) {
-            return new DeviceSnapshot(true, true, name, 0, 0, 0, false);
-        }
-        int maxRate = 0;
-        for (Integer r : cached.clockRates) {
-            if (r > maxRate) maxRate = r;
-        }
-        int maxBits = 0;
-        for (UsbAudioDescriptorParser.StreamingAltSetting alt : cached.profile.playbackAlts) {
-            for (Integer r : alt.discreteRates) {
-                if (r > maxRate) maxRate = r;
-            }
-            int bits = alt.bitResolution > 0 ? alt.bitResolution : (alt.subslotBytes * 8);
-            if (bits > maxBits) maxBits = bits;
-        }
-        boolean hwVol = cached.profile.featureUnit != null && cached.profile.featureUnit.supportsVolume();
-        return new DeviceSnapshot(true, true, name, cached.profile.uacVersion, maxRate, maxBits, hwVol);
+        return new DeviceSnapshot(dev, permitted(dev));
+    }
+
+    private boolean permitted(UsbDevice dev) {
+        try { return dev != null && usbManager != null && usbManager.hasPermission(dev); }
+        catch (RuntimeException ignored) { return false; }
     }
 
     boolean requestPermission(boolean forcePrompt) {
@@ -359,321 +330,514 @@ final class UsbAudioDeviceController implements AutoCloseable {
         }
     }
 
+
     boolean hasAuthorizedPlaybackCandidate(int sampleRate, int channels, int encoding) {
-        int bits = UsbAudioDescriptorParser.sourceBitDepth(encoding);
-        if (bits <= 0) return false;
-        UsbDevice dev = findPrimaryUsbAudioDevice();
-        if (dev == null || usbManager == null) return false;
-        try {
-            if (!usbManager.hasPermission(dev)) return false;
-        } catch (RuntimeException ignored) {
-            return false;
-        }
-        CachedDevice cached = ensureProbed(dev);
-        if (cached == null || cached.profile == null) return false;
-        return UsbAudioDescriptorParser.selectBestAltSetting(
-                cached.profile, cached.clockRates, sampleRate, channels, bits) != null;
+        return !NeriPolicy.candidates(sampleRate, channels, encoding, 0).isEmpty()
+                && permitted(findPrimaryUsbAudioDevice());
     }
 
-    // Preflight only: actual rate, endpoint and gain are checked again before reporting active.
-    int pureDeviceId(int rate) {
-        if (closed || usbManager == null || !UsbNativeBridge.ensureLoaded()) return -1;
-        UsbDevice dev = findPrimaryUsbAudioDevice();
-        if (dev == null || !usbManager.hasPermission(dev)) return -1;
-        CachedDevice cached = ensureProbed(dev);
-        if (cached == null || cached.profile == null) return -1;
-        UsbAudioDescriptorParser.StreamingAltSetting alt = UsbAudioDescriptorParser.selectBestAltSetting(
-                cached.profile, cached.clockRates, rate, 2, 24);
-        return UsbPurePath.suitable(alt) ? dev.getDeviceId() : -1;
-    }
-
-    private CachedDevice ensureProbed(UsbDevice dev) {
+    // Reserve at play(), never at AudioTrack construction or preload. One serial lane
+    // orders opens after previous native close, including fast release/recreate.
+    ActiveStream openStream(int rate, int channels, int encoding, UsbExclusiveConfig config) throws Busy {
+        if (closed || disabled.get() || !USB.ensureLoaded()) return null;
+        UsbDevice device = findPrimaryUsbAudioDevice();
+        if (!permitted(device)) return null;
         synchronized (stateLock) {
-            CachedDevice existing = probedCache.get(dev.getDeviceId());
-            if (existing != null) return existing;
-        }
-        UsbDeviceConnection tempConn = null;
-        boolean reuseExistingConn = false;
-        UsbDeviceConnection conn;
-        synchronized (stateLock) {
-            if (openConnection != null && openDeviceId == dev.getDeviceId()) {
-                conn = openConnection;
-                reuseExistingConn = true;
-            } else {
-                tempConn = usbManager.openDevice(dev);
-                conn = tempConn;
-            }
-        }
-        if (conn == null) return null;
-        try {
-            byte[] rawDesc = conn.getRawDescriptors();
-            UsbAudioDescriptorParser.DeviceProfile profile = UsbAudioDescriptorParser.parse(rawDesc);
-            if (profile == null) return null;
-
-            List<Integer> clockRates = Collections.emptyList();
-            if (profile.uacVersion == 2 && !profile.playbackAlts.isEmpty()) {
-                UsbAudioDescriptorParser.ClockInfo clk = profile.playbackAlts.get(0).clock;
-                if (clk != null && clk.clockId > 0) {
-                    clockRates = queryUac2ClockRates(conn, profile.controlInterface, clk.clockId);
-                }
-            }
-            CachedDevice cached = new CachedDevice(dev, profile, clockRates);
-            synchronized (stateLock) {
-                probedCache.put(dev.getDeviceId(), cached);
-            }
-            return cached;
-        } catch (RuntimeException error) {
-            runtime.log("USB descriptor probe failed", error);
-            return null;
-        } finally {
-            if (!reuseExistingConn && tempConn != null) {
-                try {
-                    tempConn.close();
-                } catch (RuntimeException ignored) {}
-            }
-        }
-    }
-
-    ActiveStream openStream(int sampleRate, int channels, int sourceEncoding, UsbExclusiveConfig config,
-                            UsbPurePath pure) throws Busy {
-        if (closed || !UsbNativeBridge.ensureLoaded()) return null;
-        int srcBits = UsbAudioDescriptorParser.sourceBitDepth(sourceEncoding);
-        if (srcBits <= 0) return null;
-
-        UsbDevice dev = findPrimaryUsbAudioDevice();
-        if (dev == null || usbManager == null) return null;
-        try {
-            if (!usbManager.hasPermission(dev)) return null;
-        } catch (RuntimeException ignored) {
-            return null;
-        }
-        CachedDevice cached = ensureProbed(dev);
-        if (cached == null || cached.profile == null) return null;
-
-        UsbAudioDescriptorParser.StreamingAltSetting alt =
-                UsbAudioDescriptorParser.selectBestAltSetting(
-                        cached.profile, cached.clockRates, sampleRate, channels, srcBits);
-        if (alt == null) return null;
-        if (pure != null && (!UsbPurePath.suitable(alt) || !pure.matches(dev.getDeviceId(),
-                sampleRate, channels, alt.bitResolution, sourceEncoding))) return null;
-
-        UsbExclusiveConfig effectiveCfg = config != null ? config : UsbExclusiveConfig.defaults();
-        synchronized (stateLock) {
-            if (closed) return null;
+            if (closed || disabled.get()) return null;
             if (activeStream != null) throw new Busy();
+            UsbVolume volume = levels.computeIfAbsent(device.getDeviceId(), ignored -> new UsbVolume());
+            int duration = config.bufferDurationMs == UsbExclusiveConfig.DEFAULT_BUFFER_MS
+                    ? 250 : Math.max(100, config.bufferDurationMs);
+            ActiveStream stream = new ActiveStream(device, rate, channels, encoding, volume, duration);
+            stream.updates = new UsbVolumeUpdates(lane, (origin, index) -> updateLevel(stream, origin, index));
+            stream.startRequest = () -> execute(stream, () -> startWhenReady(stream, false));
+            hardware = config.hardwareVolume;
             lastOpenError = null;
-            try {
-                openConnection = usbManager.openDevice(dev);
-                if (openConnection == null) return null;
-                openDeviceId = dev.getDeviceId();
-                ActiveStream stream = startStreamLocked(dev, cached, alt, sampleRate, sourceEncoding, effectiveCfg);
-                if (stream != null) stream.pure = pure;
-                return stream;
-            } catch (RuntimeException | LinkageError error) {
-                runtime.log("USB exclusive setup failed", error);
-                return null;
-            } finally {
-                if (activeStream == null) {
-                    releaseClaimedInterfacesLocked();
-                    closeConnectionLocked();
-                    releaseWakeLockLocked();
-                    if (pure != null) lastOpenError = "USB 直出启动失败，请检查 DAC 后重新播放";
-                    else if (lastOpenError == null) lastOpenError = "USB 独占启动失败，已回退系统输出";
+            activeStream = stream;
+            return stream;
+        }
+    }
+
+    private boolean owns(ActiveStream s) {
+        return activeStream == s && !s.retiring && !s.detached && !closed && !disabled.get()
+                && !s.released.get();
+    }
+
+    private void execute(ActiveStream s, Runnable command) {
+        if (closed || lane.isShutdown()) return;
+        try {
+            lane.execute(() -> {
+                if (!owns(s)) return;
+                try { command.run(); }
+                catch (RuntimeException | LinkageError error) {
+                    runtime.log("NeriPlayer USB session", error);
+                    fail(s, "USB 会话异常，请重新播放");
+                }
+            });
+        } catch (RejectedExecutionException ignored) { /* concurrent shutdown */ }
+    }
+
+    boolean mayFallback(ActiveStream s) {
+        // No speakers, unverified routes or consumed bytes on an unsupported format.
+        if (!s.fallback || s.acceptedFrames != 0 || s.prefill != null
+                || activeStream != null || s.detached || !permitted(s.device)) return false;
+        try {
+            UsbVolume.Reading route = system.read();
+            return route != null && route.usable() && "USB".equals(route.target);
+        } catch (RuntimeException ignored) { return false; }
+    }
+
+    static boolean verifiedRate(int uac, String status) {
+        if (uac == 2) return "active_alt_get_cur_verified".equals(status);
+        return uac == 1 && ("set_cur_verified".equals(status)
+                || "set_cur_verified_after_settle".equals(status)
+                || "fixed_descriptor_no_control".equals(status)
+                || status != null && status.startsWith("fixed_descriptor_set_cur_unsupported:"));
+    }
+
+    private boolean verified(ActiveStream s, NeriPolicy.Report report, NeriPolicy.Candidate c) {
+        return report.getValid() && !report.getTransportFailed()
+                && report.getSampleRate() == s.sampleRate && report.getNegotiatedRate() == s.sampleRate
+                && report.getChannelCount() == s.channels && report.getBitDepth() == c.getBitDepth()
+                && report.getSubslotBytes() == c.getSubslotBytes()
+                && verifiedRate(report.getUacVersion(), report.getRateControl());
+    }
+
+    private boolean prepare(ActiveStream s) {
+        s.nativeOpenStatus = null;
+        if (!owns(s) || !permitted(s.device)) return false;
+        s.connection = usbManager.openDevice(s.device);
+        if (s.connection == null || s.connection.getFileDescriptor() < 0) return false;
+        String reason = "";
+        NeriPolicy.OpenRateEvidence rateEvidence = new NeriPolicy.OpenRateEvidence(s.sampleRate);
+        for (NeriPolicy.Candidate c : NeriPolicy.candidates(s.sampleRate, s.channels, s.sourceEncoding, 0)) {
+            if (!owns(s)) return false;
+            long h = USB.open(s.connection, s.sampleRate, s.channels, c.getBitDepth(), c.getSubslotBytes());
+            if (h == 0) {
+                reason = USB.lastOpenError();
+                rateEvidence.observe(reason);
+                if (!NeriPolicy.allowsAlternativeOutputRetry(reason)) break;
+                continue;
+            }
+            s.handle = h;
+            if (!owns(s)) return false;
+            s.hardwareFloor = USB.hasHardwareVolume(h) ? USB.hardwareFloorGain(h) : 0f;
+            s.hardwareAvailable = s.hardwareFloor > 0f && s.hardwareFloor <= 1f;
+            s.volumeState.newSession();
+            if (!level(s, null, 0, true) || !owns(s)
+                    || !USB.configurePlayerBufferDuration(h, s.durationMs)
+                    || !USB.configurePlayerTransferWindow(h, NeriPolicy.transferWindowMs(s.durationMs))
+                    || !USB.preparePlayerPcm(h, s.sampleRate, s.channels, c.getNativeEncoding())) return false;
+            NeriPolicy.Report report = NeriPolicy.parseReport(USB.runtimeReport(h));
+            if (!verified(s, report, c)) {
+                runtime.log("NeriPlayer refused " + s.sampleRate + " Hz: " + report.getRateControl()
+                        + " / " + report.getError(), null);
+                return false;
+            }
+            s.uacVersion = report.getUacVersion();
+            s.targetBits = report.getBitDepth();
+            s.capacityFrames = report.getPcmCapacityBytes() / (report.getSubslotBytes() * s.channels);
+            s.ready = true;
+            // A focus or player-volume change may have arrived during the blocking open.
+            if (!s.applySystemGain(s.systemGain, s.hardwareVolumeActive)) return false;
+            return true;
+        }
+        s.fallback = s.acceptedFrames == 0 && s.prefill == null &&
+                permitted(s.device) && NeriPolicy.allowsAlternativeOutputRetry(reason);
+        s.nativeOpenStatus = rateEvidence.status(s.fallback);
+        runtime.log("NeriPlayer USB " + s.sampleRate + " Hz: " + reason, null);
+        return false;
+    }
+
+    void play(ActiveStream s) {
+        if (!owns(s) || s.playing) return;
+        s.playing = true;
+        execute(s, () -> resume(s));
+    }
+
+    private void resume(ActiveStream s) {
+        if (!s.playing || !owns(s)) return;
+        boolean reopening = s.ready;
+        if (!s.ready && !prepare(s)) {
+            fail(s, s.nativeOpenStatus != null ? s.nativeOpenStatus :
+                    "无法确认 DAC 的 " + s.sampleRate + " Hz 输出或安全音量，请检查设备");
+            return;
+        }
+        if (!s.playing || !owns(s)) return;
+        if (reopening && !level(s, null, 0, true)) {
+            fail(s, "USB 恢复前无法确认音量"); return;
+        }
+        ByteBuffer data = s.prefill;
+        if (data != null) {
+            int count = data.remaining();
+            int taken = s.prime(data);
+            if (taken > 0) data.position(data.position() + taken);
+            if (!owns(s)) return;
+            if (taken != count) { fail(s, "USB 预载写入中断，请重新播放"); return; }
+            s.prefill = null;
+        }
+        if (!owns(s) || !s.playing) return;
+        acquireWakeLockLocked();
+        s.allowWrites();
+        if (reopening || data != null) startWhenReady(s, reopening);
+        if (!owns(s)) return;
+        s.lastProgressNs = System.nanoTime();
+        scheduleMonitor(s);
+        notifyStateChanged();
+    }
+
+    private void startWhenReady(ActiveStream s, boolean shortPreroll) {
+        if (!owns(s) || !s.ready || !s.playing || s.started || s.failed) return;
+        long queued = USB.queuedPlayerFrames(s.handle);
+        if (queued == 0) {
+            s.startPosted.set(false); return;
+        }
+        if (!NeriPolicy.shouldStart(queued, s.sampleRate, s.capacityFrames, shortPreroll)) {
+            if (s.startTimeout == null) {
+                // One fallback deadline also covers tiny tracks that will never fill the ring.
+                s.startTimeout = lane.schedule(() -> {
+                    s.startTimeout = null;
+                    execute(s, () -> startWhenReady(s, true));
+                }, Math.min(120, s.durationMs / 2), TimeUnit.MILLISECONDS);
+            }
+            return;
+        }
+        if (!USB.playPlayerPcm(s.handle)) {
+            fail(s, "USB 无法开始传输，请检查时钟或设备"); return;
+        }
+        s.started = true;
+        s.lastProgressNs = System.nanoTime();
+        notifyStateChanged();
+    }
+
+    void pause(ActiveStream s) {
+        if (!owns(s)) return;
+        s.head();
+        s.playing = false;
+        s.updates.cancel();
+        s.gate.close();
+        execute(s, () -> {
+            if (!s.suspendWrites() || (s.started && !USB.pausePlayerPcm(s.handle))) {
+                fail(s, "USB 暂停未能保留队列"); return;
+            }
+            s.started = false;
+            s.startPosted.set(false);
+            cancelChecks(s);
+            releaseWakeLockLocked();
+            notifyStateChanged();
+        });
+    }
+
+    // Flush invalidates the whole epoch, not just the current buffer. The next play/write
+    // obtains a new generation, hence no old transfer completion can advance its clock.
+    void releaseStream(ActiveStream s) { releaseStream(s, false); }
+
+    void releaseStream(ActiveStream s, boolean stop) {
+        synchronized (stateLock) {
+            if (s == null || s != activeStream) return;
+            s.retiring = true;
+            if (s.updates.cancel()) s.tailMuteRequested = true;
+            if (stop && s.volume != null && s.volume.following) s.checkTailVolume = true;
+            s.gate.close();
+            activeStream = null;
+            if (stop) drainingStream = s;
+            lane.execute(() -> {
+                try {
+                    cancelChecks(s);
+                    boolean clear = s.suspendWrites();
+                    if (clear && stop && s.playing && s.ready && !s.failed) drain(s);
+                } catch (RuntimeException | LinkageError error) {
+                    runtime.log("USB drain interrupted", error);
+                } finally {
+                    if (drainingStream == s) drainingStream = null;
+                    dispose(s);
                     notifyStateChanged();
                 }
+            });
+        }
+    }
+
+    private void drain(ActiveStream s) {
+        long h = s.handle;
+        if (h == 0 || s.detached || s.cancelDrain || disabled.get() || closed) return;
+        if (!USB.drainPlayerPcm(h)) { runtime.log("USB drain refused", null); return; }
+        if (!s.started && USB.queuedPlayerFrames(h) > 0 && !USB.playPlayerPcm(h)) {
+            runtime.log("USB drain could not start", null); return;
+        }
+        long deadline = System.nanoTime() + (s.durationMs + 1000L) * 1_000_000L;
+        while (USB.queuedPlayerFrames(h) > 0 || USB.completedAudioFrames(h) + s.lastBase < s.acceptedFrames) {
+            if (closed || disabled.get() || s.detached || s.cancelDrain || Thread.currentThread().isInterrupted()) return;
+            if (System.nanoTime() >= deadline) {
+                runtime.log("USB drain timed out; some queued frames unconfirmed", null); return;
             }
-        }
-    }
-
-    private ActiveStream startStreamLocked(UsbDevice dev, CachedDevice cached,
-            UsbAudioDescriptorParser.StreamingAltSetting alt, int sampleRate, int sourceEncoding,
-            UsbExclusiveConfig effectiveCfg) {
-        int fd = openConnection.getFileDescriptor();
-        if (fd < 0) return null;
-        UsbInterface control = findAndroidInterface(dev, cached.profile.controlInterface, 0);
-        UsbInterface idle = findAndroidInterface(dev, alt.interfaceNumber, 0);
-        UsbInterface target = findAndroidInterface(dev, alt.interfaceNumber, alt.alternateSetting);
-        if (target == null) return null;
-        if (control != null && openConnection.claimInterface(control, true)) claimedInterfaces.add(control);
-        if (!openConnection.claimInterface(target, true)) return null;
-        claimedInterfaces.add(target);
-        if (idle != null && alt.alternateSetting != 0 && !openConnection.setInterface(idle)) return null;
-        if (alt.uacVersion == 1 && !openConnection.setInterface(target)) return null;
-        if (!applySampleRate(openConnection, cached.profile.controlInterface, alt, sampleRate)) {
-            lastOpenError = "DAC 未确认 " + sampleRate + " Hz，已回退系统输出";
-            runtime.log(lastOpenError, null);
-            return null;
-        }
-        if (alt.uacVersion == 2 && !openConnection.setInterface(target)) return null;
-
-        int ringFrames = Math.max(2048, (sampleRate * effectiveCfg.bufferDurationMs) / 1000);
-        int fbBytes = alt.feedbackMaxPacketSize >= 4 ? 4 : 3;
-
-        long handle = UsbNativeBridge.nativeOpen(
-                fd,
-                alt.outEndpointAddress,
-                alt.feedbackEndpointAddress,
-                fbBytes,
-                alt.uacVersion,
-                sampleRate,
-                alt.channels,
-                alt.subslotBytes,
-                alt.bitResolution,
-                alt.maxPacketSize,
-                alt.bInterval,
-                alt.syncType,
-                ringFrames);
-        if (handle == 0L) {
-            releaseClaimedInterfacesLocked();
-            closeConnectionLocked();
-            return null;
-        }
-
-        acquireWakeLockLocked();
-        int targetBits = alt.bitResolution > 0 ? alt.bitResolution : (alt.subslotBytes * 8);
-        ActiveStream stream = new ActiveStream(
-                dev.getDeviceId(),
-                sampleRate,
-                alt.channels,
-                targetBits,
-                sourceEncoding,
-                alt.uacVersion,
-                deviceDisplayName(dev),
-                false,
-                effectiveCfg.bufferDurationMs,
-                handle,
-                "");
-        stream.volumeState = cached.volume;
-        stream.playbackUnit = alt.featureUnit;
-        activeStream = stream;
-        volumes.setHardware(effectiveCfg.hardwareVolume);
-        notifyStateChanged();
-        return stream;
-    }
-
-    // Serialize claims and teardown. The I/O thread must exit before its fd is released.
-    private void closeActiveLocked() {
-        volumes.stop();
-        ActiveStream old = activeStream;
-        activeStream = null;
-        if (old != null && old.released.compareAndSet(false, true)) {
-            UsbNativeBridge.nativeClose(old.nativeHandle);
-        }
-        if (openConnection != null) {
-            synchronized (openConnection) {
-                releaseClaimedInterfacesLocked();
-                closeConnectionLocked();
+            if (s.checkTailVolume) {
+                s.checkTailVolume = false;
+                UsbVolume.Reading next = system.read();
+                if (next != null && next.mute) s.tailMuteRequested = true;
             }
+            if (s.tailMuteRequested) {
+                s.tailMuteRequested = false;
+                if (!s.applySystemGain(0f, false)) return;
+            }
+            java.util.concurrent.locks.LockSupport.parkNanos(4_000_000L);
         }
-        releaseWakeLockLocked();
     }
 
-    void onStreamFailure(ActiveStream stream) {
+    private void closeHandle(ActiveStream s) {
+        s.ready = false;
+        s.started = false;
+        s.gate.close();
+        long h = s.handle;
+        s.handle = 0;
+        try {
+            if (h != 0) {
+                if (s.detached) USB.markDeviceDetached(h);
+                USB.close(h);
+            }
+        } finally {
+            UsbDeviceConnection connection = s.connection;
+            s.connection = null;
+            if (connection != null) {
+                try { connection.close(); }
+                catch (RuntimeException e) { runtime.log("USB close", e); }
+            }
+            releaseWakeLockLocked();
+        }
+    }
+
+    private void dispose(ActiveStream s) {
+        if (!s.released.compareAndSet(false, true)) return;
+        cancelChecks(s);
+        s.volume = null;
+        s.startRequest = null;
+        closeHandle(s);
+    }
+
+    private void fail(ActiveStream s, String reason) {
         synchronized (stateLock) {
-            if (stream != activeStream) return;
-            lastOpenError = "USB 传输中断，请重新播放或检查 DAC 连接";
-            closeActiveLocked();
+            if (!owns(s)) return;
+            s.failed = true;
+            s.gate.close();
+            lastOpenError = new OpenError(s.deviceId, reason);
         }
-        notifyStateChanged();
-    }
-
-    void releaseStream(ActiveStream stream) {
-        releaseStream(stream, false);
-    }
-
-    void releaseStream(ActiveStream stream, boolean stop) {
-        synchronized (stateLock) {
-            if (stream == null || activeStream != stream) return;
-            try {
-                // MODE_STREAM stop drains; pause/flush, release and route loss discard.
-                // USB applies system gain at packet submission, not at ring write time.
-                if (stop && !closed && volumes.freezeForDrain(stream)) {
-                    UsbNativeBridge.nativeStop(stream.nativeHandle);
-                }
-            } finally {
-                closeActiveLocked(); // mute only after drain, even on an interrupted stop
-            }
-        }
-        notifyStateChanged();
+        runtime.log(reason, null);
+        releaseStream(s, false);
     }
 
     void resetAllStreams() {
-        synchronized (stateLock) {
-            closeActiveLocked();
-            lastOpenError = null;
-        }
+        ActiveStream s = activeStream;
+        if (s != null) releaseStream(s, false);
+        ActiveStream d = drainingStream;
+        if (d != null) d.cancelDrain = true;
+        lastOpenError = null;
         notifyStateChanged();
     }
 
-    void play(ActiveStream stream) {
-        synchronized (stateLock) {
-            if (stream != activeStream || openConnection == null || closed) return;
-            volumes.start(stream, openConnection, stream.volumeState, stream.playbackUnit);
-        }
+    private void cancelChecks(ActiveStream s) {
+        if (s.monitor != null) s.monitor.cancel(false);
+        if (s.startTimeout != null) s.startTimeout.cancel(false);
+        s.startTimeout = s.monitor = null;
     }
 
-    void pause(ActiveStream stream) {
-        synchronized (stateLock) {
-            if (stream != activeStream) return;
-            volumes.stop();
-            UsbNativeBridge.nativePause(stream.nativeHandle);
+    private void scheduleMonitor(ActiveStream s) {
+        if (!owns(s) || !s.playing || s.monitor != null) return;
+        s.monitor = lane.schedule(() -> {
+            s.monitor = null;
+            execute(s, () -> sample(s));
+        }, 350, TimeUnit.MILLISECONDS);
+    }
+
+    private void sample(ActiveStream s) {
+        if (!owns(s) || !s.playing || !s.ready) return;
+        if (s.failed || (!level(s, null, 0, false) && s.playing)) {
+            fail(s, "USB 音量安全检查失败，已停止"); return;
         }
-        notifyStateChanged();
+        NeriPolicy.Report r = NeriPolicy.parseReport(USB.runtimeReport(s.handle));
+        s.observeUnderrun(r.getUnderrunBytes());
+        String action = s.recovery.evaluate(s.handle, r, System.nanoTime() / 1_000_000L);
+        if (!owns(s) || !s.playing) return;
+        if ("SameHandleRearm".equals(action)) {
+            if (!s.suspendWrites() || !USB.playPlayerPcm(s.handle)) {
+                fail(s, "USB 原会话无法重新启动，请重新播放"); return;
+            }
+            s.allowWrites();
+            s.lastProgressNs = System.nanoTime();
+        } else if ("FreshOpen".equals(action)) {
+            // Never silently drop or replay data accepted by a terminal handle. Only an
+            // empty, fully accounted-for epoch is safe to re-open inside AudioTrack.
+            if (++s.freshOpens > 1 || !s.suspendWrites() || USB.queuedPlayerFrames(s.handle) != 0
+                    || s.head() != s.acceptedFrames) {
+                fail(s, "USB 需要重开，已请求播放器重建音轨"); return;
+            }
+            s.lastBase = s.acceptedFrames;
+            closeHandle(s);
+            s.resetClock(true);
+            s.hardwareDirty = s.transferAnnounced = false;
+            resume(s);
+            return;
+        } else if ("StopPreserveIntent".equals(action) || !r.getValid() || r.getTransportFailed()) {
+            fail(s, "USB 传输中断，保留独占设置，请重播"); return;
+        }
+        long head = s.head();
+        if (!s.transferAnnounced && s.transferred) {
+            s.transferAnnounced = true;
+            notifyStateChanged();
+        }
+        if (s.started && head < s.acceptedFrames && head == s.lastHead) {
+            if (System.nanoTime() - s.lastProgressNs > 3_000_000_000L) {
+                fail(s, "USB 未能确认播放进度，请重播"); return;
+            }
+        } else {
+            s.lastHead = head;
+            s.lastProgressNs = System.nanoTime();
+        }
+        scheduleMonitor(s);
+    }
+
+    // nativeGetQueuedPlayerFrames includes ring, staged USB transfers and paused replay.
+    // Releasing an attenuated hardware control is only safe after all three have
+    // emptied and all pre-existing audio has independently completed on the bus.
+    static boolean emptyEpoch(long accepted, long base, long completed, long queued) {
+        return queued == 0 && base >= 0 && completed >= 0 && accepted >= base
+                && accepted - base == completed;
+    }
+
+    // The hardware already attenuates to the requested step, except below its
+    // floor. Fill only the missing attenuation; never compensate a quieter step.
+    static float hardwareResidual(float ratio, float floor) {
+        if (!(floor > 0f && floor <= 1f && ratio > 0f && ratio <= 1f)) return 0f;
+        return Math.min(1f, ratio * ratio / floor);
+    }
+
+    static boolean needsVolumePause(boolean started, boolean wasHardware, boolean wantHardware,
+                                    boolean dirty, float ratio) {
+        // Ongoing hardware-to-hardware adjustments only use a verified control
+        // transfer. The old test backend stopped and re-armed the whole USB bus.
+        return started && ratio > 0f && (wantHardware || dirty) && !(wasHardware && wantHardware);
+    }
+
+    private boolean level(ActiveStream s, UsbVolume.View origin, int index, boolean initial) {
+        if (!owns(s)) return false;
+        UsbVolume.View next = s.volumeState.update(system, origin, index, () -> owns(s) && (origin == null || s.playing));
+        if (next == null || !owns(s)) return false;
+        boolean want = hardware && s.hardwareAvailable && !s.softwareOnly;
+        boolean verify = want && s.hardwareVolumeActive && System.nanoTime() - s.lastVerifiedNs >= 1_000_000_000L;
+        if (!initial && !verify && next.matches(s.volume) && (want == s.hardwareVolumeActive || next.muted))
+            return true;
+
+        float ratio = next.ratio();
+        boolean hw = want && ratio > 0;
+        boolean pauseForChange = needsVolumePause(s.started, s.hardwareVolumeActive, want, s.hardwareDirty, ratio);
+        boolean wasHardware = s.hardwareDirty;
+        if (pauseForChange) {
+            if (!s.suspendWrites() || !USB.pausePlayerPcm(s.handle)) return false;
+            s.started = false;
+        }
+        if (hw) {
+            s.hardwareDirty = true;
+            if (USB.setHardwareVolume(s.handle, ratio)) {
+                s.lastVerifiedNs = System.nanoTime();
+            } else {
+                s.softwareOnly = true;
+                hw = false;
+                // Never restore potentially louder defaults on an active stream.
+                // Native leaves the failed control dirty and latched muted. If
+                // pre-existing frames remain, retire instead of replaying them.
+                if (s.started) {
+                    if (!s.applySystemGain(0f, false) || !s.suspendWrites()
+                            || !USB.pausePlayerPcm(s.handle)) return false;
+                    s.started = false;
+                    pauseForChange = true;
+                }
+            }
+        }
+        if (ratio > 0 && !hw && s.hardwareDirty) {
+            // Paused transfers can contain post-gain USB payload in the native replay
+            // buffer. Never replay unity-gain bytes after restoring louder DAC controls.
+            // A new AudioTrack starts empty and may safely use software attenuation.
+            if (wasHardware && !emptyEpoch(s.acceptedFrames, s.lastBase,
+                    USB.completedAudioFrames(s.handle), USB.queuedPlayerFrames(s.handle)))
+                return false;
+            if (!USB.restoreHardwareVolume(s.handle)) return false;
+            s.hardwareDirty = false;
+            // Do not promote an unverified hardware write to digital unity.
+            if (s.softwareOnly && ratio >= 1f) return false;
+        }
+        if (!owns(s)) return false;
+        float gain = hw ? hardwareResidual(ratio, s.hardwareFloor)
+                : softwareVolume(next.muted ? 0 : next.value, next.max);
+        boolean changed = !next.matches(s.volume) || s.systemGain != gain || s.hardwareVolumeActive != hw;
+        if (!s.applySystemGain(gain, hw)) return false;
+        s.volume = next;
+        if (pauseForChange && owns(s) && s.playing) {
+            if (!USB.playPlayerPcm(s.handle)) return false;
+            s.started = true;
+            s.allowWrites();
+        }
+        if (initial || changed) notifyStateChanged();
+        return true;
+    }
+
+    private void volumeHint() {
+        ActiveStream tail = drainingStream;
+        if (tail != null) tail.checkTailVolume = true;
+        ActiveStream s = activeStream;
+        if (s != null && s.playing && owns(s)) s.updates.hint();
     }
 
     void syncLiveHardwareVolume(boolean preferHardware) {
-        volumes.setHardware(preferHardware);
+        hardware = preferHardware;
+        volumeHint();
+    }
+
+    private void updateLevel(ActiveStream s, UsbVolume.View gesture, int value) {
+        if (!owns(s) || !s.ready || !s.playing) return;
+        try {
+            if (!level(s, gesture, value, false) && s.playing) fail(s, "USB 音量更新失败，已停止");
+        } catch (RuntimeException | LinkageError error) {
+            runtime.log("NeriPlayer USB volume", error);
+            fail(s, "USB 音量更新失败，已停止");
+        }
     }
 
     void setVolume(UsbVolume.View origin, int index) {
-        volumes.gesture(origin, index);
+        ActiveStream tail = drainingStream;
+        UsbVolume.View tailVolume = tail != null ? tail.volume : null;
+        if (origin != null && tailVolume != null && origin.token == tailVolume.token && index == 0)
+            tail.tailMuteRequested = true;
+        ActiveStream s = activeStream;
+        UsbVolume.View current = s == null ? null : s.volume;
+        if (current == null || origin == null || origin.token != current.token
+                || index < 0 || index > origin.max) return;
+        if (s.playing && owns(s)) s.updates.gesture(origin, index);
+    }
+
+    // Caller holds stateLock. Never carry a rate finding across device sessions.
+    private void clearOpenError(int id) {
+        OpenError error = lastOpenError;
+        if (error != null && error.deviceId == id) lastOpenError = null;
+    }
+
+    private void handleDetached(int id) {
+        synchronized (stateLock) {
+            clearOpenError(id);
+            levels.remove(id);
+            permissionDeniedOrAsked.remove(id);
+            ActiveStream tail = drainingStream;
+            if (tail != null && tail.deviceId == id) tail.detached = true;
+            ActiveStream s = activeStream;
+            if (s != null && s.deviceId == id) {
+                s.detached = true;
+                s.failed = true;
+                releaseStream(s, false);
+            }
+        }
     }
 
     static float softwareVolume(int current, int max) {
         if (current <= 0 || max <= 0) return 0f;
         float ratio = Math.min(1f, (float) current / max);
         return ratio * ratio;
-    }
-
-    private void handleDetached(int deviceId) {
-        synchronized (stateLock) {
-            probedCache.remove(deviceId);
-            permissionDeniedOrAsked.remove(deviceId);
-            if (openDeviceId == deviceId) closeActiveLocked();
-            lastOpenError = null;
-        }
-    }
-
-    private static UsbInterface findAndroidInterface(UsbDevice device, int ifNum, int altSetting) {
-        int count = device.getInterfaceCount();
-        for (int i = 0; i < count; i++) {
-            UsbInterface intf = device.getInterface(i);
-            if (intf != null && intf.getId() == ifNum && intf.getAlternateSetting() == altSetting) {
-                return intf;
-            }
-        }
-        return null;
-    }
-
-    private void releaseClaimedInterfacesLocked() {
-        if (openConnection != null) {
-            for (UsbInterface intf : claimedInterfaces) {
-                try {
-                    openConnection.releaseInterface(intf);
-                } catch (RuntimeException ignored) {}
-            }
-        }
-        claimedInterfaces.clear();
-    }
-
-    private void closeConnectionLocked() {
-        if (openConnection != null) {
-            try {
-                openConnection.close();
-            } catch (RuntimeException ignored) {}
-            openConnection = null;
-        }
-        openDeviceId = -1;
     }
 
     private void acquireWakeLockLocked() {
@@ -694,67 +858,13 @@ final class UsbAudioDeviceController implements AutoCloseable {
         }
     }
 
-    private static List<Integer> queryUac2ClockRates(UsbDeviceConnection conn, int acIf, int clockId) {
-        byte[] buf = new byte[258];
-        int n = conn.controlTransfer(
-                REQ_GET_IF_IN, UAC2_RANGE, CS_SAM_FREQ_CONTROL << 8,
-                ((clockId & 0xFF) << 8) | (acIf & 0xFF), buf, buf.length, 500);
-        if (n < 14) return Collections.emptyList();
-        byte[] trimmed = new byte[n];
-        System.arraycopy(buf, 0, trimmed, 0, n);
-        return UsbAudioDescriptorParser.parseUac2ClockRange(trimmed);
-    }
-
-    static boolean matchesRate(byte[] bytes, int count, int rate) {
-        if (count != bytes.length || (count != 3 && count != 4)) return false;
-        for (int i = 0; i < count; i++) {
-            if (bytes[i] != (byte) (rate >>> (8 * i))) return false;
-        }
-        return true;
-    }
-
-    private boolean applySampleRate(UsbDeviceConnection conn, int acIf,
-            UsbAudioDescriptorParser.StreamingAltSetting alt, int sampleRate) {
-        boolean uac2 = alt.uacVersion == 2;
-        int index;
-        if (uac2) {
-            if (alt.clock == null || alt.clock.clockId <= 0) return false;
-            if (alt.clock.selectorId > 0 && alt.clock.selectorPin > 0) {
-                int selector = (alt.clock.selectorId << 8) | acIf;
-                byte[] pin = {(byte) alt.clock.selectorPin};
-                conn.controlTransfer(REQ_SET_IF_OUT, UAC2_CUR, CX_CLOCK_SELECTOR_CONTROL << 8,
-                        selector, pin, 1, 300);
-                pin[0] = 0;
-                if (conn.controlTransfer(REQ_GET_IF_IN, UAC2_CUR, CX_CLOCK_SELECTOR_CONTROL << 8,
-                        selector, pin, 1, 300) != 1 || (pin[0] & 255) != alt.clock.selectorPin) return false;
-            }
-            index = (alt.clock.clockId << 8) | acIf;
-        } else {
-            if (!alt.uac1SamplingFreqControl) {
-                return alt.discreteRates.size() == 1 && alt.discreteRates.get(0) == sampleRate;
-            }
-            index = alt.outEndpointAddress;
-        }
-        int width = uac2 ? 4 : 3;
-        byte[] freq = new byte[width];
-        for (int i = 0; i < width; i++) freq[i] = (byte) (sampleRate >>> (8 * i));
-        int request = uac2 ? REQ_SET_IF_OUT : REQ_SET_EP_OUT;
-        int control = CS_SAM_FREQ_CONTROL << 8;
-        // Read-only clocks may reject SET_CUR when already at the requested rate.
-        conn.controlTransfer(request, 1, control, index, freq, width, 400);
-        for (int attempt = 0; attempt < 3; attempt++) {
-            if (attempt > 0) android.os.SystemClock.sleep(10);
-            byte[] read = new byte[width];
-            int received = conn.controlTransfer(request | USB_DIR_IN, uac2 ? UAC2_CUR : 0x81,
-                    control, index, read, width, 300);
-            if (matchesRate(read, received, sampleRate)) return true;
-        }
-        return false;
-    }
 
     void notifyStateChanged() {
-        if (onStateChanged != null && !closed) {
-            main.post(onStateChanged);
+        if (onStateChanged != null && !closed && refreshPosted.compareAndSet(false, true)) {
+            main.post(() -> {
+                refreshPosted.set(false);
+                if (!closed) onStateChanged.run();
+            });
         }
     }
 
@@ -763,9 +873,9 @@ final class UsbAudioDeviceController implements AutoCloseable {
         closed = true;
         stopListening();
         resetAllStreams();
-        volumes.close();
+        lane.shutdown();
         synchronized (stateLock) {
-            probedCache.clear();
+            levels.clear();
             permissionDeniedOrAsked.clear();
         }
         main.removeCallbacksAndMessages(null);

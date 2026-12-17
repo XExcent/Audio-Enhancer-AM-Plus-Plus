@@ -124,8 +124,7 @@ public final class QualityPlugin extends AmppPlugin {
 
     synchronized String updateUsbExclusiveConfig(UsbExclusiveConfig next) {
         if (closed) return "设置页面已关闭";
-        boolean changedMode = next != null && usbExclusiveConfig().pureDecoder != next.pureDecoder;
-        String saved = changedMode ? "已保存，下次新建播放音轨时生效" : "已更新硬件音量设置";
+        String saved = "已更新硬件音量设置";
         if (usb != null) {
             return usb.updateExclusiveConfig(next) ? saved : "保存设置失败，请重试";
         }

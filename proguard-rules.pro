@@ -20,7 +20,7 @@
 -keep class ai.onnxruntime.** { *; }
 
 # Preserve exact JNI class & native method signatures for libaudioenhancer_usb.so.
--keep class com.excent.audioenhancer.UsbNativeBridge { *; }
+-keep class moe.ouom.neriplayer.core.player.usb.transport.UsbExclusiveNativeBridge { native <methods>; }
 
 -allowaccessmodification
 -repackageclasses 'c'

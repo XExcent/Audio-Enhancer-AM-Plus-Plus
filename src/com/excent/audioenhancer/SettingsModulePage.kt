@@ -1,5 +1,7 @@
 package com.excent.audioenhancer
 
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.scrollBy
@@ -45,6 +47,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.CustomAccessibilityAction
@@ -69,6 +72,8 @@ import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
 import top.yukonga.miuix.kmp.preference.SliderPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+
+private const val UPSTREAM_NERI_GITHUB_URL = "https://github.com/cwuom/NeriPlayer"
 
 private const val FAST_MENU_SUMMARY =
     "长按音质标识后，滑动或点按即可切换本次播放的音质。"
@@ -477,6 +482,7 @@ internal fun UsbModulePage(
     wide: Boolean,
     onSettingsChanged: () -> Unit,
 ) {
+    val context = LocalContext.current
     val runner = rememberSwitchRunner(plugin, Settings.Feature.USB, toast, onSettingsChanged)
     var usbStatus by remember { mutableStateOf(safeUsbStatus(plugin)) }
     var exclusiveStatus by remember { mutableStateOf(safeUsbExclusiveStatus(plugin)) }
@@ -536,26 +542,6 @@ internal fun UsbModulePage(
                     runner.toggle(Settings.Feature.USB_EXCLUSIVE, next)
                 },
             )
-            val pureDetail = when {
-                !usbEnabled || !exclusiveChecked -> "请先开启 USB 独占直出"
-                !exclusiveStatus.pureDetail.isNullOrBlank() -> exclusiveStatus.pureDetail
-                exclusiveConfig.pureDecoder -> "尚未生效：$exclusiveLine"
-                else -> "默认关闭"
-            }
-            SwitchPreference(
-                title = "纯解码直出（实验性）",
-                summary = "仅尝试 24 位双声道 ALAC，需 Android 12+ 和可验证的 DAC 硬件音量。下次新建音轨生效，不改变当前音量。\n$pureDetail",
-                checked = exclusiveConfig.pureDecoder,
-                enabled = usbEnabled && exclusiveChecked && !runner.busy,
-                onCheckedChange = { next ->
-                    if (!usbEnabled || !exclusiveChecked || runner.busy) return@SwitchPreference
-                    val updated = exclusiveConfig.withPureDecoder(next)
-                    val msg = runCatching { plugin.updateUsbExclusiveConfig(updated) }
-                        .getOrDefault("更新设置失败")
-                    exclusiveConfig = safeUsbExclusiveConfig(plugin)
-                    toast.show(msg)
-                },
-            )
             ArrowPreference(
                 title = "USB DAC 授权与设备重检",
                 summary = if (!usbEnabled) "开启音频输出后可检测设备并申请 USB 访问权限" else exclusiveLine,
@@ -610,6 +596,23 @@ internal fun UsbModulePage(
                     if (!usbEnabled || runner.busy) return@SwitchPreference
                     if (next && (exclusiveChecked || !usbStatus.supported)) return@SwitchPreference
                     runner.toggle(Settings.Feature.BIT_PERFECT, next)
+                },
+            )
+        }
+
+        SmallTitle(text = "关于此功能")
+        Card(Modifier.fillMaxWidth()) {
+            ArrowPreference(
+                title = "NeriPlayer",
+                summary = "USB 独占驱动来自 NeriPlayer（cwuom / ouom · GPL-3.0）和 libusb（LGPL-2.1-or-later）。\n$UPSTREAM_NERI_GITHUB_URL",
+                onClick = {
+                    val opened = runCatching {
+                        context.startActivity(
+                            Intent(Intent.ACTION_VIEW, Uri.parse(UPSTREAM_NERI_GITHUB_URL))
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                        )
+                    }.isSuccess
+                    if (!opened) toast.show("无法打开链接：$UPSTREAM_NERI_GITHUB_URL")
                 },
             )
         }

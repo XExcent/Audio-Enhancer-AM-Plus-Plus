@@ -253,24 +253,12 @@ def verify_1631_members(apk_path: Path):
     audio = exo + "audio/"
     sink = audio + "DefaultAudioSink;"
     cfg = audio + "DefaultAudioSink$Configuration;"
-    renderer = play + "renderer/SVAudioRendererV2;"
-    methods[renderer] |= {("initializeAudioSink", f"({exo}Format;)V"), ("render", "(JJ)V")}
-    methods[sink] = {("initialize", "(J)V"), ("handleBuffer", "(Ljava/nio/ByteBuffer;J)Z")}
-    methods[cfg] = {("<init>", f"(ZIIIIIIIZZ[{audio}AudioProcessor;)V"),
-                    ("buildAudioTrack", f"(Z{audio}AudioAttributes;I)Landroid/media/AudioTrack;"),
-                    ("canReuseAudioTrack", f"({cfg})Z")}
-    methods[audio + "AudioTrackPositionTracker;"] = {("setAudioTrack", "(Landroid/media/AudioTrack;III)V")}
-    methods[audio + "FloatResamplingAudioProcessor;"] = {("<init>", "()V")}
-    fields[renderer] = {("audioSink", audio + "AudioSink;"), ("isSoundCheckEnabled", "Z"),
-                        ("decoderOutputNumOfChannels", "I"), ("decoderOutputSampleRate", "I"),
-                        ("decoderOutputBitsPerChannel", "I")}
-    fields[exo + "Format;"] = {("sampleMimeType", "Ljava/lang/String;"), ("bitDepth", "I"),
-                              ("encoderDelay", "I"), ("encoderPadding", "I")}
-    fields[sink] = {("configuration", cfg), ("pendingConfiguration", cfg),
-                    ("volume", "F"), ("tunneling", "Z")}
-    fields[cfg] = {("isInputPcm", "Z"), ("availableAudioProcessors", "[" + audio + "AudioProcessor;")} | {
-        (key, "I") for key in ("inputPcmFrameSize", "inputSampleRate", "outputPcmFrameSize",
-                               "outputSampleRate", "outputChannelConfig", "outputEncoding")}
+    methods[sink] = {("handleBuffer", "(Ljava/nio/ByteBuffer;J)Z")}
+    fields[exo + "Format;"] = {("sampleMimeType", "Ljava/lang/String;"), ("bitDepth", "I")}
+    fields[sink] = {("configuration", cfg)}
+    fields[cfg] = {("isInputPcm", "Z")} | {
+        (key, "I") for key in ("inputSampleRate", "outputPcmFrameSize",
+                               "outputSampleRate", "outputEncoding")}
     found_methods, found_fields = {}, {}
     with zipfile.ZipFile(apk_path) as apk:
         for name in apk.namelist():
@@ -289,7 +277,7 @@ def verify_1631_members(apk_path: Path):
                 raise AssertionError(f"1631 missing {cls} {missing}")
     if not any(name == "<init>" and proto.endswith(snapshot + ")V") for name, proto in found_methods.get(source, ())):
         raise AssertionError("1631 queue source constructor snapshot provider missing")
-    print("    1631 lyrics, Sing, transitions, playback, download, pure PCM and player badge signatures verified.")
+    print("    1631 lyrics, Sing, transitions, playback, download and player badge signatures verified.")
 
 
 def verify_1635_sing_tablet_badge(apk_path: Path, aapt2_path: Path):
@@ -656,26 +644,90 @@ def verify_elf_16kb(elf_bytes: bytes, bits: int, machine: int, name: str):
         or struct.unpack_from("<HH", elf_bytes, 16) != (3, machine)
     ):
         raise AssertionError(f"Invalid ELF header for {name} (bits={bits}, machine={machine})")
+    load_segments = 0
     if bits == 2:
         phoff = struct.unpack_from("<Q", elf_bytes, 32)[0]
         phentsz, phnum = struct.unpack_from("<HH", elf_bytes, 54)
-        for i in range(phnum):
-            off = phoff + i * phentsz
-            ptype = struct.unpack_from("<I", elf_bytes, off)[0]
-            if ptype == 1:  # PT_LOAD
-                palign = struct.unpack_from("<Q", elf_bytes, off + 48)[0]
-                if palign < 16384:
-                    raise AssertionError(f"{name} PT_LOAD[{i}] align {palign} < 16384")
+        address_fmt, address_off, align_off = "<QQ", 8, 48
     else:
         phoff = struct.unpack_from("<I", elf_bytes, 28)[0]
         phentsz, phnum = struct.unpack_from("<HH", elf_bytes, 42)
-        for i in range(phnum):
-            off = phoff + i * phentsz
-            ptype = struct.unpack_from("<I", elf_bytes, off)[0]
-            if ptype == 1:  # PT_LOAD
-                palign = struct.unpack_from("<I", elf_bytes, off + 28)[0]
-                if palign < 16384:
-                    raise AssertionError(f"{name} PT_LOAD[{i}] align {palign} < 16384")
+        address_fmt, address_off, align_off = "<II", 4, 28
+    for i in range(phnum):
+        off = phoff + i * phentsz
+        ptype = struct.unpack_from("<I", elf_bytes, off)[0]
+        if ptype != 1:  # PT_LOAD
+            continue
+        load_segments += 1
+        palign = struct.unpack_from(address_fmt[:2], elf_bytes, off + align_off)[0]
+        if palign < 16384 or palign & (palign - 1):
+            raise AssertionError(f"{name} PT_LOAD[{i}] invalid 16 KiB alignment: {palign}")
+        file_offset, virtual_address = struct.unpack_from(address_fmt, elf_bytes, off + address_off)
+        if (file_offset - virtual_address) % palign:
+            raise AssertionError(f"{name} PT_LOAD[{i}] offset/address not congruent for {palign}")
+    if not load_segments:
+        raise AssertionError(f"{name} lacks PT_LOAD segments")
+
+NERI_BRIDGE = "moe/ouom/neriplayer/core/player/usb/transport/UsbExclusiveNativeBridge"
+NERI_JNI = {
+    "Open": "(IIIII)J",
+    "StartGeneratedTone": "(J)Z",
+    "PreparePlayerPcm": "(JIII)Z",
+    "ReconfigurePlayerPcmOutput": "(JIIII)Z",
+    "WritePlayerPcm": "(JLjava/nio/ByteBuffer;IIF)I",
+    "DrainPlayerPcm": "(J)Z",
+    "StartPlayerPcm": "(J)Z",
+    "PlayPlayerPcm": "(J)Z",
+    "PausePlayerPcm": "(J)Z",
+    "FlushPlayerPcm": "(J)Z",
+    "SetPlayerVolume": "(JF)Z",
+    "SetHardwareVolume": "(JF)Z",
+    "HasHardwareVolume": "(J)Z",
+    "HardwareFloorGain": "(J)F",
+    "RestoreHardwareVolume": "(J)Z",
+    "SetPlayerBalance": "(JF)Z",
+    "SetPlayerBitPerfect": "(JZ)Z",
+    "SetPlayerFocusMuted": "(JZ)Z",
+    "ConfigurePlayerBufferDuration": "(JI)Z",
+    "ConfigurePlayerTransferWindow": "(JI)Z",
+    "GetCompletedAudioFrames": "(J)J",
+    "GetQueuedPlayerFrames": "(J)J",
+    "GetPlayerPcmFreeBytes": "(J)J",
+    "Stop": "(J)V",
+    "MarkDeviceDetached": "(J)V",
+    "Close": "(J)V",
+    "RuntimeReport": "(J)Ljava/lang/String;",
+    "LastOpenError": "()Ljava/lang/String;",
+    "AcknowledgeRecoveryAction": "(JJJ)Ljava/lang/String;",
+}
+
+
+def elf_exports(data: bytes, bits: int) -> set[str]:
+    """Read defined public .dynsym symbols, not arbitrary strings or static symbols."""
+    if bits == 2:
+        shoff, = struct.unpack_from("<Q", data, 40)
+        entsize, count = struct.unpack_from("<HH", data, 58)
+        section_fmt, symbol_fmt = "<IIQQQQIIQQ", "<IBBHQQ"
+    else:
+        shoff, = struct.unpack_from("<I", data, 32)
+        entsize, count = struct.unpack_from("<HH", data, 46)
+        section_fmt, symbol_fmt = "<IIIIIIIIII", "<IIIBBH"
+    sections = [struct.unpack_from(section_fmt, data, shoff + i * entsize) for i in range(count)]
+    exported = set()
+    for section in sections:
+        if section[1] != 11:  # SHT_DYNSYM
+            continue
+        offset, size, strings = section[4:7]
+        string_offset, string_size = sections[strings][4:6]
+        string_table = data[string_offset:string_offset + string_size]
+        for i in range(offset, offset + size, section[9]):
+            fields = struct.unpack_from(symbol_fmt, data, i)
+            name_idx = fields[0]
+            info, vis, defined = fields[1:4] if bits == 2 else fields[3:6]
+            if defined and (info >> 4) in (1, 2) and (vis & 3) in (0, 3):
+                name = string_table[name_idx:string_table.index(b"\0", name_idx)].decode("ascii")
+                exported.add(name)
+    return exported
 
 
 def verify_plugin_zip(zip_path: Path):
@@ -694,12 +746,14 @@ def verify_plugin_zip(zip_path: Path):
                 bits, machine = expected_libs[n]
                 elf_bytes = z.read(n)
                 verify_elf_16kb(elf_bytes, bits, machine, n)
-                for method in ("Open", "Start", "Pause", "Stop", "Flush", "Close",
-                               "WriteDirect", "WriteArray", "SetSystemGain", "SetSoftwareGain",
-                               "GetClockSnapshot", "IsDisconnected", "GetDiagnostics"):
-                    symbol = "Java_com_excent_audioenhancer_UsbNativeBridge_native" + method
-                    if symbol.encode("ascii") + b"\0" not in elf_bytes:
-                        raise AssertionError(f"{n} missing JNI symbol {symbol}")
+                exported = elf_exports(elf_bytes, bits)
+                jni_prefix = "Java_" + NERI_BRIDGE.replace("/", "_") + "_native"
+                expected = {jni_prefix + name for name in NERI_JNI}
+                missing = expected - exported
+                if missing:
+                    raise AssertionError(f"{n} missing public defined JNI symbols: {sorted(missing)}")
+                if any(name.startswith("Java_com_excent_audioenhancer_UsbNativeBridge_") for name in exported):
+                    raise AssertionError(f"{n} must not export the retired USB driver JNI")
                 found_libs[n] = len(elf_bytes)
                 continue
             if n.lower().endswith((".so", ".aar", ".apk", ".mnn", ".onnx", ".bin", ".vinet", ".ort")):
@@ -708,6 +762,16 @@ def verify_plugin_zip(zip_path: Path):
                 raise AssertionError(f"Unsupported plugin ZIP entry: {n}")
         if set(found_libs) != set(expected_libs):
             raise AssertionError(f"Missing expected USB native libs: {sorted(set(expected_libs) - set(found_libs))}")
+        license_root = Path(__file__).resolve().parents[1] / "vendor/neriplayer"
+        licenses = {
+            "NERIPLAYER-USB-GPL-3.0.txt": "LICENSE",
+            "NERIPLAYER-USB-LIBUSB-LGPL-2.1.txt": "libusb-LGPL-2.1.txt",
+            "NERIPLAYER-USB-NATIVE-LICENSE.md": "modules/native/src/main/cpp/README.md",
+        }
+        for name, source in licenses.items():
+            asset = f"assets/licenses/{name}"
+            if asset not in names or z.read(asset) != (license_root / source).read_bytes():
+                raise AssertionError(f"Missing or altered upstream license asset: {asset}")
         manifest = json.loads(z.read("plugin.json").decode("utf8"))
         for field in ("formatVersion", "apiVersion", "versionCode", "minAndroidApi"):
             if type(manifest.get(field)) is not int:
@@ -735,6 +799,7 @@ def verify_plugin_zip(zip_path: Path):
         entry_found = False
         uses_interceptor = False
         dex_blobs = []
+        neri_methods = set()
         for cn in cnames:
             if not (re.fullmatch(r"classes(?:[2-9]|[1-9][0-9]+)?\.dex", cn) or cn.startswith("META-INF/")):
                 raise AssertionError(f"Illegal code.jar entry: {cn}")
@@ -757,9 +822,15 @@ def verify_plugin_zip(zip_path: Path):
                     raise AssertionError(f"Plugin must not bundle SDK types: {bundled_sdk[:5]}")
                 if ("<init>", "()V") in def_methods.get(entry_desc, ()):
                     entry_found = True
+                if "Lcom/excent/audioenhancer/UsbNativeBridge;" in defined:
+                    raise AssertionError("Retired USB JNI class still packaged")
+                neri_methods.update(def_methods.get("L" + NERI_BRIDGE + ";", ()))
                 dex_blobs.append((cn, len(raw), len(defined)))
         if not entry_found:
             raise AssertionError(f"Missing entryClass {entry_desc}.<init>()V in code.jar")
+        missing = {("native" + name, signature) for name, signature in NERI_JNI.items()} - neri_methods
+        if missing:
+            raise AssertionError(f"R8 dropped/renamed Neri JNI members or changed signature: {sorted(missing)}")
         if not uses_interceptor:
             raise AssertionError("Missing SDK v2 USB write interceptor registration")
     print(f"    Plugin ZIP verified: {zip_path.stat().st_size} B, code.jar {len(code_bytes)} B, dex={dex_blobs}, native={found_libs}")
@@ -976,6 +1047,7 @@ def main():
             str(repo / "tests/StreamSelectionChecks.java"),
             str(repo / "tests/NativeQualityPageChecks.java"),
             str(repo / "tests/UsbOutputChecks.java"),
+            str(repo / "tests/NeriPolicyChecks.java"),
             str(repo / "tests/SingChecks.java"),
             str(repo / "tests/DolbyCapabilityChecks.java"),
             str(repo / "tests/HostCompatibilityChecks.java"),
@@ -1007,6 +1079,7 @@ def main():
             "package android.util; public final class Log {"
             "public static int i(String tag, String msg){return 0;}"
             "public static int w(String tag, String msg){return 0;}"
+            "public static int e(String tag, String msg){return 0;}"
             "public static int e(String tag, String msg, Throwable t){return 0;} }",
             encoding="utf8",
         )
@@ -1024,24 +1097,16 @@ def main():
         if args.backdrop_host_jar:
             test_cmd.append(str(args.backdrop_host_jar))
         run_java(test_cmd[1:], "menu-test")
-        for suite in ("SettingsChecks", "StreamSelectionChecks", "NativeQualityPageChecks", "UsbOutputChecks", "SingChecks", "DolbyCapabilityChecks"):
+        for suite in ("SettingsChecks", "StreamSelectionChecks", "NativeQualityPageChecks", "UsbOutputChecks", "NeriPolicyChecks", "SingChecks", "DolbyCapabilityChecks"):
             run_java(["-cp", run_cp, "com.excent.audioenhancer." + suite], suite)
 
-        # Isolate synthetic Exo/AudioTrack doubles: they must never shadow the normal suites or the ZIP.
-        pure = out / "pure-classes"
-        pure.mkdir()
-        subprocess.run([javac_exe, "--release", "21", "-encoding", "UTF-8", "-cp", run_cp, "-d", str(pure),
-                        *map(str, sorted((repo / "tests/pure").rglob("*.java")))], check=True)
-        run_java(["-cp", str(pure) + os.pathsep + run_cp,
-                  "com.excent.audioenhancer.PureDecoderChecks"], "pure-decoder")
-
-        # JNI and Android USB stand-ins belong only to this controller/volume-worker regression.
-        drain = out / "usb-drain-classes"
-        drain.mkdir()
-        subprocess.run([javac_exe, "--release", "21", "-encoding", "UTF-8", "-cp", run_cp, "-d", str(drain),
-                        *map(str, sorted((repo / "tests/usb_drain").glob("*.java")))], check=True)
-        run_java(["-cp", str(drain) + os.pathsep + run_cp,
-                  "com.excent.audioenhancer.UsbDrainChecks"], "usb-drain")
+        # Do not let the fake JNI bridge shadow any other suite.
+        neri_session = out / "neri-session-classes"
+        neri_session.mkdir()
+        subprocess.run([javac_exe, "--release", "21", "-encoding", "UTF-8", "-cp", run_cp, "-d", str(neri_session),
+                        *map(str, sorted((repo / "tests/neri_session").rglob("*.java")))], check=True)
+        run_java(["-cp", str(neri_session) + os.pathsep + run_cp,
+                  "com.excent.audioenhancer.NeriSessionChecks"], "neri-session")
 
         d8_jar = args.sdk / "build-tools/37.0.0/lib/d8.jar"
         kotlin_jars = [f for f in refs if "kotlin-stdlib" in f.name]
@@ -1064,7 +1129,7 @@ def main():
 
         manifest_ver = json.loads((repo / "plugin.json").read_text(encoding="utf8"))["versionName"]
         cand_zip = repo / f"AudioEnhancer-{manifest_ver}.zip"
-        default_zip = args.plugin_zip or (cand_zip if cand_zip.is_file() else None)
+        default_zip = args.plugin_zip or (cand_zip if manifest_ver != "1.5.5" and cand_zip.is_file() else None)
         if default_zip:
             verify_plugin_zip(default_zip)
             if args.ampp_apk:

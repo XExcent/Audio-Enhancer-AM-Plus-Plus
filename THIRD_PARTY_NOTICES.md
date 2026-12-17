@@ -12,6 +12,35 @@ The SDK classes are provided by the host and excluded from the plugin ZIP.
 
 ---
 
+### NeriPlayer USB exclusive output (GPL-3.0)
+
+The USB-exclusive backend incorporates NeriPlayer's USB class driver, Android JNI
+transport and selected playback integration code. This plugin uses these sources
+under GPL-3.0; it does not rely on NeriPlayer's separate optional Native
+Attribution License. Original file notices and third-party terms still apply.
+
+- Project: https://github.com/cwuom/NeriPlayer
+- Original author: cwuom / ouom; see the upstream history for individual contributors.
+- Imported revision: `a739a8c97f958e9fb6c473b4031fafbd14c4222c`.
+- Import locations, local changes and rebuild instructions: [NeriPlayer USB port](docs/NeriPlayer-USB-Port.md).
+- License copies: [GPL-3.0](vendor/neriplayer/LICENSE) and
+  [upstream Native source license notice](vendor/neriplayer/modules/native/src/main/cpp/README.md).
+
+### libusb (LGPL-2.1-or-later)
+
+The NeriPlayer USB backend statically links the libusb snapshot shipped in its
+`modules/native/src/main/cpp/third_party/libusb/` directory. The headers report
+libusb 1.0.30, nano 12037; this describes the imported source, not a claim that
+the snapshot is byte-identical to the standard v1.0.30 release. Original
+copyright statements remain in the vendored files. The
+[LGPL-2.1 text](vendor/neriplayer/libusb-LGPL-2.1.txt) is included. Obtain
+the corresponding source and rebuild materials for the exact distributed build,
+including a way to replace or modify libusb and relink the native output. The
+distribution imposes no extra restriction on modifying this combined work for
+the recipient's own use or reverse engineering for debugging such modifications.
+
+---
+
 ### Sing for Android (GPL-3.0)
 
 Real-time vocal separation DSP bridges, streaming separation engine, ExoPlayer VocalsAudioProcessor

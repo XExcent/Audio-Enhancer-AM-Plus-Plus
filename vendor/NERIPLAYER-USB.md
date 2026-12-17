@@ -1,0 +1,68 @@
+# Vendored NeriPlayer USB engine
+
+Source: https://github.com/cwuom/NeriPlayer at
+`a739a8c97f958e9fb6c473b4031fafbd14c4222c`.
+The original directory layout is retained under `vendor/neriplayer`.
+The USB library uses the upstream `neri_usb_core`, `neri_usb_android`
+and `neri_libusb` targets; only this subsystem is linked. The upstream
+libusb is 1.0.30 and its code has not been modified.
+NeriPlayer's repository licence, native licence notice, and libusb's
+LGPL-2.1 licence text are packaged with the plugin.
+
+## Reproducing and updating the source import
+
+1. Clone the public upstream into a separate checkout and fetch the recorded commit.
+   From the plugin checkout run `vendor/sync-neriplayer-usb.sh /path/to/NeriPlayer`.
+2. This restores the source files from the pinned tree and reapplies
+   `vendor/neriplayer-ampp-safety.patch`. The checked-in libusb COPYING text and
+   separately adapted Kotlin bridge/small policies are not changed by the script.
+3. To upgrade, compare the USB, libusb, tests, licences and Kotlin portions between
+   pinned versions. Start with a clean vendored directory for the new snapshot
+   so upstream deletions cannot leave stale files. Update the pin and any changed
+   import paths, refresh the exact libusb COPYING if applicable, and rebase the safety
+   patch against the new upstream sources.
+4. Verify against this plugin's complete host suite, the imported CTest tests and
+   plugin ELF/JNI/DEX checks, then run the hardware matrix before shipping. No
+   network download of NeriPlayer is performed by the plugin or normal build.
+
+## Changes to upstream Native files
+
+The patch prohibits open-time gain increases and unmuting, requires verified
+hardware writes, restores the readable originals, and guards hardware gain when
+starting/rearming. Live hardware steps are verified without restarting the
+transport; a failed readback mutes instead of restoring possibly louder defaults
+while transfers are live. A read-only JNI query reports the loudest channel's
+hardware floor so the host can add only the missing software attenuation.
+It requires UAC2 readback after selecting the actual alternate
+setting and rejects unexpected UAC1 rate readback; fixed UAC1 descriptor-only
+operation remains allowed. It disallows implicit rate/channel conversion in the
+plugin JNI prepare call, extends exact integer widening to little endian data,
+and zero-fills immediately for digital mute (including replay after pause). Start
+and re-arm seed the gain ramp at the current target instead of stale unity.
+Pre-packed replay after pause is capped at the new digital-gain envelope using
+the highest applied gain in this pipeline epoch. This may conservatively soften
+that short replay prefix after a drop; fresh PCM is never attenuated twice. USB descriptor parsing, transport,
+feedback, ring, and recovery remain upstream.
+
+## Building with a replacement LGPL library
+
+`native/CMakeLists.txt` accepts
+`-DAUDIO_ENHANCER_LIBUSB_ARCHIVE=/absolute/path/to/libusb.a` to relink against a
+compatible modified libusb instead of the vendored archive. Build it with the
+same NDK/ABI, at API 26 or lower, with PIC and the included compatible headers.
+Example invocations (replace these example paths):
+
+```sh
+cmake -S native -B /tmp/audioenhancer-usb-arm64 -G Ninja \
+  -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 \
+  -DANDROID_STL=c++_static -DCMAKE_BUILD_TYPE=Release \
+  -DAUDIO_ENHANCER_LIBUSB_ARCHIVE=/path/to/replacement/libusb-arm64.a
+cmake --build /tmp/audioenhancer-usb-arm64
+```
+
+Repeat with `armeabi-v7a` and its matching archive as needed. The output
+`libaudioenhancer_usb.so` replaces `lib/<abi>/libaudioenhancer_usb.so` in the
+test ZIP. For binary distribution, provide the matching complete corresponding
+source and relinking materials with the licence notices; the test package is not
+a formal release.

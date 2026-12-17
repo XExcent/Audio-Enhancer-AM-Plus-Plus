@@ -1,0 +1,221 @@
+package com.excent.audioenhancer;
+
+import android.media.AudioFormat;
+import android.media.AudioTrack;
+import java.nio.ByteBuffer;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.LockSupport;
+import java.util.concurrent.locks.ReentrantLock;
+import moe.ouom.neriplayer.core.player.usb.transport.UsbExclusiveIoGate;
+import moe.ouom.neriplayer.core.player.usb.transport.UsbExclusiveNativeBridge;
+
+/**
+ * One AudioTrack epoch. Only the controller's serial lane may negotiate, prepare, play,
+ * pause, flush or close. Writers borrow a handle with Neri's gate and never wait on
+ * control transfers. A write and a gain transition must agree on exactly one gain.
+ */
+class NeriSession {
+    static final UsbExclusiveNativeBridge USB = UsbExclusiveNativeBridge.INSTANCE;
+    final int sampleRate, channels, sourceEncoding, frameBytes;
+    final UsbExclusiveIoGate gate = new UsbExclusiveIoGate();
+    final AtomicBoolean released = new AtomicBoolean();
+    final AtomicBoolean startPosted = new AtomicBoolean();
+    private final ReentrantLock writer = new ReentrantLock();
+    volatile long handle, acceptedFrames;
+    volatile boolean playing, ready, started, failed, transferred, retiring;
+    volatile float systemGain;
+    private volatile float trackGain = 1f;
+    // Only touched under writer. A newly prepared handle must pass the full guard again.
+    private long gainHandle;
+    private float appliedGain;
+    private volatile long baseFrames, frozenHead;
+    private volatile int count;
+    private long lastUnderrunBytes;
+    private boolean underflow;
+    volatile Runnable startRequest;
+    private volatile int epoch;
+    volatile boolean perfect;
+    volatile boolean processed;
+    volatile boolean hardwareVolumeActive;
+
+    NeriSession(int rate, int ch, int encoding) {
+        sampleRate = rate;
+        channels = ch;
+        sourceEncoding = encoding;
+        frameBytes = ch * (encoding == AudioFormat.ENCODING_PCM_16BIT ? 2
+                : encoding == AudioFormat.ENCODING_PCM_24BIT_PACKED ? 3 : 4);
+    }
+
+    static float clampGain(float gain) {
+        return Float.isFinite(gain) ? Math.max(0f, Math.min(1f, gain)) : 0f;
+    }
+
+    private float effective() {
+        return clampGain(systemGain) * trackGain;
+    }
+
+    // Set the upstream mute guard first. The native write entry also sets targetGain;
+    // leaving BitPerfect enabled for a non-unity gain would ignore that attenuation.
+    private boolean applyLocked() {
+        long h = handle;
+        if (h == 0 || released.get()) return false;
+        float gain = effective();
+        boolean exact = gain == 1f && sourceEncoding != AudioFormat.ENCODING_PCM_FLOAT;
+        // A live adjustment within the same positive-gain mode is not an audio
+        // focus event. A transient focus mute here can insert a zero packet and
+        // restart the native 80 ms ramp on every drag update. Retain the full
+        // guard for startup, mute, unmute and all bit-perfect mode changes.
+        boolean live = ready && gainHandle == h && exact == perfect && gain > 0f && appliedGain > 0f;
+        boolean ok = live ? gain == appliedGain || USB.setPlayerVolume(h, gain)
+                : USB.setPlayerFocusMuted(h, true) && USB.setPlayerBitPerfect(h, exact)
+                    && USB.setPlayerVolume(h, gain) && USB.setPlayerFocusMuted(h, false);
+        if (!ok) {
+            if (live) USB.setPlayerFocusMuted(h, true);
+            gainHandle = 0;
+            failed = true;
+            gate.close();
+            return false;
+        }
+        gainHandle = ready ? h : 0L;
+        appliedGain = gain;
+        perfect = exact;
+        if (!exact) processed = true;
+        return true;
+    }
+
+    boolean applySystemGain(float gain, boolean hardware) {
+        writer.lock();
+        try {
+            systemGain = clampGain(gain);
+            hardwareVolumeActive = hardware;
+            return applyLocked();
+        } finally {
+            writer.unlock();
+        }
+    }
+
+    void playerGain(float gain) {
+        writer.lock();
+        try {
+            trackGain = clampGain(gain);
+            if (ready && handle != 0 && !retiring && !failed && !released.get()) applyLocked();
+        } finally {
+            writer.unlock();
+        }
+    }
+
+    boolean suspendWrites() {
+        gate.close();
+        epoch++;
+        try {
+            return gate.awaitDrained(500L);
+        } catch (Exception cancelled) {
+            // Kotlin does not declare checked exceptions on awaitDrained.
+            if (cancelled instanceof InterruptedException) Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    void allowWrites() {
+        if (!retiring && !failed && playing && !released.get()) gate.open();
+    }
+
+    // The controller owns the closed I/O gate until it has transferred pre-play PCM.
+    // No later writer may overtake it, including on a rapid pause/resume.
+    int prime(ByteBuffer source) {
+        writer.lock();
+        try {
+            if (retiring || released.get() || !ready || failed || gate.isOpen()) return -1;
+            int n = USB.writePlayerPcm(handle, source, source.position(), source.remaining(), effective());
+            if (n < 0 || n > source.remaining() || n % frameBytes != 0) return -1;
+            acceptedFrames += n / frameBytes;
+            return n;
+        } finally {
+            writer.unlock();
+        }
+    }
+
+    /** Return consumed bytes, never advance the caller's buffer. */
+    int write(ByteBuffer source, int bytes, boolean blocking) {
+        if (source == null || !source.isDirect() || bytes < 0 || bytes > source.remaining()
+                || bytes % frameBytes != 0) return AudioTrack.ERROR_BAD_VALUE;
+        if (bytes == 0) return 0;
+        int token = epoch;
+        long end = blocking ? System.nanoTime() + 500_000_000L : 0L;
+        int used = 0;
+        while (true) {
+            if (released.get() || failed || retiring) return used == 0 ? AudioTrack.ERROR_DEAD_OBJECT : used;
+            if (!playing || token != epoch || Thread.currentThread().isInterrupted()) return used;
+            if (ready && gate.tryEnterWrite()) {
+                int taken = 0;
+                try {
+                    if (writer.tryLock()) {
+                        try {
+                            if (!gate.isOpen() || !playing || token != epoch || failed) return used;
+                            int part = Math.min(65536, bytes - used);
+                            part -= part % frameBytes;
+                            taken = USB.writePlayerPcm(handle, source, source.position() + used, part, effective());
+                            if (taken < 0 || taken > part || taken % frameBytes != 0) {
+                                failed = true;
+                                return used == 0 ? AudioTrack.ERROR_DEAD_OBJECT : used;
+                            }
+                            acceptedFrames += taken / frameBytes;
+                        } finally {
+                            writer.unlock();
+                        }
+                    }
+                } finally {
+                    gate.exitWrite();
+                }
+                if (taken > 0) {
+                    used += taken;
+                    if (!started && startRequest != null && startPosted.compareAndSet(false, true))
+                        startRequest.run();
+                    if (used == bytes || !blocking) return used;
+                    continue;
+                }
+            }
+            if (!blocking || System.nanoTime() >= end) return used;
+            LockSupport.parkNanos(2_000_000L);
+        }
+    }
+
+    long head() {
+        long h = handle;
+        if (!playing || !ready || !started || h == 0 || released.get()) return frozenHead;
+        long base = baseFrames;
+        int token = epoch;
+        long frames = Math.min(acceptedFrames, base + USB.completedAudioFrames(h));
+        synchronized (this) {
+            if (playing && epoch == token && h == handle && frames > frozenHead) {
+                frozenHead = frames;
+                transferred = true;
+            }
+            return frozenHead;
+        }
+    }
+
+    synchronized void resetClock(boolean preserve) {
+        baseFrames = frozenHead = preserve ? frozenHead : 0;
+        acceptedFrames = baseFrames;
+        count = 0;
+        transferred = false;
+        lastUnderrunBytes = 0;
+        underflow = false;
+        startPosted.set(false);
+    }
+
+    void observeUnderrun(long bytes) {
+        // Native exposes aggregate bytes only. Count observed episodes, not bytes or packets.
+        boolean next = bytes > lastUnderrunBytes;
+        if (next && !underflow && count < Integer.MAX_VALUE) ++count;
+        underflow = next;
+        lastUnderrunBytes = bytes;
+    }
+    int underruns() { return count; }
+    int latencyMs() {
+        long h = handle;
+        return h == 0 || !ready || released.get() ? 0 :
+                (int) Math.min(Integer.MAX_VALUE, USB.queuedPlayerFrames(h) * 1000L / sampleRate);
+    }
+}
