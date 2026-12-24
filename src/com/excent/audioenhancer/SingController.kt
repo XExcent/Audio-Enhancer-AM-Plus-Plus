@@ -52,7 +52,8 @@ data class SingUiState(
 internal class SingController(
     private val runtime: PluginContext,
     private val hostResolver: HostResolver,
-    private val selectionSupplier: () -> StreamSelection?
+    private val selectionSupplier: () -> StreamSelection?,
+    private val spatialTakeover: () -> Boolean,
 ) : AutoCloseable {
 
     private val configStore = SingConfigStore(runtime.dataDirectory)
@@ -431,12 +432,15 @@ internal class SingController(
         separationActive = true
         val inputAtStart = audioProcessor.totalProcessedFrames
         val outputAtStart = audioProcessor.separatedFrames
+        pipelineHooks?.beginInputCheck()
         audioProcessor.isEnabled = true
         val check = Runnable {
             if (closed || !separationActive || !audioProcessor.isEnabled) return@Runnable
             val message = when {
+                audioProcessor.totalProcessedFrames == inputAtStart && spatialTakeover() ->
+                    "SpatialEnhancer 正在接管播放。请先退出杜比接管，再开启人声分离。"
                 audioProcessor.totalProcessedFrames == inputAtStart ->
-                    "人声分离尚未收到音频。请确认正在播放立体声音轨。"
+                    "人声分离尚未收到音频：${pipelineHooks?.inputDiagnostic() ?: "音频处理链未安装"}。"
                 audioProcessor.separatedFrames == outputAtStart ->
                     "人声分离正在等待模型输出。"
                 config.vocalVolume == 1f && config.accompanimentVolume == 1f ->

@@ -231,6 +231,15 @@ internal class SingPipelineHooks(
         }
     }
     private val sinkSingState = Collections.synchronizedMap(WeakHashMap<Any, WeakReference<Any>>())
+    @Volatile private var inputStatus: String? = null
+    @Volatile private var bufferHookInstalled = false
+
+    fun beginInputCheck() {
+        inputStatus = null
+    }
+
+    fun inputDiagnostic(): String = if (!bufferHookInstalled) "未找到宿主音频输入接口"
+        else inputStatus ?: "等待宿主送入音频"
     private val trackedBadges = Collections.synchronizedMap(WeakHashMap<View, TrackedBadgeViews>())
     private val sinkProxies = Collections.synchronizedMap(WeakHashMap<Any, SingProxyAudioProcessor>())
     private val allProxyHolders = Collections.synchronizedList(ArrayList<WeakReference<SingProxyAudioProcessor>>())
@@ -442,33 +451,60 @@ internal class SingPipelineHooks(
         val type = audioProcessorClass ?: return
         try {
             val mounted = sinkSingState[sink]?.get()
-            if (mounted != null && mounted === getField(sink, "activeAudioProcessors")) return
+            if (mounted != null && mounted === getField(sink, "activeAudioProcessors")) {
+                if (inputStatus == null) inputStatus = "已接入处理链，等待分离器接收音频"
+                return
+            }
             // A preloading deck must not prime the shared model before play().
             if (getField(sink, "playing") == false) return
             val configField = findField(sink.javaClass, "configuration") ?: return
             val cfg = configField.get(sink) ?: return
-            if (getField(cfg, "isInputPcm") == false) return
-            if (getField(sink, "inputBuffer") != null || getField(sink, "outputBuffer") != null) return
+            if (getField(cfg, "isInputPcm") == false) {
+                inputStatus = "当前音轨为压缩直通，无法分离人声"
+                return
+            }
+            inputStatus = "等待音频缓冲区切换"
+            if (getField(sink, "inputBuffer") != null) return
             if ((getField(sink, "drainingAudioProcessorIndex") as? Int ?: -1) >= 0) return
             val activeField = findField(sink.javaClass, "activeAudioProcessors") ?: return
             val buffersField = findField(sink.javaClass, "outputBuffers") ?: return
             val active = activeField.get(sink) as? Array<*> ?: return
             val buffers = buffersField.get(sink) as? Array<*> ?: return
-            if (buffers.size != active.size || buffers.any { (it as? ByteBuffer)?.hasRemaining() == true }) return
+            if (buffers.size != active.size) return
+            // handleBuffer can consume every new input while the last processor's
+            // output is still being written. Waiting for *all* buffers to be empty
+            // can therefore prevent late activation for the rest of the song.
+            val pendingWrite = getField(sink, "outputBuffer")
+            if (pendingWrite != null && (pendingWrite !is ByteBuffer || !pendingWrite.hasRemaining() ||
+                    buffers.lastOrNull() !== pendingWrite || getField(cfg, "processingEnabled") != true ||
+                    getField(sink, "pendingConfiguration") != null)) return
+            for (index in buffers.indices) {
+                val buffer = buffers[index] as? ByteBuffer ?: return
+                if (buffer.hasRemaining() && (index != buffers.lastIndex || buffer !== pendingWrite)) return
+            }
+            inputStatus = "无法识别宿主的 PCM 输出格式"
             // A late attachment cannot infer output encoding from a compressed input format.
             if (getField(cfg, "outputEncoding") == null) return
             val spec = extractFormatSpecFromConfiguration(cfg) ?: return
+            if (spec[1] != 2) {
+                inputStatus = "当前输出为 ${spec[1]} 声道，分离需要双声道"
+                return
+            }
             val replacement = if (getField(cfg, "processingEnabled") == false)
                 floatConfiguration(cfg, type, spec) ?: return else null
             val holder = proxyHolderForSink(sink) ?: return
             if (!holder.configureRaw(spec[0], spec[1], spec[2])) return
             if (replacement != null || active.none { it === holder.proxyInstance }) {
                 val next = withProcessor(type, if (replacement == null) active else emptyArray<Any>(), holder.proxyInstance)
-                // Never re-run setup/flush on a live sink. Keep each existing processor's
-                // output buffer at its new index, including AutoMix's pass-through buffer.
+                // processBuffers drains the final slot first. Preserve the exact object
+                // and cursor expected by writeBuffer, never reprocess the old PCM.
                 val nextBuffers = Array(next.size) { i ->
                     val old = active.indexOfFirst { it === next[i] }
-                    if (old < 0) holder.emptyOutput() else buffers[old] as ByteBuffer
+                    when {
+                        pendingWrite is ByteBuffer && i == next.lastIndex -> pendingWrite
+                        old < 0 || buffers[old] === pendingWrite -> holder.emptyOutput()
+                        else -> buffers[old] as ByteBuffer
+                    }
                 }
                 buffersField.set(sink, nextBuffers)
                 try {
@@ -481,8 +517,10 @@ internal class SingPipelineHooks(
                 }
             }
             sinkSingState[sink] = WeakReference(activeField.get(sink))
+            inputStatus = "已接入处理链，等待分离器接收音频"
             runtime.log("Sing PCM ${spec[0]} Hz, encoding=${spec[2]}", null)
         } catch (t: Throwable) {
+            inputStatus = "接入音频处理链失败"
             runtime.log("Sing PCM attach failed", t)
         }
     }
@@ -520,6 +558,7 @@ internal class SingPipelineHooks(
                     call.receiver?.let { attachToActiveChain(it) }
                 }
             }))
+            bufferHookInstalled = true
         }
     }
 

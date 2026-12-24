@@ -41,6 +41,9 @@ public final class QualityPlugin extends AmppPlugin {
     private PlaybackNotifications notifications;
     private StreamSelection selection;
     private MenuIntegration menu;
+    private SpatialBadgeBridge spatialBadgeBridge;
+    private volatile SpatialBadgeBridge.ExternalBadgeState externalSpatialBadge =
+            SpatialBadgeBridge.ExternalBadgeState.INACTIVE;
     private SingController sing;
     private LyricsControls lyricsControls;
     private boolean closed;
@@ -73,6 +76,8 @@ public final class QualityPlugin extends AmppPlugin {
                 runtime.log("无法启动模块 " + module, failure);
             }
         }
+        spatialBadgeBridge = new SpatialBadgeBridge(context, this::onExternalSpatialBadgeChanged);
+        spatialBadgeBridge.start(); // Also reads the state after SE's synchronous response.
     }
 
     Settings currentSettings() { return config; }
@@ -239,7 +244,7 @@ public final class QualityPlugin extends AmppPlugin {
                     candidate.install();
                     quality = candidate;
                 }
-                if (menu != null) menu.configure(next, selection);
+                if (menu != null) menu.configure(next, interactive(next) ? selection : null);
                 break;
             case USB:
                 if (next.checked(USB)) {
@@ -326,7 +331,8 @@ public final class QualityPlugin extends AmppPlugin {
         }
         configureSelection(quality != null, menu != null && interactive(next), true);
         if (sing == null) {
-            SingController candidate = new SingController(runtime, hostResolver, () -> selection);
+            SingController candidate = new SingController(runtime, hostResolver, () -> selection,
+                    () -> externalSpatialBadge.active);
             try {
                 candidate.start();
                 sing = candidate;
@@ -350,18 +356,46 @@ public final class QualityPlugin extends AmppPlugin {
         if (previous != null) previous.close();
     }
 
+    synchronized void onExternalSpatialBadgeChanged(SpatialBadgeBridge.ExternalBadgeState next) {
+        if (closed || externalSpatialBadge.equals(next)) return;
+        externalSpatialBadge = next;
+        try {
+            if (menu != null && (interactive(config) || config.enabled(EXTENDED_BADGE))) {
+                menu.updateExternalSpatialBadge(next);
+            } else {
+                configureMenu(config, true);
+            }
+        } catch (Exception | LinkageError failure) {
+            runtime.log("无法同步 SpatialEnhancer 音质标识", failure);
+        }
+    }
+
     private void configureMenu(Settings next) throws Exception {
-        boolean active = interactive(next) || next.enabled(EXTENDED_BADGE);
+        configureMenu(next, false);
+    }
+
+    private void configureMenu(Settings next, boolean externalChange) throws Exception {
+        boolean interactive = interactive(next);
+        boolean menuConfigured = interactive || next.enabled(EXTENDED_BADGE);
+        boolean active = menuConfigured || externalSpatialBadge.active;
         if (!active && menu != null) {
             menu.close();
             menu = null;
         }
-        configureSelection(quality != null, interactive(next), next.checked(SING));
+        // An SE notification must never reconfigure the playback or lyrics modules.
+        if (!externalChange) configureSelection(quality != null, interactive, next.checked(SING));
         if (active) {
-            if (menu == null) menu = new MenuIntegration(runtime, hostResolver, dolbyCapability);
-            menu.configure(next, selection);
+            MenuIntegration candidate = menu != null ? menu : new MenuIntegration(runtime, hostResolver, dolbyCapability);
+            try {
+                candidate.updateExternalSpatialBadge(externalSpatialBadge);
+                candidate.configure(next, interactive ? selection : null);
+                menu = candidate;
+            } catch (Exception | LinkageError failure) {
+                if (menu == null) candidate.close();
+                throw failure;
+            }
             LyricsControls timer = null;
-            if (interactive(next)) {
+            if (interactive) {
                 try {
                     timer = ensureLyricsTimer();
                 } catch (Exception | LinkageError unsupported) {
@@ -370,11 +404,14 @@ public final class QualityPlugin extends AmppPlugin {
             }
             menu.setLyricsTimer(timer);
         }
-        if (!interactive(next) && !next.checked(KEEP_LYRICS_CONTROLS)) closeLyricsTimer();
+        if (!externalChange && !interactive && !next.checked(KEEP_LYRICS_CONTROLS)) closeLyricsTimer();
     }
 
     private synchronized void close() {
         closed = true;
+        if (spatialBadgeBridge != null) spatialBadgeBridge.close();
+        spatialBadgeBridge = null;
+        externalSpatialBadge = SpatialBadgeBridge.ExternalBadgeState.INACTIVE;
         closeLyricsTimer();
         if (sing != null) sing.close();
         if (menu != null) menu.close();

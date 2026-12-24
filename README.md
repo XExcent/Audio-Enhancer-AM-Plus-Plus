@@ -43,6 +43,12 @@
 
 本次手动选择优先于自动排序。选「恢复默认音质」或切换歌曲后，播放器重新使用生效中的自动排序或 Apple Music 原生策略。刚启用菜单时，如果播放器尚未提供音轨信息，请重播或切换歌曲。
 
+### 与 SpatialEnhancer 联动
+
+在 SpatialEnhancer（SE）1.4.1 或更高版本中开启音质标识联动，并启用 AE 插件。SE 接管杜比全景声播放时，播放页会显示原生 Dolby Atmos 徽标，退出接管后恢复当前音轨的标识。无需开启 AE 的音质菜单或扩展标识。Android 10 以下设备可能要等播放页下次刷新才会显示。
+
+启用 AE 的点按或长按菜单后，可以查看采样率和 SE 渲染引擎，无障碍朗读也会同步更新。候选音轨和切换规则保持不变。唱歌模式胶囊优先显示。若 Sing 提示 SE 正在接管播放，请先退出杜比接管，再开启人声分离。
+
 ### 使用人声分离（Sing）
 
 1. 打开「人声分离」，按提示点「下载并安装」。插件会校验上游安装包并提取必要组件，无需安装另一个应用。
@@ -76,7 +82,7 @@
 | Apple Music 7.1.0-beta（1629） | 使用模拟宿主测试混淆类名及结构变化 |
 | AM++ 1.7.4 独立版、嵌入版 | 核对插件引用的类型、方法和字段 |
 
-1.5.8 已通过 2,133 项本地检查和插件包校验。**Sing 滑块手势、USB 切歌同步和人声分离效果仍需真机验证。** 反馈问题时，请附上 Apple Music 构建号、AM++ 版本、Android 版本、设备型号和复现步骤。涉及 USB 切歌时，请注明 DAC 型号、切歌前后的采样率，以及声音和歌词哪边更慢。涉及 Sing 时请附上模型版本和实际引擎。
+1.5.9 已通过 2,211 项本地检查、Apple Music 1631 和 1635 契约检查、AM++ 1.7.4 ABI 校验及插件包校验。**SE 联动、Sing 手势与分离效果、USB 切歌同步仍需真机验证。** 反馈问题时，请附上 Apple Music 构建号、AM++ 版本、Android 版本、设备型号和复现步骤。涉及 USB 切歌时，请注明 DAC 型号、切歌前后的采样率，以及声音和歌词哪边更慢。涉及 Sing 时请附上完整提示、模型版本和实际引擎。
 
 ## 本地构建与验证
 
@@ -85,7 +91,7 @@ Windows 环境需要 JDK 21、Python 3、Android SDK 的 `platforms/android-37.0
 ```powershell
 $cache = Join-Path $HOME '.gradle/caches/modules-2/files-2.1'
 python build.py --sdk $env:ANDROID_HOME --gradle-cache $cache --output-dir build/dist
-python tests/run.py --sdk $env:ANDROID_HOME --gradle-cache $cache --plugin-zip build/dist/AudioEnhancer-1.5.8.zip
+python tests/run.py --sdk $env:ANDROID_HOME --gradle-cache $cache --plugin-zip build/dist/AudioEnhancer-1.5.9.zip
 ```
 
 可向测试命令追加以下参数。未提供 APK 时会跳过对应的实包检查。

@@ -163,6 +163,10 @@ class MenuRenderedFormat(
     @JvmField val playbackQueueId: Long,
     @JvmField val active: Boolean,
 ) {
+    // Ordinary long-press menus remain compact. Only a sourced Atmos render needs a header.
+    val showSpatialHeader: Boolean
+        get() = active && tier == MenuQualityTier.ATMOS && !sourceNote.isNullOrBlank()
+
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is MenuRenderedFormat) return false

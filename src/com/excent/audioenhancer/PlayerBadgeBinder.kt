@@ -44,8 +44,18 @@ internal object PlayerBadgePolicy {
         config: MenuConfig,
         format: MenuRenderedFormat,
         singActive: Boolean,
+    ): PlayerBadgeVisualMode = resolveVisualMode(config, format, singActive, false)
+
+    fun resolveVisualMode(
+        config: MenuConfig,
+        format: MenuRenderedFormat,
+        singActive: Boolean,
+        externalDolbyOverride: Boolean,
     ): PlayerBadgeVisualMode {
         if (singActive) return PlayerBadgeVisualMode.SING_AVOIDANCE
+        if (externalDolbyOverride && format.active && format.tier == MenuQualityTier.ATMOS) {
+            return PlayerBadgeVisualMode.EXTENDED_DOLBY
+        }
         if (!config.extendedBadgesEnabled) return PlayerBadgeVisualMode.NATIVE_UNMODIFIED
         if (!format.active) return PlayerBadgeVisualMode.NATIVE_UNMODIFIED
         return when (format.tier) {
@@ -118,6 +128,7 @@ internal class PlayerBadgeBinder(
     private val configSupplier: () -> MenuConfig,
     private val snapshotSupplier: () -> MenuPlaybackSnapshot,
     private val onRefreshRequest: () -> MenuPlaybackSnapshot,
+    private val externalDolbyOverrideSupplier: () -> Boolean = { false },
 ) {
     private val main = Handler(Looper.getMainLooper())
     private val bindings = Collections.synchronizedMap(WeakHashMap<Any, WeakReference<BoundBadge>>())
@@ -148,6 +159,30 @@ internal class PlayerBadgeBinder(
                     }
                 }),
             )
+        }
+        // A temporary binder can arrive after the player's last executeBindings call.
+        if (externalDolbyOverrideSupplier() && Build.VERSION.SDK_INT >= 29) {
+            val attach = Runnable {
+                if (closed) return@Runnable
+                runCatching {
+                    for (root in android.view.inspector.WindowInspector.getGlobalWindowViews()) {
+                        val tagId = resources.resolveId(root.context, "dataBinding")
+                        val badgeId = resources.resolveId(root.context, "audio_badge_no_text")
+                        if (tagId == 0 || badgeId == 0) continue
+                        var view = root.findViewById<View>(badgeId)
+                        while (view != null) {
+                            val binding = view.getTag(tagId)
+                            val impl = target.impls.firstOrNull { it.implClass.isInstance(binding) }
+                            if (impl != null && binding != null) {
+                                onBindingExecuted(binding, target, impl)
+                                break
+                            }
+                            view = view.parent as? View
+                        }
+                    }
+                }.onFailure { runtime.log("等待播放页下次绑定音质标识", it) }
+            }
+            if (Looper.myLooper() == Looper.getMainLooper()) attach.run() else main.post(attach)
         }
     }
 
@@ -261,6 +296,9 @@ internal class PlayerBadgeBinder(
         private val originalNoTextClickable: Boolean = noTextBadge.isClickable
         private val originalNoTextLongClickable: Boolean = noTextBadge.isLongClickable
         private val originalNoTextContentDescription: CharSequence? = noTextBadge.contentDescription
+        private var originalNoTextDrawable: Drawable? = null
+        private var appliedDolbyDrawable: Drawable? = null
+        private var externalDescription = false
 
         private val originalWithTextContentDescription: CharSequence? = withTextBadge.contentDescription
         private val originalWithTextClickable = withTextBadge.isClickable
@@ -283,6 +321,7 @@ internal class PlayerBadgeBinder(
         private var lastEffectiveSnapshot: MenuPlaybackSnapshot = MenuPlaybackSnapshot.empty()
         private var lastVariantApplied: Int = Int.MIN_VALUE
         private var lastSingActiveApplied: Boolean = false
+        private var lastExternalDolby = false
         private var lastHandledSingTransitionSeq: Long = -1L
         private var fadingOutBadges: Boolean = false
         private var wasSuppressedBySing: Boolean = false
@@ -311,6 +350,7 @@ internal class PlayerBadgeBinder(
                 y0HasActiveTrack = y0HasActiveTrack,
             )
             val singActive = SingBadgeState.isSingBadgeAvoidanceActive
+            val externalDolby = externalDolbyOverrideSupplier()
             val singTransition = SingBadgeState.lastTransition
             val singTransitionSeq = SingBadgeState.transitionSeq
             val effectiveSnapshot = withEffectiveFormat(snapshot, format)
@@ -321,6 +361,7 @@ internal class PlayerBadgeBinder(
                 effectiveSnapshot == lastEffectiveSnapshot &&
                 nativeVariant == lastVariantApplied &&
                 singActive == lastSingActiveApplied &&
+                externalDolby == lastExternalDolby &&
                 singTransitionSeq == lastHandledSingTransitionSeq &&
                 listenersInstalled
             if (unchanged) return
@@ -330,8 +371,10 @@ internal class PlayerBadgeBinder(
             lastEffectiveSnapshot = effectiveSnapshot
             lastVariantApplied = nativeVariant
             lastSingActiveApplied = singActive
+            if (lastExternalDolby && !externalDolby) restoreNoTextDrawable()
+            lastExternalDolby = externalDolby
 
-            applyVisuals(config, format, singActive, singTransition, singTransitionSeq, fromHostBind)
+            applyVisuals(config, format, singActive, singTransition, singTransitionSeq, fromHostBind, externalDolby)
             applyInteractionHooks(config, effectiveSnapshot)
         }
 
@@ -402,8 +445,12 @@ internal class PlayerBadgeBinder(
             singTransition: SingBadgeTransition,
             singTransitionSeq: Long,
             fromHostBind: Boolean,
+            externalDolby: Boolean,
         ) {
-            val mode = PlayerBadgePolicy.resolveVisualMode(config, format, singActive)
+            val mode = PlayerBadgePolicy.resolveVisualMode(config, format, singActive, externalDolby)
+            if (mode != PlayerBadgeVisualMode.EXTENDED_DOLBY && mode != PlayerBadgeVisualMode.SING_AVOIDANCE) {
+                restoreNoTextDrawable()
+            }
             val exitingSing = wasSuppressedBySing && mode != PlayerBadgeVisualMode.SING_AVOIDANCE
             val animateFadeIn = exitingSing &&
                 !fromHostBind &&
@@ -447,6 +494,16 @@ internal class PlayerBadgeBinder(
                     visualMutated = true
                 }
                 PlayerBadgeVisualMode.EXTENDED_DOLBY -> {
+                    // SE's HE-AAC clock track may leave an unrelated drawable on this view.
+                    if ((externalDolby || noTextBadge.drawable == null) &&
+                        (appliedDolbyDrawable == null || noTextBadge.drawable !== appliedDolbyDrawable)) {
+                        val id = resources.resolveDrawableId(context, PlayerBadgeResources.DRAWABLE_NOWPLAYING_DOLBY)
+                        if (id != 0) {
+                            originalNoTextDrawable = noTextBadge.drawable
+                            noTextBadge.setImageResource(id)
+                            appliedDolbyDrawable = noTextBadge.drawable
+                        }
+                    }
                     if (exitingSing) {
                         wasSuppressedBySing = false
                         fadingOutBadges = false
@@ -489,7 +546,17 @@ internal class PlayerBadgeBinder(
             }
         }
 
+        private fun restoreNoTextDrawable() {
+            // A subsequent host binding may already have supplied its own new icon.
+            if (appliedDolbyDrawable != null && noTextBadge.drawable === appliedDolbyDrawable) {
+                noTextBadge.setImageDrawable(originalNoTextDrawable)
+            }
+            appliedDolbyDrawable = null
+            originalNoTextDrawable = null
+        }
+
         private fun restoreNativeVisuals(animateFadeIn: Boolean = false) {
+            restoreNoTextDrawable()
             visualMutated = false
             fadingOutBadges = false
             setBadgeTextMarginStart(originalBadgeTextMarginStart)
@@ -540,8 +607,16 @@ internal class PlayerBadgeBinder(
                 if (listenersInstalled) {
                     clearInteractionHooks()
                 }
+                if (lastExternalDolby) {
+                    noTextBadge.contentDescription = buildAccessibilityDescription(snapshot)
+                    externalDescription = true
+                } else if (externalDescription) {
+                    noTextBadge.contentDescription = originalNoTextContentDescription
+                    externalDescription = false
+                }
                 return
             }
+            externalDescription = false
 
             if (config.longPressMenuEnabled) {
                 withTextBadge.setOnTouchListener(withTextTouch)
@@ -619,6 +694,7 @@ internal class PlayerBadgeBinder(
             SingBadgeState.unmarkManagedView(withTextBadge)
             SingBadgeState.unmarkManagedView(noTextBadge)
             if (listenersInstalled) clearInteractionHooks()
+            if (externalDescription) noTextBadge.contentDescription = originalNoTextContentDescription
             if (visualMutated) {
                 restoreNativeVisuals()
             }
@@ -634,7 +710,8 @@ internal class PlayerBadgeBinder(
             }
             val encoding = if (format.active) resources.formatEncodingSummary(context, format) else ""
             val takeover = snapshot.takeoverState.statusSummary.orEmpty()
-            return listOf(title, encoding, takeover).filter { it.isNotBlank() }.joinToString("，")
+            return listOf(title, encoding, format.sourceNote.orEmpty(), takeover)
+                .filter { it.isNotBlank() }.joinToString("，")
         }
 
         private inner class BadgeAccessibilityDelegate(

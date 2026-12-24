@@ -18,6 +18,9 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.function.Consumer;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -46,6 +49,7 @@ public final class MenuAndPlayerBadgeTest {
         testMenuConfigAndModels();
         testRenderedFormatAndTakeover();
         testExtendedBadgePolicy();
+        testSpatialBadgeLinkage();
         testQuickActionsGestureStateMachine();
         testRateDwellAndSlide();
         testRatePanelGeometry();
@@ -706,6 +710,127 @@ public final class MenuAndPlayerBadgeTest {
         assertEquals(24, clamped.getOffsetX(), "clamped to left safe margin");
     }
 
+    private static final class BadgePrefs implements SpatialBadgeBridge.Backend {
+        final Map<String, Object> values = new HashMap<>();
+        Consumer<String> listener;
+        Runnable reply;
+        int reads, writes;
+
+        public Map<String, ?> snapshot() {
+            reads++;
+            return new HashMap<>(values);
+        }
+        public AutoCloseable registerListener(Consumer<String> callback) {
+            listener = callback;
+            return () -> listener = null;
+        }
+        public void writeAeState(int version, int pid, boolean active, long seq) {
+            writes++;
+            values.put("ae_version", version);
+            values.put("ae_pid", pid);
+            values.put("ae_active", active);
+            values.put("ae_seq", seq);
+            if (active) {
+                assertTrue(listener != null, "listen before AE announces presence");
+                listener.accept("ae_active");
+                if (reply != null) reply.run();
+            }
+        }
+        void publish(Map<String, Object> changes) {
+            values.putAll(changes);
+            changes.keySet().forEach(listener);
+        }
+    }
+
+    private static void testSpatialBadgeLinkage() throws Exception {
+        assertEquals("ampp_spatial_badge_bridge_v1", SpatialBadgeBridge.PREFS_NAME, "SE preferences name");
+        BadgePrefs prefs = new BadgePrefs();
+        prefs.values.putAll(Map.of("se_active", true, "se_version", 1, "se_pid", 41, "ae_seq", 8L));
+        var inactive = SpatialBadgeBridge.ExternalBadgeState.INACTIVE;
+        List<SpatialBadgeBridge.ExternalBadgeState> events = new ArrayList<>();
+        var bridge = new SpatialBadgeBridge(prefs, () -> 42, events::add);
+        bridge.start();
+        bridge.start();
+        assertEquals(1, prefs.writes, "announce once");
+        assertEquals(1, prefs.values.get("ae_version"), "AE protocol");
+        assertEquals(42, prefs.values.get("ae_pid"), "AE PID");
+        assertEquals(true, prefs.values.get("ae_active"), "AE active without menu");
+        assertEquals(9L, prefs.values.get("ae_seq"), "advance persisted sequence");
+        assertEquals(inactive, bridge.currentState(), "stale SE pid");
+        int reads = prefs.reads;
+        prefs.listener.accept("ae_seq");
+        prefs.listener.accept("other");
+        assertEquals(reads, prefs.reads, "ignore own and unrelated notifications");
+        prefs.publish(Map.of("se_pid", 42, "se_version", 2));
+        assertTrue(events.isEmpty(), "unsupported protocol and stale PID ignored");
+        String note = "SpatialEnhancer · joc-core · Rosella";
+        prefs.publish(Map.of("se_version", 1, "se_engine", "Rosella", "se_source_note", note, "se_seq", 1L));
+        prefs.publish(Map.of("se_seq", 2L));
+        assertEquals(1, events.size(), "one refresh per distinct payload");
+        var active = events.get(0);
+        MenuRenderedFormat atmos = active.toRenderedFormat(37);
+        assertTrue(atmos.active && atmos.tier == MenuQualityTier.ATMOS, "active Atmos");
+        assertEquals("Dolby Atmos", atmos.codec, "default codec");
+        assertEquals(48000, atmos.sampleRateHz, "default rate");
+        assertEquals(note, atmos.sourceNote, "render engine source");
+        assertTrue(atmos.getShowSpatialHeader() && !activeFormat(MenuQualityTier.HIGH).getShowSpatialHeader(),
+                "long-press shows SE details without expanding ordinary menus");
+        var policy = PlayerBadgePolicy.INSTANCE;
+        var off = MenuConfig.defaults();
+        assertEquals(PlayerBadgeVisualMode.EXTENDED_DOLBY, policy.resolveVisualMode(off, atmos, false, true),
+                "external Atmos works with extended badge disabled");
+        assertEquals(PlayerBadgeVisualMode.SING_AVOIDANCE, policy.resolveVisualMode(off, atmos, true, true),
+                "Sing outranks external Atmos");
+        assertEquals(PlayerBadgeVisualMode.NATIVE_UNMODIFIED, policy.resolveVisualMode(off, atmos, false, false),
+                "ordinary Atmos still obeys switch");
+        var raw = new MenuRenderedFormat(MenuQualityTier.EFFICIENT, "HE-AAC", 44100, 0, 64000,
+                null, null, null, 37L, true);
+        assertEquals(PlayerBadgeVisualMode.NATIVE_UNMODIFIED, policy.resolveVisualMode(off, raw, false, true),
+                "external flag alone cannot relabel AAC");
+        var tracks = List.of(new MenuTrackCandidate("high", MenuQualityTier.HIGH, "AAC", "256 kb/s",
+                44100, 0, 256000, "aac", true, true, null));
+        var control = new MenuTakeoverState(true, false, false, null, "automatic");
+        var base = new MenuPlaybackSnapshot(raw, tracks, control, false, "busy", 64L);
+        var effective = MenuIntegration.applyExternalBadgeOverride(base, active);
+        assertEquals(atmos, effective.renderedFormat, "replace HE-AAC, retain queue ID");
+        assertEquals(tracks, effective.orderedCandidates, "preserve candidate tracks");
+        assertTrue(effective.takeoverState == control && !effective.canSwitchTrack
+                && "busy".equals(effective.switchUnavailableReason) && effective.sessionId == 64L,
+                "preserve session, takeover and switch availability");
+        assertTrue(MenuIntegration.applyExternalBadgeOverride(base, inactive) == base, "no override identity");
+        var empty = MenuIntegration.applyExternalBadgeOverride(MenuPlaybackSnapshot.empty(), active);
+        assertTrue(empty.renderedFormat.active && empty.renderedFormat.tier == MenuQualityTier.ATMOS
+                && empty.orderedCandidates.isEmpty() && !empty.canSwitchTrack, "badge-only snapshot");
+        prefs.publish(Map.of("se_engine", "Apple Spatial"));
+        assertEquals("Apple Spatial", events.get(1).engine, "engine-only change published");
+        prefs.publish(Map.of("se_codec", "Dolby Atmos", "se_sample_rate", 48000, "se_active", false));
+        assertEquals(List.of(active, events.get(1), inactive), events, "SE stop dispatches inactive once");
+        prefs.values.put("se_active", true);
+        prefs.listener.accept(null);
+        assertEquals(4, events.size(), "null notification rereads state");
+        var late = prefs.listener;
+        bridge.close();
+        bridge.close();
+        late.accept("se_active");
+        assertTrue(prefs.listener == null && prefs.writes == 2 && events.size() == 4, "unsubscribe and ignore late calls");
+        assertEquals(false, prefs.values.get("ae_active"), "AE close announcement");
+        assertEquals(10L, prefs.values.get("ae_seq"), "close sequence");
+        assertEquals(true, prefs.values.get("se_active"), "SE namespace untouched");
+        events.clear();
+        try (var restart = new SpatialBadgeBridge(prefs, () -> 42, events::add)) {
+            restart.start();
+            assertEquals(1, events.size(), "initial read when SE was already active");
+        }
+        events.clear();
+        prefs.values.clear();
+        prefs.reply = () -> prefs.publish(Map.of("se_version", 1, "se_pid", 42, "se_active", true,
+                "se_sample_rate", 96000, "se_engine", "Speaker 2.0"));
+        try (var reply = new SpatialBadgeBridge(prefs, () -> 42, events::add)) {
+            reply.start();
+            assertTrue(events.size() == 1 && events.get(0).sampleRateHz == 96000, "synchronous reply plus read deduped");
+        }
+    }
+
     private static void testMenuIntegrationLifecycleWithNonExclusiveObserve() throws Exception {
         // Build an in-memory host ClassLoader with fake 1626 classes (q8.pb, q8.qb, Y0, e1) to verify
         // MenuIntegration.install uses observe (never exclusive hook) and wires close() cleanly.
@@ -769,9 +894,51 @@ public final class MenuAndPlayerBadgeTest {
         assertEquals(MenuConfig.defaults(), integration.getConfig(), "initial config stored");
         assertEquals(initial, integration.getSnapshot(), "initial snapshot pulled from dataProvider");
 
-        // Close via context.onClose callback (note: avoids Android Looper in pure JVM when bindings empty)
-        // Directly verify registration cleanup:
+        var active = SpatialBadgeBridge.ExternalBadgeState.read(
+                Map.of("se_version", 1, "se_pid", 7, "se_active", true), 7);
+        var inactive = SpatialBadgeBridge.ExternalBadgeState.INACTIVE;
+        integration.updateExternalSpatialBadge(active);
+        integration.refresh();
+        assertEquals(MenuQualityTier.ATMOS, integration.getSnapshot().renderedFormat.tier, "provider refresh stays Atmos");
+        var latest = new MenuPlaybackSnapshot(new MenuRenderedFormat(MenuQualityTier.HIGH, "AAC", 44100,
+                0, 256000, null, null, null, 99L, true), initial.orderedCandidates, initial.takeoverState, true, null, 42L);
+        integration.updateSnapshot(latest);
+        assertEquals(active.toRenderedFormat(99L), integration.getSnapshot().renderedFormat, "new AAC callback stays Atmos");
+        integration.updateExternalSpatialBadge(inactive);
+        assertTrue(integration.getSnapshot() == latest, "immediate restoration of latest AAC");
         assertTrue(!regClosed.get(), "observer active before close");
+        closeCallbacks.get(0).run();
+        assertTrue(regClosed.get(), "observer closed");
+        try (var unavailable = new SpatialBadgeBridge(fakeContext, state -> { throw new AssertionError(); })) {
+            unavailable.start();
+            assertEquals(inactive, unavailable.currentState(), "null application is harmless");
+        }
+
+        // Simulate a loaded plugin with every AE feature disabled, without Android AtomicFile.
+        QualityPlugin plugin = new QualityPlugin();
+        var runtime = QualityPlugin.class.getDeclaredField("runtime");
+        runtime.setAccessible(true);
+        runtime.set(plugin, fakeContext);
+        var menu = QualityPlugin.class.getDeclaredField("menu");
+        menu.setAccessible(true);
+        regClosed.set(false);
+        plugin.onExternalSpatialBadgeChanged(active);
+        var temporary = (MenuIntegration) menu.get(plugin);
+        assertTrue(temporary != null && temporary.getSnapshot().renderedFormat.active
+                && temporary.getConfig().equals(MenuConfig.defaults()), "temporary badge, no menus");
+        temporary.refresh();
+        temporary.updateExternalSpatialBadge(inactive);
+        assertEquals(MenuPlaybackSnapshot.empty(), temporary.getSnapshot(), "refresh never feeds override back into base");
+        temporary.updateExternalSpatialBadge(active);
+        assertEquals(2, observeCount.get(), "only one additional binder hook");
+        for (String name : List.of("selection", "lyricsControls")) {
+            var field = QualityPlugin.class.getDeclaredField(name);
+            field.setAccessible(true);
+            assertTrue(field.get(plugin) == null, "badge-only mode leaves " + name + " alone");
+        }
+        plugin.onExternalSpatialBadgeChanged(inactive);
+        assertTrue(menu.get(plugin) == null && regClosed.get() && !SingBadgeState.getHasActiveBadgeBinder(),
+                "deactivation unloads temporary binder and Sing ownership");
     }
 
     /**

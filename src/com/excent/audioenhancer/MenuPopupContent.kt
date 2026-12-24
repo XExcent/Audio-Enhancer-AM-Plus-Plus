@@ -284,6 +284,8 @@ internal fun MenuAnchoredOverlayContent(
     var sharedElementFailed by remember { mutableStateOf(false) }
 
     val isQuickCompact = state.mode == MenuPresentationMode.LONG_PRESS_QUICK
+    val showSpatialHeader = state.snapshot.renderedFormat.showSpatialHeader
+    val quickMaxWidth = if (showSpatialHeader) 232.dp else QUICK_MENU_MAX_WIDTH
     val activeBackdrop = state.backdropSession
     val isGlass = state.materialDecision.tier == MenuMaterialTier.AMPP_BOTTOM_BAR_GLASS && activeBackdrop != null
     val isAppleNative = state.materialDecision.tier == MenuMaterialTier.APPLE_MUSIC_BOTTOM_BAR
@@ -420,7 +422,7 @@ internal fun MenuAnchoredOverlayContent(
                             (if (isQuickCompact) QUICK_MENU_MIN_WIDTH else MENU_MIN_WIDTH).roundToPx()
                         }.coerceAtMost(constraints.maxWidth)
                         val maxPopupWLimit = with(density) {
-                            (if (isQuickCompact) QUICK_MENU_MAX_WIDTH else fullMaxWidthDp).roundToPx()
+                            (if (isQuickCompact) quickMaxWidth else fullMaxWidthDp).roundToPx()
                         }.coerceAtMost(constraints.maxWidth)
                         val maxPopupWidth = (mainWindow.width - marginPx * 2f)
                             .roundToInt().coerceIn(0, maxPopupWLimit)
@@ -499,7 +501,7 @@ internal fun MenuAnchoredOverlayContent(
                     modifier = materialModifier
                         .widthIn(
                             min = if (isQuickCompact) QUICK_MENU_MIN_WIDTH else MENU_MIN_WIDTH,
-                            max = if (isQuickCompact) QUICK_MENU_MAX_WIDTH else fullMaxWidthDp,
+                            max = if (isQuickCompact) quickMaxWidth else fullMaxWidthDp,
                         )
                         .then(contentAlphaModifier)
                         .pointerInput(Unit) {
@@ -507,7 +509,7 @@ internal fun MenuAnchoredOverlayContent(
                             detectTapGestures {}
                         },
                 ) {
-                    if (!isQuickCompact) {
+                    if (!isQuickCompact || showSpatialHeader) {
                         MenuHeaderSection(
                             mode = state.mode,
                             snapshot = state.snapshot,
@@ -1084,6 +1086,14 @@ private fun MenuHeaderSection(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
+                if (disclosureDrawable != null) {
+                    NativeDrawableIcon(
+                        drawable = disclosureDrawable,
+                        tint = contentColor,
+                        modifier = Modifier.size(width = 32.dp, height = 22.dp),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                }
                 Column(Modifier.weight(1f)) {
                     MenuLabel(
                         text = if (inCancelZone) "松手取消" else title,
@@ -1094,14 +1104,21 @@ private fun MenuHeaderSection(
                         overflow = TextOverflow.Ellipsis,
                     )
                     MenuLabel(
-                        text = if (encoding.isNotBlank() && !inCancelZone) "$encoding · $statusText" else statusText,
+                        text = encoding,
                         fontSize = 12.sp,
                         color = summaryColor,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
+            MenuLabel(
+                text = format.sourceNote.orEmpty(),
+                fontSize = 12.sp,
+                color = summaryColor,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
     Spacer(

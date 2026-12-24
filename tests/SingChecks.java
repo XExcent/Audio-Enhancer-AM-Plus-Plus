@@ -1363,6 +1363,8 @@ public final class SingChecks {
           + "  public AudioProcessor[] toFloatPcmAvailableAudioProcessors = new AudioProcessor[0];\n"
           + "  public AudioProcessor[] activeAudioProcessors = new AudioProcessor[0];\n"
           + "  public ByteBuffer[] outputBuffers = new ByteBuffer[0];\n"
+          + "  public ByteBuffer inputBuffer, outputBuffer;\n"
+          + "  public int drainingAudioProcessorIndex = -1;\n"
           + "  public Configuration configuration;\n"
           + "  public Configuration pendingConfiguration;\n"
           + "  public DefaultAudioSink(AudioProcessor... initial) {\n"
@@ -1568,9 +1570,16 @@ public final class SingChecks {
                 check(sinkCls.getField("activeAudioProcessors").get(sink) == initArr, "no processing on preload");
                 sinkCls.getField("playing").setBoolean(sink, true);
                 cfgCls.getField("isInputPcm").setBoolean(direct, false);
+                hooks.beginInputCheck();
                 observers.get(handle).before(feed);
                 check(sinkCls.getField("configuration").get(sink) == direct, "compressed passthrough untouched");
+                check(hooks.inputDiagnostic().contains("压缩直通"), "identify compressed stream separately");
                 cfgCls.getField("isInputPcm").setBoolean(direct, true);
+                cfgCls.getField("outputPcmFrameSize").setInt(direct, 24);
+                observers.get(handle).before(feed);
+                check(hooks.inputDiagnostic().contains("6 声道") && sinkCls.getField("configuration").get(sink) == direct,
+                        "diagnose confirmed multichannel PCM only");
+                cfgCls.getField("outputPcmFrameSize").setInt(direct, 8);
                 observers.get(handle).before(feed);
                 Object replacement = sinkCls.getField("configuration").get(sink);
                 Object[] floatChain = (Object[]) sinkCls.getField("activeAudioProcessors").get(sink);
@@ -1580,7 +1589,59 @@ public final class SingChecks {
                 check(floatChain.length == 1 && floatChain[0] == mounted[0]
                       && sinkCls.getField("pendingConfiguration").get(sink) == pending,
                       "float skips stale integer chain, keeps pending configuration");
+
+                // On a full AudioTrack, handleBuffer can accept every input while the last
+                // processor's output still has a partial nonblocking write in progress.
+                for (boolean autoMix : new boolean[]{false, true}) {
+                    Object chain = Array.newInstance(apCls, 1);
+                    Object tail = autoMix ? eq : Proxy.newProxyInstance(testLoader, new Class[]{apCls},
+                            (p, m, a) -> m.getName().equals("toString") ? "FloatResamplingAudioProcessor" : null);
+                    Array.set(chain, 0, tail);
+                    Object busy = sinkCls.getConstructor(chain.getClass()).newInstance(chain);
+                    Object stereo = cfgCls.getConstructor().newInstance();
+                    cfgCls.getField("outputSampleRate").setInt(stereo, 44100);
+                    sinkCls.getField("configuration").set(busy, stereo);
+                    sinkCls.getField("activeAudioProcessors").set(busy, chain);
+                    ByteBuffer partial = ByteBuffer.allocateDirect(256).position(64);
+                    sinkCls.getField("outputBuffers").set(busy, new ByteBuffer[]{partial});
+                    var busyFeed = new PluginObservation(handle, busy, new Object[]{ByteBuffer.allocateDirect(128), 0L}, null, null);
+                    sinkCls.getField("outputBuffer").set(busy, partial.duplicate());
+                    observers.get(handle).before(busyFeed);
+                    check(sinkCls.getField("activeAudioProcessors").get(busy) == chain, "reject unrelated outstanding write");
+                    sinkCls.getField("outputBuffer").set(busy, partial);
+                    sinkCls.getField("inputBuffer").set(busy, ByteBuffer.allocate(8));
+                    observers.get(handle).before(busyFeed);
+                    check(sinkCls.getField("activeAudioProcessors").get(busy) == chain, "never splice mid-input");
+                    sinkCls.getField("inputBuffer").set(busy, null);
+                    sinkCls.getField("drainingAudioProcessorIndex").setInt(busy, 0);
+                    observers.get(handle).before(busyFeed);
+                    check(sinkCls.getField("activeAudioProcessors").get(busy) == chain, "never splice during drain");
+                    sinkCls.getField("drainingAudioProcessorIndex").setInt(busy, -1);
+                    sinkCls.getField("pendingConfiguration").set(busy, pending);
+                    observers.get(handle).before(busyFeed);
+                    check(sinkCls.getField("activeAudioProcessors").get(busy) == chain,
+                            "no outstanding buffer transfer to a pending track");
+                    sinkCls.getField("pendingConfiguration").set(busy, null);
+                    observers.get(handle).before(busyFeed);
+                    Object[] live = (Object[]) sinkCls.getField("activeAudioProcessors").get(busy);
+                    check(live.length == 2 && live[autoMix ? 1 : 0] == tail,
+                            "late Sing activation must not starve behind continuous partial AudioTrack writes");
+                    ByteBuffer[] liveOutputs = (ByteBuffer[]) sinkCls.getField("outputBuffers").get(busy);
+                    check(liveOutputs[1] == partial && !liveOutputs[0].hasRemaining()
+                            && partial.position() == 64 && partial.remaining() == 192,
+                            "writeBuffer retries the same tail exactly once, with the original cursor");
+                    check(hooks.inputDiagnostic().contains("已接入处理链"), "mount and audio intake are distinct");
+                    partial.position(partial.limit());
+                    proc.attachBackend(new TestBackend(false));
+                    Object sing = live[autoMix ? 0 : 1];
+                    long frames = proc.getTotalProcessedFrames();
+                    apCls.getMethod("queueInput", ByteBuffer.class).invoke(sing, ByteBuffer.allocateDirect(128));
+                    check(proc.getTotalProcessedFrames() == frames + 16, "first fresh stereo block reaches Sing");
+                    proc.detachBackend();
+                    proc.setEnabled(true);
+                }
             } finally {
+                proc.release();
                 hooks.close();
             }
             check(observers.isEmpty(), "SingPipelineHooks.close unregisters all recorded observers");

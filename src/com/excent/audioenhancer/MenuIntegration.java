@@ -31,7 +31,10 @@ public final class MenuIntegration implements AutoCloseable {
     private volatile MenuDataProvider dataProvider;
     private volatile MenuActionDelegate actionDelegate;
     private volatile MenuConfig config = MenuConfig.defaults();
-    private volatile MenuPlaybackSnapshot snapshot = MenuPlaybackSnapshot.empty();
+    private volatile MenuPlaybackSnapshot baseSnapshot = MenuPlaybackSnapshot.empty();
+    private volatile MenuPlaybackSnapshot snapshot = baseSnapshot;
+    private volatile SpatialBadgeBridge.ExternalBadgeState externalSpatialBadge =
+            SpatialBadgeBridge.ExternalBadgeState.INACTIVE;
     private volatile boolean installed;
     private volatile boolean closed;
 
@@ -67,7 +70,7 @@ public final class MenuIntegration implements AutoCloseable {
                 runtime.getHostPackageName(),
                 runtime.getHostClassLoader(),
                 this.resolver);
-        this.dataProvider = () -> this.snapshot;
+        this.dataProvider = null;
         this.actionDelegate = new StreamSelectionDelegate();
         initComponents();
     }
@@ -88,7 +91,7 @@ public final class MenuIntegration implements AutoCloseable {
         this.dataProvider = Objects.requireNonNull(dataProvider, "dataProvider");
         this.actionDelegate = Objects.requireNonNull(actionDelegate, "actionDelegate");
         MenuPlaybackSnapshot initial = safePullSnapshot(dataProvider);
-        if (initial != null) this.snapshot = initial;
+        if (initial != null) storeBase(initial);
         initComponents();
     }
 
@@ -98,10 +101,7 @@ public final class MenuIntegration implements AutoCloseable {
                 resources,
                 new DelegatingActionCallback(),
                 updated -> {
-                    if (updated != null) {
-                        this.snapshot = updated;
-                        refreshBinderIfReady();
-                    }
+                    if (updated != null) updateSnapshot(updated);
                     return kotlin.Unit.INSTANCE;
                 });
         this.badgeBinder = new PlayerBadgeBinder(
@@ -111,7 +111,8 @@ public final class MenuIntegration implements AutoCloseable {
                 overlayHost,
                 () -> this.config,
                 () -> this.snapshot,
-                this::pullAndStoreSnapshot);
+                this::pullAndStoreSnapshot,
+                () -> this.externalSpatialBadge.active);
     }
 
     /**
@@ -138,17 +139,18 @@ public final class MenuIntegration implements AutoCloseable {
             if (closed) return;
             Settings resolved = settings != null ? settings : Settings.defaults();
             MenuConfig nextConfig = fromSettings(resolved);
+            this.config = nextConfig;
             ensureBinderInstalled();
             rebindSelectionLocked(selection, nextConfig.extendedBadgesEnabled);
-            this.config = nextConfig;
             overlayHost.updateConfig(nextConfig);
             if (selection != null) {
                 MenuPlaybackSnapshot adapted = adaptSessionSnapshot(selection.snapshot(), isNativeDolbyAllowed());
-                this.snapshot = adapted;
-                overlayHost.updateSnapshot(adapted);
+                storeBase(adapted);
+                ensureDolbyObserverLocked();
+            } else {
+                closeDolbyObserverLocked();
             }
-            ensureDolbyObserverLocked();
-            badgeBinder.refreshAll();
+            refreshViews();
         }
     }
 
@@ -179,9 +181,34 @@ public final class MenuIntegration implements AutoCloseable {
      */
     public void updateSnapshot(MenuPlaybackSnapshot next) {
         if (closed) return;
-        MenuPlaybackSnapshot resolved = next != null ? next : MenuPlaybackSnapshot.empty();
-        this.snapshot = resolved;
-        overlayHost.updateSnapshot(resolved);
+        storeBase(next != null ? next : MenuPlaybackSnapshot.empty());
+        refreshViews();
+    }
+
+    static MenuPlaybackSnapshot applyExternalBadgeOverride(MenuPlaybackSnapshot base,
+            SpatialBadgeBridge.ExternalBadgeState external) {
+        if (external == null || !external.active) return base;
+        return new MenuPlaybackSnapshot(external.toRenderedFormat(base.renderedFormat.playbackQueueId),
+                base.orderedCandidates, base.takeoverState, base.canSwitchTrack,
+                base.switchUnavailableReason, base.sessionId);
+    }
+
+    private synchronized void storeBase(MenuPlaybackSnapshot next) {
+        baseSnapshot = next;
+        snapshot = applyExternalBadgeOverride(next, externalSpatialBadge);
+    }
+
+    void updateExternalSpatialBadge(SpatialBadgeBridge.ExternalBadgeState next) {
+        synchronized (this) {
+            if (closed || externalSpatialBadge.equals(next)) return;
+            externalSpatialBadge = next;
+            snapshot = applyExternalBadgeOverride(baseSnapshot, next);
+        }
+        refreshViews();
+    }
+
+    private void refreshViews() {
+        overlayHost.updateSnapshot(this::getSnapshot);
         refreshBinderIfReady();
     }
 
@@ -190,9 +217,8 @@ public final class MenuIntegration implements AutoCloseable {
      */
     public void refresh() {
         if (closed) return;
-        MenuPlaybackSnapshot latest = pullAndStoreSnapshot();
-        overlayHost.updateSnapshot(latest);
-        refreshBinderIfReady();
+        pullAndStoreSnapshot();
+        refreshViews();
     }
 
     public MenuConfig getConfig() {
@@ -254,12 +280,11 @@ public final class MenuIntegration implements AutoCloseable {
                 selectionListenerReg = selection.addListener(sessionSnap -> {
                     if (closed) return;
                     MenuPlaybackSnapshot adapted = adaptSessionSnapshot(sessionSnap, isNativeDolbyAllowed());
-                    this.snapshot = adapted;
-                    overlayHost.updateSnapshot(adapted);
-                    refreshBinderIfReady();
+                    updateSnapshot(adapted);
                 });
             } else {
-                this.dataProvider = () -> this.snapshot;
+                this.dataProvider = null;
+                storeBase(MenuPlaybackSnapshot.empty());
             }
         }
         if (selection == null && needFormatForBadge) {
@@ -289,9 +314,7 @@ public final class MenuIntegration implements AutoCloseable {
             if (sel != null) {
                 MenuPlaybackSnapshot adapted = adaptSessionSnapshot(
                         sel.snapshot(), capSnap != null && capSnap.isNativeDolbySupported());
-                this.snapshot = adapted;
-                overlayHost.updateSnapshot(adapted);
-                refreshBinderIfReady();
+                updateSnapshot(adapted);
             }
         });
     }
@@ -334,9 +357,7 @@ public final class MenuIntegration implements AutoCloseable {
                     MenuTakeoverState.inactive(),
                     false,
                     "快捷选轨未开启");
-            snapshot = next;
-            overlayHost.updateSnapshot(next);
-            refreshBinderIfReady();
+            updateSnapshot(next);
         });
         observer.install();
         fallbackObserver = observer;
@@ -468,7 +489,7 @@ public final class MenuIntegration implements AutoCloseable {
     private MenuPlaybackSnapshot pullAndStoreSnapshot() {
         MenuPlaybackSnapshot pulled = safePullSnapshot(dataProvider);
         if (pulled != null) {
-            this.snapshot = pulled;
+            storeBase(pulled);
         }
         return this.snapshot;
     }

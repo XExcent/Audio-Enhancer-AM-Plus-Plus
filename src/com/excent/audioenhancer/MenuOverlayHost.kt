@@ -119,8 +119,9 @@ internal class MenuOverlayHost(
         }
     }
 
-    fun updateSnapshot(snapshot: MenuPlaybackSnapshot) {
-        runOnMain { activeSession?.updateSnapshot(snapshot) }
+    fun updateSnapshot(current: () -> MenuPlaybackSnapshot) {
+        // Queued player events must not reinstall the pre-handoff format on the UI thread.
+        runOnMain { activeSession?.updateSnapshot(current()) }
     }
 
     fun updateConfig(config: MenuConfig) {
@@ -515,7 +516,6 @@ internal class MenuOverlayHost(
             val result = runCatching { actionDelegate.onSelectCandidate(uiState.value.snapshot.sessionId, candidate) }
                 .getOrElse { MenuActionResult.rejected("无法切换音质，请重试。") }
             if (result.updatedSnapshot != null) {
-                uiState.value = uiState.value.copy(snapshot = result.updatedSnapshot)
                 onSnapshotUpdated(result.updatedSnapshot)
             }
             if (result.accepted) {
@@ -530,7 +530,6 @@ internal class MenuOverlayHost(
             val result = runCatching { actionDelegate.onExitTakeoverForCurrentPlay(uiState.value.snapshot.sessionId) }
                 .getOrElse { MenuActionResult.rejected("无法恢复默认音质，请重试。") }
             if (result.updatedSnapshot != null) {
-                uiState.value = uiState.value.copy(snapshot = result.updatedSnapshot)
                 onSnapshotUpdated(result.updatedSnapshot)
             }
             if (result.accepted) {
