@@ -5,6 +5,7 @@ import org.francasio.sing.audio.VrChunking;
 import org.francasio.sing.audio.backend.MnnInferenceBackend;
 import org.francasio.sing.audio.backend.SingModelSpec;
 import android.content.Context;
+import android.view.MotionEvent;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
@@ -48,6 +49,7 @@ public final class SingChecks {
     public static void main(String[] args) throws Throwable {
         testStemMixerMath();
         testLyricsSlider();
+        testSliderTouchOwnership();
         testLyricsControls();
         testPcmRoundTrips();
         testVrChunking();
@@ -133,9 +135,11 @@ public final class SingChecks {
     private static final class SliderHooks extends TestPluginHooks {
         PluginInterceptor drag;
         PluginHook setter;
-        Executable scrollMethod, setMethod;
+        Executable scrollMethod, setMethod, touchMethod;
         @Override public PluginRegistration observe(Executable m, PluginObserver callback) {
-            throw new AssertionError("unexpected listener");
+            check("onTouch".equals(m.getName()) && touchMethod == null, "one native touch observer");
+            touchMethod = m;
+            return () -> touchMethod = null;
         }
         @Override public PluginRegistration intercept(Executable m, boolean exclusive, PluginInterceptor callback) {
             scrollMethod = m;
@@ -241,6 +245,42 @@ public final class SingChecks {
         check(watched.isEmpty() && restarts[0] == 8, "plugin unload resumes a live page only once");
     }
 
+    private static void testSliderTouchOwnership() {
+        Object slider = new Object(), other = new Object();
+        boolean[] active = {true};
+        List<Boolean> requests = new ArrayList<>();
+        SliderTouchGuard<Object> guard = new SliderTouchGuard<>(() -> active[0], (view, block) -> {
+            check(view == slider, "only the owning slider changes interception");
+            requests.add(block);
+            return kotlin.Unit.INSTANCE;
+        });
+        guard.afterTouch(slider, MotionEvent.ACTION_DOWN, true);
+        check(requests.equals(List.of(true)), "protect slider before sheet sees first MOVE");
+        guard.afterTouch(slider, MotionEvent.ACTION_MOVE, false);
+        guard.afterTouch(slider, MotionEvent.ACTION_POINTER_UP, true);
+        guard.afterTouch(other, MotionEvent.ACTION_CANCEL, false);
+        check(requests.equals(List.of(true)), "keep ownership through moves and unrelated releases");
+        active[0] = false;
+        guard.afterTouch(slider, MotionEvent.ACTION_UP, false);
+        check(requests.equals(List.of(true, false)), "release even if Sing turned off on UP");
+        requests.clear();
+        guard.afterTouch(slider, MotionEvent.ACTION_DOWN, true);
+        guard.afterTouch(slider, MotionEvent.ACTION_UP, true);
+        active[0] = true;
+        guard.afterTouch(slider, MotionEvent.ACTION_DOWN, false);
+        guard.afterTouch(slider, MotionEvent.ACTION_MOVE, true);
+        check(requests.isEmpty(), "disabled Sing and rejected gestures leave page swipes alone");
+        guard.afterTouch(slider, MotionEvent.ACTION_DOWN, true);
+        guard.afterTouch(slider, MotionEvent.ACTION_CANCEL, false);
+        guard.afterTouch(slider, MotionEvent.ACTION_UP, true);
+        check(requests.equals(List.of(true, false)), "cancellation restores sheet exactly once");
+        requests.clear();
+        guard.afterTouch(slider, MotionEvent.ACTION_DOWN, true);
+        guard.release();
+        guard.release();
+        check(requests.equals(List.of(true, false)), "unloading during drag restores page gestures");
+    }
+
     private static void testLyricsSlider() throws Throwable {
         SingConfig[] cfg = {SingConfig.defaults()};
         boolean[] active = {true};
@@ -250,6 +290,7 @@ public final class SingChecks {
         SliderHooks hooks = new SliderHooks();
         try (HookGroup group = new HookGroup()) {
             check(slider.install(LyricsControl.class, hooks, group, null), "lyrics control discovered");
+            check(hooks.touchMethod.getDeclaringClass() == LyricsControl$e.class, "observe fallback gesture DOWN");
             float floor = LyricsControl.FLOOR;
             check(hooks.set(floor) == floor && levels.isEmpty(), "animation does not affect mixer");
             check(hooks.scroll(floor) == 0f && levels.remove(0) == 0f, "view and mixer reach zero");
@@ -276,13 +317,14 @@ public final class SingChecks {
             active[0] = false;
             check(hooks.scroll(floor) == floor && levels.isEmpty(), "inactive Sing leaves host unchanged");
         }
-        check(hooks.drag == null && hooks.setter == null, "lyrics hooks released");
+        check(hooks.drag == null && hooks.setter == null && hooks.touchMethod == null, "lyrics hooks released");
         active[0] = true;
         levels.clear();
         try (HookGroup group = new HookGroup()) {
             check(slider.install(LyricsControl.class, hooks, group, LyricsControl$g.class.getName()),
                     "1631 anonymous listener selected from DEX");
             check(hooks.scrollMethod.getDeclaringClass() == LyricsControl$g.class, "prefer scanned gesture to old suffix");
+            check(hooks.touchMethod.getDeclaringClass() == LyricsControl$g.class, "observe scanned gesture DOWN");
             check(hooks.scroll(LyricsControl.FLOOR) == 0f && levels.remove(0) == 0f,
                     "1631 gesture reaches zero on view and mixer");
             check(hooks.scroll(1f) < 1f && levels.remove(0) == 1f, "1631 solo keeps Sing active");

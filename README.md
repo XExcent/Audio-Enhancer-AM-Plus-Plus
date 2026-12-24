@@ -53,6 +53,8 @@
 
 开启「双向音量滑块」后，滑块居中时保留人声和伴奏，向上降低伴奏，向下降低人声。开启「允许将人声音量调至 0%」后，拖到底可静音分离出的人声。分离效果因歌曲和模型而异，伴奏中可能仍有原唱残留。
 
+人声分离开启时，从歌词页 Sing 滑块上按住下拖只调节音量。要收起播放页，请松手后从滑块外下滑。此功能无需开启「操作时保持播放控件显示」。
+
 **为什么切歌后麦克风关了？** AutoMix 或交叉渐入渐出开始时，Sing 自动关闭，过渡期间麦克风暂不可用。过渡结束后，如需继续跟唱，请再次点按麦克风。Sing 播放使用立体声音轨，关闭后恢复原有音质策略。
 
 ### 其他设置与音频输出
@@ -74,7 +76,7 @@
 | Apple Music 7.1.0-beta（1629） | 使用模拟宿主测试混淆类名及结构变化 |
 | AM++ 1.7.4 独立版、嵌入版 | 核对插件引用的类型、方法和字段 |
 
-1.5.7 已通过 2,117 项本地检查和插件包校验。**USB 切歌同步和人声分离效果仍需真机验证。** 反馈问题时，请附上 Apple Music 构建号、AM++ 版本、Android 版本、设备型号和复现步骤。涉及 USB 切歌时，请注明 DAC 型号、切歌前后的采样率，以及声音和歌词哪边更慢。涉及 Sing 时请附上模型版本和实际引擎。
+1.5.8 已通过 2,133 项本地检查和插件包校验。**Sing 滑块手势、USB 切歌同步和人声分离效果仍需真机验证。** 反馈问题时，请附上 Apple Music 构建号、AM++ 版本、Android 版本、设备型号和复现步骤。涉及 USB 切歌时，请注明 DAC 型号、切歌前后的采样率，以及声音和歌词哪边更慢。涉及 Sing 时请附上模型版本和实际引擎。
 
 ## 本地构建与验证
 
@@ -83,7 +85,7 @@ Windows 环境需要 JDK 21、Python 3、Android SDK 的 `platforms/android-37.0
 ```powershell
 $cache = Join-Path $HOME '.gradle/caches/modules-2/files-2.1'
 python build.py --sdk $env:ANDROID_HOME --gradle-cache $cache --output-dir build/dist
-python tests/run.py --sdk $env:ANDROID_HOME --gradle-cache $cache --plugin-zip build/dist/AudioEnhancer-1.5.7.zip
+python tests/run.py --sdk $env:ANDROID_HOME --gradle-cache $cache --plugin-zip build/dist/AudioEnhancer-1.5.8.zip
 ```
 
 可向测试命令追加以下参数。未提供 APK 时会跳过对应的实包检查。

@@ -320,6 +320,7 @@ internal class SingPipelineHooks(
                 allProxyHolders.clear()
             }
             mainHandler?.post {
+                lyricsSlider.releaseTouch()
                 for ((view, state) in controls.entries.toList()) {
                     if (state.binding !== this) continue
                     updateControl(view, state, false)
