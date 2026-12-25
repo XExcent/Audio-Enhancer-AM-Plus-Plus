@@ -14,12 +14,47 @@ final class PlaybackNotifications implements AutoCloseable {
     private PlaybackObserver observer;
     private volatile boolean closed;
 
+    private final SpatialAnnouncements spatial = new SpatialAnnouncements();
+
+    static final class SpatialAnnouncements {
+        private String announced;
+        private volatile String activeKey;
+        private volatile boolean suppress;
+
+        synchronized String update(SpatialBadgeBridge.AeOutboundState ae, SpatialBadgeBridge.ExternalSpatialState se) {
+            String track = ae.trackId.isEmpty() ? se.activeTrackId : ae.trackId;
+            boolean active = se.version == 2 && se.activeFor(track);
+            boolean resolving = track.equals(se.activeTrackId)
+                    && ("RESOLVING".equals(se.phase) || "STARTING".equals(se.phase));
+            boolean starting = se.version == 2 && se.ready && (se.canTakeover || resolving) &&
+                    (SpatialBadgeBridge.PREFER.equals(ae.policy) || SpatialBadgeBridge.ATMOS.equals(ae.policy))
+                    && !se.probed(track, "UNAVAILABLE") && !se.probed(track, "ERROR")
+                    && !(track.equals(se.activeTrackId) && "FAILED".equals(se.phase));
+            suppress = active || starting;
+            activeKey = active && !SpatialBadgeBridge.SING.equals(ae.policy) ? ae.queueId + "/" + track : null;
+            if (activeKey == null || activeKey.equals(announced)) return null;
+            announced = activeKey;
+            return "正在播放：空间音频 · Dolby Atmos · " + se.sampleRateHz + " Hz（SpatialEnhancer）";
+        }
+
+        boolean suppressClock() { return suppress; }
+    }
+
+    void updateSpatial(SpatialBadgeBridge.AeOutboundState ae, SpatialBadgeBridge.ExternalSpatialState se) {
+        String message = spatial.update(ae, se);
+        String key = spatial.activeKey;
+        if (message != null) main.post(() -> {
+            if (!closed && key != null && key.equals(spatial.activeKey))
+                Toast.makeText(runtime.getApplication(), message, Toast.LENGTH_LONG).show();
+        });
+    }
+
     PlaybackNotifications(PluginContext runtime) { this.runtime = runtime; }
 
     void install() throws Exception {
         PlaybackObserver obs = new PlaybackObserver(runtime, "音轨提示", (player, queueId, pbState, ready, fmt, reset) -> {
             if (reset) lastShown.remove(player);
-            if (!ready || pbState != 3 || fmt == null) return;
+            if (!ready || pbState != 3 || fmt == null || spatial.suppressClock()) return;
             String label = AudioFormatUtil.describeToastLabel(null, fmt.mime, fmt.codecs, null, fmt.sampleRate, fmt.bitrate);
             String detail = AudioFormatUtil.formatSpecLine(label, fmt.sampleRate, fmt.bitDepth, fmt.bitrate);
             String key = queueId + "/" + detail;
@@ -78,7 +113,7 @@ final class PlaybackNotifications implements AutoCloseable {
 
     private void toast(String text) {
         main.post(() -> {
-            if (!closed) Toast.makeText(runtime.getApplication(), text, Toast.LENGTH_LONG).show();
+            if (!closed && !spatial.suppressClock()) Toast.makeText(runtime.getApplication(), text, Toast.LENGTH_LONG).show();
         });
     }
 }

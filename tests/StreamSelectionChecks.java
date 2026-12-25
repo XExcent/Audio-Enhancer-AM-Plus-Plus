@@ -157,6 +157,7 @@ public final class StreamSelectionChecks {
             r.testSelectableRatesAndExactReload(loader);
             r.testAutomaticPriorityAndFailureStopHandler(loader);
             r.testAtmosOnlyNativePreflight(loader);
+            r.testSpatialCompanion(loader);
             r.testAtmosOnlyDownloadHooks(loader);
             r.testManualAndRestoreNativeAndPauseSeekRepeatAndPreload(loader);
             r.testDownloadedLocalTracks(loader);
@@ -504,6 +505,117 @@ public final class StreamSelectionChecks {
             ss.close();
         }
 
+        private void testSpatialCompanion(ClassLoader loader) throws Throwable {
+            FakeRuntime rt = new FakeRuntime(loader);
+            HostWorld world = new HostWorld(loader, rt);
+            world.setNativePrefs("HIGH_QUALITY", "ALWAYS_ON", false);
+            world.setDeviceCapabilities(true, true); // spoofed no-arg probe
+            world.setWifi(true);
+            var only = Settings.defaults().stored(Settings.Scene.WIFI).toggle(Mode.ATMOS, true);
+            var after = only.toggle(Mode.LOSSLESS, true).toggle(Mode.HIGH, true);
+            var before = after.move(1, 0);
+            var config = new AtomicReference<>(Settings.defaults().withSwitch(Settings.Feature.QUALITY, true)
+                    .withSwitch(Settings.Feature.MENU, true).withSwitch(Settings.Feature.QUICK_MENU, true)
+                    .withRoute(Settings.Scene.WIFI, after).withRoute(Settings.Scene.CELLULAR, before));
+            var seq = new java.util.concurrent.atomic.AtomicLong(10);
+            var packet = new HashMap<String,Object>(Map.of("se_version", 2, "se_pid", 56, "se_ready", true,
+                    "se_can_takeover", true, "se_native_dolby", "UNSUPPORTED", "se_probe_track_id", "987",
+                    "se_probe_status", "AVAILABLE"));
+            try (var mgr = DolbyCapabilityManager.forTesting(new DolbyCapabilityManager.ReflectiveHostProbe(loader));
+                 var ss = new StreamSelection(rt.contextProxy(), config::get, mgr, seq)) {
+                mgr.updateSpatial(SpatialBadgeBridge.ExternalSpatialState.read(packet, 56));
+                ss.start();
+                ok(world.callGetHlsVariant(false) == 3 && world.callGetPreferredVariant(true) == 3
+                        && world.callGetDolbyAtmosState().equals("OFF"), "SE never requests DolbyForce variant 4");
+                var song = world.newSongItem("987", "SE", "Singer", false);
+                world.playSong(901, song, world.allFiveFormats());
+                ok("AUTO_PREFER".equals(ss.spatialPolicy(ss.snapshot())) && ss.snapshot().actualFormat.mode == Mode.LOSSLESS,
+                        "WiFi prefers SE with lossless clock");
+                ok(!ss.snapshot().availableModes.contains(Mode.ATMOS), "no spoofed host Dolby");
+                world.setWifi(false);
+                world.playSong(902, song, world.allFiveFormats());
+                ok("AUTO_DEFER".equals(ss.spatialPolicy(ss.snapshot())), "cellular defers to available lossless");
+                world.playSong(903, song, List.of(world.fmtHigh(), world.fmtEfficient()));
+                ok("AUTO_PREFER".equals(ss.spatialPolicy(ss.snapshot())) && ss.snapshot().actualFormat.mode == Mode.HIGH,
+                        "missing higher tier allows SE");
+                config.set(config.get().withRoute(Settings.Scene.WIFI, only));
+                world.setWifi(true);
+                world.playSong(904, song, world.allFiveFormats());
+                ok(world.stopCount() == 0 && ss.snapshot().actualFormat.mode == Mode.HI_RES
+                        && "AUTO_PREFER".equals(ss.spatialPolicy(ss.snapshot())), "Atmos-only uses best stereo clock");
+                ss.setSingStereoOnly(true);
+                ok("SING_BLOCKED".equals(ss.spatialPolicy(ss.snapshot())), "Sing stops auto takeover");
+                ss.setSingStereoOnly(false);
+                ok("AUTO_PREFER".equals(ss.spatialPolicy(ss.snapshot())), "auto resumes");
+                world.setNativePrefs("LOSSLESS", "OFF", true);
+                world.playSong(905, world.newSongItem("987", "Local SE", "Singer", true), List.of(world.fmtLossless()));
+                long id = ss.snapshot().sessionId;
+                ok(ss.snapshot().actualFormat != null && ss.snapshot().actualFormat.mode == Mode.LOSSLESS, "local clock playing");
+                ok("AUTO_DEFER".equals(ss.spatialPolicy(ss.snapshot())), "download never auto hijacked");
+                int prepares = world.reloadPrepareCount();
+                packet.put("se_can_takeover", false);
+                packet.put("se_unavailable_reason", "请先连接耳机");
+                mgr.updateSpatial(SpatialBadgeBridge.ExternalSpatialState.read(packet, 56));
+                ok(ss.selectMode(id, Mode.ATMOS).reason.equals("请先连接耳机"), "route rejection");
+                packet.put("se_can_takeover", true);
+                packet.put("se_probe_status", "UNAVAILABLE");
+                mgr.updateSpatial(SpatialBadgeBridge.ExternalSpatialState.read(packet, 56));
+                ok(ss.selectMode(id, Mode.ATMOS).reason.equals("这首歌没有杜比全景声版本"), "unavailable rejection");
+                packet.put("se_probe_status", "AVAILABLE");
+                mgr.updateSpatial(SpatialBadgeBridge.ExternalSpatialState.read(packet, 56));
+                ok(ss.selectMode(id, Mode.ATMOS).isAccepted() && ss.snapshot().switching && seq.get() == 13
+                        && "MANUAL_ATMOS".equals(ss.spatialPolicy(ss.snapshot())), "local manual spatial pending");
+                packet.putAll(Map.of("se_active", true, "se_phase", "ACTIVE", "se_active_track_id", "987", "se_ack_cmd_seq", 12L));
+                ss.onSpatialChanged(SpatialBadgeBridge.ExternalSpatialState.read(packet, 56));
+                ok(ss.snapshot().switching, "stale ack ignored");
+                packet.put("se_ack_cmd_seq", 13L);
+                packet.put("se_active_track_id", "456");
+                ss.onSpatialChanged(SpatialBadgeBridge.ExternalSpatialState.read(packet, 56));
+                world.fireAudioInputFormatChanged(905L, world.fmtLossless());
+                ok(ss.snapshot().switching, "neither another track nor the host clock acknowledges takeover");
+                packet.put("se_active_track_id", "987");
+                mgr.updateSpatial(SpatialBadgeBridge.ExternalSpatialState.read(packet, 56));
+                ss.onSpatialChanged(mgr.externalSpatial());
+                ok(!ss.snapshot().switching && ss.snapshot().manualMode == Mode.ATMOS, "manual ack");
+                ss.setSingStereoOnly(true);
+                ok(!ss.selectMode(id, Mode.ATMOS).isAccepted() && "SING_BLOCKED".equals(ss.spatialPolicy(ss.snapshot())),
+                        "manual cannot override Sing");
+                ss.releaseSingForTransition();
+                ok("MANUAL_ATMOS".equals(ss.spatialPolicy(ss.snapshot())) && seq.get() == 15, "restore manual after fade");
+                ok(ss.selectMode(id, Mode.LOSSLESS).isAccepted() && seq.get() == 16
+                        && "MANUAL_STEREO".equals(ss.spatialPolicy(ss.snapshot())), "return to local clock");
+                ss.selectMode(id, Mode.ATMOS);
+                packet.putAll(Map.of("se_active", false, "se_phase", "FAILED", "se_ack_cmd_seq", 17L, "se_error", "引擎错误"));
+                ss.onSpatialChanged(SpatialBadgeBridge.ExternalSpatialState.read(packet, 56));
+                ok(!ss.snapshot().switching, "failed manual stops switching, seq=" + seq.get());
+                ok(ss.snapshot().manualMode == Mode.LOSSLESS, "failed manual restores previous pin: " + ss.snapshot().manualMode);
+                ok(world.lastToast().contains("引擎错误"), "report SE failure: " + world.lastToast());
+                ss.selectMode(id, Mode.ATMOS);
+                ok(ss.restoreNative(id).isAccepted() && seq.get() == 19 && "NATIVE_BYPASS".equals(ss.spatialPolicy(ss.snapshot())),
+                        "exit spatial via native default");
+                world.drainEventHandler();
+                ok(world.reloadPrepareCount() == prepares, "no clock reload on local switches");
+                world.playSong(906, song, world.allFiveFormats());
+                ok(!ss.selectMode(id, Mode.ATMOS).isAccepted() && seq.get() == 19, "stale menu rejected");
+                ss.selectMode(ss.snapshot().sessionId, Mode.ATMOS);
+                ss.selectMode(ss.snapshot().sessionId, Mode.HIGH);
+                world.drainEventHandler();
+                ok(ss.snapshot().actualFormat.mode == Mode.HIGH && world.reloadPrepareCount() == prepares + 1,
+                        "different stereo tier reloads normally");
+                ss.configure(false, true);
+                world.playSong(907, song, world.allFiveFormats());
+                ok("FOLLOW_NATIVE".equals(ss.spatialPolicy(ss.snapshot()))
+                        && world.callGetPreferredVariant(true) == 3, "menu-only preserves Apple stereo setting");
+                long launch = ss.snapshot().sessionId;
+                ss.selectMode(launch, Mode.ATMOS);
+                var rateSwitch = ss.selectMode(launch, Mode.LOSSLESS, 48000);
+                ok(rateSwitch.isAccepted() && !ss.snapshot().switching && "MANUAL_STEREO".equals(ss.spatialPolicy(ss.snapshot())),
+                        "same clock Hz returns without host reload");
+                world.drainEventHandler();
+                ok(world.reloadPrepareCount() == prepares + 1, "no additional reload at same Hz");
+            }
+        }
+
         private void testAtmosOnlyNativePreflight(ClassLoader loader) throws Throwable {
             FakeRuntime rt = new FakeRuntime(loader);
             HostWorld world = new HostWorld(loader, rt);
@@ -641,6 +753,15 @@ public final class StreamSelectionChecks {
                             ? new kotlin.Pair<>("atmos", 4) : new kotlin.Pair<>("stereo", 2)),
                             "download native proceed vs supported/mixed selection: " + scenario);
                 }
+            }
+            try (DownloadPolicy dl = new DownloadPolicy(rt.contextProxy(), resolver, () -> only, () -> false, () -> true)) {
+                dl.install();
+                var forced = new kotlin.Pair<>("atmos", 4);
+                Object result = rt.dispatch(sel.chooseMethod, null, new Object[]{3, offered}, () -> forced);
+                ok(result.equals(new kotlin.Pair<>("stereo", 2)), "SE-only Dolby never written to download");
+                Object missing = rt.dispatch(sel.chooseMethod, null, new Object[]{3, Map.of("atmos", offered.get("atmos"))},
+                        () -> forced);
+                ok(missing == null, "no eligible offline stereo never falls through to Dolby");
             }
             ok(rt.activeCount() == 0, "download hooks unregistered");
         }

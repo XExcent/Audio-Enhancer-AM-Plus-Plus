@@ -44,12 +44,19 @@ final class DolbyCapabilityManager implements AutoCloseable {
 
     static final class Snapshot {
         final Status status;
+        final boolean software;
         final String source;
         final String detail;
         final long routeGeneration;
         final long evaluatedAtMs;
 
         Snapshot(Status status, String source, String detail, long routeGeneration, long evaluatedAtMs) {
+            this(status, source, detail, routeGeneration, evaluatedAtMs, false);
+        }
+
+        private Snapshot(Status status, String source, String detail, long routeGeneration, long evaluatedAtMs,
+                         boolean software) {
+            this.software = software;
             this.status = Objects.requireNonNull(status, "status");
             this.source = source == null ? "" : source;
             this.detail = detail;
@@ -61,6 +68,10 @@ final class DolbyCapabilityManager implements AutoCloseable {
         boolean isNativeDolbySupported() {
             return status == Status.SUPPORTED;
         }
+
+        boolean isHardwareDolbySupported() { return isNativeDolbySupported(); }
+        boolean isSoftwareDolbySupported() { return software; }
+        boolean isStreamingDolbySupported() { return isHardwareDolbySupported() || software; }
 
         boolean isKnownUnsupported() {
             return status == Status.UNSUPPORTED;
@@ -74,14 +85,14 @@ final class DolbyCapabilityManager implements AutoCloseable {
             if (this == o) return true;
             if (!(o instanceof Snapshot)) return false;
             Snapshot other = (Snapshot) o;
-            return status == other.status
+            return software == other.software && status == other.status
                     && routeGeneration == other.routeGeneration
                     && Objects.equals(source, other.source)
                     && Objects.equals(detail, other.detail);
         }
 
         @Override public int hashCode() {
-            return Objects.hash(status, source, detail, routeGeneration);
+            return Objects.hash(software, status, source, detail, routeGeneration);
         }
 
         @Override public String toString() {
@@ -104,7 +115,34 @@ final class DolbyCapabilityManager implements AutoCloseable {
     private final AtomicLong routeGeneration = new AtomicLong(1L);
     private final Object cacheLock = new Object();
 
+    private volatile SpatialBadgeBridge.ExternalSpatialState external = SpatialBadgeBridge.ExternalSpatialState.INACTIVE;
     private volatile Snapshot cachedNoArg;
+
+    SpatialBadgeBridge.ExternalSpatialState externalSpatial() { return external; }
+
+    void updateSpatial(SpatialBadgeBridge.ExternalSpatialState next) {
+        SpatialBadgeBridge.ExternalSpatialState previous = external;
+        external = next;
+        if (previous.ready != next.ready || !previous.nativeDolby.equals(next.nativeDolby)
+                || previous.version != next.version) notifyObservers(refresh());
+    }
+
+    // SE measured the device before DolbyForce changed both host overloads.
+    private Snapshot capability(Snapshot raw) {
+        SpatialBadgeBridge.ExternalSpatialState se = external;
+        Status status = "SUPPORTED".equals(se.nativeDolby) ? Status.SUPPORTED :
+                "UNSUPPORTED".equals(se.nativeDolby) ? Status.UNSUPPORTED : null;
+        if (status == null && !se.ready) return raw;
+        return new Snapshot(status != null ? status : raw.status, status != null ? "SE pre-hook" : raw.source,
+                status != null ? null : raw.detail, raw.routeGeneration, raw.evaluatedAtMs,
+                se.ready && (status != null ? status : raw.status) != Status.SUPPORTED);
+    }
+
+    boolean isHardwareDolbySupported() { return currentSnapshot().isHardwareDolbySupported(); }
+    boolean isHardwareDolbySupported(Object caps) { return capability(evaluateForAudioCapabilities(caps)).isHardwareDolbySupported(); }
+    boolean isSoftwareDolbySupported() { return external.ready && currentSnapshot().isSoftwareDolbySupported(); }
+    boolean isStreamingDolbySupported() { return currentSnapshot().isStreamingDolbySupported(); }
+
     private volatile String lastLoggedFailureKey;
     private volatile boolean closed;
 
@@ -135,11 +173,11 @@ final class DolbyCapabilityManager implements AutoCloseable {
      * {@code AudioDeviceCapabilities.isDolbyAtmosAvailable()} with route-aware caching).
      */
     Snapshot currentSnapshot() {
-        return evaluateNoArg(false);
+        return capability(evaluateNoArg(false));
     }
 
     boolean isNativeDolbySupported() {
-        return evaluateNoArg(false).isNativeDolbySupported();
+        return isHardwareDolbySupported();
     }
 
     /**
@@ -168,7 +206,7 @@ final class DolbyCapabilityManager implements AutoCloseable {
     }
 
     boolean isNativeDolbySupported(Object audioCapabilities) {
-        return evaluateForAudioCapabilities(audioCapabilities).isNativeDolbySupported();
+        return isHardwareDolbySupported(audioCapabilities);
     }
 
     /**
@@ -180,7 +218,7 @@ final class DolbyCapabilityManager implements AutoCloseable {
         synchronized (cacheLock) {
             cachedNoArg = null;
         }
-        return evaluateNoArg(true);
+        return capability(evaluateNoArg(true));
     }
 
     /** Invoked on audio route/device change (or in tests) to invalidate cache and notify observers. */
@@ -205,8 +243,12 @@ final class DolbyCapabilityManager implements AutoCloseable {
     // SettingsViewModel already confirmed availability before building a spatial toggle.
     // A cached negative/unknown can predate that check and leave a clickable row until the
     // next composition. Recheck via the host; the presence of a row never grants support.
+    boolean isHardwareDolbySupportedForVisibleSetting() {
+        return capability(evaluateNoArg(false, true)).isHardwareDolbySupported();
+    }
+
     boolean isNativeDolbySupportedForVisibleSetting() {
-        return evaluateNoArg(false, true).isNativeDolbySupported();
+        return isHardwareDolbySupportedForVisibleSetting();
     }
 
     private Snapshot evaluateNoArg(boolean forceRefresh) {
@@ -240,7 +282,7 @@ final class DolbyCapabilityManager implements AutoCloseable {
             cachedNoArg = fresh;
         }
         if (statusChanged && !forceRefresh) {
-            notifyObservers(fresh);
+            notifyObservers(capability(fresh));
         }
         return fresh;
     }

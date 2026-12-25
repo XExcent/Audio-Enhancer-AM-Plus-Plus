@@ -36,6 +36,12 @@ final class AudioOutputController implements AutoCloseable {
         }
     }
 
+    void setSpatialRendering(boolean active) {
+        if (closed) return;
+        exclusive.setSpatialRendering(active);
+        bitPerfect.setSpatialRendering(active);
+    }
+
     UsbOutput.Status exclusiveStatus() {
         return exclusive.status();
     }

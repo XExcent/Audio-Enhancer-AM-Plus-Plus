@@ -118,7 +118,8 @@ internal fun QualityModulePage(
     val qualityEnabled = saved.checked(Settings.Feature.QUALITY)
     val same = draft.same(scene)
     val route = draft.effective(scene)
-    val showAtmos = dolbySnapshot.isNativeDolbySupported
+    val download = scene == Settings.Scene.DOWNLOAD
+    val showAtmos = if (download) dolbySnapshot.isHardwareDolbySupported else dolbySnapshot.isStreamingDolbySupported
     val visibleOrder = remember(route, showAtmos) { route.visibleOrder(showAtmos) }
     val visibleActiveCount = remember(route, showAtmos) { route.active(showAtmos).size }
     val hasChanges = !sameRoutes(draft, saved)
@@ -358,7 +359,9 @@ internal fun QualityModulePage(
                                     Box(Modifier.weight(1f)) {
                                         SwitchPreference(
                                             title = tier.label,
-                                            summary = if (!active) "已关闭" else when (tier) {
+                                            summary = if (tier == Mode.ATMOS && dolbySnapshot.isSoftwareDolbySupported) {
+                                                "Dolby Atmos · SpatialEnhancer"
+                                            } else if (!active) "已关闭" else when (tier) {
                                                 Mode.HI_RES -> "ALAC · 高于 48 kHz"
                                                 Mode.LOSSLESS -> "ALAC · 最高 48 kHz"
                                                 Mode.ATMOS -> "Dolby Atmos"
@@ -384,7 +387,9 @@ internal fun QualityModulePage(
             if (!showAtmos) {
                 item("dolby-capability-notice") {
                     SettingsNoticeText(
-                        text = if (dolbySnapshot.isUnknown) {
+                        text = if (download) {
+                            "离线下载仅支持设备原生杜比全景声。SpatialEnhancer 仅用于联网播放。"
+                        } else if (dolbySnapshot.isUnknown) {
                             "暂时无法确认是否支持杜比全景声。已隐藏该选项，原设置保留。"
                         } else {
                             "当前设备或输出方式不支持杜比全景声。已隐藏该选项，原设置保留。"

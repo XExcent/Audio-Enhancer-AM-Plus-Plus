@@ -17,10 +17,16 @@ import java.util.function.Consumer;
 interface UsbOutput extends AutoCloseable {
     final class Status {
         final boolean supported;
+        // Capability/permission prompts are not a live headphone route.
+        final boolean active;
         final String message;
         final UsbVolume.View volume;
         Status(boolean supported, String message) { this(supported, message, null); }
         Status(boolean supported, String message, UsbVolume.View volume) {
+            this(supported, message, volume, false);
+        }
+        Status(boolean supported, String message, UsbVolume.View volume, boolean active) {
+            this.active = active;
             this.volume = volume;
             this.supported = supported;
             this.message = message;
@@ -29,14 +35,15 @@ interface UsbOutput extends AutoCloseable {
             if (this == other) return true;
             if (!(other instanceof Status)) return false;
             Status status = (Status)other;
-            return supported == status.supported && volume == status.volume && Objects.equals(message, status.message);
+            return active == status.active && supported == status.supported && volume == status.volume && Objects.equals(message, status.message);
         }
-        @Override public int hashCode() { return Objects.hash(supported, message, volume); }
+        @Override public int hashCode() { return Objects.hash(supported, message, volume, active); }
         @Override public String toString() { return (supported ? "supported: " : "unsupported: ") + message; }
     }
 
     Status status();
     void setEnabled(boolean enabled);
+    default void setSpatialRendering(boolean active) {}
     /**
      * Delivers the current status immediately, then again only when it substantively changes.
      * Callbacks run on the main thread (the first one directly when subscribing from it). No polling is

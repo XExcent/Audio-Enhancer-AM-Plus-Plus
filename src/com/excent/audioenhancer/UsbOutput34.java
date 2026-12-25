@@ -603,6 +603,14 @@ final class UsbOutput34 implements UsbOutput {
         return true;
     }
 
+    private volatile boolean spatialRendering;
+
+    @Override public void setSpatialRendering(boolean active) {
+        if (spatialRendering == active) return;
+        spatialRendering = active;
+        if (enabled) refresh();
+    }
+
     private synchronized void refresh() {
         if (closed) return;
         if (refreshing) { // Re-entrant callback: run one more pass instead of dropping it.
@@ -735,7 +743,7 @@ final class UsbOutput34 implements UsbOutput {
         String detail = conv != null
                 ? " · " + actual.getSampleRate() + " Hz (" + UsbPcmConverter.encodingLabel(conv.mode.outputEncoding) + " 已对齐)"
                 : " · " + actual.getSampleRate() + " Hz";
-        publish(true, progress + detail);
+        publish(true, (spatialRendering ? "SpatialEnhancer 空间渲染 PCM（非原始音轨逐比特）" : progress) + detail);
     }
 
     /**

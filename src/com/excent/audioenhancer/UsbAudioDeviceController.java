@@ -65,6 +65,11 @@ final class UsbAudioDeviceController implements AutoCloseable {
         volatile UsbVolume.View volume;
         volatile int targetBits, uacVersion;
         volatile boolean detached, fallback;
+        // stateLock: a fresh reservation is not paused, even before its first play().
+        boolean paused;
+        boolean handoff; // Finalized by the reserving session before play().
+        ScheduledFuture<?> prefillRetry;
+        long prefillProgressNs;
         volatile ByteBuffer prefill;
         UsbDeviceConnection connection;
         String nativeOpenStatus; // Serial USB lane only; refers to this AudioTrack epoch.
@@ -98,6 +103,9 @@ final class UsbAudioDeviceController implements AutoCloseable {
     private final UsbVolume.SystemVolume system;
     private final Map<Integer, UsbVolume> levels = new HashMap<>();
     private volatile boolean hardware;
+    // UsbManager enumeration may lag a driver rebind. Only retain the device
+    // for the lifetime of an actual connection, including a parked interface.
+    private volatile UsbDevice connectedDevice;
     private volatile ActiveStream activeStream;
     private volatile ActiveStream drainingStream;
     // Accessed only on the USB lane. Keep a muted, empty interface briefly
@@ -113,6 +121,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final PowerManager.WakeLock wakeLock;
     private final Object stateLock = new Object();
+    private final Set<Integer> detachedIds = new HashSet<>();
     private final Set<Integer> permissionDeniedOrAsked = new HashSet<>();
     private final Runnable onStateChanged;
 
@@ -143,6 +152,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
                 UsbDevice dev = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
                 if (dev != null) {
                     synchronized (stateLock) {
+                        detachedIds.remove(dev.getDeviceId());
                         permissionDeniedOrAsked.remove(dev.getDeviceId());
                         levels.remove(dev.getDeviceId());
                         clearOpenError(dev.getDeviceId());
@@ -209,6 +219,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
         disabled.set(false);
         synchronized (stateLock) {
             if (closed || registered) return;
+            detachedIds.clear();
             IntentFilter filter = new IntentFilter();
             filter.addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED);
             filter.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED);
@@ -282,11 +293,21 @@ final class UsbAudioDeviceController implements AutoCloseable {
             runtime.log("UsbManager.getDeviceList failed", error);
             return null;
         }
-        if (map == null || map.isEmpty()) return null;
+        if (map == null || map.isEmpty()) {
+            ActiveStream owner = activeStream;
+            UsbDevice held = owner != null && !owner.detached ? owner.device : connectedDevice;
+            if (!permitted(held)) return null;
+            synchronized (stateLock) {
+                return detachedIds.contains(held.getDeviceId()) ? null : held;
+            }
+        }
         UsbDevice firstAuthorized = null;
         UsbDevice firstCandidate = null;
         for (UsbDevice dev : map.values()) {
             if (!isUsbAudioDevice(dev)) continue;
+            synchronized (stateLock) {
+                if (detachedIds.contains(dev.getDeviceId())) continue;
+            }
             if (firstCandidate == null) firstCandidate = dev;
             if (permitted(dev)) {
                 firstAuthorized = dev;
@@ -347,12 +368,18 @@ final class UsbAudioDeviceController implements AutoCloseable {
         UsbDevice device = findPrimaryUsbAudioDevice();
         if (!permitted(device)) return null;
         synchronized (stateLock) {
-            if (closed || disabled.get()) return null;
-            if (activeStream != null) throw new Busy();
+            if (closed || disabled.get() || detachedIds.contains(device.getDeviceId())) return null;
+            boolean handoff = activeStream != null;
+            if (handoff) {
+                if (activeStream.playing || !activeStream.paused) throw new Busy();
+                // Queue retirement before the new owner can post prepare() on the same lane.
+                releaseStream(activeStream, false);
+            }
             UsbVolume volume = levels.computeIfAbsent(device.getDeviceId(), ignored -> new UsbVolume());
             int duration = config.bufferDurationMs == UsbExclusiveConfig.DEFAULT_BUFFER_MS
                     ? 250 : Math.max(100, config.bufferDurationMs);
             ActiveStream stream = new ActiveStream(device, rate, channels, encoding, volume, duration);
+            stream.handoff = handoff;
             stream.updates = new UsbVolumeUpdates(lane, (origin, index) -> updateLevel(stream, origin, index));
             stream.startRequest = () -> execute(stream, () -> startWhenReady(stream, false));
             hardware = config.hardwareVolume;
@@ -383,7 +410,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
 
     boolean mayFallback(ActiveStream s) {
         // No speakers, unverified routes or consumed bytes on an unsupported format.
-        if (!s.fallback || s.acceptedFrames != 0 || s.prefill != null
+        if (s.handoff || !s.fallback || s.acceptedFrames != 0 || s.prefill != null
                 || activeStream != null || s.detached || !permitted(s.device)) return false;
         try {
             UsbVolume.Reading route = system.read();
@@ -477,6 +504,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
         }
         s.connection = usbManager.openDevice(s.device);
         if (s.connection == null || s.connection.getFileDescriptor() < 0) return false;
+        connectedDevice = s.device;
         String reason = "";
         NeriPolicy.OpenRateEvidence rateEvidence = new NeriPolicy.OpenRateEvidence(s.sampleRate);
         for (NeriPolicy.Candidate c : NeriPolicy.candidates(s.sampleRate, s.channels, s.sourceEncoding, 0)) {
@@ -511,7 +539,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
             if (!s.applySystemGain(s.systemGain, s.hardwareVolumeActive)) return false;
             return true;
         }
-        s.fallback = s.acceptedFrames == 0 && s.prefill == null &&
+        s.fallback = !s.handoff && s.acceptedFrames == 0 && s.prefill == null &&
                 permitted(s.device) && NeriPolicy.allowsAlternativeOutputRetry(reason);
         s.nativeOpenStatus = rateEvidence.status(s.fallback);
         runtime.log("NeriPlayer USB " + s.sampleRate + " Hz: " + reason, null);
@@ -519,9 +547,12 @@ final class UsbAudioDeviceController implements AutoCloseable {
     }
 
     void play(ActiveStream s) {
-        if (!owns(s) || s.playing) return;
-        s.playing = true;
-        execute(s, () -> resume(s));
+        synchronized (stateLock) {
+            if (!owns(s) || s.playing) return;
+            s.paused = false;
+            s.playing = true;
+            execute(s, () -> resume(s));
+        }
     }
 
     private void resume(ActiveStream s) {
@@ -536,13 +567,50 @@ final class UsbAudioDeviceController implements AutoCloseable {
         if (reopening && !level(s, null, 0, true)) {
             fail(s, "USB 恢复前无法确认音量"); return;
         }
+        s.prefillProgressNs = System.nanoTime();
+        finishResume(s, reopening);
+    }
+
+    // Keep the public gate closed until every staged byte has reached the ring.
+    // Yield the lane between chunks so pause, unplug and volume updates can run.
+    private void finishResume(ActiveStream s, boolean reopening) {
+        if (!owns(s) || !s.playing) return;
         ByteBuffer data = s.prefill;
-        if (data != null) {
-            int count = data.remaining();
-            int taken = s.prime(data);
-            if (taken > 0) data.position(data.position() + taken);
+        if (data != null && data.hasRemaining()) {
+            int end = data.limit();
+            int chunk = Math.min(data.remaining() / s.frameBytes,
+                    Math.min(65536 / s.frameBytes, Math.max(1, s.sampleRate * 75 / 1000)));
+            int taken;
+            try {
+                data.limit(data.position() + chunk * s.frameBytes);
+                taken = s.prime(data);
+            } finally {
+                data.limit(end);
+            }
+            if (taken > 0) {
+                data.position(data.position() + taken);
+                s.prefillProgressNs = System.nanoTime();
+            }
             if (!owns(s)) return;
-            if (taken != count) { fail(s, "USB 预载写入中断，请重新播放"); return; }
+            if (taken < 0 || taken == 0 && System.nanoTime() - s.prefillProgressNs > 2_000_000_000L) {
+                fail(s, "USB 预载写入中断，请重新播放");
+                return;
+            }
+            if (data.hasRemaining()) {
+                if (!s.playing) return;
+                acquireWakeLockLocked();
+                startWhenReady(s, true);
+                if (!owns(s) || !s.playing) return;
+                s.prefillRetry = lane.schedule(() -> {
+                    s.prefillRetry = null;
+                    try { finishResume(s, reopening); }
+                    catch (RuntimeException | LinkageError error) {
+                        runtime.log("USB prefill", error);
+                        fail(s, "USB 预载失败，请重新播放");
+                    }
+                }, 4, TimeUnit.MILLISECONDS);
+                return;
+            }
             s.prefill = null;
         }
         if (!owns(s) || !s.playing) return;
@@ -580,21 +648,24 @@ final class UsbAudioDeviceController implements AutoCloseable {
     }
 
     void pause(ActiveStream s) {
-        if (!owns(s)) return;
-        s.head();
-        s.playing = false;
-        s.updates.cancel();
-        s.gate.close();
-        execute(s, () -> {
-            if (!s.suspendWrites() || (s.started && !USB.pausePlayerPcm(s.handle))) {
-                fail(s, "USB 暂停未能保留队列"); return;
-            }
-            s.started = false;
-            s.startPosted.set(false);
-            cancelChecks(s);
-            releaseWakeLockLocked();
-            notifyStateChanged();
-        });
+        synchronized (stateLock) {
+            if (!owns(s) || s.paused) return;
+            s.head();
+            s.playing = false;
+            s.updates.cancel();
+            s.gate.close();
+            s.paused = true;
+            execute(s, () -> {
+                if (!s.suspendWrites() || (s.started && !USB.pausePlayerPcm(s.handle))) {
+                    fail(s, "USB 暂停未能保留队列"); return;
+                }
+                s.started = false;
+                s.startPosted.set(false);
+                cancelChecks(s);
+                releaseWakeLockLocked();
+                notifyStateChanged();
+            });
+        }
     }
 
     // Flush invalidates the whole epoch, not just the current buffer. The next play/write
@@ -669,6 +740,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
             UsbDeviceConnection connection = s.connection;
             s.connection = null;
             if (connection != null) {
+                connectedDevice = null;
                 try { connection.close(); }
                 catch (RuntimeException e) { runtime.log("USB close", e); }
             }
@@ -710,7 +782,8 @@ final class UsbAudioDeviceController implements AutoCloseable {
     private void cancelChecks(ActiveStream s) {
         if (s.monitor != null) s.monitor.cancel(false);
         if (s.startTimeout != null) s.startTimeout.cancel(false);
-        s.startTimeout = s.monitor = null;
+        if (s.prefillRetry != null) s.prefillRetry.cancel(false);
+        s.prefillRetry = s.startTimeout = s.monitor = null;
     }
 
     private void scheduleMonitor(ActiveStream s) {
@@ -846,7 +919,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
         if (pauseForChange && owns(s) && s.playing) {
             if (!USB.playPlayerPcm(s.handle)) return false;
             s.started = true;
-            s.allowWrites();
+            if (s.prefill == null) s.allowWrites();
         }
         if (initial || changed) notifyStateChanged();
         return true;
@@ -900,6 +973,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
                     discardParked();
                 }
             });
+            detachedIds.add(id);
             clearOpenError(id);
             levels.remove(id);
             permissionDeniedOrAsked.remove(id);

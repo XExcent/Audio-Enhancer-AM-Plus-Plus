@@ -37,6 +37,7 @@ public final class DolbyCapabilityChecks {
         testReflectiveHostProbeSupportedUnsupportedAndErrors();
         testAudioRouteChangeCachingAndObservers();
         testHistoricalDolbyConfigPreservation();
+        testPreHookCompanionCapability();
         testMenuCandidateFilteringVsTruthfulRenderedBadge();
         testSingOrthogonalityWithNativeDolbyCapability();
         testNativeQualityPageAndDownloadPolicyCapabilityGating();
@@ -46,6 +47,37 @@ public final class DolbyCapabilityChecks {
     // -------------------------------------------------------------------------
     // 1 & 6. ReflectiveHostProbe: supported, unsupported, per-AudioCapabilities, failure, missing class
     // -------------------------------------------------------------------------
+    private static void testPreHookCompanionCapability() throws Exception {
+        var mgr = DolbyCapabilityManager.forTesting(new DolbyCapabilityManager.NativeProbe() {
+            public DolbyCapabilityManager.Snapshot probeNoArg(long generation, long time) {
+                return new DolbyCapabilityManager.Snapshot(DolbyCapabilityManager.Status.SUPPORTED, "forced", "", generation, time);
+            }
+            public DolbyCapabilityManager.Snapshot probeWithAudioCapabilities(Object caps, long generation, long time) {
+                return new DolbyCapabilityManager.Snapshot(DolbyCapabilityManager.Status.UNSUPPORTED, "forced", "", generation, time);
+            }
+        });
+        var wire = new HashMap<String,Object>(Map.of("se_pid", 12, "se_version", 2, "se_ready", true,
+                "se_native_dolby", "UNSUPPORTED"));
+        mgr.updateSpatial(SpatialBadgeBridge.ExternalSpatialState.read(wire, 12));
+        check(!mgr.isHardwareDolbySupported() && !mgr.isNativeDolbySupportedForVisibleSetting(), "ignore forced available");
+        check(mgr.isStreamingDolbySupported() && mgr.isSoftwareDolbySupported(), "software for streaming only");
+        var snapshot = mgr.currentSnapshot();
+        check(snapshot.isStreamingDolbySupported() && !snapshot.isHardwareDolbySupported(), "download hidden");
+        var only = Settings.defaults().stored(Settings.Scene.DOWNLOAD).toggle(Mode.ATMOS, true);
+        var policy = new DownloadPolicy(null, null, () -> only, mgr::isHardwareDolbySupported, () -> true);
+        var method = DownloadPolicy.class.getDeclaredMethod("downloadOrder");
+        method.setAccessible(true);
+        check(method.invoke(policy).equals(only.visibleOrder(false)), "Atmos-only download requests playable stereo");
+        wire.put("se_native_dolby", "SUPPORTED");
+        mgr.updateSpatial(SpatialBadgeBridge.ExternalSpatialState.read(wire, 12));
+        check(mgr.isHardwareDolbySupported(new Object()) && !mgr.isSoftwareDolbySupported(), "ignore forced negative overload");
+        check(method.invoke(policy).equals(List.of(Mode.ATMOS)), "real hardware download retained");
+        wire.put("se_native_dolby", "UNKNOWN");
+        mgr.updateSpatial(SpatialBadgeBridge.ExternalSpatialState.read(wire, 12));
+        check(mgr.isHardwareDolbySupported() && !mgr.isHardwareDolbySupported(new Object()), "unknown falls back to probes");
+        mgr.close();
+    }
+
     private static void testReflectiveHostProbeSupportedUnsupportedAndErrors() throws Exception {
         Map<String, String> hostSrc = new LinkedHashMap<>();
         hostSrc.put("com.google.android.exoplayer2.audio.AudioCapabilities",

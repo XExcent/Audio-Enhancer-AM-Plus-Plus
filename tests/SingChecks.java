@@ -46,7 +46,37 @@ public final class SingChecks {
         checks++;
     }
 
+    private static void testSpatialSingCommands() {
+        var seq = new java.util.concurrent.atomic.AtomicLong();
+        var session = new PlaybackSession(seq);
+        session.setConfiguration(true, true, true);
+        var item = new PlaybackSession.Item(90, "78887", "", "", 1, 0, false);
+        session.onPlaybackPositionEvent(90, item, 1, false);
+        var state = SpatialBadgeBridge.ExternalSpatialState.read(Map.of("se_version", 2, "se_pid", 5,
+                "se_ready", true, "se_can_takeover", true), 5);
+        long id = session.snapshot().sessionId;
+        session.requestSpatial(id, state);
+        session.requestSingStereoMode(true, null);
+        session.requestSingStereoMode(true, null);
+        var snap = session.snapshot();
+        var blocked = new SpatialBadgeBridge.AeOutboundState(true,true,snap.singStereoOnly,false,true,
+                id,item,"MANUAL_ATMOS",seq.get());
+        check(blocked.cmdSeq == 2 && blocked.policy.equals("SING_BLOCKED")
+                && Boolean.TRUE.equals(blocked.values.get("ae_sing_active")), "Sing blocks spatial only once");
+        session.requestSingStereoMode(false, null);
+        snap = session.snapshot();
+        check(seq.get() == 3 && snap.manualMode == Mode.ATMOS && !snap.singStereoOnly && snap.switching,
+                "Sing release reissues manual override");
+        session.acknowledgeSpatial(SpatialBadgeBridge.ExternalSpatialState.read(Map.of("se_version", 2, "se_pid", 5,
+                "se_ready", true, "se_active", true, "se_active_track_id", "78887", "se_phase", "ACTIVE", "se_ack_cmd_seq", 1L), 5));
+        check(session.snapshot().switching, "ignore pre-Sing acknowledgement");
+        session.requestSingStereoMode(true, null);
+        session.releaseSingForTransition();
+        check(seq.get() == 5 && !session.snapshot().singStereoOnly, "crossfade releases SE block");
+    }
+
     public static void main(String[] args) throws Throwable {
+        testSpatialSingCommands();
         testStemMixerMath();
         testLyricsSlider();
         testSliderTouchOwnership();

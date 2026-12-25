@@ -121,6 +121,12 @@ public final class UsbOutputChecks {
     }
 
     public static void main(String[] args) throws Throwable {
+        var detected = new UsbOutput.Status(true, "DAC");
+        var ready = new UsbOutput.Status(true, "DAC", null, true);
+        check(!detected.active && ready.active && !detected.equals(ready), "route readiness separate from device presence");
+        check(UsbExclusiveOutput.fidelityLabel(true, true).contains("空间渲染 PCM")
+                && !UsbExclusiveOutput.fidelityLabel(true, true).contains("USB 段逐比特"), "SE PCM is processed");
+        check(UsbExclusiveOutput.fidelityLabel(false, true).contains("USB 段逐比特"), "USB label restored");
         checkBuilderInterceptor();
         checkWriteInterceptor();
         // 1. Format selection and priority
@@ -256,7 +262,7 @@ public final class UsbOutputChecks {
 
     private static void checkExclusiveTransport() {
         for (int encoding : new int[]{2, 4, 21, 22}) {
-            var deck = new UsbExclusiveOutput.VirtualSession(48000, 2, encoding);
+            var deck = new UsbExclusiveOutput.VirtualSession(48000, 2, encoding, 16384);
             int bytes = deck.frameBytes * 7;
             ByteBuffer original = ByteBuffer.allocateDirect(bytes + 5).order(ByteOrder.LITTLE_ENDIAN);
             for (int i = 0; i < original.capacity(); ++i) original.put((byte) (i * 31 + 7));
@@ -269,10 +275,10 @@ public final class UsbOutputChecks {
             check(deck.takePrefill().equals(original), "prefill preserved channel and byte order");
             check(deck.takePrefill() == null, "prefill not replayed");
         }
-        var a = new UsbExclusiveOutput.VirtualSession(44100, 2, 2);
-        var b = new UsbExclusiveOutput.VirtualSession(96000, 2, 4);
+        var a = new UsbExclusiveOutput.VirtualSession(44100, 2, 2, 8192);
+        var b = new UsbExclusiveOutput.VirtualSession(96000, 2, 4, 32768);
         ByteBuffer large = ByteBuffer.allocate(9000);
-        check(a.stageBeforePlay(large, 9000) == 8192, "prefill bounded by native capacity");
+        check(a.stageBeforePlay(large, 9000) == 8192, "prefill bounded by AudioTrack capacity");
         check(a.stageBeforePlay(large, 808) == 0 && large.position() == 8192, "backpressure leaves remaining bytes");
         check(b.stageBeforePlay(large, 17) == 16, "other deck stages complete frames independently");
         check(b.takePrefill().remaining() == 16 && a.takePrefill().remaining() == 8192, "no cross-deck flush");

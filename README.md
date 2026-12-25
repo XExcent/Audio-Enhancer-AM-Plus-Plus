@@ -33,7 +33,7 @@
 
 - 每个使用中的场景至少选一个档位。没有可匹配的音轨时，在线播放可能停止，新下载可能失败。修改下载设置不会替换已下载的文件。
 - 启用后，Apple Music 对应的原生音质设置会置灰。关闭此模块即可交还原生设置。
-- 杜比全景声选项取决于 Apple Music 检测到的设备和输出能力。
+- 在线播放可使用原生杜比全景声或 SpatialEnhancer 软件渲染。离线下载仅在设备原生支持杜比全景声时提供该档位。
 
 ### 临时切换当前歌曲
 
@@ -45,9 +45,14 @@
 
 ### 与 SpatialEnhancer 联动
 
-在 SpatialEnhancer（SE）1.4.1 或更高版本中开启音质标识联动，并启用 AE 插件。SE 接管杜比全景声播放时，播放页会显示原生 Dolby Atmos 徽标，退出接管后恢复当前音轨的标识。无需开启 AE 的音质菜单或扩展标识。Android 10 以下设备可能要等播放页下次刷新才会显示。
+**AE 1.6.0 搭配 SE 1.5.0 及以上版本**时，先在 SE 中启用软件接管并准备好运行库。设备没有原生杜比能力时，Wi-Fi 和蜂窝排序中会显示「Dolby Atmos · SpatialEnhancer」。把空间音频排在无损之前可优先使用 SE，排在无损之后则优先播放可用的无损音轨。仅启用空间音频时，播放器仍会保留一条可用的立体声音轨，以便在 SE 无法播放时继续播音。
 
-启用 AE 的点按或长按菜单后，可以查看采样率和 SE 渲染引擎，无障碍朗读也会同步更新。候选音轨和切换规则保持不变。唱歌模式胶囊优先显示。若 Sing 提示 SE 正在接管播放，请先退出杜比接管，再开启人声分离。
+- 启用点按或长按菜单后，SE 会探测当前歌曲的空间音频版本。菜单可切换空间音频、立体声音质和本次默认音质。已下载的歌曲沿用本地音轨，联网时可手动切入 SE，不会替换已下载的文件。
+- 开启 Sing 时，AE 会要求 SE 交还播放。关闭 Sing、进入歌曲过渡或分离失败时，AE 会恢复原策略。唱歌模式胶囊仍优先显示。
+- 开启「音轨提示」后，AE 会统一提示 SE 的空间音频，隐藏底层立体声时钟轨的提示。USB 独占就绪及拔插状态会同步给 SE。空间渲染后的 PCM 不属于原始音轨逐比特输出。
+- USB 独占时，Apple Music 和 SE 可在对方暂停后接手 DAC。单独暂停再继续播放会保留原队列。切换采样率时需要重新打开 DAC，实际耗时取决于设备。
+
+SE 1.4.1 仍可使用原有徽标联动。SE 接管时，即使 AE 的音质菜单和扩展标识都关闭，播放页也会显示 Dolby Atmos 徽标。启用菜单后可查看采样率和渲染引擎，无障碍朗读同步更新。Android 10 以下设备可能要等播放页下次刷新才会显示。
 
 ### 使用人声分离（Sing）
 
@@ -82,7 +87,7 @@
 | Apple Music 7.1.0-beta（1629） | 使用模拟宿主测试混淆类名及结构变化 |
 | AM++ 1.7.4 独立版、嵌入版 | 核对插件引用的类型、方法和字段 |
 
-1.5.9 已通过 2,211 项本地检查、Apple Music 1631 和 1635 契约检查、AM++ 1.7.4 ABI 校验及插件包校验。**SE 联动、Sing 手势与分离效果、USB 切歌同步仍需真机验证。** 反馈问题时，请附上 Apple Music 构建号、AM++ 版本、Android 版本、设备型号和复现步骤。涉及 USB 切歌时，请注明 DAC 型号、切歌前后的采样率，以及声音和歌词哪边更慢。涉及 Sing 时请附上完整提示、模型版本和实际引擎。
+1.6.0 已通过 2,357 项本地检查（含 53 项模拟 USB DAC 交接检查）、Apple Music 1631 契约检查、1635 唱歌模式平板徽标 DEX 和布局检查、AM++ 1.7.4 ABI 校验及插件包校验。**SE 联动、Sing 手势与分离效果、USB 切歌同步和 DAC 双向交接仍需真机验证。** 反馈问题时，请附上 Apple Music 构建号、AM++ 版本、Android 版本、设备型号和复现步骤。涉及 USB 切歌时，请注明 DAC 型号、切歌前后的采样率，以及声音和歌词哪边更慢。涉及 Sing 时请附上完整提示、模型版本和实际引擎。
 
 ## 本地构建与验证
 
@@ -91,7 +96,7 @@ Windows 环境需要 JDK 21、Python 3、Android SDK 的 `platforms/android-37.0
 ```powershell
 $cache = Join-Path $HOME '.gradle/caches/modules-2/files-2.1'
 python build.py --sdk $env:ANDROID_HOME --gradle-cache $cache --output-dir build/dist
-python tests/run.py --sdk $env:ANDROID_HOME --gradle-cache $cache --plugin-zip build/dist/AudioEnhancer-1.5.9.zip
+python tests/run.py --sdk $env:ANDROID_HOME --gradle-cache $cache --plugin-zip build/dist/AudioEnhancer-1.6.0.zip
 ```
 
 可向测试命令追加以下参数。未提供 APK 时会跳过对应的实包检查。
@@ -100,6 +105,7 @@ python tests/run.py --sdk $env:ANDROID_HOME --gradle-cache $cache --plugin-zip b
 | --- | --- |
 | `--apk` | Apple Music 1626 的原始 base APK |
 | `--apk-1631` | Apple Music 1631 的原始 base APK |
+| `--apk-1635` | Apple Music 1635 的原始 base APK |
 | `--ampp-apk` | AM++ 模块 APK，可重复指定 |
 
 插件使用 [AM++ SDK v2](https://github.com/Zennmn/AM-plus-plus/blob/v1.7.4/docs/plugin-development.md)。SDK 仅用于编译。发布包包含 ONNX Runtime 的 Java 绑定，Sing 原生运行库和模型均在使用时下载。

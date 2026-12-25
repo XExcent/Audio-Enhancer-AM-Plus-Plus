@@ -282,19 +282,21 @@ class MenuTrackCandidate @JvmOverloads constructor(
 /**
  * Actual auto-takeover runtime state for the current playback.
  */
-class MenuTakeoverState(
+class MenuTakeoverState @JvmOverloads constructor(
     @JvmField val autoTakeoverActive: Boolean,
     @JvmField val bypassedForCurrentPlay: Boolean,
     @JvmField val manualOverrideActive: Boolean,
     @JvmField val activeOverrideCandidateId: String?,
     @JvmField val statusSummary: String?,
+    private val spatialMenu: Boolean = false,
 ) {
-    fun canExitForCurrentPlay(): Boolean = autoTakeoverActive && !bypassedForCurrentPlay
+    fun canExitForCurrentPlay(): Boolean = !bypassedForCurrentPlay &&
+        (autoTakeoverActive || (manualOverrideActive && spatialMenu))
 
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is MenuTakeoverState) return false
-        return autoTakeoverActive == other.autoTakeoverActive &&
+        return spatialMenu == other.spatialMenu && autoTakeoverActive == other.autoTakeoverActive &&
             bypassedForCurrentPlay == other.bypassedForCurrentPlay &&
             manualOverrideActive == other.manualOverrideActive &&
             activeOverrideCandidateId == other.activeOverrideCandidateId &&
@@ -302,7 +304,7 @@ class MenuTakeoverState(
     }
 
     override fun hashCode(): Int {
-        var result = autoTakeoverActive.hashCode()
+        var result = 31 * spatialMenu.hashCode() + autoTakeoverActive.hashCode()
         result = 31 * result + bypassedForCurrentPlay.hashCode()
         result = 31 * result + manualOverrideActive.hashCode()
         result = 31 * result + (activeOverrideCandidateId?.hashCode() ?: 0)

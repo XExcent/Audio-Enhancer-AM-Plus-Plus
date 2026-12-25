@@ -12,6 +12,7 @@ final class DownloadPolicy implements AutoCloseable {
     private final HostResolver resolver;
     private final Supplier<Settings.Route> route;
     private final BooleanSupplier nativeDolbySupported;
+    private final BooleanSupplier companionConnected;
 
     DownloadPolicy(PluginContext runtime, Supplier<Settings.Route> route) {
         this(runtime, new HostResolver(runtime), route, () -> true);
@@ -26,6 +27,12 @@ final class DownloadPolicy implements AutoCloseable {
             HostResolver resolver,
             Supplier<Settings.Route> route,
             BooleanSupplier nativeDolbySupported) {
+        this(runtime, resolver, route, nativeDolbySupported, () -> false);
+    }
+
+    DownloadPolicy(PluginContext runtime, HostResolver resolver, Supplier<Settings.Route> route,
+                   BooleanSupplier nativeDolbySupported, BooleanSupplier companionConnected) {
+        this.companionConnected = companionConnected;
         this.runtime = runtime;
         this.resolver = resolver;
         this.route = route;
@@ -46,7 +53,10 @@ final class DownloadPolicy implements AutoCloseable {
         } catch (Throwable ignored) {
             allowDolby = false;
         }
-        if (!allowDolby && snapshot.hasOnlyAtmosEnabled()) return null;
+        if (!allowDolby && snapshot.hasOnlyAtmosEnabled()) {
+            // With DolbyForce installed even the host default may request an unplayable offline asset.
+            return companionConnected.getAsBoolean() ? snapshot.visibleOrder(false) : null;
+        }
         return snapshot.active(allowDolby);
     }
 

@@ -1,6 +1,10 @@
 package com.excent.audioenhancer;
 
 import android.content.Context;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.os.Handler;
+import android.os.Looper;
 import dev.amenhancer.plugin.api.*;
 import java.io.IOException;
 import java.util.EnumMap;
@@ -38,15 +42,18 @@ public final class QualityPlugin extends AmppPlugin {
     private final EnumMap<Settings.Feature, String> errors = new EnumMap<>(Settings.Feature.class);
     private QualityTakeover quality;
     private AudioOutputController usb;
-    private PlaybackNotifications notifications;
-    private StreamSelection selection;
+    private volatile PlaybackNotifications notifications;
+    private AutoCloseable usbSubscription, networkSubscription;
+    private volatile boolean exclusiveActive;
+    private PluginRegistration spatialSelectionListener;
+    private volatile StreamSelection selection;
     private MenuIntegration menu;
-    private SpatialBadgeBridge spatialBadgeBridge;
-    private volatile SpatialBadgeBridge.ExternalBadgeState externalSpatialBadge =
-            SpatialBadgeBridge.ExternalBadgeState.INACTIVE;
+    private volatile SpatialBadgeBridge spatialBadgeBridge;
+    private volatile SpatialBadgeBridge.ExternalSpatialState externalSpatialBadge =
+            SpatialBadgeBridge.ExternalSpatialState.INACTIVE;
     private SingController sing;
     private LyricsControls lyricsControls;
-    private boolean closed;
+    private volatile boolean closed;
 
     @Override public synchronized void onLoad(PluginContext context) throws Exception {
         if (!"com.apple.android.music".equals(context.getHostPackageName())) {
@@ -62,6 +69,7 @@ public final class QualityPlugin extends AmppPlugin {
             runtime.log("无法读取模块配置，本次使用默认设置", problem);
         }
         context.onClose(this::close);
+        spatialBadgeBridge = new SpatialBadgeBridge(context, this::onExternalSpatialBadgeChanged);
         for (Settings.Feature module : new Settings.Feature[]{QUALITY, USB, MENU, TOAST, SING, KEEP_LYRICS_CONTROLS}) {
             if (!config.checked(module)) continue;
             try {
@@ -76,8 +84,78 @@ public final class QualityPlugin extends AmppPlugin {
                 runtime.log("无法启动模块 " + module, failure);
             }
         }
-        spatialBadgeBridge = new SpatialBadgeBridge(context, this::onExternalSpatialBadgeChanged);
-        spatialBadgeBridge.start(); // Also reads the state after SE's synchronous response.
+        spatialBadgeBridge.start(outbound(spatialBadgeBridge));
+        publishSpatial();
+    }
+
+    private void watchNetwork() {
+        boolean needed = !closed && config.checked(QUALITY) && externalSpatialBadge.ready;
+        if (!needed && networkSubscription != null) {
+            try { networkSubscription.close(); } catch (Exception ignored) {}
+            networkSubscription = null;
+        }
+        if (!needed || networkSubscription != null) return;
+        try {
+            ConnectivityManager manager = runtime.getApplication().getSystemService(ConnectivityManager.class);
+            if (manager == null) return;
+            ConnectivityManager.NetworkCallback callback = new ConnectivityManager.NetworkCallback() {
+                @Override public void onAvailable(Network network) { networkChanged(); }
+                @Override public void onLost(Network network) { networkChanged(); }
+            };
+            manager.registerDefaultNetworkCallback(callback, new Handler(Looper.getMainLooper()));
+            networkSubscription = () -> manager.unregisterNetworkCallback(callback);
+        } catch (RuntimeException | LinkageError ignored) {
+            // The host may lack ACCESS_NETWORK_STATE. Selection events still refresh the scene.
+        }
+    }
+
+    private synchronized void networkChanged() {
+        if (closed || networkSubscription == null) return;
+        publishSpatial();
+        if (menu != null) menu.refresh();
+    }
+
+    private SpatialBadgeBridge.AeOutboundState outbound(SpatialBadgeBridge bridge) {
+        Settings settings = config;
+        long command = bridge.commands.get();
+        StreamSelection sel = selection;
+        PlaybackSession.Snapshot snap = sel == null ? null : sel.snapshot();
+        return new SpatialBadgeBridge.AeOutboundState(settings.checked(QUALITY), interactive(settings),
+                snap != null && snap.singStereoOnly, exclusiveActive, notifications != null,
+                snap == null ? 0 : snap.sessionId, snap == null ? null : snap.item,
+                snap != null ? sel.spatialPolicy(snap) : settings.checked(QUALITY)
+                        ? SpatialBadgeBridge.DEFER : SpatialBadgeBridge.FOLLOW, command);
+    }
+
+    // Session listeners may run on the player thread during synchronous plugin teardown.
+    // Do not acquire the plugin lifecycle monitor here.
+    private void publishSpatial() {
+        SpatialBadgeBridge bridge = spatialBadgeBridge;
+        if (closed || bridge == null) return;
+        synchronized (bridge) {
+            if (closed || bridge != spatialBadgeBridge) return;
+            SpatialBadgeBridge.AeOutboundState state = outbound(bridge);
+            PlaybackNotifications observer = notifications;
+            if (observer != null) observer.updateSpatial(state, externalSpatialBadge);
+            bridge.publishAeState(state);
+        }
+    }
+
+    private void disconnectSelection() {
+        if (spatialSelectionListener != null) spatialSelectionListener.close();
+        spatialSelectionListener = null;
+        if (selection != null) selection.close();
+        selection = null;
+    }
+
+    private void disconnectUsb() {
+        if (usbSubscription != null) {
+            try { usbSubscription.close(); } catch (Exception ignored) {}
+            usbSubscription = null;
+        }
+        exclusiveActive = false;
+        if (usb != null) usb.close();
+        usb = null;
     }
 
     Settings currentSettings() { return config; }
@@ -224,6 +302,8 @@ public final class QualityPlugin extends AmppPlugin {
         try {
             store.write(next);
             config = next;
+            publishSpatial();
+            if (menu != null) menu.refresh();
             return "已保存音质设置";
         } catch (IOException | RuntimeException failure) {
             runtime.log("保存音质路线失败", failure);
@@ -251,11 +331,16 @@ public final class QualityPlugin extends AmppPlugin {
                     if (usb == null) {
                         usb = new AudioOutputController(
                                 runtime, new UsbExclusiveConfig.Store(runtime.getDataDirectory()));
+                        usb.setSpatialRendering(externalSpatialBadge.active);
+                        usbSubscription = usb.observeExclusiveStatus(status -> {
+                            exclusiveActive = status.active;
+                            publishSpatial();
+                        });
                     }
                     usb.apply(next);
+                    exclusiveActive = usb.exclusiveStatus().active;
                 } else if (usb != null) {
-                    usb.close();
-                    usb = null;
+                    disconnectUsb();
                 }
                 break;
             case TOAST:
@@ -290,6 +375,8 @@ public final class QualityPlugin extends AmppPlugin {
             default:
                 throw new IllegalArgumentException("Expected a module");
         }
+        if (module == QUALITY) watchNetwork();
+        publishSpatial();
     }
 
     private static boolean interactive(Settings settings) {
@@ -298,17 +385,17 @@ public final class QualityPlugin extends AmppPlugin {
 
     private void configureSelection(boolean automatic, boolean interactive, boolean singGuard) throws Exception {
         if (!automatic && !interactive && !singGuard) {
-            if (selection != null) selection.close();
-            selection = null;
+            disconnectSelection();
             if (sing != null) sing.refreshSelectionBinding();
             return;
         }
         if (selection == null) {
-            StreamSelection candidate = new StreamSelection(runtime, this::currentSettings, dolbyCapability);
+            StreamSelection candidate = new StreamSelection(runtime, this::currentSettings, dolbyCapability, spatialBadgeBridge.commands);
             try {
                 candidate.configure(automatic, interactive, singGuard);
                 candidate.start();
                 selection = candidate;
+                spatialSelectionListener = candidate.addListener(ignored -> publishSpatial());
             } catch (Exception | LinkageError failure) {
                 candidate.close();
                 throw failure;
@@ -331,8 +418,7 @@ public final class QualityPlugin extends AmppPlugin {
         }
         configureSelection(quality != null, menu != null && interactive(next), true);
         if (sing == null) {
-            SingController candidate = new SingController(runtime, hostResolver, () -> selection,
-                    () -> externalSpatialBadge.active);
+            SingController candidate = new SingController(runtime, hostResolver, () -> selection);
             try {
                 candidate.start();
                 sing = candidate;
@@ -356,9 +442,15 @@ public final class QualityPlugin extends AmppPlugin {
         if (previous != null) previous.close();
     }
 
-    synchronized void onExternalSpatialBadgeChanged(SpatialBadgeBridge.ExternalBadgeState next) {
+    synchronized void onExternalSpatialBadgeChanged(SpatialBadgeBridge.ExternalSpatialState next) {
         if (closed || externalSpatialBadge.equals(next)) return;
         externalSpatialBadge = next;
+        if (dolbyCapability != null) dolbyCapability.updateSpatial(next);
+        if (selection != null) selection.onSpatialChanged(next);
+        watchNetwork();
+        if (usb != null) usb.setSpatialRendering(next.active);
+        publishSpatial();
+        if (!externalSpatialBadge.equals(next)) return;
         try {
             if (menu != null && (interactive(config) || config.enabled(EXTENDED_BADGE))) {
                 menu.updateExternalSpatialBadge(next);
@@ -411,21 +503,20 @@ public final class QualityPlugin extends AmppPlugin {
         closed = true;
         if (spatialBadgeBridge != null) spatialBadgeBridge.close();
         spatialBadgeBridge = null;
-        externalSpatialBadge = SpatialBadgeBridge.ExternalBadgeState.INACTIVE;
+        watchNetwork();
+        externalSpatialBadge = SpatialBadgeBridge.ExternalSpatialState.INACTIVE;
         closeLyricsTimer();
         if (sing != null) sing.close();
         if (menu != null) menu.close();
         if (quality != null) quality.close();
-        if (selection != null) selection.close();
+        disconnectSelection();
         if (notifications != null) notifications.close();
-        if (usb != null) usb.close();
+        disconnectUsb();
         if (dolbyCapability != null) dolbyCapability.close();
         sing = null;
         menu = null;
         quality = null;
-        selection = null;
         notifications = null;
-        usb = null;
         dolbyCapability = null;
     }
 

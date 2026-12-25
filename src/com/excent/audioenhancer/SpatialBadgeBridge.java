@@ -5,6 +5,9 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import dev.amenhancer.plugin.api.PluginContext;
 import java.util.Map;
+import java.util.LinkedHashMap;
+import java.util.Collections;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.Objects;
 import java.util.function.Consumer;
 import java.util.function.IntSupplier;
@@ -12,7 +15,7 @@ import java.util.function.IntSupplier;
 /** Process-local handshake with SpatialEnhancer. No plugin classes cross the loader boundary. */
 final class SpatialBadgeBridge implements AutoCloseable {
     static final String PREFS_NAME = "ampp_spatial_badge_bridge_v1";
-    static final int PROTOCOL_VERSION = 1;
+    static final int PROTOCOL_VERSION = 2;
     static final String AE_VERSION = "ae_version", AE_PID = "ae_pid", AE_ACTIVE = "ae_active", AE_SEQ = "ae_seq";
     static final String SE_VERSION = "se_version", SE_PID = "se_pid", SE_ACTIVE = "se_active";
     static final String SE_CODEC = "se_codec", SE_SAMPLE_RATE = "se_sample_rate", SE_ENGINE = "se_engine";
@@ -20,37 +23,94 @@ final class SpatialBadgeBridge implements AutoCloseable {
 
     interface Backend {
         Map<String, ?> snapshot();
-        void writeAeState(int version, int pid, boolean active, long seq);
+        void writeAeState(Map<String, Object> values);
         AutoCloseable registerListener(Consumer<String> listener);
     }
 
-    static final class ExternalBadgeState {
-        static final ExternalBadgeState INACTIVE = new ExternalBadgeState(false, "", 0, "", "");
-        final boolean active;
-        final String codec, engine, sourceNote;
-        final int sampleRateHz;
+    // Wire strings must survive shrinking in both plugin ClassLoaders.
+    static final String PREFER = "AUTO_PREFER", DEFER = "AUTO_DEFER", FOLLOW = "FOLLOW_NATIVE",
+            ATMOS = "MANUAL_ATMOS", STEREO = "MANUAL_STEREO", BYPASS = "NATIVE_BYPASS", SING = "SING_BLOCKED";
 
-        private ExternalBadgeState(boolean active, String codec, int rate, String engine, String note) {
-            this.active = active;
-            this.codec = codec;
-            this.sampleRateHz = rate;
-            this.engine = engine;
-            this.sourceNote = note;
+    static final class AeOutboundState {
+        final Map<String, Object> values;
+        final String policy, trackId;
+        final long queueId, cmdSeq;
+
+        AeOutboundState(boolean quality, boolean menu, boolean sing, boolean usb, boolean toast,
+                        long sessionId, PlaybackSession.Item item, String policy, long cmdSeq) {
+            this.policy = sing ? SING : policy;
+            this.cmdSeq = cmdSeq;
+            queueId = item == null ? -1L : item.queueId;
+            trackId = item != null && item.storeId.matches("[0-9]+") ? item.storeId : "";
+            Map<String, Object> map = new LinkedHashMap<>();
+            map.put("ae_quality_enabled", quality);
+            map.put("ae_menu_enabled", menu);
+            map.put("ae_sing_active", sing);
+            map.put("ae_usb_exclusive", usb);
+            map.put("ae_toast_enabled", toast);
+            map.put("ae_session_id", item == null ? 0L : sessionId);
+            map.put("ae_queue_id", queueId);
+            map.put("ae_track_id", trackId);
+            map.put("ae_downloaded", item != null && item.downloaded);
+            map.put("ae_policy", this.policy);
+            map.put("ae_cmd_seq", cmdSeq);
+            values = Collections.unmodifiableMap(map);
+        }
+
+        static AeOutboundState idle(long cmdSeq) {
+            return new AeOutboundState(false, false, false, false, false, 0, null, FOLLOW, cmdSeq);
+        }
+    }
+
+    private static long number(Object value) { return value instanceof Long l ? l : 0L; }
+
+    static final class ExternalSpatialState {
+        static final ExternalSpatialState INACTIVE = new ExternalSpatialState(Collections.emptyMap(), 0);
+        final int version, sampleRateHz, probeBitrate;
+        final boolean active, ready, canTakeover;
+        final String codec, engine, sourceNote, nativeDolby, unavailableReason, probeTrackId,
+                probeStatus, phase, activeTrackId, error;
+        final long ackCmdSeq, seq;
+
+        private ExternalSpatialState(Map<String, ?> v, int version) {
+            this.version = version;
+            active = Boolean.TRUE.equals(v.get(SE_ACTIVE));
+            codec = text(v.get(SE_CODEC), "Dolby Atmos");
+            sampleRateHz = v.get(SE_SAMPLE_RATE) instanceof Integer hz && hz > 0 ? hz : 48000;
+            engine = text(v.get(SE_ENGINE), "");
+            sourceNote = text(v.get(SE_SOURCE_NOTE), engine.isEmpty() ? "SpatialEnhancer" : "SpatialEnhancer · " + engine);
+            seq = number(v.get(SE_SEQ));
+            if (version < 2) v = Collections.emptyMap();
+            ready = Boolean.TRUE.equals(v.get("se_ready"));
+            canTakeover = Boolean.TRUE.equals(v.get("se_can_takeover"));
+            nativeDolby = text(v.get("se_native_dolby"), "UNKNOWN");
+            unavailableReason = text(v.get("se_unavailable_reason"), "");
+            probeTrackId = text(v.get("se_probe_track_id"), "");
+            probeStatus = text(v.get("se_probe_status"), "UNKNOWN");
+            probeBitrate = v.get("se_probe_bitrate") instanceof Integer bps && bps > 0 ? bps : 0;
+            phase = text(v.get("se_phase"), "IDLE");
+            activeTrackId = text(v.get("se_active_track_id"), "");
+            error = text(v.get("se_error"), "");
+            ackCmdSeq = number(v.get("se_ack_cmd_seq"));
         }
 
         private static String text(Object value, String fallback) {
             return value instanceof String s && !s.trim().isEmpty() ? s : fallback;
         }
 
-        static ExternalBadgeState read(Map<String, ?> values, int pid) {
-            if (pid <= 0 || !Integer.valueOf(PROTOCOL_VERSION).equals(values.get(SE_VERSION))
-                    || !Integer.valueOf(pid).equals(values.get(SE_PID))
-                    || !Boolean.TRUE.equals(values.get(SE_ACTIVE))) return INACTIVE;
-            String engine = text(values.get(SE_ENGINE), "");
-            return new ExternalBadgeState(true, text(values.get(SE_CODEC), "Dolby Atmos"),
-                    values.get(SE_SAMPLE_RATE) instanceof Integer rate && rate > 0 ? rate : 48000,
-                    engine, text(values.get(SE_SOURCE_NOTE),
-                            engine.isEmpty() ? "SpatialEnhancer" : "SpatialEnhancer · " + engine));
+        static ExternalSpatialState read(Map<String, ?> values, int pid) {
+            if (pid <= 0 || !Integer.valueOf(pid).equals(values.get(SE_PID))
+                    || !(values.get(SE_VERSION) instanceof Integer version)
+                    || !(version == 2 || version == 1 && Boolean.TRUE.equals(values.get(SE_ACTIVE)))) return INACTIVE;
+            return new ExternalSpatialState(values, version);
+        }
+
+        boolean activeFor(String track) {
+            return active && (version == 1 || !track.isEmpty() && activeTrackId.equals(track));
+        }
+
+        boolean probed(String track, String status) {
+            return !track.isEmpty() && probeTrackId.equals(track) && probeStatus.equals(status);
         }
 
         MenuRenderedFormat toRenderedFormat(long playbackQueueId) {
@@ -59,34 +119,49 @@ final class SpatialBadgeBridge implements AutoCloseable {
                     "Dolby Atmos", null, sourceNote, playbackQueueId, true);
         }
 
-        // se_seq signals a publication, not a change in what the player should display.
+        // se_seq alone has no effect on presentation or policy.
         @Override public boolean equals(Object other) {
-            return other instanceof ExternalBadgeState s && s.active == active && s.sampleRateHz == sampleRateHz
-                    && codec.equals(s.codec) && engine.equals(s.engine) && sourceNote.equals(s.sourceNote);
+            return other instanceof ExternalSpatialState s && version == s.version && active == s.active
+                    && ready == s.ready && canTakeover == s.canTakeover && sampleRateHz == s.sampleRateHz
+                    && probeBitrate == s.probeBitrate && ackCmdSeq == s.ackCmdSeq && codec.equals(s.codec)
+                    && engine.equals(s.engine) && sourceNote.equals(s.sourceNote) && nativeDolby.equals(s.nativeDolby)
+                    && unavailableReason.equals(s.unavailableReason) && probeTrackId.equals(s.probeTrackId)
+                    && probeStatus.equals(s.probeStatus) && phase.equals(s.phase)
+                    && activeTrackId.equals(s.activeTrackId) && error.equals(s.error);
         }
 
         @Override public int hashCode() {
-            return Objects.hash(active, codec, sampleRateHz, engine, sourceNote);
+            return Objects.hash(version, active, ready, canTakeover, sampleRateHz, probeBitrate, ackCmdSeq,
+                    codec, engine, sourceNote, nativeDolby, unavailableReason, probeTrackId, probeStatus,
+                    phase, activeTrackId, error);
         }
     }
 
     private final Backend backend;
     private final IntSupplier pidSupplier;
-    private final Consumer<ExternalBadgeState> onChange;
+    private final Consumer<ExternalSpatialState> onChange;
     private AutoCloseable subscription;
-    private ExternalBadgeState last = ExternalBadgeState.INACTIVE;
+    private ExternalSpatialState last = ExternalSpatialState.INACTIVE;
     private int pid;
     private long seq;
+    final AtomicLong commands = new AtomicLong();
+    private AeOutboundState outbound;
     private boolean closed;
 
-    SpatialBadgeBridge(PluginContext runtime, Consumer<ExternalBadgeState> listener) {
+    SpatialBadgeBridge(PluginContext runtime, Consumer<ExternalSpatialState> listener) {
         this(open(runtime), () -> android.os.Process.myPid(), listener);
     }
 
-    SpatialBadgeBridge(Backend backend, IntSupplier pidSupplier, Consumer<ExternalBadgeState> listener) {
+    SpatialBadgeBridge(Backend backend, IntSupplier pidSupplier, Consumer<ExternalSpatialState> listener) {
         this.backend = backend;
         this.pidSupplier = pidSupplier;
         this.onChange = listener;
+        if (backend != null) {
+            try {
+                Map<String, ?> saved = backend.snapshot();
+                commands.set(Math.max(number(saved.get("ae_cmd_seq")), number(saved.get("se_ack_cmd_seq"))));
+            } catch (Exception | LinkageError ignored) {}
+        }
     }
 
     private static Backend open(PluginContext runtime) {
@@ -100,7 +175,9 @@ final class SpatialBadgeBridge implements AutoCloseable {
         }
     }
 
-    synchronized void start() {
+    void start() { start(AeOutboundState.idle(commands.get())); }
+
+    synchronized void start(AeOutboundState initial) {
         if (closed || subscription != null || backend == null) return;
         try {
             pid = pidSupplier.getAsInt();
@@ -109,7 +186,7 @@ final class SpatialBadgeBridge implements AutoCloseable {
             subscription = backend.registerListener(key -> {
                 if (key == null || key.startsWith("se_")) refresh();
             });
-            backend.writeAeState(PROTOCOL_VERSION, pid, true, ++seq);
+            write(initial, true);
         } catch (Exception | LinkageError unavailable) {
             close();
             return;
@@ -117,18 +194,40 @@ final class SpatialBadgeBridge implements AutoCloseable {
         refresh();
     }
 
-    synchronized ExternalBadgeState currentState() {
-        if (closed || subscription == null) return ExternalBadgeState.INACTIVE;
+    synchronized void publishAeState(AeOutboundState state) {
+        if (closed || subscription == null || outbound != null &&
+                (outbound.values.equals(state.values) || state.cmdSeq < outbound.cmdSeq)) return;
+        try { write(state, true); } catch (Exception | LinkageError ignored) {}
+    }
+
+    private void write(AeOutboundState state, boolean active) {
+        Map<String, Object> fields = new LinkedHashMap<>(state.values);
+        fields.put(AE_VERSION, PROTOCOL_VERSION);
+        fields.put(AE_PID, pid);
+        fields.put(AE_ACTIVE, active);
+        fields.put(AE_SEQ, ++seq);
+        AeOutboundState previous = outbound;
+        outbound = state; // apply() may synchronously provoke a reply.
+        try {
+            backend.writeAeState(fields);
+        } catch (RuntimeException | LinkageError failed) {
+            if (outbound == state) outbound = previous;
+            throw failed;
+        }
+    }
+
+    synchronized ExternalSpatialState currentState() {
+        if (closed || subscription == null) return ExternalSpatialState.INACTIVE;
         try {
             // getAll() gives a consistent copy of a single multi-key apply().
-            return ExternalBadgeState.read(backend.snapshot(), pid);
+            return ExternalSpatialState.read(backend.snapshot(), pid);
         } catch (Exception | LinkageError unavailable) {
-            return ExternalBadgeState.INACTIVE;
+            return ExternalSpatialState.INACTIVE;
         }
     }
 
     private void refresh() {
-        ExternalBadgeState next;
+        ExternalSpatialState next;
         synchronized (this) {
             if (closed) return;
             next = currentState();
@@ -144,7 +243,7 @@ final class SpatialBadgeBridge implements AutoCloseable {
         if (subscription == null) return;
         try { subscription.close(); } catch (Exception | LinkageError ignored) {}
         subscription = null;
-        try { backend.writeAeState(PROTOCOL_VERSION, pid, false, ++seq); }
+        try { write(AeOutboundState.idle(outbound == null ? commands.get() : outbound.cmdSeq), false); }
         catch (Exception | LinkageError ignored) {}
     }
 
@@ -154,9 +253,17 @@ final class SpatialBadgeBridge implements AutoCloseable {
 
         @Override public Map<String, ?> snapshot() { return prefs.getAll(); }
 
-        @Override public void writeAeState(int version, int pid, boolean active, long seq) {
-            prefs.edit().putInt(AE_VERSION, version).putInt(AE_PID, pid)
-                    .putBoolean(AE_ACTIVE, active).putLong(AE_SEQ, seq).apply();
+        @Override public void writeAeState(Map<String, Object> values) {
+            SharedPreferences.Editor editor = prefs.edit();
+            for (Map.Entry<String, Object> entry : values.entrySet()) {
+                String key = entry.getKey();
+                Object value = entry.getValue();
+                if (value instanceof Integer i) editor.putInt(key, i);
+                else if (value instanceof Long l) editor.putLong(key, l);
+                else if (value instanceof Boolean b) editor.putBoolean(key, b);
+                else editor.putString(key, (String) value);
+            }
+            editor.apply();
         }
 
         @Override public AutoCloseable registerListener(Consumer<String> listener) {

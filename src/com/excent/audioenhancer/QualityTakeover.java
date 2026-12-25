@@ -40,7 +40,7 @@ final class QualityTakeover implements AutoCloseable {
                 runtime,
                 resolver,
                 () -> settings.get().effective(Settings.Scene.DOWNLOAD),
-                dolbyCapability::isNativeDolbySupported);
+                dolbyCapability::isHardwareDolbySupported, () -> dolbyCapability.externalSpatial().version == 2);
         try {
             dl.install();
             downloads = dl;
@@ -52,7 +52,7 @@ final class QualityTakeover implements AutoCloseable {
             NativeQualityPage np = new NativeQualityPage(
                     runtime,
                     () -> active,
-                    dolbyCapability::isNativeDolbySupportedForVisibleSetting);
+                    dolbyCapability::isHardwareDolbySupportedForVisibleSetting);
             try {
                 np.install();
                 nativePage = np;

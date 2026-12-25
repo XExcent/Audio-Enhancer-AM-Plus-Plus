@@ -50,6 +50,7 @@ public final class MenuAndPlayerBadgeTest {
         testRenderedFormatAndTakeover();
         testExtendedBadgePolicy();
         testSpatialBadgeLinkage();
+        testCompanionV2();
         testQuickActionsGestureStateMachine();
         testRateDwellAndSlide();
         testRatePanelGeometry();
@@ -724,13 +725,10 @@ public final class MenuAndPlayerBadgeTest {
             listener = callback;
             return () -> listener = null;
         }
-        public void writeAeState(int version, int pid, boolean active, long seq) {
+        public void writeAeState(Map<String, Object> state) {
             writes++;
-            values.put("ae_version", version);
-            values.put("ae_pid", pid);
-            values.put("ae_active", active);
-            values.put("ae_seq", seq);
-            if (active) {
+            values.putAll(state);
+            if (Boolean.TRUE.equals(state.get("ae_active"))) {
                 assertTrue(listener != null, "listen before AE announces presence");
                 listener.accept("ae_active");
                 if (reply != null) reply.run();
@@ -742,17 +740,131 @@ public final class MenuAndPlayerBadgeTest {
         }
     }
 
+    private static void testCompanionV2() {
+        var prefs = new BadgePrefs();
+        prefs.values.put("ae_cmd_seq", 15L);
+        var events = new ArrayList<SpatialBadgeBridge.ExternalSpatialState>();
+        try (var bridge = new SpatialBadgeBridge(prefs, () -> 80, events::add)) {
+            bridge.start();
+            assertEquals(15L, bridge.commands.get(), "continue command sequence");
+            assertEquals("FOLLOW_NATIVE", prefs.values.get("ae_policy"), "no modules still linked");
+            assertEquals(0L, prefs.values.get("ae_session_id"), "no session");
+            assertEquals(-1L, prefs.values.get("ae_queue_id"), "no queue");
+            assertEquals("", prefs.values.get("ae_track_id"), "empty Adam ID");
+            var item = new PlaybackSession.Item(36, "888", "Song", "", 1, 1, true);
+            var out = new SpatialBadgeBridge.AeOutboundState(true, true, false, true, true, 10, item,
+                    "MANUAL_ATMOS", 16L);
+            bridge.publishAeState(out);
+            bridge.publishAeState(out);
+            assertEquals(2, prefs.writes, "deduplicate identical AE payloads");
+            assertEquals(15, prefs.values.size(), "all AE keys in one edit");
+            assertEquals(10L, prefs.values.get("ae_session_id"), "session ID long");
+            assertEquals(36L, prefs.values.get("ae_queue_id"), "queue ID long");
+            assertEquals("888", prefs.values.get("ae_track_id"), "Adam ID");
+            assertEquals("MANUAL_ATMOS", prefs.values.get("ae_policy"), "manual policy");
+            for (String key : List.of("quality_enabled", "menu_enabled", "usb_exclusive", "toast_enabled", "downloaded"))
+                assertEquals(true, prefs.values.get("ae_" + key), "AE flag " + key);
+            assertEquals(false, prefs.values.get("ae_sing_active"), "Sing inactive");
+            bridge.publishAeState(new SpatialBadgeBridge.AeOutboundState(true, true, false, true, true, 10, item,
+                    "MANUAL_ATMOS", 17L));
+            assertEquals(3, prefs.writes, "repeat command forces commit");
+            bridge.publishAeState(new SpatialBadgeBridge.AeOutboundState(true, true, false, false, true, 10, item,
+                    "MANUAL_ATMOS", 17L));
+            assertEquals(false, prefs.values.get("ae_usb_exclusive"), "USB unplug");
+            assertEquals(17L, prefs.values.get("ae_cmd_seq"), "USB does not issue a command");
+            var published = Map.<String,Object>ofEntries(
+                    Map.entry("se_version", 2), Map.entry("se_pid", 81), Map.entry("se_ready", true),
+                    Map.entry("se_native_dolby", "UNSUPPORTED"), Map.entry("se_can_takeover", true),
+                    Map.entry("se_unavailable_reason", "测试"), Map.entry("se_probe_track_id", "888"),
+                    Map.entry("se_probe_status", "AVAILABLE"), Map.entry("se_probe_bitrate", 768000),
+                    Map.entry("se_phase", "ACTIVE"), Map.entry("se_active_track_id", "888"), Map.entry("se_active", true),
+                    Map.entry("se_codec", "Dolby Atmos"), Map.entry("se_sample_rate", 48000),
+                    Map.entry("se_engine", "Rosella"), Map.entry("se_source_note", "SE · Rosella"),
+                    Map.entry("se_error", "测试失败"), Map.entry("se_ack_cmd_seq", 17L), Map.entry("se_seq", 90L));
+            prefs.publish(published);
+            assertTrue(events.isEmpty(), "foreign PID v2 blocked");
+            prefs.publish(Map.of("se_pid", 80, "se_seq", 91L));
+            prefs.publish(Map.of("se_seq", 92L));
+            assertEquals(1, events.size(), "one immutable SE update");
+            var se = events.get(0);
+            assertTrue(se.activeFor("888") && !se.activeFor("777") && se.version == 2 && se.ready && se.canTakeover
+                    && se.ackCmdSeq == 17L && se.seq == 91L && se.probed("888", "AVAILABLE")
+                    && se.probeBitrate == 768000 && se.phase.equals("ACTIVE") && se.error.equals("测试失败")
+                    && se.nativeDolby.equals("UNSUPPORTED") && se.unavailableReason.equals("测试")
+                    && se.sourceNote.equals("SE · Rosella") && se.engine.equals("Rosella"), "SE v2 telemetry");
+            var ann = new PlaybackNotifications.SpatialAnnouncements();
+            assertEquals("正在播放：空间音频 · Dolby Atmos · 48000 Hz（SpatialEnhancer）", ann.update(out, se), "SE announcement");
+            assertTrue(ann.suppressClock() && ann.update(out, se) == null, "no duplicate AAC or Atmos");
+            var nextPlay = new SpatialBadgeBridge.AeOutboundState(true, true, false, true, true, 11,
+                    new PlaybackSession.Item(37, "888", "", "", 1, 0, false), "AUTO_PREFER", 17L);
+            assertTrue(ann.update(nextPlay, se) != null && ann.update(nextPlay, se) == null, "next queue gets its own announcement");
+            var session = new PlaybackSession();
+            session.setConfiguration(true, true, true);
+            var fmt = new PlaybackSession.FormatInfo(Mode.HIGH, "audio/mp4a-latm", "mp4a", 44100, 0, 256000, 2);
+            var plan = session.planSelection(item, 36, 1);
+            session.onSelectionCompleted(plan, item, 36, 1, List.of(Mode.HIGH, Mode.ATMOS), Map.of(Mode.HIGH, fmt),
+                    PlaybackSession.ControlMode.NATIVE, false, null, fmt, null);
+            session.onAudioInputFormatChanged(36, fmt);
+            var order = List.of(Mode.ATMOS, Mode.HIGH);
+            var menu = MenuIntegration.adaptSessionSnapshot(session.snapshot(), false, se, order);
+            var atmos = menu.orderedCandidates.get(0);
+            assertEquals(2, menu.orderedCandidates.size(), "only one Atmos choice");
+            assertTrue(atmos.id.equals("ATMOS") && atmos.available && atmos.selected && "当前".equals(atmos.badgeTag)
+                    && menu.takeoverState.canExitForCurrentPlay(), "Atmos prioritized");
+            assertEquals("48 kHz · Dolby Atmos · 768 kb/s · SpatialEnhancer", atmos.subtitle, "SE bitrate");
+            var local = menu.orderedCandidates.get(1);
+            assertTrue(!local.selected && local.badgeTag == null && local.title.equals("本地曲目"), "clock not highlighted");
+            prefs.publish(Map.of("se_active", false, "se_phase", "RESOLVING", "se_probe_bitrate", 0));
+            var resolving = bridge.currentState();
+            assertTrue(ann.update(out, resolving) == null && ann.suppressClock(), "suppress startup clock");
+            session.requestSpatial(session.snapshot().sessionId, resolving);
+            menu = MenuIntegration.adaptSessionSnapshot(session.snapshot(), false, resolving, order);
+            assertEquals("切换中", menu.orderedCandidates.get(0).badgeTag, "pending command highlight");
+            assertEquals("48 kHz · Dolby Atmos · SpatialEnhancer", menu.orderedCandidates.get(0).subtitle, "unknown bitrate");
+            session.acknowledgeSpatial(se);
+            menu = MenuIntegration.adaptSessionSnapshot(session.snapshot(), false, se, order);
+            assertEquals("本次手动", menu.orderedCandidates.get(0).badgeTag, "confirmed command highlight");
+            assertTrue(menu.takeoverState.canExitForCurrentPlay(), "manual SE offers restore default");
+            prefs.publish(Map.of("se_active", false, "se_phase", "FAILED", "se_error", "连接中断"));
+            assertEquals("连接中断", session.acknowledgeSpatial(bridge.currentState()), "failure after active rolls back");
+            assertTrue(session.snapshot().manualMode == null && !session.snapshot().switching, "late failure clears manual override");
+            session.requestSpatial(session.snapshot().sessionId, resolving);
+            session.requestManualMode(session.snapshot().sessionId, Mode.HIGH);
+            menu = MenuIntegration.adaptSessionSnapshot(session.snapshot(), false, resolving, order);
+            assertTrue(menu.takeoverState.canExitForCurrentPlay() && menu.orderedCandidates.get(1).selected,
+                    "manual stereo after SE still offers default");
+            var lateSession = new PlaybackSession();
+            lateSession.setConfiguration(true, false, true);
+            lateSession.onPlaybackPositionEvent(36, item, 1, false);
+            var late = MenuIntegration.adaptSessionSnapshot(lateSession.snapshot(), false, se, order);
+            assertTrue(late.canSwitchTrack && late.orderedCandidates.get(1).id.equals("LOCAL"),
+                    "local handback available even before format discovery");
+            session.requestSingStereoMode(true, null);
+            menu = MenuIntegration.adaptSessionSnapshot(session.snapshot(), false, resolving, order);
+            assertTrue(!menu.orderedCandidates.get(0).available && "人声分离中".equals(menu.orderedCandidates.get(0).badgeTag),
+                    "Sing blocks manual Atmos");
+            prefs.publish(Map.of("se_probe_track_id", "777", "se_phase", "FAILED"));
+            menu = MenuIntegration.adaptSessionSnapshot(session.snapshot(), false, bridge.currentState(), order);
+            assertEquals(1, menu.orderedCandidates.size(), "wrong song probe ignored");
+            ann.update(out, bridge.currentState());
+            assertTrue(!ann.suppressClock(), "failed takeover releases clock");
+            prefs.publish(Map.of("se_version", 1, "se_active", true));
+            assertTrue(!bridge.currentState().ready && bridge.currentState().active, "v1 ignores stale v2 flags");
+        }
+        assertTrue(prefs.listener == null && Boolean.FALSE.equals(prefs.values.get("ae_active")), "closed companion");
+    }
+
     private static void testSpatialBadgeLinkage() throws Exception {
         assertEquals("ampp_spatial_badge_bridge_v1", SpatialBadgeBridge.PREFS_NAME, "SE preferences name");
         BadgePrefs prefs = new BadgePrefs();
         prefs.values.putAll(Map.of("se_active", true, "se_version", 1, "se_pid", 41, "ae_seq", 8L));
-        var inactive = SpatialBadgeBridge.ExternalBadgeState.INACTIVE;
-        List<SpatialBadgeBridge.ExternalBadgeState> events = new ArrayList<>();
+        var inactive = SpatialBadgeBridge.ExternalSpatialState.INACTIVE;
+        List<SpatialBadgeBridge.ExternalSpatialState> events = new ArrayList<>();
         var bridge = new SpatialBadgeBridge(prefs, () -> 42, events::add);
         bridge.start();
         bridge.start();
         assertEquals(1, prefs.writes, "announce once");
-        assertEquals(1, prefs.values.get("ae_version"), "AE protocol");
+        assertEquals(2, prefs.values.get("ae_version"), "AE protocol");
         assertEquals(42, prefs.values.get("ae_pid"), "AE PID");
         assertEquals(true, prefs.values.get("ae_active"), "AE active without menu");
         assertEquals(9L, prefs.values.get("ae_seq"), "advance persisted sequence");
@@ -761,7 +873,7 @@ public final class MenuAndPlayerBadgeTest {
         prefs.listener.accept("ae_seq");
         prefs.listener.accept("other");
         assertEquals(reads, prefs.reads, "ignore own and unrelated notifications");
-        prefs.publish(Map.of("se_pid", 42, "se_version", 2));
+        prefs.publish(Map.of("se_pid", 42, "se_version", 3));
         assertTrue(events.isEmpty(), "unsupported protocol and stale PID ignored");
         String note = "SpatialEnhancer · joc-core · Rosella";
         prefs.publish(Map.of("se_version", 1, "se_engine", "Rosella", "se_source_note", note, "se_seq", 1L));
@@ -894,9 +1006,9 @@ public final class MenuAndPlayerBadgeTest {
         assertEquals(MenuConfig.defaults(), integration.getConfig(), "initial config stored");
         assertEquals(initial, integration.getSnapshot(), "initial snapshot pulled from dataProvider");
 
-        var active = SpatialBadgeBridge.ExternalBadgeState.read(
+        var active = SpatialBadgeBridge.ExternalSpatialState.read(
                 Map.of("se_version", 1, "se_pid", 7, "se_active", true), 7);
-        var inactive = SpatialBadgeBridge.ExternalBadgeState.INACTIVE;
+        var inactive = SpatialBadgeBridge.ExternalSpatialState.INACTIVE;
         integration.updateExternalSpatialBadge(active);
         integration.refresh();
         assertEquals(MenuQualityTier.ATMOS, integration.getSnapshot().renderedFormat.tier, "provider refresh stays Atmos");

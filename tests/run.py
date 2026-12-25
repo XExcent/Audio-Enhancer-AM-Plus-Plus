@@ -1107,6 +1107,14 @@ def main():
                         *map(str, sorted((repo / "tests/neri_session").rglob("*.java")))], check=True)
         run_java(["-cp", str(neri_session) + os.pathsep + run_cp,
                   "com.excent.audioenhancer.NeriSessionChecks"], "neri-session")
+        # Scope the simulated USB host and JNI boundary to this JVM alone.
+        handoff = out / "usb-handoff"
+        handoff.mkdir()
+        subprocess.run([javac_exe, "--release", "21", "-proc:none", "-encoding", "UTF-8",
+                        "-cp", run_cp, "-d", str(handoff),
+                        *map(str, sorted((repo / "tests/usb_handoff").glob("*.java")))], check=True)
+        run_java(["-cp", str(handoff) + os.pathsep + run_cp,
+                  "com.excent.audioenhancer.UsbHandoffChecks"], "usb-handoff")
 
         d8_jar = args.sdk / "build-tools/37.0.0/lib/d8.jar"
         kotlin_jars = [f for f in refs if "kotlin-stdlib" in f.name]

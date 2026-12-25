@@ -33,8 +33,8 @@ public final class MenuIntegration implements AutoCloseable {
     private volatile MenuConfig config = MenuConfig.defaults();
     private volatile MenuPlaybackSnapshot baseSnapshot = MenuPlaybackSnapshot.empty();
     private volatile MenuPlaybackSnapshot snapshot = baseSnapshot;
-    private volatile SpatialBadgeBridge.ExternalBadgeState externalSpatialBadge =
-            SpatialBadgeBridge.ExternalBadgeState.INACTIVE;
+    private volatile SpatialBadgeBridge.ExternalSpatialState externalSpatialBadge =
+            SpatialBadgeBridge.ExternalSpatialState.INACTIVE;
     private volatile boolean installed;
     private volatile boolean closed;
 
@@ -42,7 +42,7 @@ public final class MenuIntegration implements AutoCloseable {
     private PlayerBadgeBinder badgeBinder;
 
     // Optional StreamSelection bridge state (when wired via configure(Settings, StreamSelection)).
-    private StreamSelection boundSelection;
+    private volatile StreamSelection boundSelection;
     private PluginRegistration selectionListenerReg;
     private AutoCloseable dolbyListenerReg;
 
@@ -144,7 +144,7 @@ public final class MenuIntegration implements AutoCloseable {
             rebindSelectionLocked(selection, nextConfig.extendedBadgesEnabled);
             overlayHost.updateConfig(nextConfig);
             if (selection != null) {
-                MenuPlaybackSnapshot adapted = adaptSessionSnapshot(selection.snapshot(), isNativeDolbyAllowed());
+                MenuPlaybackSnapshot adapted = adaptBound(selection);
                 storeBase(adapted);
                 ensureDolbyObserverLocked();
             } else {
@@ -186,7 +186,7 @@ public final class MenuIntegration implements AutoCloseable {
     }
 
     static MenuPlaybackSnapshot applyExternalBadgeOverride(MenuPlaybackSnapshot base,
-            SpatialBadgeBridge.ExternalBadgeState external) {
+            SpatialBadgeBridge.ExternalSpatialState external) {
         if (external == null || !external.active) return base;
         return new MenuPlaybackSnapshot(external.toRenderedFormat(base.renderedFormat.playbackQueueId),
                 base.orderedCandidates, base.takeoverState, base.canSwitchTrack,
@@ -195,14 +195,24 @@ public final class MenuIntegration implements AutoCloseable {
 
     private synchronized void storeBase(MenuPlaybackSnapshot next) {
         baseSnapshot = next;
-        snapshot = applyExternalBadgeOverride(next, externalSpatialBadge);
+        StreamSelection selection = boundSelection;
+        SpatialBadgeBridge.ExternalSpatialState se = externalSpatialBadge;
+        if (selection != null && se.version == 2) {
+            PlaybackSession.Snapshot current = selection.snapshot();
+            if (current.item != null && !current.item.storeId.isEmpty() && !se.activeFor(current.item.storeId)) {
+                snapshot = next;
+                return;
+            }
+        }
+        snapshot = applyExternalBadgeOverride(next, se);
     }
 
-    void updateExternalSpatialBadge(SpatialBadgeBridge.ExternalBadgeState next) {
+    void updateExternalSpatialBadge(SpatialBadgeBridge.ExternalSpatialState next) {
         synchronized (this) {
             if (closed || externalSpatialBadge.equals(next)) return;
             externalSpatialBadge = next;
-            snapshot = applyExternalBadgeOverride(baseSnapshot, next);
+            StreamSelection selection = boundSelection;
+            storeBase(selection == null ? baseSnapshot : adaptBound(selection));
         }
         refreshViews();
     }
@@ -276,10 +286,10 @@ public final class MenuIntegration implements AutoCloseable {
             closeSelectionBindingLocked();
             boundSelection = selection;
             if (selection != null) {
-                this.dataProvider = () -> adaptSessionSnapshot(selection.snapshot(), isNativeDolbyAllowed());
+                this.dataProvider = () -> adaptBound(selection);
                 selectionListenerReg = selection.addListener(sessionSnap -> {
                     if (closed) return;
-                    MenuPlaybackSnapshot adapted = adaptSessionSnapshot(sessionSnap, isNativeDolbyAllowed());
+                    MenuPlaybackSnapshot adapted = adaptBound(selection);
                     updateSnapshot(adapted);
                 });
             } else {
@@ -302,8 +312,9 @@ public final class MenuIntegration implements AutoCloseable {
         boundSelection = null;
     }
 
-    private boolean isNativeDolbyAllowed() {
-        return dolbyCapability == null || dolbyCapability.isNativeDolbySupported();
+    private MenuPlaybackSnapshot adaptBound(StreamSelection selection) {
+        return adaptSessionSnapshot(selection.snapshot(), dolbyCapability == null || dolbyCapability.isHardwareDolbySupported(),
+                externalSpatialBadge, selection.currentRoute().order);
     }
 
     private void ensureDolbyObserverLocked() {
@@ -312,8 +323,7 @@ public final class MenuIntegration implements AutoCloseable {
             if (closed) return;
             StreamSelection sel = boundSelection;
             if (sel != null) {
-                MenuPlaybackSnapshot adapted = adaptSessionSnapshot(
-                        sel.snapshot(), capSnap != null && capSnap.isNativeDolbySupported());
+                MenuPlaybackSnapshot adapted = adaptBound(sel);
                 updateSnapshot(adapted);
             }
         });
@@ -368,7 +378,17 @@ public final class MenuIntegration implements AutoCloseable {
     }
 
     static MenuPlaybackSnapshot adaptSessionSnapshot(PlaybackSession.Snapshot s, boolean allowDolbyCandidate) {
+        return adaptSessionSnapshot(s, allowDolbyCandidate, SpatialBadgeBridge.ExternalSpatialState.INACTIVE, Settings.TIERS);
+    }
+
+    static MenuPlaybackSnapshot adaptSessionSnapshot(PlaybackSession.Snapshot s, boolean allowDolbyCandidate,
+            SpatialBadgeBridge.ExternalSpatialState se, List<Mode> order) {
         if (s == null) return MenuPlaybackSnapshot.empty();
+        String track = s.item == null ? "" : s.item.storeId;
+        boolean manualAtmos = s.controlMode == PlaybackSession.ControlMode.MANUAL && s.manualMode == Mode.ATMOS;
+        boolean inject = !allowDolbyCandidate && se.ready && s.item != null && s.item.isSong()
+                && (se.probed(track, "AVAILABLE") || se.activeFor(track));
+        boolean spatialSelected = inject && (se.activeFor(track) || manualAtmos);
         PlaybackSession.FormatInfo fmt = s.actualFormat;
         long queueId = s.item != null ? s.item.queueId : -1L;
         MenuRenderedFormat rendered;
@@ -379,10 +399,14 @@ public final class MenuIntegration implements AutoCloseable {
                     tier, codecLabel, fmt.sampleRate, fmt.bitDepth, fmt.bitrate,
                     null, null, null, queueId, true);
         } else {
-            rendered = MenuRenderedFormat.inactive();
+            rendered = inject ? new MenuRenderedFormat(MenuQualityTier.NONE, null, 0, 0, 0,
+                    null, null, null, queueId, false) : MenuRenderedFormat.inactive();
         }
 
         Mode currentMode = fmt != null ? fmt.mode : null;
+        if (currentMode == null && inject && s.selectedFormat != null) currentMode = s.selectedFormat.mode;
+        boolean local = inject && s.item.downloaded;
+        if (local && currentMode == null) currentMode = s.bestStereoMode(null);
         List<MenuTrackCandidate> candidates = new ArrayList<>();
         if (s.availableModes != null) {
             for (Mode mode : s.availableModes) {
@@ -390,8 +414,8 @@ public final class MenuIntegration implements AutoCloseable {
                     continue;
                 }
                 PlaybackSession.FormatInfo cf = s.candidateFormats != null ? s.candidateFormats.get(mode) : null;
-                boolean isSelected = (s.controlMode == PlaybackSession.ControlMode.MANUAL && s.manualMode == mode)
-                        || (currentMode == mode);
+                boolean isSelected = !spatialSelected && (s.manualMode != null && !manualAtmos
+                        ? s.manualMode == mode : currentMode == mode);
                 String subtitle = cf != null ? formatCandidateSubtitle(cf) : modeSubtitleFallback(mode);
                 List<PlaybackSession.FormatInfo> rates = s.rateFormats.get(mode);
                 List<MenuTrackCandidate> options = Collections.emptyList();
@@ -407,13 +431,13 @@ public final class MenuIntegration implements AutoCloseable {
                                 label + " kHz", formatCandidateSubtitle(rate),
                                 rate.sampleRate, rate.bitDepth, rate.bitrate,
                                 AudioFormatUtil.displayCodec(rate.mimeType, rate.codecs, "alac"),
-                                currentMode == mode && fmt.sampleRate == rate.sampleRate,
+                                isSelected && fmt != null && currentMode == mode && fmt.sampleRate == rate.sampleRate,
                                 true, null, Collections.emptyList(), mode.name()));
                     }
                     subtitle = "多采样率 · " + String.join(" / ", labels) + " kHz";
                 }
                 String tag = null;
-                if (s.controlMode == PlaybackSession.ControlMode.MANUAL && s.manualMode == mode) {
+                if (isSelected && s.controlMode == PlaybackSession.ControlMode.MANUAL && s.manualMode == mode) {
                     tag = s.switching ? "切换中" : "本次手动";
                 } else if (isSelected) {
                     tag = "当前";
@@ -422,19 +446,42 @@ public final class MenuIntegration implements AutoCloseable {
                         mode.name(),
                         AudioFormatUtil.adaptMode(mode, cf != null ? cf.mimeType : null, cf != null ? cf.codecs : null,
                                 cf != null ? cf.sampleRate : 0, cf != null ? cf.bitrate : 0),
-                        mode.label,
+                        local && currentMode == mode ? "本地曲目" : mode.label,
                         subtitle,
                         cf != null ? cf.sampleRate : 0,
                         cf != null ? cf.bitDepth : 0,
                         cf != null ? cf.bitrate : 0,
                         cf != null ? AudioFormatUtil.displayCodec(cf.mimeType, cf.codecs, "alac") : null,
                         isSelected,
-                        true,
+                        !inject || s.switchable || currentMode == mode,
                         tag, options));
             }
         }
 
-        boolean autoActive = s.automaticApplied;
+        if (inject) {
+            if (local && currentMode != null && currentMode != Mode.ATMOS && !s.availableModes.contains(currentMode)) {
+                candidates.add(new MenuTrackCandidate(currentMode.name(),
+                        AudioFormatUtil.adaptMode(currentMode, null, null, 0, 0), "本地曲目",
+                        fmt == null ? modeSubtitleFallback(currentMode) : formatCandidateSubtitle(fmt),
+                        0, 0, 0, null, !spatialSelected, true, spatialSelected ? null : "当前"));
+            }
+            int bps = se.probeTrackId.equals(track) ? se.probeBitrate : 0;
+            String subtitle = "48 kHz · Dolby Atmos" + (bps > 0 ? " · " + bps / 1000 + " kb/s" : "")
+                    + " · SpatialEnhancer";
+            String tag = s.singStereoOnly ? "人声分离中" : manualAtmos ? (s.switching ? "切换中" : "本次手动")
+                    : spatialSelected ? "当前" : null;
+            candidates.add(new MenuTrackCandidate(Mode.ATMOS.name(), MenuQualityTier.ATMOS, Mode.ATMOS.label,
+                    subtitle, 48000, 0, bps, "Dolby Atmos", spatialSelected, !s.singStereoOnly && se.canTakeover, tag));
+            candidates.sort(java.util.Comparator.comparingInt(c -> order.indexOf(Mode.valueOf(c.id))));
+            if (local && candidates.size() == 1) {
+                // The menu can be enabled after a local period was selected. No known
+                // stereo tier yet, but handing the existing clock back is still safe.
+                candidates.add(new MenuTrackCandidate("LOCAL", MenuQualityTier.OTHER, "本地曲目",
+                        "已下载 · 使用本地音轨", 0, 0, 0, null, !spatialSelected, true, spatialSelected ? null : "当前"));
+            }
+        }
+
+        boolean autoActive = s.automaticApplied || spatialSelected && !manualAtmos;
         boolean bypassed = s.nativeBypassed || s.controlMode == PlaybackSession.ControlMode.NATIVE_BYPASS;
         boolean manual = s.controlMode == PlaybackSession.ControlMode.MANUAL;
         String overrideId = manual && s.manualMode != null ? s.manualMode.name() : null;
@@ -445,14 +492,18 @@ public final class MenuIntegration implements AutoCloseable {
             statusSummary = "本次播放已手动切换：" + s.manualMode.label;
         } else if (bypassed) {
             statusSummary = "本次使用默认音质";
+        } else if (inject && !se.canTakeover && !se.unavailableReason.isEmpty()) {
+            statusSummary = se.unavailableReason;
         } else if (autoActive) {
             statusSummary = "按音质优先顺序播放";
         } else {
             statusSummary = "使用默认音质";
         }
 
-        MenuTakeoverState takeover = new MenuTakeoverState(autoActive, bypassed, manual, overrideId, statusSummary);
-        return new MenuPlaybackSnapshot(rendered, candidates, takeover, s.switchable, s.switchUnavailableReason, s.sessionId);
+        MenuTakeoverState takeover = new MenuTakeoverState(autoActive, bypassed, manual, overrideId, statusSummary,
+                !allowDolbyCandidate && se.ready);
+        return new MenuPlaybackSnapshot(rendered, candidates, takeover, s.switchable || inject,
+                inject ? null : s.switchUnavailableReason, s.sessionId);
     }
 
     static String formatCandidateSubtitle(PlaybackSession.FormatInfo cf) {
@@ -532,6 +583,7 @@ public final class MenuIntegration implements AutoCloseable {
             if (sel == null) {
                 return MenuActionResult.rejected("选轨服务未启用");
             }
+            if ("LOCAL".equals(candidate.id)) return onExitTakeoverForCurrentPlay(sessionId);
             Mode target;
             try {
                 target = Mode.valueOf(candidate.parentId != null ? candidate.parentId : candidate.id);
@@ -541,7 +593,7 @@ public final class MenuIntegration implements AutoCloseable {
             PlaybackSession.SwitchResult res = sel.selectMode(sessionId, target,
                     candidate.parentId != null ? candidate.sampleRateHz : 0);
             MenuPlaybackSnapshot updated = res.snapshot != null
-                    ? adaptSessionSnapshot(res.snapshot, isNativeDolbyAllowed()) : null;
+                    ? adaptBound(sel) : null;
             return res.isAccepted()
                     ? MenuActionResult.accepted(res.reason, updated)
                     : MenuActionResult.rejected(res.reason);
@@ -555,7 +607,7 @@ public final class MenuIntegration implements AutoCloseable {
             }
             PlaybackSession.SwitchResult res = sel.restoreNative(sessionId);
             MenuPlaybackSnapshot updated = res.snapshot != null
-                    ? adaptSessionSnapshot(res.snapshot, isNativeDolbyAllowed()) : null;
+                    ? adaptBound(sel) : null;
             return res.isAccepted()
                     ? MenuActionResult.accepted(res.reason, updated)
                     : MenuActionResult.rejected(res.reason);
