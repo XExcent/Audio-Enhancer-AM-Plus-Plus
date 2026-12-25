@@ -57,6 +57,9 @@ internal class SingProxyAudioProcessor(
     @Volatile private var configuredChannelCount: Int = -1
     @Volatile private var configuredEncoding: Int = -1
     @Volatile private var inputEnded: Boolean = false
+    // The proxy may be mounted before play(). A preloading deck must not
+    // become the owner of the shared separation engine.
+    @Volatile var playbackStarted = true
 
     private var backingBuffer: ByteBuffer = emptyBuffer
     private var outputBuffer: ByteBuffer = emptyBuffer
@@ -112,7 +115,7 @@ internal class SingProxyAudioProcessor(
             PcmOutput.isSupportedEncoding(configuredEncoding)
 
     fun isActiveNow(): Boolean =
-        processor?.isEnabled == true && !isNativeVocalsActive() && isConfiguredStereo()
+        playbackStarted && processor?.isEnabled == true && !isNativeVocalsActive() && isConfiguredStereo()
 
     fun createAudioFormat(sampleRate: Int, channelCount: Int, encoding: Int): Any? {
         return try {
@@ -142,7 +145,8 @@ internal class SingProxyAudioProcessor(
             "queueInput" -> {
                 val buf = args?.firstOrNull() as? ByteBuffer ?: return null
                 if (!buf.hasRemaining()) return null
-                if (!isActiveNow() && !ownsStream()) {
+                val core = processor
+                if (core == null || (!isActiveNow() && core.activeOwner() !== proxy)) {
                     val bytes = buf.remaining()
                     val out = allocator.allocate(bytes)
                     out.clear()
@@ -152,7 +156,7 @@ internal class SingProxyAudioProcessor(
                     out.flip()
                     return null
                 }
-                processor?.processDirect(
+                core.processDirect(
                     inputBuffer = buf,
                     sampleRate = configuredSampleRate,
                     channelCount = configuredChannelCount,

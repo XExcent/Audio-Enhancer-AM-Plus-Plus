@@ -230,7 +230,17 @@ internal class SingPipelineHooks(
             null
         }
     }
-    private val sinkSingState = Collections.synchronizedMap(WeakHashMap<Any, WeakReference<Any>>())
+    // Hold neither the host sink nor its processor array strongly. The proxy
+    // stays in the active chain while the mic is off, copying PCM verbatim.
+    private class MountedChain(
+        val proxy: SingProxyAudioProcessor,
+        val processors: WeakReference<Any>,
+        val configuration: WeakReference<Any>
+    )
+    private val sinkSingState = Collections.synchronizedMap(WeakHashMap<Any, MountedChain>())
+    private var playingField: Field? = null
+    private var configurationField: Field? = null
+    private var activeProcessorsField: Field? = null
     @Volatile private var inputStatus: String? = null
     @Volatile private var bufferHookInstalled = false
 
@@ -296,6 +306,7 @@ internal class SingPipelineHooks(
             installVocalStateHooks(cl)
             installTrackEligibilityHooks(cl)
             installAudioSinkHooks(cl)
+            installBurstDriver(cl)
             installExoPlayerVocalGuards(cl)
             installFadeObserver(cl)
             installPlaybackControllerHooks(cl)
@@ -321,6 +332,9 @@ internal class SingPipelineHooks(
     override fun close() {
         synchronized(this) {
             installed = false
+            cancelCorrection()
+            burstDriver?.stop()
+            burstDriver = null
             mainHandler?.removeCallbacksAndMessages(null)
             synchronized(allProxyHolders) {
                 for (ref in allProxyHolders) {
@@ -356,6 +370,51 @@ internal class SingPipelineHooks(
             SingClockSync.reset()
             hooks.close()
         }
+    }
+
+    @Volatile private var pendingCorrection: Runnable? = null
+    private val internalSeek = ThreadLocal<Boolean>()
+
+    fun cancelCorrection() {
+        pendingCorrection?.let { mainHandler?.removeCallbacks(it) }
+        pendingCorrection = null
+    }
+
+    // SFA VocalControlHooks: compensate only explicit mic-off, never an
+    // automatic crossfade, inference failure, unload or a different song.
+    fun stopFromMic(stillCurrent: () -> Boolean) {
+        cancelCorrection()
+        val controller = controllerRef?.get() ?: return
+        val handler = mainHandler ?: return
+        val position = findMethod(controller.javaClass, "getCurrentPosition") ?: return
+        val seek = findMethod(controller.javaClass, "seekToPosition", java.lang.Long.TYPE) ?: return
+        fun readPosition(): Long? = runCatching {
+            (position.invoke(controller) as? Number)?.toLong()?.takeIf { it >= 0L }
+        }.getOrNull()
+        val start = readPosition() ?: return // Without a controller, keep the safe PCM drain.
+        val cushion = processor.stopForUser()
+        if (cushion <= 240L) return
+        val task = object : Runnable {
+            override fun run() {
+                if (pendingCorrection !== this) return
+                pendingCorrection = null
+                try {
+                    if (!installed || processor.isEnabled || controllerRef?.get() !== controller ||
+                        fade?.active() == true || !stillCurrent()) return
+                    val now = readPosition() ?: return
+                    val delay = cushion - 240L
+                    val target = if (now - start >= delay / 2L) now - delay else start - 300L
+                    internalSeek.set(true)
+                    seek.invoke(controller, target.coerceAtLeast(0L))
+                } catch (e: Exception) {
+                    runtime.log("Sing position correction failed", e)
+                } finally {
+                    internalSeek.remove()
+                }
+            }
+        }
+        pendingCorrection = task
+        if (!handler.postDelayed(task, 120L)) pendingCorrection = null
     }
 
     fun notifyHostSeparationState(active: Boolean) {
@@ -447,26 +506,33 @@ internal class SingPipelineHooks(
     // Use only the format already committed by the host. Its next track may have a
     // pending configuration while the old track is still draining.
     private fun attachToActiveChain(sink: Any) {
-        if (!processor.isEnabled) return
+        if (!installed) return
         val type = audioProcessorClass ?: return
+        val configField = configurationField ?: return
+        val activeField = activeProcessorsField ?: return
         try {
-            val mounted = sinkSingState[sink]?.get()
-            if (mounted != null && mounted === getField(sink, "activeAudioProcessors")) {
-                if (inputStatus == null) inputStatus = "已接入处理链，等待分离器接收音频"
-                return
-            }
-            // A preloading deck must not prime the shared model before play().
-            if (getField(sink, "playing") == false) return
-            val configField = findField(sink.javaClass, "configuration") ?: return
+            val playing = playingField?.getBoolean(sink) == true
             val cfg = configField.get(sink) ?: return
-            if (getField(cfg, "isInputPcm") == false) {
-                inputStatus = "当前音轨为压缩直通，无法分离人声"
+            val mounted = sinkSingState[sink]
+            if (mounted != null && mounted.configuration.get() === cfg &&
+                mounted.processors.get() === activeField.get(sink)) {
+                mounted.proxy.playbackStarted = playing
+                if (playing && processor.isEnabled && inputStatus == null)
+                    inputStatus = "已接入处理链，等待分离器接收音频"
                 return
             }
-            inputStatus = "等待音频缓冲区切换"
-            if (getField(sink, "inputBuffer") != null) return
-            if ((getField(sink, "drainingAudioProcessorIndex") as? Int ?: -1) >= 0) return
-            val activeField = findField(sink.javaClass, "activeAudioProcessors") ?: return
+            fun diagnostic(message: String) {
+                if (playing && processor.isEnabled) inputStatus = message
+            }
+            if (getField(cfg, "isInputPcm") == false) {
+                diagnostic("当前音轨为压缩直通，无法分离人声")
+                return
+            }
+            // Late module load still has to respect the sink's write cursors.
+            if (getField(sink, "inputBuffer") != null) return diagnostic("宿主正在处理上一段输入")
+            if ((getField(sink, "drainingAudioProcessorIndex") as? Int ?: -1) >= 0)
+                return diagnostic("宿主正在排空旧的音频处理链")
+            diagnostic("等待宿主完成音频处理链配置")
             val buffersField = findField(sink.javaClass, "outputBuffers") ?: return
             val active = activeField.get(sink) as? Array<*> ?: return
             val buffers = buffersField.get(sink) as? Array<*> ?: return
@@ -477,22 +543,25 @@ internal class SingPipelineHooks(
             val pendingWrite = getField(sink, "outputBuffer")
             if (pendingWrite != null && (pendingWrite !is ByteBuffer || !pendingWrite.hasRemaining() ||
                     buffers.lastOrNull() !== pendingWrite || getField(cfg, "processingEnabled") != true ||
-                    getField(sink, "pendingConfiguration") != null)) return
+                    getField(sink, "pendingConfiguration") != null))
+                return diagnostic("宿主仍有未完成的音频写入")
             for (index in buffers.indices) {
                 val buffer = buffers[index] as? ByteBuffer ?: return
-                if (buffer.hasRemaining() && (index != buffers.lastIndex || buffer !== pendingWrite)) return
+                if (buffer.hasRemaining() && (index != buffers.lastIndex || buffer !== pendingWrite))
+                    return diagnostic("音频处理器仍有待输出的数据")
             }
-            inputStatus = "无法识别宿主的 PCM 输出格式"
+            diagnostic("无法识别宿主的 PCM 输出格式")
             // A late attachment cannot infer output encoding from a compressed input format.
             if (getField(cfg, "outputEncoding") == null) return
             val spec = extractFormatSpecFromConfiguration(cfg) ?: return
             if (spec[1] != 2) {
-                inputStatus = "当前输出为 ${spec[1]} 声道，分离需要双声道"
+                diagnostic("当前输出为 ${spec[1]} 声道，分离需要双声道")
                 return
             }
             val replacement = if (getField(cfg, "processingEnabled") == false)
                 floatConfiguration(cfg, type, spec) ?: return else null
             val holder = proxyHolderForSink(sink) ?: return
+            holder.playbackStarted = playing
             if (!holder.configureRaw(spec[0], spec[1], spec[2])) return
             if (replacement != null || active.none { it === holder.proxyInstance }) {
                 val next = withProcessor(type, if (replacement == null) active else emptyArray<Any>(), holder.proxyInstance)
@@ -516,8 +585,9 @@ internal class SingPipelineHooks(
                     throw t
                 }
             }
-            sinkSingState[sink] = WeakReference(activeField.get(sink))
-            inputStatus = "已接入处理链，等待分离器接收音频"
+            sinkSingState[sink] = MountedChain(holder, WeakReference(activeField.get(sink)),
+                WeakReference(replacement ?: cfg))
+            diagnostic("已接入处理链，等待分离器接收音频")
             runtime.log("Sing PCM ${spec[0]} Hz, encoding=${spec[2]}", null)
         } catch (t: Throwable) {
             inputStatus = "接入音频处理链失败"
@@ -525,8 +595,136 @@ internal class SingPipelineHooks(
         }
     }
 
+    // Based on Sing for Android's renderer burst. Only request extra decoding
+    // after the foreground sink has delivered real PCM, never on the UI thread.
+    private var burstDriver: BurstDriver? = null
+
+    private fun installBurstDriver(cl: ClassLoader) {
+        val renderer = findClass("com.apple.android.music.playback.renderer.SVAudioRendererV2", cl) ?: return
+        val sink = findClass(DEFAULT_AUDIO_SINK, cl) ?: return
+        val render = findMethod(renderer, "render", java.lang.Long.TYPE, java.lang.Long.TYPE) ?: return
+        try {
+            val driver = BurstDriver(renderer, sink)
+            hooks.add(runtime.hooks.observe(render, driver))
+            burstDriver = driver
+        } catch (e: Exception) {
+            runtime.log("Sing burst decoding unavailable", e)
+        } catch (e: LinkageError) {
+            runtime.log("Sing burst decoding unavailable", e)
+        }
+    }
+
+    private inner class BurstDriver(rendererClass: Class<*>, sinkClass: Class<*>) : PluginObserver {
+        private val handlerField = requireNotNull(findField(rendererClass, "handler"))
+        private val sinkField = requireNotNull(findField(rendererClass, "audioSink"))
+        private val ended = requireNotNull(findField(rendererClass, "inputStreamReceivedEOS"))
+        private val changing = requireNotNull(findField(rendererClass, "reconfigurationInProgress"))
+        private val playing = requireNotNull(findField(sinkClass, "playing"))
+        private val draining = requireNotNull(findField(sinkClass, "drainingAudioProcessorIndex"))
+        private val pendingConfig = requireNotNull(findField(sinkClass, "pendingConfiguration"))
+        private val output = requireNotNull(findMethod(rendererClass, "consumeDecoderOutputBuffers"))
+        private val input = requireNotNull(findMethod(rendererClass, "consumeFromInputStream"))
+        @Volatile private var pending: Pump? = null
+        @Volatile private var disabled = false
+
+        init {
+            require(output.returnType == java.lang.Boolean.TYPE && input.returnType == java.lang.Void.TYPE)
+        }
+
+        fun stop() {
+            disabled = true
+            pending?.let { it.handler?.removeCallbacks(it) }
+            pending = null
+        }
+
+        private fun fail(error: Throwable) {
+            stop()
+            runtime.log("Sing burst decoding stopped, using normal render ticks", error)
+        }
+
+        override fun after(call: PluginObservation) {
+            if (!installed || disabled || call.throwable != null) return
+            val engine = processor.burstEngine ?: return
+            val renderer = call.receiver ?: return
+            try {
+                val sink = sinkField.get(renderer) ?: return
+                val mounted = sinkSingState[sink] ?: return
+                if (mounted.processors.get() !== activeProcessorsField?.get(sink)) return
+                if (mounted.configuration.get() !== configurationField?.get(sink)) return
+                val proxy = mounted.proxy.proxyInstance
+                if (processor.activeOwner() !== proxy) return
+                val generation = engine.burstGeneration
+                val handler = handlerField.get(renderer) as? Handler
+                pending?.let {
+                    if (it.renderer === renderer && it.handler === handler && it.engine === engine &&
+                        it.generation == generation && it.proxy === proxy) return
+                    it.handler?.removeCallbacks(it)
+                }
+                val pump = Pump(renderer, handler, sink, mounted, engine, generation)
+                pending = pump
+                if (!pump.valid()) pending = null
+                else if (engine.isReady || handler == null || handler.looper !== Looper.myLooper()) {
+                    // SFA uses one bounded pass in render() after priming, or if
+                    // the decoder has no usable Handler on the current thread.
+                    pump.run()
+                } else {
+                    pump.async = true
+                    if (!handler.post(pump)) pending = null
+                }
+            } catch (e: Exception) {
+                fail(e)
+            }
+        }
+
+        private inner class Pump(
+            val renderer: Any, val handler: Handler?, val sink: Any, val mounted: MountedChain,
+            val engine: SingSeparationEngine, val generation: Long
+        ) : Runnable {
+            val proxy = mounted.proxy.proxyInstance
+            var async = false
+            private var lastProgress = System.nanoTime()
+
+            fun valid(): Boolean = installed && !disabled && pending === this && (!async || !engine.isReady) &&
+                processor.burstEngine === engine && engine.burstGeneration == generation &&
+                processor.activeOwner() === proxy && handlerField.get(renderer) === handler &&
+                sinkField.get(renderer) === sink && playing.getBoolean(sink) &&
+                mounted.processors.get() === activeProcessorsField?.get(sink) &&
+                mounted.configuration.get() === configurationField?.get(sink) &&
+                !ended.getBoolean(renderer) && !changing.getBoolean(renderer) &&
+                pendingConfig.get(sink) == null && draining.getInt(sink) < 0
+
+            override fun run() {
+                var posted = false
+                try {
+                    // The decoder recycles its buffers on this same looper. Yield
+                    // between batches and never spin while waiting for a packet.
+                    for (step in 0 until 32) {
+                        if (!valid()) return
+                        val before = processor.totalProcessedFrames
+                        val hadOutput = output.invoke(renderer) == true
+                        if (!valid()) return
+                        input.invoke(renderer)
+                        if (processor.totalProcessedFrames == before) {
+                            if (hadOutput || System.nanoTime() - lastProgress >= 50_000_000L) return
+                            break
+                        }
+                        lastProgress = System.nanoTime()
+                    }
+                    if (async && valid()) posted = handler?.postDelayed(this, 1L) == true
+                } catch (e: Exception) {
+                    fail(e)
+                } finally {
+                    if (!posted && pending === this) pending = null
+                }
+            }
+        }
+    }
+
     private fun installAudioSinkHooks(cl: ClassLoader) {
         val cls = findClass(DEFAULT_AUDIO_SINK, cl) ?: return
+        playingField = findField(cls, "playing") ?: return
+        configurationField = findField(cls, "configuration") ?: return
+        activeProcessorsField = findField(cls, "activeAudioProcessors") ?: return
         for (name in listOf("flush", "reset")) {
             val method = findMethod(cls, name) ?: continue
             hooks.add(runtime.hooks.observe(method, object : PluginObserver {
@@ -761,6 +959,8 @@ internal class SingPipelineHooks(
         findMethod(ctrlCls, "seekToPosition", Long::class.javaPrimitiveType!!)?.let { m ->
             hooks.add(runtime.hooks.observe(m, object : PluginObserver {
                 override fun after(call: PluginObservation) {
+                    if (internalSeek.get() == true) return
+                    cancelCorrection()
                     fade?.cancel()
                     SingBadgeState.onPlaybackSeekOrSkip()
                 }
@@ -770,6 +970,7 @@ internal class SingPipelineHooks(
             findMethod(ctrlCls, name)?.let { m ->
                 hooks.add(runtime.hooks.observe(m, object : PluginObserver {
                     override fun after(call: PluginObservation) {
+                        cancelCorrection()
                         fade?.cancel()
                         SingBadgeState.onPlaybackSeekOrSkip()
                     }
@@ -779,6 +980,7 @@ internal class SingPipelineHooks(
         findMethod(ctrlCls, "skipToQueueItemWithId", Long::class.javaPrimitiveType!!)?.let { m ->
             hooks.add(runtime.hooks.observe(m, object : PluginObserver {
                 override fun after(call: PluginObservation) {
+                    cancelCorrection()
                     fade?.cancel()
                     SingBadgeState.onPlaybackSeekOrSkip()
                 }

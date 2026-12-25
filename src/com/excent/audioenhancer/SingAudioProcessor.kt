@@ -79,8 +79,29 @@ class SingAudioProcessor {
     private var resumeAfterDrain = false
     private var sourceEnded = false
     private var outputResamplerDrained = false
-    private var activeOwnerRef: WeakReference<Any>? = null
+    // Read on every pre-mounted passthrough buffer. Do not wait for backend
+    // setup on an idle or preloading deck just to check who owns the stream.
+    @Volatile private var activeOwnerRef: WeakReference<Any>? = null
     private var activeOwnerLastFeedMs: Long = 0L
+
+    val burstEngine: SingSeparationEngine?
+        get() = if (isEnabled && isEngineReady) aiEngine?.takeIf { it.needsBurst } else null
+
+    // Manual mic-off follows SFA. A controller seek compensates the discarded
+    // lookahead, so do not also drain those same frames as dry PCM.
+    @Synchronized
+    fun stopForUser(): Long {
+        if (!isEnabled) return 0L
+        val engine = aiEngine
+        val ms = if (engine == null || engine.bypass) 0L
+            else engine.cushionFrames * 1000L / engine.modelSampleRate
+        engine?.deactivate()
+        isEnabled = false
+        resetResampling()
+        activeOwnerRef = null
+        activeOwnerLastFeedMs = 0L
+        return ms
+    }
 
     @Volatile var totalProcessedFrames: Long = 0L
         private set
@@ -183,7 +204,6 @@ class SingAudioProcessor {
         return current == null || current === owner
     }
 
-    @Synchronized
     fun activeOwner(): Any? = activeOwnerRef?.get()
 
     @Synchronized
@@ -334,6 +354,9 @@ class SingAudioProcessor {
                 return
             }
             if (!engine.active) {
+                // Start with the selected mix. Smooth only subsequent slider changes.
+                smoothedVocal = SingConfig.clampGain(vocalVolume)
+                smoothedAccompaniment = SingConfig.clampGain(accompanimentVolume)
                 engine.activate()
                 resetResampling()
             }

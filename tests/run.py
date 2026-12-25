@@ -207,6 +207,19 @@ def verify_apk_contract(apk_path: Path, aapt2_path: Path, build=1626):
     print(f"    1626 APK contract verified: {len(required_resources)} resources, {len(expected_classes)} classes, {len(expected_methods)} methods, {len(expected_fields)} fields.")
 
 
+def sing_renderer_contract():
+    renderer = "Lcom/apple/android/music/playback/renderer/SVAudioRendererV2;"
+    audio = "Lcom/google/android/exoplayer2/audio/"
+    return ({renderer: {("render", "(JJ)V"), ("consumeDecoderOutputBuffers", "()Z"),
+                        ("consumeFromInputStream", "()V")},
+             "Lcom/apple/android/music/playback/controller/LocalMediaPlayerController;": {
+                 ("seekToPosition", "(J)V"), ("getCurrentPosition", "()J")}},
+            {renderer: {("handler", "Landroid/os/Handler;"), ("audioSink", audio + "AudioSink;"),
+                        ("inputStreamReceivedEOS", "Z"), ("reconfigurationInProgress", "Z")},
+             audio + "DefaultAudioSink;": {("playing", "Z"), ("drainingAudioProcessorIndex", "I"),
+                                           ("pendingConfiguration", audio + "DefaultAudioSink$Configuration;")}})
+
+
 def verify_1631_members(apk_path: Path):
     app = "Lcom/apple/android/music/"
     play = app + "playback/"
@@ -259,6 +272,10 @@ def verify_1631_members(apk_path: Path):
     fields[cfg] = {("isInputPcm", "Z")} | {
         (key, "I") for key in ("inputSampleRate", "outputPcmFrameSize",
                                "outputSampleRate", "outputEncoding")}
+    burst_methods, burst_fields = sing_renderer_contract()
+    for required, added in ((methods, burst_methods), (fields, burst_fields)):
+        for owner, members in added.items():
+            required.setdefault(owner, set()).update(members)
     found_methods, found_fields = {}, {}
     with zipfile.ZipFile(apk_path) as apk:
         for name in apk.namelist():
@@ -305,6 +322,12 @@ def verify_1635_sing_tablet_badge(apk_path: Path, aapt2_path: Path):
                 declared.update(dm)
                 fields.update(df)
                 parents.update(supers)
+    burst_methods, burst_fields = sing_renderer_contract()
+    methods.update(burst_methods)
+    for owner, expected in burst_fields.items():
+        missing = expected - fields.get(owner, set())
+        if missing:
+            raise AssertionError(f"1635 missing {owner} {missing}")
     for owner, expected in methods.items():
         missing = expected - declared.get(owner, set())
         if missing:
@@ -342,7 +365,7 @@ def verify_1635_sing_tablet_badge(apk_path: Path, aapt2_path: Path):
                for e in xml("constraint_player_media_controls")):
         raise AssertionError("1635 media controls missing the included progress layout")
     find(xml("player_progress_seek_bar"), "com.apple.android.music.common.views.FullWidthAlphaGradientFlexboxLayout", "id/karaoke_badge")
-    print("    1635 focused Sing tablet badge DEX and layout contract verified.")
+    print("    1635 Sing renderer, tablet badge DEX and layout contract verified.")
 
 
 def build_synthetic_1629_apk(out: Path, javac_exe: str, java_exe: str, d8_jar: Path, android_jar: Path, kotlin_jars: list[Path]):
@@ -1071,7 +1094,7 @@ def main():
             encoding="utf8",
         )
         (shim_dir / "android/os/Handler.java").write_text(
-            "package android.os;\npublic class Handler { public Handler(Looper l) {} public boolean post(Runnable r) { r.run(); return true; } public boolean postDelayed(Runnable r, long ms) { return true; } public void removeCallbacks(Runnable r) {} public void removeCallbacksAndMessages(Object token) {} }\n",
+            "package android.os;\npublic class Handler { public static java.util.Queue<Runnable> capture; public Handler(Looper l) {} public Looper getLooper() { return Looper.myLooper(); } public boolean post(Runnable r) { if (capture != null) return capture.add(r); r.run(); return true; } public boolean postDelayed(Runnable r, long ms) { if (capture != null) return capture.add(r); return true; } public void removeCallbacks(Runnable r) { if (capture != null) capture.remove(r); } public void removeCallbacksAndMessages(Object token) {} }\n",
             encoding="utf8",
         )
         (shim_dir / "android/util").mkdir()

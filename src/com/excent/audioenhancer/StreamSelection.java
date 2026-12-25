@@ -173,6 +173,17 @@ final class StreamSelection implements AutoCloseable {
         return false;
     }
 
+    boolean canCorrectSingPosition(PlaybackSession.Snapshot before) {
+        PlaybackSession.Snapshot now = snapshot();
+        if (before == null || before.sessionId != now.sessionId || now.switching || now.singStereoOnly
+                || now.isPlayingDolby() || before.item == null || now.item == null
+                || before.item.queueId != now.item.queueId) return false;
+        SpatialBadgeBridge.ExternalSpatialState se = dolbyCapability.externalSpatial();
+        if (se.active || "RESOLVING".equals(se.phase) || "STARTING".equals(se.phase)) return false;
+        String policy = spatialPolicy(now);
+        return !SpatialBadgeBridge.ATMOS.equals(policy) && !SpatialBadgeBridge.PREFER.equals(policy);
+    }
+
     String spatialPolicy(PlaybackSession.Snapshot snap) {
         if (snap.singStereoOnly) return SpatialBadgeBridge.SING;
         if (snap.nativeBypassed) return SpatialBadgeBridge.BYPASS;

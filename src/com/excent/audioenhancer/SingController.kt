@@ -336,6 +336,7 @@ internal class SingController(
     private fun handleTransition(active: Boolean) {
         if (closed || transitioning == active) return
         transitioning = active
+        if (active) pipelineHooks?.cancelCorrection()
         if (active && (separationActive || audioProcessor.isEnabled || dolbyOverrideActive)) {
             deactivateSeparationInternal("已为歌曲过渡关闭人声分离", restoreSelection = false,
                 immediateBadgeRestore = true)
@@ -356,6 +357,14 @@ internal class SingController(
         if (!enable) {
             if (!separationActive && !audioProcessor.isEnabled && !dolbyOverrideActive) {
                 return true
+            }
+            val selection = selectionSupplier()
+            val song = selection?.snapshot()
+            if (separationActive && !transitioning) {
+                pipelineHooks?.stopFromMic {
+                    !closed && !transitioning && !separationActive && selectionSupplier() === selection &&
+                        (selection == null || selection.canCorrectSingPosition(song))
+                }
             }
             deactivateSeparationInternal(reason = "已关闭人声分离", restoreSelection = true)
             return true
@@ -428,6 +437,7 @@ internal class SingController(
         lastError = ""
         audioProcessor.vocalVolume = config.vocalVolume
         audioProcessor.accompanimentVolume = config.accompanimentVolume
+        pipelineHooks?.cancelCorrection()
         separationActive = true
         val inputAtStart = audioProcessor.totalProcessedFrames
         val outputAtStart = audioProcessor.separatedFrames

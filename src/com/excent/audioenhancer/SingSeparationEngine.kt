@@ -246,6 +246,17 @@ class SingSeparationEngine(
         pacingCond.signalAll()
     }
 
+    val burstGeneration: Long get() = seekGeneration.get()
+    val needsBurst: Boolean
+        get() {
+            if (!active || bypass || endOfStreamSignaled || inWriteFrames == 0L) return false
+            val cushion = cushionFrames
+            // Once STFT publishes, its steady-state lead can stay below PRE_ROLL
+            // indefinitely. Only refill if it drops below a single model window.
+            return cushion < targetCushionFrames &&
+                (isTimeDomain || isVr3Band || !isReady || cushion < ECO_TARGET_CUSHION_FRAMES)
+        }
+
     // Start the deadline once the model has enough context, even if the input
     // ring has not yet hit its limit. A short final block is runnable at EOS.
     fun checkProgress() {

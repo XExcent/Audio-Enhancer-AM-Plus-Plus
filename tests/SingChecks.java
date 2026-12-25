@@ -1406,12 +1406,37 @@ public final class SingChecks {
           + "  public void flushAudioProcessors() {}\n"
           + "  public boolean handleBuffer(ByteBuffer buf, long ptsUs) { return true; }\n"
           + "}\n");
+        sources.put("com.apple.android.music.playback.controller.LocalMediaPlayerController", """
+            package com.apple.android.music.playback.controller;
+            public class LocalMediaPlayerController {
+                public long position = 10000, target = -1;
+                public long getCurrentPosition() { return position; }
+                public void seekToPosition(long ms) { target = ms; }
+            }
+            """);
         sources.put("com.apple.android.music.playback.renderer.SVAudioRendererV2",
             "package com.apple.android.music.playback.renderer;\n"
           + "import com.google.android.exoplayer2.audio.AudioProcessor;\n"
           + "import com.google.android.exoplayer2.audio.DefaultAudioSink;\n"
           + "public class SVAudioRendererV2 {\n"
-          + "  public final DefaultAudioSink audioSink;\n"
+          + """
+              public final DefaultAudioSink audioSink;
+              public android.os.Handler handler = new android.os.Handler(android.os.Looper.myLooper());
+              public boolean inputStreamReceivedEOS, reconfigurationInProgress;
+              public int outputs, inputs, mode;
+              public int firstSample = Integer.MIN_VALUE;
+              private boolean consumeDecoderOutputBuffers() {
+                  outputs++;
+                  if (mode != 0) return mode == 1;
+                  AudioProcessor sing = audioSink.activeAudioProcessors[0];
+                  sing.queueInput(java.nio.ByteBuffer.allocateDirect(512 * 4));
+                  java.nio.ByteBuffer result = sing.getOutput();
+                  if (firstSample == Integer.MIN_VALUE && result.hasRemaining())
+                      firstSample = result.order(java.nio.ByteOrder.LITTLE_ENDIAN).getShort();
+                  return true;
+              }
+              private void consumeFromInputStream() { inputs++; }
+            """
           + "  public SVAudioRendererV2(DefaultAudioSink sink) { this.audioSink = sink; }\n"
           + "  public AudioProcessor[] createAudioProcessors() { return audioSink.toIntPcmAvailableAudioProcessors; }\n"
           + "  public void onPositionReset(long positionUs, boolean joining) {}\n"
@@ -1562,7 +1587,7 @@ public final class SingChecks {
                 sinkCls.getField("outputBuffers").set(sink, new ByteBuffer[]{outstanding});
                 proc.setEnabled(false);
                 observers.get(setup).after(setupCall);
-                check(sinkCls.getField("activeAudioProcessors").get(sink) == initArr, "disabled leaves sink untouched");
+                check(sinkCls.getField("activeAudioProcessors").get(sink) == initArr, "even pre-mount never replaces an outstanding processor buffer");
                 proc.setEnabled(true);
                 observers.get(handle).before(feed);
                 check(sinkCls.getField("activeAudioProcessors").get(sink) == initArr, "wait for outstanding writes");
@@ -1595,11 +1620,8 @@ public final class SingChecks {
                 sinkCls.getField("configuration").set(sink, direct);
                 sinkCls.getField("activeAudioProcessors").set(sink, initArr);
                 sinkCls.getField("outputBuffers").set(sink, new ByteBuffer[]{ByteBuffer.allocate(0)});
-                sinkCls.getField("playing").setBoolean(sink, false);
-                observers.get(setup).after(setupCall);
-                check(sinkCls.getField("activeAudioProcessors").get(sink) == initArr, "no processing on preload");
-                sinkCls.getField("playing").setBoolean(sink, true);
                 cfgCls.getField("isInputPcm").setBoolean(direct, false);
+                observers.get(setup).after(setupCall);
                 hooks.beginInputCheck();
                 observers.get(handle).before(feed);
                 check(sinkCls.getField("configuration").get(sink) == direct, "compressed passthrough untouched");
@@ -1610,7 +1632,8 @@ public final class SingChecks {
                 check(hooks.inputDiagnostic().contains("6 声道") && sinkCls.getField("configuration").get(sink) == direct,
                         "diagnose confirmed multichannel PCM only");
                 cfgCls.getField("outputPcmFrameSize").setInt(direct, 8);
-                observers.get(handle).before(feed);
+                proc.setEnabled(false);
+                observers.get(setup).after(setupCall);
                 Object replacement = sinkCls.getField("configuration").get(sink);
                 Object[] floatChain = (Object[]) sinkCls.getField("activeAudioProcessors").get(sink);
                 check(replacement != direct && cfgCls.getField("processingEnabled").getBoolean(replacement)
@@ -1620,6 +1643,12 @@ public final class SingChecks {
                       && sinkCls.getField("pendingConfiguration").get(sink) == pending,
                       "float skips stale integer chain, keeps pending configuration");
 
+                ByteBuffer bits = ByteBuffer.allocateDirect(16).putLong(0x7fc00000ff800000L).putLong(0xabcdef0123456789L).flip();
+                ByteBuffer expectedBits = bits.duplicate();
+                apCls.getMethod("queueInput", ByteBuffer.class).invoke(floatChain[0], bits);
+                check(expectedBits.equals(apCls.getMethod("getOutput").invoke(floatChain[0])),
+                        "pre-mounted direct float passes every bit unchanged while mic is off");
+                proc.setEnabled(true);
                 // On a full AudioTrack, handleBuffer can accept every input while the last
                 // processor's output still has a partial nonblocking write in progress.
                 for (boolean autoMix : new boolean[]{false, true}) {
@@ -1670,6 +1699,7 @@ public final class SingChecks {
                     proc.detachBackend();
                     proc.setEnabled(true);
                 }
+                testPremountAndBurst(proc, hooks, testLoader, observers, apCls, sinkCls, cfgCls, rendererCls, eq);
             } finally {
                 proc.release();
                 hooks.close();
@@ -1677,6 +1707,191 @@ public final class SingChecks {
             check(observers.isEmpty(), "SingPipelineHooks.close unregisters all recorded observers");
         } finally {
             deleteRecursively(tmpDir);
+        }
+    }
+
+    private static void testPremountAndBurst(SingAudioProcessor proc, SingPipelineHooks hooks,
+            ClassLoader loader, Map<Executable, PluginObserver> observers, Class<?> ap, Class<?> sinkType,
+            Class<?> cfgType, Class<?> rendererType, Object eq) throws Throwable {
+        Method setup = sinkType.getMethod("setupAudioProcessors");
+        Method handle = sinkType.getMethod("handleBuffer", ByteBuffer.class, long.class);
+        Method render = rendererType.getMethod("render", long.class, long.class);
+        Method queue = ap.getMethod("queueInput", ByteBuffer.class);
+        Method pop = ap.getMethod("getOutput");
+        proc.setEnabled(false);
+        proc.attachBackend(new TestBackend(false));
+        Object initial = Array.newInstance(ap, 1);
+        Array.set(initial, 0, eq);
+        Object sink = sinkType.getConstructor(initial.getClass()).newInstance(initial);
+        Object cfg = cfgType.getConstructor().newInstance();
+        cfgType.getField("outputSampleRate").setInt(cfg, 44100);
+        cfgType.getField("outputEncoding").setInt(cfg, 2);
+        cfgType.getField("outputPcmFrameSize").setInt(cfg, 4);
+        sinkType.getField("playing").setBoolean(sink, false);
+        sinkType.getField("configuration").set(sink, cfg);
+        sinkType.getField("activeAudioProcessors").set(sink, initial);
+        sinkType.getField("outputBuffers").set(sink, new ByteBuffer[]{ByteBuffer.allocate(0)});
+        observers.get(setup).after(new PluginObservation(setup, sink, new Object[0], null, null));
+        Object[] chain = (Object[]) sinkType.getField("activeAudioProcessors").get(sink);
+        check(chain.length == 2 && chain[1] == eq, "pre-mount before AutoMix at setup, mic off and not playing");
+        Object sing = chain[0];
+        long frames = proc.getTotalProcessedFrames();
+        for (boolean enabled : new boolean[]{false, true}) {
+            proc.setEnabled(enabled);
+            ByteBuffer pcm = ByteBuffer.allocateDirect(8).putLong(0x00fefa1199abcdL).flip();
+            ByteBuffer expected = pcm.duplicate();
+            queue.invoke(sing, pcm);
+            check(expected.equals(pop.invoke(sing)) && proc.activeOwner() == null
+                    && proc.getTotalProcessedFrames() == frames, "preload cannot feed model");
+        }
+        proc.setEnabled(false);
+        sinkType.getField("playing").setBoolean(sink, true);
+        var feed = new PluginObservation(handle, sink, new Object[]{ByteBuffer.allocateDirect(4), 0L}, null, null);
+        observers.get(handle).before(feed);
+        ByteBuffer dry = ByteBuffer.allocateDirect(8).putLong(123L).flip();
+        ByteBuffer expectedDry = dry.duplicate();
+        queue.invoke(sing, dry);
+        check(expectedDry.equals(pop.invoke(sing)) && proc.getTotalProcessedFrames() == frames,
+                "playing with mic off uses exact bypass");
+        // Simulate a long-lived partial write and an input being retried.
+        ByteBuffer partial = ByteBuffer.allocateDirect(48).position(8);
+        sinkType.getField("outputBuffer").set(sink, partial);
+        sinkType.getField("inputBuffer").set(sink, ByteBuffer.allocateDirect(32));
+        proc.setEnabled(true);
+        hooks.beginInputCheck();
+        observers.get(handle).before(feed);
+        queue.invoke(sing, ByteBuffer.allocateDirect(64));
+        check(sinkType.getField("activeAudioProcessors").get(sink) == chain && partial.position() == 8
+                && proc.getTotalProcessedFrames() == frames + 16 && proc.activeOwner() == sing,
+                "mic takes first new PCM without waiting for an empty sink or rebuilding");
+        check(!((ByteBuffer) pop.invoke(sing)).hasRemaining(), "no dry PCM while priming");
+        sinkType.getField("inputBuffer").set(sink, null);
+        sinkType.getField("outputBuffer").set(sink, null);
+
+        Class<?> ctrl = loader.loadClass("com.apple.android.music.playback.controller.LocalMediaPlayerController");
+        Constructor<?> ctor = ctrl.getConstructor();
+        Object controller = ctor.newInstance();
+        observers.get(ctor).after(new PluginObservation(ctor, controller, new Object[0], null, null));
+        Object renderer = rendererType.getConstructor(sinkType).newInstance(sink);
+        var tick = new PluginObservation(render, renderer, new Object[]{0L, 0L}, null, null);
+        var driver = observers.get(render);
+        check(driver != null, "renderer burst observer installed");
+        var capture = android.os.Handler.class.getField("capture");
+        var tasks = new ArrayDeque<Runnable>();
+        capture.set(null, tasks);
+        try {
+            for (String flag : List.of("inputStreamReceivedEOS", "reconfigurationInProgress")) {
+                rendererType.getField(flag).setBoolean(renderer, true);
+                driver.after(tick);
+                check(tasks.isEmpty(), "no burst during " + flag);
+                rendererType.getField(flag).setBoolean(renderer, false);
+            }
+            driver.after(tick);
+            driver.after(tick);
+            check(tasks.size() == 1 && rendererType.getField("outputs").getInt(renderer) == 0,
+                    "one deferred startup pump, no blocking inside render");
+            tasks.remove().run();
+            check(rendererType.getField("outputs").getInt(renderer) == 32 &&
+                    rendererType.getField("inputs").getInt(renderer) == 32 && tasks.size() == 1,
+                    "burst yields to native decoder after 32 steps");
+            check(proc.getTotalProcessedFrames() == frames + 16 + 32 * 512, "burst feeds the owning proxy");
+            rendererType.getField("mode").setInt(renderer, 1);
+            tasks.remove().run();
+            check(tasks.isEmpty() && rendererType.getField("outputs").getInt(renderer) == 33,
+                    "backpressure stops retry without busy looping");
+            driver.after(tick);
+            Runnable stale = tasks.remove();
+            hooks.stopFromMic(() -> true);
+            stale.run();
+            check(rendererType.getField("outputs").getInt(renderer) == 33 && tasks.size() == 1,
+                    "mic-off cancels decoding, schedules only the cushion correction");
+            ctrl.getField("position").setLong(controller, 10120L);
+            tasks.remove().run();
+            check(ctrl.getField("target").getLong(controller) == 10120L - ((16400L * 1000 / 44100) - 240),
+                    "SFA delay compensation after advancing playback");
+
+            for (int n : new int[]{10584, 10630, 16000}) {
+                ctrl.getField("target").setLong(controller, -1L);
+                ctrl.getField("position").setLong(controller, 10000L);
+                proc.setEnabled(true);
+                ByteBuffer input = ByteBuffer.allocateDirect(n * 4);
+                for (int i = 0; i < 2; i++) queue.invoke(sing, input);
+                check(!input.hasRemaining(), "exact cushion input");
+                hooks.stopFromMic(() -> true);
+                if (n == 10584) {
+                    check(tasks.isEmpty(), "240 ms does not seek");
+                } else {
+                    check(tasks.size() == 1, "over 240 ms schedules a single correction");
+                    tasks.remove().run();
+                    check(ctrl.getField("target").getLong(controller) == (n == 10630 ? 9999L : 9700L),
+                            "SFA target for small delay or stationary clock");
+                }
+            }
+            for (int cause = 0; cause < 3; cause++) {
+                ctrl.getField("target").setLong(controller, -1L);
+                proc.setEnabled(true);
+                queue.invoke(sing, ByteBuffer.allocateDirect(8192 * 4));
+                queue.invoke(sing, ByteBuffer.allocateDirect(8192 * 4));
+                boolean sameTrack = cause != 0;
+                hooks.stopFromMic(() -> sameTrack);
+                Runnable correction = tasks.remove();
+                if (cause == 1) proc.setEnabled(true);
+                if (cause == 2) {
+                    Method seek = ctrl.getMethod("seekToPosition", long.class);
+                    observers.get(seek).after(new PluginObservation(seek, controller, new Object[]{55L}, null, null));
+                }
+                correction.run();
+                check(ctrl.getField("target").getLong(controller) == -1L,
+                        "track change, reopen or user seek cancels stale correction");
+            }
+            proc.setEnabled(true);
+            queue.invoke(sing, ByteBuffer.allocateDirect(64));
+            driver.after(tick);
+            Runnable beforeFlush = tasks.remove();
+            ap.getMethod("flush").invoke(sing);
+            queue.invoke(sing, ByteBuffer.allocateDirect(64));
+            beforeFlush.run();
+            check(rendererType.getField("outputs").getInt(renderer) == 33, "seek retires old pump even on same sink");
+            driver.after(tick);
+            Runnable beforePause = tasks.remove();
+            sinkType.getField("playing").setBoolean(sink, false);
+            beforePause.run();
+            check(rendererType.getField("outputs").getInt(renderer) == 33, "pause cancels queued decoder work");
+            sinkType.getField("playing").setBoolean(sink, true);
+
+            // A known synthetic vocal stem (0.125) subtracted from silence must
+            // produce -4096 on the very first PCM16 sample, never a dry prefix.
+            proc.setVocalVolume(0f);
+            proc.setAccompanimentVolume(1f);
+            ap.getMethod("flush").invoke(sing);
+            queue.invoke(sing, ByteBuffer.allocateDirect(64));
+            rendererType.getField("mode").setInt(renderer, 0);
+            int baseline = rendererType.getField("outputs").getInt(renderer);
+            long separated = proc.getSeparatedFrames();
+            long deadline = System.nanoTime() + 3_000_000_000L;
+            Method normalOutput = rendererType.getDeclaredMethod("consumeDecoderOutputBuffers");
+            normalOutput.setAccessible(true);
+            while (proc.getSeparatedFrames() == separated && System.nanoTime() < deadline) {
+                if (!tasks.isEmpty()) tasks.remove().run();
+                else {
+                    driver.after(tick);
+                    if (tasks.isEmpty() && proc.getBurstEngine() == null) normalOutput.invoke(renderer);
+                }
+                Thread.sleep(1);
+            }
+            check(rendererType.getField("outputs").getInt(renderer) - baseline >= 40,
+                    "burst covers lookahead and first 4096-frame output block");
+            check(proc.getSeparatedFrames() > separated && rendererType.getField("firstSample").getInt(renderer) == -4096,
+                    "first emitted PCM comes from inference with the selected vocal gain");
+            check(ctrl.getField("target").getLong(controller) == -1L, "mic-on never calls seekToPosition");
+            proc.stopForUser();
+            while (!tasks.isEmpty()) tasks.remove().run();
+            int stopped = rendererType.getField("outputs").getInt(renderer);
+            driver.after(tick);
+            check(tasks.isEmpty() && rendererType.getField("outputs").getInt(renderer) == stopped,
+                    "no decoder work after mic-off");
+        } finally {
+            capture.set(null, null);
         }
     }
 
