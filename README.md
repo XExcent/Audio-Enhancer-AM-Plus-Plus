@@ -77,6 +77,7 @@ SE 1.4.1 仍可使用原有徽标联动。SE 接管时，即使 AE 的音质菜�
 - **音轨提示**会在切歌或切换音轨时短暂显示音质和音频规格。关闭后仍会显示设置保存反馈和播放错误。
 - **操作时保持播放控件显示**会在原生或 tcrrry 翻译菜单打开、按住或拖动 Sing 滑块期间暂停自动隐藏。菜单关闭或手指松开后，从头计算原有的隐藏时间。仍可手动收起面板。
 - **USB 独占直出（UAC 1.0 / 2.0）** 使用 [NeriPlayer](https://github.com/cwuom/NeriPlayer) 的 USB 后端，直接接管已授权的 USB DAC（支持 Root 及免 Root 嵌入版 AM++，Android 8.0+），绕过 Android SRC，并支持硬件 Feature Unit 音量直控；首次使用时请在「音频输出」内授予 USB 设备访问权限（若未自动弹窗可点击「USB DAC 授权与设备重检」）。
+- 切到后台或息屏后，USB 独占会自动增加缓冲。若显示“等待播放器提供音频”，请先检查歌曲是否仍在播放。新音频到达后会自动恢复。若提示无法确认播放进度或队列异常，请重新播放。
 - **USB 独占音量**可在独占播放时调节。页面会显示联动状态。联动时，拖动滑块会改变对应输出的系统媒体音量。显示「未与系统联动」时，滑块只控制当前 USB 设备。
 - 独占模式下，预加载音轨会等待当前音轨释放 DAC，AutoMix 过渡可能出现短暂间隔。若无法确认采样率或 USB 速度，插件会回退到系统输出。关闭「DAC 硬件音量直控」或无法验证硬件音量时，插件会使用软件音量。软件衰减会改变 PCM 样本，无法保持逐比特输出。
 - **逐比特输出（Bit-perfect · 实验性）** 继续保留在「音频输出」内，依赖 Android 14+ 系统 HAL 开放支持，开启「USB 独占直出」后将优先由 USB 独占接管；遇到无声或音量异常时请关闭实验性选项或改用 USB 独占。
@@ -91,7 +92,7 @@ SE 1.4.1 仍可使用原有徽标联动。SE 接管时，即使 AE 的音质菜�
 | Apple Music 7.1.0-beta（1629） | 使用模拟宿主测试混淆类名及结构变化 |
 | AM++ 1.7.4 独立版、嵌入版 | 核对插件引用的类型、方法和字段 |
 
-1.6.1 已通过 2,389 项本地检查（含 525 项 Sing 检查和 53 项模拟 USB DAC 交接检查）、Apple Music 1631 契约检查、1635 唱歌模式渲染器接口和平板徽标布局检查、AM++ 1.7.4 ABI 校验及插件包校验。**SE 联动、Sing 手势与分离效果、USB 切歌同步和 DAC 双向交接仍需真机验证。** 反馈问题时，请附上 Apple Music 构建号、AM++ 版本、Android 版本、设备型号和复现步骤。涉及 USB 切歌时，请注明 DAC 型号、切歌前后的采样率，以及声音和歌词哪边更慢。涉及 Sing 时请附上完整提示、模型版本和实际引擎。
+1.6.2 已通过 2,417 项本地检查（含 525 项 Sing 检查和 77 项模拟 USB DAC 检查）、Apple Music 1631 契约检查、1635 唱歌模式渲染器接口和平板徽标布局检查、AM++ 1.7.4 ABI 校验及插件包校验。**SE 联动、Sing 手势与分离效果、USB 后台长时间播放、切歌同步和 DAC 双向交接仍需真机验证。** 反馈问题时，请附上 Apple Music 构建号、AM++ 版本、Android 版本、设备型号和复现步骤。涉及 USB 切歌时，请注明 DAC 型号、切歌前后的采样率，以及声音和歌词哪边更慢。涉及 Sing 时请附上完整提示、模型版本和实际引擎。
 
 ## 本地构建与验证
 
@@ -100,7 +101,7 @@ Windows 环境需要 JDK 21、Python 3、Android SDK 的 `platforms/android-37.0
 ```powershell
 $cache = Join-Path $HOME '.gradle/caches/modules-2/files-2.1'
 python build.py --sdk $env:ANDROID_HOME --gradle-cache $cache --output-dir build/dist
-python tests/run.py --sdk $env:ANDROID_HOME --gradle-cache $cache --plugin-zip build/dist/AudioEnhancer-1.6.1.zip
+python tests/run.py --sdk $env:ANDROID_HOME --gradle-cache $cache --plugin-zip build/dist/AudioEnhancer-1.6.2.zip
 ```
 
 可向测试命令追加以下参数。未提供 APK 时会跳过对应的实包检查。

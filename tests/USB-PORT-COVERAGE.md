@@ -11,6 +11,7 @@ checks when updating the NeriPlayer snapshot:
 | Host-side strict PCM negotiation, rejection of malformed/coherency-conflicting runtime telemetry, closing an I/O gate while writers are in flight | `NeriPolicyChecks` |
 | DAC rate diagnostic scope: per-clock range exclusion, UAC1 descriptor evidence, ambiguous control failures, candidate retries and per-track reset | `NeriPolicyChecks` with synthetic native error strings |
 | Renderer short writes, bounded backpressure, Java intake accounting vs playback progress, pause/flush/release generation semantics, first-write gain order and fail-silent transition | `tests/neri_session/NeriSessionChecks.java`, using a fake JNI implementation only on the isolated suite classpath |
+| Foreground and background PCM limits, competing writers and USB service calls, automatic starvation recovery, bounded stall recovery and rejection of missing replay frames | `tests/usb_handoff/UsbHandoffChecks.java` exercises the serial control lane and advances monitoring deadlines against a simulated DAC |
 | SDK v2 plugin ZIP, both ABIs, 16 KiB ELF alignment, exported JNI entry points, DEX descriptors and bundled licenses | `python tests/run.py --plugin-zip <test-build.zip>` (pass a new build explicitly) |
 
 Only Android hardware tests exercise USB authorization, physical endpoints,

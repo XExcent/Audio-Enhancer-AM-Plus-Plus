@@ -1,6 +1,9 @@
 package com.excent.audioenhancer
 
 import android.media.AudioFormat
+import moe.ouom.neriplayer.core.player.policy.usb.usbExclusiveRunningQueueTargetMs
+import moe.ouom.neriplayer.data.model.settings.usb.DEFAULT_USB_EXCLUSIVE_BACKGROUND_BUFFER_MS
+import moe.ouom.neriplayer.data.model.settings.usb.DEFAULT_USB_EXCLUSIVE_FOREGROUND_BUFFER_MS
 import moe.ouom.neriplayer.core.player.policy.usb.UsbExclusiveRecoveryActionPolicy
 import moe.ouom.neriplayer.core.player.policy.usb.UsbExclusiveSameHandleRecoveryPolicy
 import moe.ouom.neriplayer.core.player.policy.usb.usbExclusiveTransferWindowDurationMs
@@ -150,6 +153,12 @@ internal object NeriPolicy {
             return if (actionPolicy.completeAcknowledgement(decision, ack)) decision.routeAction.name else "None"
         }
     }
+
+    const val FOREGROUND_MS = DEFAULT_USB_EXCLUSIVE_FOREGROUND_BUFFER_MS
+    const val BACKGROUND_MS = DEFAULT_USB_EXCLUSIVE_BACKGROUND_BUFFER_MS
+
+    @JvmStatic
+    fun backgroundQueueMs(): Int = usbExclusiveRunningQueueTargetMs(BACKGROUND_MS).toInt()
 
     @JvmStatic
     @JvmOverloads

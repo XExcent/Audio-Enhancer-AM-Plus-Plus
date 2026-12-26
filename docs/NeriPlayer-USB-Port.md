@@ -78,6 +78,32 @@ recipient's ability to modify and relink the combined work and debug those
 changes. Review the licenses of the actual delivered artifacts, not unrelated
 parts of the upstream player.
 
+## Background playback and diagnostics
+
+AE reserves the NeriPlayer background ring (1,500 ms by default) when it opens
+a DAC. The foreground target follows the existing setting (250 ms by default).
+With no visible activity or with the display off, the target becomes 750 ms.
+A background underrun raises it to 1,500 ms for that stream. Returning to
+the foreground lets excess PCM play out normally. These are limits on the
+ring, separate from packets already submitted to USB. They do not predict
+the actual latency of a device.
+
+When the confirmed head catches up with all accepted frames and the driver
+keeps reporting new underruns, AE reports `USB waiting for PCM`. It can pause
+an empty transport and prime it from the next write. A stalled head with
+outstanding frames instead gets one same-handle retry after three seconds,
+subject to queue accounting, permission and volume checks. Native terminal
+errors still follow the driver's recovery policy. A mismatched queue stops
+the stream. Neither recovery path forwards unconsumed data to Android.
+
+For lag reports, compare the same offline track and DAC with the screen
+on, with another app in front and with the screen off. Record AE's
+`USB PCM target`, `USB waiting for PCM`, `USB PCM resumed` and
+`USB stalled` events alongside playback position, host UI frame times
+and the driver's `NeriUsbExclusive` events. Compare debugging disabled,
+enabled with no client, and active wireless logging separately. Keep the
+app, audio format, device temperature and power settings comparable.
+
 ## Device verification still required
 
 Run the upstream host suite with `python tests/neri/run.py --lab` (JDK's

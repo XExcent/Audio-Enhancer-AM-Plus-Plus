@@ -107,7 +107,7 @@ public final class NeriSessionChecks {
         check(s.write(ByteBuffer.allocateDirect(4), 4, false) == 4 && JNI.lastGain == .25f,
                 "first write has confirmed software attenuation");
         JNI.calls.clear();
-        s.playerGain(Float.NaN);
+        check(!s.playerGain(Float.NaN), "attenuated path mutes without redundant UI updates");
         check(JNI.calls.equals(List.of("mute:true", "exact:false", "gain:0.0", "mute:false")),
                 "nonfinite gain fails silent; never unmute");
         check(s.write(ByteBuffer.allocateDirect(4), 4, false) == 4 && JNI.lastGain == 0f,
@@ -123,6 +123,12 @@ public final class NeriSessionChecks {
     }
 
     private static void liveGain() {
+        var exact = ready(AudioFormat.ENCODING_PCM_16BIT);
+        check(exact.applySystemGain(1f, true) && !exact.playerGain(1f), "no change to exact gain");
+        check(exact.playerGain(.75f) && exact.processed, "first attenuation publishes fidelity change");
+        JNI.calls.clear();
+        check(!exact.playerGain(.5f) && JNI.calls.equals(List.of("gain:0.5")),
+                "fade updates still reach native gain without UI or USB queries");
         var s = ready(AudioFormat.ENCODING_PCM_FLOAT);
         check(s.applySystemGain(1f, true), "start guarded at verified hardware gain");
         JNI.calls.clear();

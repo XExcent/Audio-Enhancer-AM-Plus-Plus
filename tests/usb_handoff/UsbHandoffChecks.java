@@ -96,6 +96,13 @@ public final class UsbHandoffChecks {
         ByteBuffer pending = ByteBuffer.allocateDirect(1536 * 8);
         check(b.stream == null && send(b, pending) == 0 && pending.position() == 0
                 && !a.stream.retiring && a.stream.playing && usb.opens == 3, "playing holder refuses takeover");
+        sync();
+        int lists = app.usb.enumerations, permissions = app.usb.permissionChecks;
+        for (int i = 0; i < 250; i++) {
+            if (send(b, pending) != 0) throw new AssertionError("busy session consumed PCM");
+        }
+        check(app.usb.enumerations == lists && app.usb.permissionChecks == permissions && pending.position() == 0,
+                "250 busy writes perform zero USB service queries");
         output.pauseSession(a);
         int written = send(b, pending);
         check(a.stream.retiring && b.stream != null, "first retry after async pause reserves DAC");
@@ -149,6 +156,115 @@ public final class UsbHandoffChecks {
         output.releaseSession(track, true);
         sync();
         usb.limitFrames = Integer.MAX_VALUE;
+    }
+
+    private static void visibility(boolean foreground) throws Exception {
+        var callback = field(devices, "lifecycle").get(devices);
+        field(devices, "trackingVisibility").setBoolean(devices, true);
+        callback.getClass().getMethod(foreground ? "onActivityResumed" : "onActivityStopped",
+                android.app.Activity.class).invoke(callback, new Object[]{null});
+        field(devices, "trackingVisibility").setBoolean(devices, false);
+        sync();
+    }
+
+    private static void backgroundBuffer() throws Exception {
+        var usb = INSTANCE;
+        visibility(true);
+        var a = new VirtualSession(48000, 2, 4, 48000);
+        play(a);
+        var stream = a.stream;
+        int opens = usb.opens, flushes = usb.flushes;
+        check(usb.bufferMs == 1500 && stream.queueTargetMs == 250, "full reserve, foreground target");
+        ByteBuffer data = ByteBuffer.allocateDirect(48000 * 8);
+        for (int i = 0; i < 3; i++) send(a, data);
+        check(data.position() == 12000 * 8 && usb.queued == 12000, "foreground applies backpressure");
+        visibility(false);
+        Thread.sleep(4);
+        check(stream.queueTargetMs == 750, "upstream background queue target");
+        for (int i = 0; i < 5; i++) send(a, data);
+        check(usb.queued == 36000 && data.position() == 36000 * 8, "background absorbs longer producer gaps");
+        visibility(true);
+        check(send(a, data) == 0 && usb.queued == 36000 && a.stream == stream && usb.opens == opens
+                && usb.flushes == flushes, "foreground drains excess naturally without losing PCM");
+        usb.completed = 30000;
+        usb.queued -= 30000;
+        Thread.sleep(4);
+        check(send(a, data) == 6000 * 8 && usb.queued == 12000, "only newly freed room is used");
+        output.releaseSession(a, true);
+        sync();
+    }
+
+    // Use the actual control lane with a simulated DAC. Advance only the
+    // monitor deadline, so the tests do not sleep through repeated timeouts.
+    private static void sample(UsbAudioDeviceController.ActiveStream s, boolean dry) throws Exception {
+        var method = UsbAudioDeviceController.class.getDeclaredMethod("sample", s.getClass());
+        method.setAccessible(true);
+        lane.submit(() -> {
+            if (dry) {
+                INSTANCE.underrunBytes += 4096;
+                s.emptySinceNs = System.nanoTime() - 1_000_000_000L;
+            } else {
+                s.lastProgressNs = System.nanoTime() - 4_000_000_000L;
+            }
+            method.invoke(devices, s);
+            return true;
+        }).get(3, TimeUnit.SECONDS);
+        sync();
+    }
+
+    private static void recoverInput() throws Exception {
+        visibility(false);
+        var usb = INSTANCE;
+        var a = new VirtualSession(44100, 2, 2, 8192);
+        play(a);
+        var s = a.stream;
+        send(a, ByteBuffer.allocateDirect(4096));
+        await(() -> s.started, "first packet");
+        usb.queued = 0;
+        usb.completed = 1024;
+        sample(s, false);
+        int opens = usb.opens, pauses = usb.pauses;
+        sample(s, true);
+        check(s.waitingForInput && !s.failed && s.gate.isOpen() && usb.pauses == pauses + 1
+                && output.status().message.contains("等待播放器提供音频"), "starved transport waits with no zero traffic");
+        check(s.queueTargetMs == 1500 && output.status().active && a.headFrames() == 1024,
+                "underrun expands reserve without disconnect or clock reset");
+        check(send(a, ByteBuffer.allocateDirect(4096)) == 4096, "new PCM accepted once");
+        await(() -> s.started, "new input automatically restarts");
+        usb.completed = 2048;
+        usb.queued = 0;
+        sample(s, false);
+        check(!s.waitingForInput && a.headFrames() == 2048 && usb.opens == opens && usb.pcm.size() == 8192,
+                "same handle returns to normal, no duplicate frames");
+        output.releaseSession(a, true);
+        sync();
+    }
+
+    private static void recoverTransport(boolean corrupt) throws Exception {
+        var usb = INSTANCE;
+        var a = new VirtualSession(44100, 2, 2, 8192);
+        play(a);
+        var s = a.stream;
+        send(a, ByteBuffer.allocateDirect(4096));
+        await(() -> s.started, "transport started");
+        int opens = usb.opens, plays = usb.plays, pauses = usb.pauses;
+        usb.dropOnPause = corrupt;
+        sample(s, false);
+        usb.dropOnPause = false;
+        if (!corrupt) {
+            check(!s.failed && s.started && s.gate.isOpen() && usb.queued == 1024
+                    && usb.plays == plays + 1 && usb.pauses == pauses + 1 && usb.opens == opens
+                    && usb.pcm.size() == 4096 && usb.level <= .2f, "stall preserves queued data and safe gain");
+            sample(s, false);
+            check(usb.plays == plays + 1, "persistent stall exhausts retry budget");
+        } else {
+            check(usb.plays == plays, "never restart unaccounted queue");
+        }
+        var pending = ByteBuffer.allocateDirect(4096);
+        check(s.failed && send(a, pending) == -6 && pending.position() == 0 && !a.fallbackToAndroid,
+                "transport failure cannot leak PCM or silently drop the next write");
+        output.releaseSession(a, true);
+        sync();
     }
 
     private static void rejectUnsafeTransfers() throws Exception {
@@ -226,12 +342,16 @@ public final class UsbHandoffChecks {
                 handoff();
                 prefill(48000, 4, 8);
                 prefill(44100, 2, 4);
+                backgroundBuffer();
+                recoverInput();
                 check(!lostRoute.get(), "no false disconnect published during handoffs or priming");
             }
             output.setEnabled(false);
             check(!output.status().active, "disabled exclusive output");
             field(output, "enabled").setBoolean(output, true);
             ((AtomicBoolean) field(devices, "disabled").get(devices)).set(false);
+            recoverTransport(false);
+            recoverTransport(true);
             rejectUnsafeTransfers();
             disconnect();
             System.out.println("UsbHandoffChecks: " + checks + " passed");

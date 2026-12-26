@@ -536,7 +536,7 @@ final class UsbExclusiveOutput implements UsbOutput {
                     float gain = arg instanceof Float ? NeriSession.clampGain((Float) arg) : 0f;
                     s.gain = gain;
                     UsbAudioDeviceController.ActiveStream stream = s.stream;
-                    if (stream != null) { stream.playerGain(gain); devices.notifyStateChanged(); }
+                    if (stream != null && stream.playerGain(gain)) devices.notifyStateChanged();
                     return AudioTrack.SUCCESS;
                 }));
 
@@ -551,7 +551,7 @@ final class UsbExclusiveOutput implements UsbOutput {
                     float gain = NeriSession.clampGain(Math.min(left, right));
                     s.gain = gain;
                     UsbAudioDeviceController.ActiveStream stream = s.stream;
-                    if (stream != null) { stream.playerGain(gain); devices.notifyStateChanged(); }
+                    if (stream != null && stream.playerGain(gain)) devices.notifyStateChanged();
                     return AudioTrack.SUCCESS;
                 }));
 
@@ -723,6 +723,12 @@ final class UsbExclusiveOutput implements UsbOutput {
                 s.handoff = true;
             }
             if (s.playState != AudioTrack.PLAYSTATE_PLAYING) return null;
+            // A competing deck can retry every few milliseconds. No Binder
+            // queries or exception allocation until the owner actually pauses.
+            if (devices.busy()) {
+                s.handoff = true;
+                return null;
+            }
             UsbAudioDeviceController.ActiveStream opened;
             try {
                 opened = devices.openStream(s.sampleRate, s.channels, s.encoding, config);
@@ -767,13 +773,15 @@ final class UsbExclusiveOutput implements UsbOutput {
             String underrunNote = stream.underruns() > 0 ? " · 欠载 " + stream.underruns() : "";
             boolean active = stream.ready && stream.started && stream.transferred && stream.playing;
             String prefix = playing.playState == AudioTrack.PLAYSTATE_PAUSED ? "独占已暂停 · "
+                    : stream.waitingForInput ? "等待播放器提供音频 · "
                     : active ? "独占直出中 · " : "正在准备 USB 独占 · ";
             String path = !active ? "" : " · 已绕过 Android SRC"
                     + fidelityLabel(spatialRendering, stream.perfect && !stream.processed);
             String format = stream.ready ? " (UAC " + stream.uacVersion + ".0) · "
                     + stream.sampleRate + " Hz / " + stream.targetBits + "-bit" : "";
             observers.publish(new UsbOutput.Status(true, prefix + stream.deviceName + format + path
-                    + volNote + underrunNote, volume, true));
+                    + volNote + underrunNote + (stream.queueTargetMs > stream.durationMs
+                    ? " · 后台缓冲 " + stream.queueTargetMs + " ms" : ""), volume, true));
             return;
         }
 

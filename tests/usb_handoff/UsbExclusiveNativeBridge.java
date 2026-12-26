@@ -13,6 +13,9 @@ public final class UsbExclusiveNativeBridge {
     public volatile int limitFrames = Integer.MAX_VALUE;
     public volatile boolean stall, rejectFormat, loaded = true;
     public volatile float level;
+    public volatile long underrunBytes;
+    public volatile int bufferMs, plays;
+    public volatile boolean dropOnPause;
     private int bits, slot, frameBytes;
 
     public boolean ensureLoaded() { return loaded; }
@@ -33,6 +36,7 @@ public final class UsbExclusiveNativeBridge {
     }
     private void clear() {
         completed = queued = writes = maxRequest = 0;
+        underrunBytes = 0;
         pcm.reset();
     }
     public String runtimeReport(long h) {
@@ -41,19 +45,23 @@ public final class UsbExclusiveNativeBridge {
                 + "recommendedAction=None actionOwner=None nativeStreamGeneration=2 candidateId=2 recoveryEpoch=0 actionGeneration=2 actionId=0 "
                 + "transportRunning=true feedbackReady=true realPcmReleased=true canAcceptPcm=true "
                 + "playbackReady=true feedbackReusable=true terminalFailure=false actionLatched=false "
-                + "transportFailed=false deviceOnline=true running=true playerUnderrunBytes=0 "
-                + "uacVersion=2.0 rateControl=active_alt_get_cur_verified pcmCapacityBytes=" + rate * 2 * slot / 10
+                + "transportFailed=false deviceOnline=true running=true playerUnderrunBytes=" + underrunBytes + " "
+                + "uacVersion=2.0 rateControl=active_alt_get_cur_verified pcmLevel=" + queued * 2 * slot + "/" + rate * 2L * slot * bufferMs / 1000
                 + " sampleRate=" + rate + " negotiatedRate=" + rate + " channels=2 bits=" + bits + " subslotBytes=" + slot;
     }
     public boolean hasHardwareVolume(long h) { check(h); return false; }
     public boolean setPlayerFocusMuted(long h, boolean muted) { check(h); return true; }
     public boolean setPlayerBitPerfect(long h, boolean exact) { check(h); return true; }
     public boolean setPlayerVolume(long h, float value) { check(h); level = value; return true; }
-    public boolean configurePlayerBufferDuration(long h, int ms) { check(h); return true; }
+    public boolean configurePlayerBufferDuration(long h, int ms) { check(h); bufferMs = ms; return true; }
+    public Long playerPcmFreeBytes(long h) {
+        check(h);
+        return (rate * (long) bufferMs / 1000 - queued) * 2 * slot;
+    }
     public boolean configurePlayerTransferWindow(long h, int ms) { check(h); return true; }
     public boolean preparePlayerPcm(long h, int hz, int channels, int encoding) { check(h); return true; }
-    public boolean playPlayerPcm(long h) { check(h); return true; }
-    public boolean pausePlayerPcm(long h) { check(h); pauses++; return true; }
+    public boolean playPlayerPcm(long h) { check(h); plays++; return true; }
+    public boolean pausePlayerPcm(long h) { check(h); pauses++; if (dropOnPause) queued = 0; return true; }
     public boolean flushPlayerPcm(long h) { check(h); flushes++; clear(); return true; }
     public long completedAudioFrames(long h) { check(h); return completed; }
     public long queuedPlayerFrames(long h) { check(h); return queued; }

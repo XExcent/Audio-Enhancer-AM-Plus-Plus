@@ -34,6 +34,13 @@ class NeriSession {
     private boolean underflow;
     volatile Runnable startRequest;
     private volatile int epoch;
+    // The ring is allocated once. Limit the *ring*, not staged USB packets or
+    // replay frames. Only the gated writer consumes space, the DAC makes room.
+    volatile int queueTargetMs;
+    int outputFrameBytes;
+    long capacityFrames;
+    private long ringUpperBound;
+    private long retryAfterNs;
     volatile boolean perfect;
     volatile boolean processed;
     volatile boolean hardwareVolumeActive;
@@ -94,11 +101,15 @@ class NeriSession {
         }
     }
 
-    void playerGain(float gain) {
+    // Every change still reaches the gain guard. Only changes to the visible
+    // fidelity label or a failure need a main-thread USB status refresh.
+    boolean playerGain(float gain) {
         writer.lock();
         try {
+            boolean wasProcessed = processed;
             trackGain = clampGain(gain);
             if (ready && handle != 0 && !retiring && !failed && !released.get()) applyLocked();
+            return failed || wasProcessed != processed;
         } finally {
             writer.unlock();
         }
@@ -129,10 +140,31 @@ class NeriSession {
             int n = USB.writePlayerPcm(handle, source, source.position(), source.remaining(), effective());
             if (n < 0 || n > source.remaining() || n % frameBytes != 0) return -1;
             acceptedFrames += n / frameBytes;
+            ringUpperBound += n / frameBytes;
             return n;
         } finally {
             writer.unlock();
         }
+    }
+
+    private int writeBudget(int requested) {
+        if (outputFrameBytes <= 0 || capacityFrames <= 0) return requested;
+        long target = Math.min(capacityFrames, Math.max(1, sampleRate * (long) queueTargetMs / 1000));
+        if (ringUpperBound + requested / frameBytes > target) {
+            if (retryAfterNs != 0 && System.nanoTime() - retryAfterNs < 0) return 0;
+            Long free = USB.playerPcmFreeBytes(handle);
+            if (free == null) {
+                failed = true;
+                return -1;
+            }
+            ringUpperBound = Math.max(0, capacityFrames - free / outputFrameBytes);
+            if (ringUpperBound >= target) {
+                retryAfterNs = System.nanoTime() + 2_000_000L;
+                return 0;
+            }
+            retryAfterNs = 0;
+        }
+        return (int) Math.min(requested, (target - ringUpperBound) * frameBytes);
     }
 
     /** Return consumed bytes, never advance the caller's buffer. */
@@ -143,6 +175,7 @@ class NeriSession {
         int token = epoch;
         long end = blocking ? System.nanoTime() + 500_000_000L : 0L;
         int used = 0;
+        long waitNs = 2_000_000L;
         while (true) {
             if (released.get() || failed || retiring) return used == 0 ? AudioTrack.ERROR_DEAD_OBJECT : used;
             if (!playing || token != epoch || Thread.currentThread().isInterrupted()) return used;
@@ -154,12 +187,16 @@ class NeriSession {
                             if (!gate.isOpen() || !playing || token != epoch || failed) return used;
                             int part = Math.min(65536, bytes - used);
                             part -= part % frameBytes;
-                            taken = USB.writePlayerPcm(handle, source, source.position() + used, part, effective());
+                            part = writeBudget(part);
+                            if (part < 0) return used == 0 ? AudioTrack.ERROR_DEAD_OBJECT : used;
+                            if (part > 0)
+                                taken = USB.writePlayerPcm(handle, source, source.position() + used, part, effective());
                             if (taken < 0 || taken > part || taken % frameBytes != 0) {
                                 failed = true;
                                 return used == 0 ? AudioTrack.ERROR_DEAD_OBJECT : used;
                             }
                             acceptedFrames += taken / frameBytes;
+                            ringUpperBound += taken / frameBytes;
                         } finally {
                             writer.unlock();
                         }
@@ -169,6 +206,7 @@ class NeriSession {
                 }
                 if (taken > 0) {
                     used += taken;
+                    waitNs = 2_000_000L;
                     if (!started && startRequest != null && startPosted.compareAndSet(false, true))
                         startRequest.run();
                     if (used == bytes || !blocking) return used;
@@ -176,7 +214,8 @@ class NeriSession {
                 }
             }
             if (!blocking || System.nanoTime() >= end) return used;
-            LockSupport.parkNanos(2_000_000L);
+            LockSupport.parkNanos(waitNs);
+            waitNs = Math.min(8_000_000L, waitNs * 2);
         }
     }
 
@@ -198,6 +237,7 @@ class NeriSession {
     synchronized void resetClock(boolean preserve) {
         baseFrames = frozenHead = preserve ? frozenHead : 0;
         acceptedFrames = baseFrames;
+        ringUpperBound = retryAfterNs = 0;
         count = 0;
         transferred = false;
         lastUnderrunBytes = 0;
