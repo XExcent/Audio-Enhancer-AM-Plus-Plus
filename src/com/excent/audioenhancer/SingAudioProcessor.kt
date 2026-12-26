@@ -138,6 +138,11 @@ class SingAudioProcessor {
     val activeProviderShort: String
         get() = aiEngine?.shortProviderName ?: "未加载"
 
+    val backendBusy: Boolean
+        @Synchronized get() = aiEngine?.let {
+            it.inferenceInFlight || (it.active && (it.cushionFrames > 0 || sourceFrames > outputFramesWritten))
+        } == true
+
     @Synchronized
     fun attachBackend(backend: InferenceBackend) {
         if (released) return
@@ -148,6 +153,7 @@ class SingAudioProcessor {
             isEngineReady = true
             return
         }
+        check(existing == null || (!isEnabled && !backendBusy)) { "Defer backend replacement until separation has stopped" }
         isEngineReady = false
         if (existing == null) {
             val created = SingSeparationEngine(backend)

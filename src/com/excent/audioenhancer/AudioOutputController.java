@@ -36,6 +36,10 @@ final class AudioOutputController implements AutoCloseable {
         }
     }
 
+    boolean isDraining() { return exclusive.isDraining(); }
+
+    boolean whenDrained(Runnable callback) { return exclusive.whenDrained(callback); }
+
     void setSpatialRendering(boolean active) {
         if (closed) return;
         exclusive.setSpatialRendering(active);

@@ -56,6 +56,8 @@ final class UsbOutput34 implements UsbOutput {
     private final HookGroup writeHooks = new HookGroup();
     private final ThreadLocal<Deque<PendingCreation>> pendingCreations = ThreadLocal.withInitial(ArrayDeque::new);
     private volatile boolean enabled, closed;
+    private int converting;
+    private boolean devicesRegistered;
     private boolean refreshing, dirty, mixerListening, hookFailed, writeHooksInstalled;
     /** Our live request, with the preference that existed before it so it can be put back. */
     private Request applied;
@@ -139,6 +141,7 @@ final class UsbOutput34 implements UsbOutput {
         observers = new Observers(runtime, new Status(false, "正在检测 USB 音频设备"));
         try {
             manager.registerAudioDeviceCallback(devices, main);
+            devicesRegistered = true;
             refresh();
         } catch (Exception | LinkageError error) {
             close();
@@ -219,7 +222,18 @@ final class UsbOutput34 implements UsbOutput {
     }
 
     private void finishCreatedTrack(PendingCreation pending, Object created, Throwable error) {
-        if (closed || pending == null || pending.mode == null || pending.mode == UsbPcmConverter.Mode.NONE) return;
+        if (pending == null || pending.mode == null || pending.mode == UsbPcmConverter.Mode.NONE) return;
+        synchronized (this) {
+            converting--;
+            if (error == null && created instanceof AudioTrack) {
+                synchronized (conversionLock) {
+                    conversions.put((AudioTrack) created, new UsbWriteInterceptor(pending.mode));
+                }
+                return;
+            }
+            maybeDetachWriteHooks();
+            if (closed) return;
+        }
         if (error != null) {
             runtime.log("USB converted AudioTrack creation failed", error);
             synchronized (this) {
@@ -233,12 +247,6 @@ final class UsbOutput34 implements UsbOutput {
                 }
             }
             return;
-        }
-        if (created instanceof AudioTrack) {
-            synchronized (conversionLock) {
-                if (closed) return;
-                conversions.put((AudioTrack) created, new UsbWriteInterceptor(pending.mode));
-            }
         }
     }
 
@@ -369,7 +377,7 @@ final class UsbOutput34 implements UsbOutput {
         if (writeHooksInstalled) return true;
         PluginInterceptor writeHook = chain -> {
             Object track = chain.getThisObject();
-            if (closed || !(track instanceof AudioTrack)) return chain.proceed();
+            if (!(track instanceof AudioTrack)) return chain.proceed();
             UsbWriteInterceptor conversion;
             synchronized (conversionLock) {
                 conversion = conversions.get(track);
@@ -388,7 +396,7 @@ final class UsbOutput34 implements UsbOutput {
                     AudioTrack.class.getDeclaredMethod("release"),
                     new PluginObserver() {
                         @Override public void after(PluginObservation call) {
-                            if (closed || call.getThrowable() != null) return;
+                            if (call.getThrowable() != null) return;
                             if (call.getReceiver() instanceof AudioTrack) {
                                 releaseConversion((AudioTrack) call.getReceiver());
                             }
@@ -415,13 +423,17 @@ final class UsbOutput34 implements UsbOutput {
     }
 
     private synchronized void maybeDetachWriteHooks() {
-        if (closed || !writeHooksInstalled || enabled) return;
+        if (!writeHooksInstalled) return;
         synchronized (conversionLock) {
-            if (!conversions.isEmpty()) return;
+            if (!canDetachConverters(enabled, converting, conversions.size())) return;
         }
         try { writeHooks.close(); }
         catch (RuntimeException error) { runtime.log("USB write hook cleanup failed", error); }
         writeHooksInstalled = false;
+    }
+
+    static boolean canDetachConverters(boolean enabled, int inFlight, int converted) {
+        return !enabled && inFlight == 0 && converted == 0;
     }
 
     private void detach() {
@@ -491,6 +503,7 @@ final class UsbOutput34 implements UsbOutput {
             }
             int targetBuf = UsbPcmConverter.targetBufferSize(
                     selected.mode, bufferSize, format.getChannelCount(), minBytes);
+            converting++;
             return new PreparedTrack(converted, targetBuf, selected.mode);
         }
     }
@@ -777,30 +790,21 @@ final class UsbOutput34 implements UsbOutput {
         synchronized (this) {
             if (closed) return;
             closed = true;
-            try { playbackHooks.close(); }
-            catch (RuntimeException error) { runtime.log("USB hook cleanup failed", error); }
-            try { writeHooks.close(); }
-            catch (RuntimeException error) { runtime.log("USB write hook cleanup failed", error); }
-            writeHooksInstalled = false;
-            if (mixerListening) {
-                mixerListening = false;
-                try { manager.removeOnPreferredMixerAttributesChangedListener(mixer); }
-                catch (RuntimeException error) { runtime.log("USB mixer listener cleanup failed", error); }
+            enabled = false;
+            if (devicesRegistered) {
+                devicesRegistered = false;
+                try { manager.unregisterAudioDeviceCallback(devices); }
+                catch (RuntimeException error) { runtime.log("USB device callback cleanup failed", error); }
             }
-            for (AudioTrack track : routed) {
-                try { track.removeOnRoutingChangedListener(routing); }
-                catch (RuntimeException error) { runtime.log("USB route listener removal failed", error); }
-            }
-            routed.clear();
+            // The old AudioTrack's encoding is immutable. Keep only its write/release
+            // hooks until the last integer track (including an in-flight build) is gone.
+            detach();
             try { restore(); }
             catch (RuntimeException error) { runtime.log("USB settings restoration failed", error); }
             applied = null;
             tracks.clear();
-            synchronized (conversionLock) {
-                conversions.clear();
-                builders.clear();
-            }
             main.removeCallbacksAndMessages(null);
+            maybeDetachWriteHooks();
         }
         observers.close();
     }

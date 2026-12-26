@@ -108,6 +108,42 @@ public final class StreamSelectionChecks {
                 && session.snapshot().manualMode == Mode.HI_RES
                 && !session.snapshot().switching, "failReload rolled back cleanly");
 
+        var first = session.requestManualMode(s1.sessionId, Mode.LOSSLESS);
+        var second = session.requestManualMode(s1.sessionId, Mode.ATMOS);
+        check(first.needsHostReload && second.needsHostReload, "two overlapping changes");
+        session.failReload(second, "handler rejected second");
+        check(!session.snapshot().switching && session.snapshot().manualMode == Mode.HI_RES
+                && !session.isReloadCurrent(s1.sessionId, first.reloadToken, 101L),
+                "return to committed pin, never revive a superseded task");
+        var se = SpatialBadgeBridge.ExternalSpatialState.read(Map.of("se_version", 2, "se_pid", 7,
+                "se_ready", true, "se_can_takeover", true, "se_active", true,
+                "se_active_track_id", "1001", "se_phase", "ACTIVE", "se_ack_cmd_seq", Long.MAX_VALUE), 7);
+        session.requestSpatial(s1.sessionId, se);
+        long command = session.pendingSpatialCommand();
+        session.acknowledgeSpatial(se);
+        check(!session.expireSpatial(s1.sessionId, command), "confirmed spatial command has no timeout");
+        var stereo = session.requestManualMode(s1.sessionId, Mode.LOSSLESS, 0, true);
+        session.failReload(stereo, "stereo failed");
+        long retry = session.pendingSpatialCommand();
+        check(retry > command && session.snapshot().manualMode == Mode.ATMOS
+                && session.snapshot().switching, "failed stereo exit reissues SE request once");
+        check(!session.expireSpatial(s1.sessionId, command) && !session.expireSpatial(s1.sessionId + 1, retry),
+                "stale timeout cannot disturb current command");
+        session.acknowledgeSpatial(se);
+        var nativeExit = session.requestRestoreNative(s1.sessionId, true);
+        session.failReload(nativeExit, "native failed");
+        check(nativeExit.needsHostReload && session.snapshot().manualMode == Mode.ATMOS,
+                "failed native exit restores companion over manual clock");
+        session.acknowledgeSpatial(SpatialBadgeBridge.ExternalSpatialState.read(Map.of("se_version", 2,
+                "se_pid", 7, "se_ready", true, "se_phase", "IDLE", "se_ack_cmd_seq", Long.MAX_VALUE), 7));
+        check(session.expireSpatial(s1.sessionId, session.pendingSpatialCommand())
+                && session.failedSpatial(s1.sessionId) && !session.snapshot().switching
+                && session.snapshot().manualMode == Mode.HI_RES, "ack without terminal event expires to clock");
+        session.requestSpatial(s1.sessionId, se);
+        session.failReload(session.requestManualMode(s1.sessionId, Mode.LOSSLESS), "route lost", false);
+        check(session.snapshot().manualMode == Mode.HI_RES && !session.snapshot().switching,
+                "never reacquire an unavailable route");
+
         unsub.run();
         check(!events.isEmpty(), "listener received snapshot updates");
     }
@@ -613,6 +649,13 @@ public final class StreamSelectionChecks {
                         "same clock Hz returns without host reload");
                 world.drainEventHandler();
                 ok(world.reloadPrepareCount() == prepares + 1, "no additional reload at same Hz");
+                ok(ss.selectMode(launch, Mode.ATMOS).isAccepted(), "manual retry arms timeout");
+                var timer = StreamSelection.class.getDeclaredField("timeoutHandler");
+                timer.setAccessible(true);
+                Object handler = timer.get(ss);
+                handler.getClass().getMethod("drain").invoke(handler);
+                ok(!ss.snapshot().switching && ss.snapshot().manualMode == Mode.LOSSLESS
+                        && world.lastToast().contains("超时"), "missing SE callback times out and restores pinned stereo");
             }
         }
 
@@ -2108,6 +2151,8 @@ public final class StreamSelectionChecks {
               + "  public Handler() { this.immediate = false; }\n"
               + "  public Handler(Looper l) { this.immediate = true; }\n"
               + "  public boolean post(Runnable r) { if (!Boolean.TRUE.equals(postGate.get())) return false; if (immediate) { r.run(); } else { queue.addLast(r); } return true; }\n"
+              + "  public boolean postDelayed(Runnable r, long delay) { queue.addLast(r); return true; }\n"
+              + "  public void removeCallbacks(Runnable r) { queue.remove(r); }\n"
               + "  public void removeCallbacksAndMessages(Object token) { queue.clear(); }\n"
               + "  public void drain() { while (!queue.isEmpty()) queue.removeFirst().run(); }\n"
               + "}");

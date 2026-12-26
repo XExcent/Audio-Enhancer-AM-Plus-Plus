@@ -600,6 +600,21 @@ public final class SingChecks {
             checkNear(readBack.getAccompanimentVolume(), 0.0f, 1e-6f, "inst clamped lower");
             check(readBack.getPreserveSide() && readBack.getTwoWaySlider(), "flags persisted");
 
+            store.writeLater(initial, t -> { throw new AssertionError(t); });
+            store.write(custom);
+            store.writeLater(initial, t -> { throw new AssertionError(t); });
+            SingConfig last = SingConfig.decode("vocalVolume=0.23".getBytes("UTF-8"));
+            store.writeLater(last, t -> { throw new AssertionError(t); });
+            check(store.read().getHardwareTarget() == SingConfig.HardwareTarget.NPU, "slider writes deferred");
+            store.close();
+            checkNear(store.read().getVocalVolume(), 0.23f, 1e-6f, "shutdown saves final slider position");
+            var manager = new SingModelManager(tmpDir);
+            var current = manager.catalog();
+            var prior = new SingCatalogSnapshot(current.getVersion()-1, current.getModels());
+            var rejected = manager.acceptCatalog(prior, "older", "older");
+            check(!rejected.getHasUpdate() && rejected.getSnapshot() == current && manager.catalog() == current
+                    && !new java.io.File(manager.getModelsDir(), "catalog-cache.json").exists(),
+                    "older remote catalog never replaces memory or disk");
             // Legacy sing-v1.properties containing removed autoSwitchAtmosToStereo key decodes cleanly
             String legacySing = "version=1\nselectedModelId=uvr_mdxnet_1\nautoSwitchAtmosToStereo=false\n";
             SingConfig decodedLegacySing = SingConfig.decode(legacySing.getBytes("UTF-8"));
@@ -690,6 +705,28 @@ public final class SingChecks {
         check(!failed.isAccepted(), "failReload returns failure status");
         check(!session.isSingStereoOnly(), "failReload rolls back singStereoOnly");
         check(!session.snapshot().switching, "failReload clears switching flag");
+
+        session.setHostSwitchAvailability(false, "unavailable");
+        int[] depth = {0};
+        Runnable remove = session.addListener(x -> {
+            if (x.isPlayingDolby() && !x.switching && ++depth[0] < 10)
+                session.requestSingStereoMode(true, null);
+        });
+        check(!session.requestSingStereoMode(true, null).result.isAccepted() && depth[0] == 0,
+                "unchanged refusal cannot recursively trigger preloaded Dolby switch");
+        remove.run();
+        session.setHostSwitchAvailability(true, null);
+        session.requestSingStereoMode(true, null);
+        session.onSelectionCompleted(session.planSelection(songA, 101L, 4L), songA, 101L, 4L,
+                List.of(Mode.LOSSLESS, Mode.ATMOS), bothFormats,
+                PlaybackSession.ControlMode.NATIVE, false, null, losslessFmt, null);
+        session.onAudioInputFormatChanged(101L, losslessFmt);
+        var micOff = session.requestSingStereoMode(false, null);
+        check(micOff.needsHostReload, "restoration requires native reload");
+        session.failReload(micOff, "restore rejected");
+        check(!session.isSingStereoOnly() && !session.snapshot().switching
+                && !session.planSelection(new PlaybackSession.Item(501, "501", "", "", 1, 0, false),
+                501, 5).excludeAtmos, "failed restoration cannot block Dolby on the next song");
 
         // 5. Atmos-only track (NO stereo candidate) -> cleanly refused, never silently runs on Atmos
         PlaybackSession.Item atmosOnlySong = new PlaybackSession.Item(102L, "store-B", "Atmos Only", "Artist", 1, 0, false);
@@ -868,6 +905,38 @@ public final class SingChecks {
             engine.reset();
             check(!engine.getBypass() && engine.popAndBlend(output, 1, 1f, 1f) == 0, "seek discards bypass frames");
         } finally { engine.release(); }
+
+        var changing = new SingSeparationEngine(new TestBackend(false));
+        try {
+            changing.activate();
+            changing.pushInput(new float[4096], 2048);
+            boolean rejected = false;
+            try { changing.updateBackend(new TestBackend(false)); }
+            catch (IllegalStateException expected) { rejected = true; }
+            check(rejected && changing.getCushionFrames() == 2048, "backend replacement preserves buffered PCM");
+        } finally { changing.release(); }
+
+        var started = new CountDownLatch(1);
+        var unblock = new CountDownLatch(1);
+        var disposed = new CountDownLatch(1);
+        var busyEngine = new SingSeparationEngine(new TestBackend(false) {
+            public void runTimeDomain(float[] input, float[] output, int frames) {
+                started.countDown();
+                try { unblock.await(4, TimeUnit.SECONDS); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            }
+            public void close() { disposed.countDown(); }
+        });
+        try {
+            busyEngine.activate();
+            busyEngine.pushInput(new float[40960], 20480);
+            check(started.await(2, TimeUnit.SECONDS), "simulated slow inference started");
+            Thread closer = new Thread(busyEngine::release);
+            closer.start();
+            closer.join(800);
+            check(!closer.isAlive() && disposed.getCount() == 1, "close returns without freeing live backend");
+        } finally { unblock.countDown(); busyEngine.release(); }
+        check(disposed.await(2, TimeUnit.SECONDS), "worker closes backend after inference returns");
 
         // Hold the first publishable block across a seek. Its late result must
         // never overwrite frame zero of the newly queued stream.

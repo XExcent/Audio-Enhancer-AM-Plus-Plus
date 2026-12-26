@@ -121,6 +121,9 @@ public final class UsbOutputChecks {
     }
 
     public static void main(String[] args) throws Throwable {
+        check(!UsbOutput34.canDetachConverters(false, 1, 0), "closing during construction keeps write hooks");
+        check(!UsbOutput34.canDetachConverters(false, 0, 1), "live converted track retains converter on close");
+        check(UsbOutput34.canDetachConverters(false, 0, 0), "last release removes conversion hooks");
         var detected = new UsbOutput.Status(true, "DAC");
         var ready = new UsbOutput.Status(true, "DAC", null, true);
         check(!detected.active && ready.active && !detected.equals(ready), "route readiness separate from device presence");

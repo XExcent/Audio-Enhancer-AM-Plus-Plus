@@ -64,6 +64,14 @@ internal class SingController(
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var activationCheck: Runnable? = null
+    private var switchingForSing = false
+    private var backendDeferred = false
+    private var drainChecks = 0
+    private val retryBackend = Runnable {
+        synchronized(this) {
+            if (backendDeferred && !closed && !separationActive) scheduleBackendInit()
+        }
+    }
     private val initExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "AM++_SingInit").apply { isDaemon = true }
     }
@@ -190,22 +198,30 @@ internal class SingController(
         if (closed) return
         val wasDolby = currentTrackIsDolby
         val nowDolby = snap.isPlayingDolby()
+        val lostGuard = dolbyOverrideActive && !snap.singStereoOnly
         currentTrackIsDolby = nowDolby
         dolbyOverrideActive = snap.singStereoOnly
 
         // Always switch preloaded Dolby Atmos track to Stereo while vocal separation is active;
         // if no stereo track exists, stop vocal separation cleanly rather than feeding Atmos to stereo model.
-        if (!transitioning && separationActive && nowDolby && !snap.switching) {
+        if (!transitioning && separationActive && nowDolby && !snap.switching && !switchingForSing) {
+            if (lostGuard) {
+                deactivateSeparationInternal("无法恢复立体声，已停止人声分离", restoreSelection = true)
+                pipelineHooks?.notifyHostSeparationState(false)
+                return
+            }
             val hasStereo = snap.availableModes.any { it != Mode.ATMOS }
             val sel = selectionSupplier()
             if (hasStereo && sel != null) {
                 runtime.log("检测到预加载的杜比全景声曲目，自动切换至普通立体声音轨以保持人声分离", null)
-                val res = sel.setSingStereoOnly(true)
+                switchingForSing = true
+                val res = try { sel.setSingStereoOnly(true) } finally { switchingForSing = false }
                 if (!res.isAccepted()) {
                     deactivateSeparationInternal(
                         reason = res.reason ?: "无法从预加载的杜比全景声切换至立体声，已自动停止人声分离",
                         restoreSelection = true
                     )
+                    pipelineHooks?.notifyHostSeparationState(false)
                     return
                 }
                 dolbyOverrideActive = res.snapshot.singStereoOnly
@@ -266,7 +282,9 @@ internal class SingController(
         }
     }
 
+    @Synchronized
     fun updateConfig(transform: (SingConfig) -> SingConfig, reloadBackend: Boolean = false): String {
+        if (closed) return "人声分离模块已关闭"
         val next = transform(config).sanitized()
         return try {
             configStore.write(next)
@@ -283,7 +301,7 @@ internal class SingController(
                 scheduleBackendInit()
             }
             publishState()
-            "已保存人声分离设置"
+            if (backendDirty && backendDeferred) "已保存，停止分离后切换模型设置" else "已保存人声分离设置"
         } catch (t: Throwable) {
             runtime.log("保存 Sing 配置失败", t)
             "无法保存设置，请重试"
@@ -295,32 +313,38 @@ internal class SingController(
         if (config.cpuThreads != threads) updateConfig({ it.copy(cpuThreads = threads) })
     }
 
+    @Synchronized
     fun setVocalVolume(volume: Float) {
+        if (closed) return
         val clamped = SingConfig.clampGain(volume)
         audioProcessor.vocalVolume = clamped
         val next = config.copy(vocalVolume = clamped)
         config = next
-        persistQuietly(next)
+        configStore.writeLater(next) { runtime.log("保存 Sing 音量失败", it) }
         publishState()
     }
 
+    @Synchronized
     fun setAccompanimentVolume(volume: Float) {
+        if (closed) return
         val clamped = SingConfig.clampGain(volume)
         audioProcessor.accompanimentVolume = clamped
         val next = config.copy(accompanimentVolume = clamped)
         config = next
-        persistQuietly(next)
+        configStore.writeLater(next) { runtime.log("保存 Sing 音量失败", it) }
         publishState()
     }
 
+    @Synchronized
     fun setStemVolumes(vocal: Float, accompaniment: Float) {
+        if (closed) return
         val v = SingConfig.clampGain(vocal)
         val a = SingConfig.clampGain(accompaniment)
         audioProcessor.vocalVolume = v
         audioProcessor.accompanimentVolume = a
         val next = config.copy(vocalVolume = v, accompanimentVolume = a)
         config = next
-        persistQuietly(next)
+        configStore.writeLater(next) { runtime.log("保存 Sing 音量失败", it) }
         publishState()
     }
 
@@ -373,6 +397,13 @@ internal class SingController(
             lastError = if (transitioning) "歌曲过渡中，暂时无法开启人声分离" else "请在「人声分离」中安装运行库"
             if (!transitioning) showToast(lastError)
             return false
+        }
+        if (backendDeferred && !separationActive) {
+            scheduleBackendInit()
+            if (backendDeferred) {
+                showToast("正在输出剩余音频，请稍后再开启")
+                return false
+            }
         }
         if (engineLoading || missingDependencies.isNotBlank()) {
             lastError = if (engineLoading) "正在加载模型" else "请先安装 $missingDependencies"
@@ -503,6 +534,7 @@ internal class SingController(
             dolbyOverrideActive = false
             lastMessage = reason
         }
+        if (backendDeferred && !closed) scheduleBackendInit()
         publishState()
     }
 
@@ -629,6 +661,7 @@ internal class SingController(
         val ok = modelManager.deleteModel(version)
         if (currentSelected) {
             initGeneration.incrementAndGet()
+            backendDeferred = false
             missingDependencies = ""
             engineLoading = false
             releaseBackendQuietly()
@@ -649,10 +682,13 @@ internal class SingController(
                 if (closed) return@execute
                 isCheckingCatalog = false
                 lastMessage = res.message
-                if (res.remoteVersion != config.catalogVersion) {
-                    val next = config.copy(catalogVersion = res.remoteVersion)
-                    config = next
-                    persistQuietly(next)
+                synchronized(this) {
+                    if (closed) return@execute
+                    if (res.snapshot.version > config.catalogVersion) {
+                        val next = config.copy(catalogVersion = res.snapshot.version)
+                        config = next
+                        persistQuietly(next)
+                    }
                 }
                 publishState()
             } catch (t: Throwable) {
@@ -688,6 +724,16 @@ internal class SingController(
     @Synchronized
     private fun scheduleBackendInit() {
         if (closed || !runtimeReady) return
+        mainHandler.removeCallbacks(retryBackend)
+        if (separationActive || audioProcessor.backendBusy) {
+            if (!backendDeferred || separationActive) drainChecks = 0
+            backendDeferred = true
+            lastMessage = "已保存，停止分离后切换模型设置"
+            // A paused player may not drain. Stop polling after 15 s and retry on next mic-on.
+            if (!separationActive && drainChecks++ < 30) mainHandler.postDelayed(retryBackend, 500L)
+            return
+        }
+        backendDeferred = false
         missingDependencies = ""
         val gen = initGeneration.incrementAndGet()
         val snapConfig = config
@@ -798,14 +844,10 @@ internal class SingController(
     }
 
     private fun releaseBackendQuietly() {
-        val old: InferenceBackend?
+        // The worker closes its own backend after the last inference returns.
         synchronized(this) {
             audioProcessor.detachBackend()
-            old = currentBackend
             currentBackend = null
-        }
-        if (old != null) {
-            try { old.close() } catch (_: Throwable) {}
         }
     }
 
@@ -840,7 +882,7 @@ internal class SingController(
         pipelineHooks?.let { try { it.close() } catch (_: Throwable) {} }
         pipelineHooks = null
         runCatching { audioProcessor.release() }
-        currentBackend?.let { try { it.close() } catch (_: Throwable) {} }
+        runCatching { configStore.close() }.onFailure { runtime.log("保存 Sing 音量失败", it) }
         currentBackend = null
         initExecutor.shutdownNow()
         downloadExecutor.shutdownNow()

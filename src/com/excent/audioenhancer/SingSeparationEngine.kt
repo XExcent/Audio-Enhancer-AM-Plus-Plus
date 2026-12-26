@@ -162,6 +162,7 @@ class SingSeparationEngine(
 
     private val lock = ReentrantLock()
     private val processingLock = ReentrantLock(true)
+    val inferenceInFlight: Boolean get() = processingLock.isLocked || pendingPipelineReset
     private val workCond = lock.newCondition()
     private val pacingCond = lock.newCondition()
     @Volatile private var running = true
@@ -199,7 +200,15 @@ class SingSeparationEngine(
         try {
             Process.setThreadPriority(Process.THREAD_PRIORITY_MORE_FAVORABLE)
         } catch (_: Throwable) {}
-        workerLoop()
+        try {
+            workerLoop()
+        } finally {
+            // The worker owns the final backend. A slow native inference must finish
+            // before either its handle or its DSP scratch buffers can be freed.
+            runCatching { if (stft.isInitialized()) stftEngine.close() }
+            runCatching { if (vr.isInitialized()) vrDspEngine.close() }
+            runCatching { currentBackend.close() }
+        }
     }, "AM++_SingWorker").apply { isDaemon = true }
 
     init {
@@ -343,7 +352,7 @@ class SingSeparationEngine(
         if (currentBackend === newBackend) return
         withPipelineState {
             if (!running || currentBackend === newBackend) return@withPipelineState
-            currentBackend = newBackend
+            check(!active || cushionFrames == 0L) { "Cannot replace a backend with pending PCM" }
             if (!newBackend.modelSpec.isTimeDomain) stftEngine.configure(
                 newBackend.modelSpec.fftSize.takeIf { it > 0 } ?: StftEngine.N_FFT,
                 newBackend.modelSpec.compensation,
@@ -364,6 +373,7 @@ class SingSeparationEngine(
             newBackend.resetStates()
             if (newBackend.modelSpec.isVrModel) vrDspEngine.reset()
             flushAllBuffersLocked()
+            currentBackend = newBackend
             workCond.signalAll()
             pacingCond.signalAll()
         }
@@ -964,18 +974,6 @@ class SingSeparationEngine(
             workCond.signalAll()
             pacingCond.signalAll()
         }
-        var interrupted = false
-        while (workerThread.isAlive) {
-            try {
-                workerThread.join()
-            } catch (_: InterruptedException) {
-                interrupted = true
-            }
-        }
-        withPipelineState {
-            if (stft.isInitialized()) stftEngine.close()
-            if (vr.isInitialized()) vrDspEngine.close()
-        }
-        if (interrupted) Thread.currentThread().interrupt()
+        // Never join native inference from the playback, UI or plugin lifecycle lock.
     }
 }

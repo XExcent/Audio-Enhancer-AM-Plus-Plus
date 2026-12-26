@@ -152,7 +152,9 @@ final class UsbExclusiveOutput implements UsbOutput {
     private final ThreadLocal<VirtualSession> pendingInitSession = new ThreadLocal<>();
 
     private volatile UsbExclusiveConfig config;
-    private volatile boolean enabled, closed;
+    private volatile boolean enabled, closed, draining;
+    private final android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
+    private Runnable afterDrain;
     private boolean hookFailed;
     private volatile boolean spatialRendering;
 
@@ -206,7 +208,7 @@ final class UsbExclusiveOutput implements UsbOutput {
     }
 
     void setVolume(UsbVolume.View origin, int index) {
-        if (enabled && !closed) devices.setVolume(origin, index);
+        if ((enabled || draining) && !closed) devices.setVolume(origin, index);
     }
 
     boolean requestPermission() {
@@ -219,17 +221,62 @@ final class UsbExclusiveOutput implements UsbOutput {
     @Override public synchronized void setEnabled(boolean value) {
         if (closed) return;
         if (enabled == value && !(value && hookFailed)) return;
-        enabled = value;
         if (value) {
-            devices.startListening();
-            attachHooks();
+            enabled = true;
+            afterDrain = null;
+            // Re-enabling during a deferred shutdown must not rebuild an active DAC.
+            if (!draining) {
+                devices.startListening();
+                attachHooks();
+            }
+            draining = false;
         } else {
-            detachHooks();
-            devices.resetAllStreams();
-            devices.stopListening();
+            // These tracks never called Android play(). Let only existing virtual tracks
+            // finish on USB. New tracks use the system from their first play/write.
+            draining = true;
+            enabled = false;
+            finishDrainIfIdle();
         }
         refresh();
         if (value && hookFailed) throw new IllegalStateException("USB 独占输出监听未能启用");
+    }
+
+    boolean isDraining() { return draining; }
+
+    synchronized boolean whenDrained(Runnable callback) {
+        if (!draining) return false;
+        afterDrain = callback;
+        return true;
+    }
+
+    private synchronized void finishDrainIfIdle() {
+        if (!draining || enabled || closed) return;
+        synchronized (sessions) {
+            // Keep failed/detached tracks intercepted until stop/release too. Otherwise
+            // a retry of their unconsumed PCM could reach the Android speaker.
+            sessions.values().removeIf(s -> s.fallbackToAndroid);
+            if (!sessions.isEmpty()) return;
+        }
+        draining = false;
+        detachHooks();
+        devices.resetAllStreams();
+        devices.stopListening();
+        if (afterDrain != null) main.post(afterDrain);
+        afterDrain = null;
+    }
+
+    private synchronized void registerSession(AudioTrack track, VirtualSession session) {
+        if (enabled && !closed) sessions.put(track, session);
+    }
+
+    void endTrack(Object track, VirtualSession s, boolean release) {
+        synchronized (this) {
+            boolean retire = release || !enabled;
+            if (retire) sessions.remove(track);
+            releaseSession(s, retire);
+            finishDrainIfIdle();
+        }
+        refresh();
     }
 
     private void attachHooks() {
@@ -350,7 +397,7 @@ final class UsbExclusiveOutput implements UsbOutput {
                         pendingInitSession.remove();
                         if (session != null && call.getThrowable() == null
                                 && call.getReceiver() instanceof AudioTrack) {
-                            sessions.put((AudioTrack) call.getReceiver(), session);
+                            registerSession((AudioTrack) call.getReceiver(), session);
                         }
                     }
                 }));
@@ -394,7 +441,7 @@ final class UsbExclusiveOutput implements UsbOutput {
                         VirtualSession session = createEligibleSession(
                                 state.attributes, state.format, state.transferMode, state.offloaded, bytes);
                         if (session != null) {
-                            sessions.put((AudioTrack) created, session);
+                            registerSession((AudioTrack) created, session);
                         }
                     }
                     return created;
@@ -476,8 +523,7 @@ final class UsbExclusiveOutput implements UsbOutput {
                 prio, false, chain -> {
                     VirtualSession s = activeSession(chain.getThisObject());
                     if (s == null) return chain.proceed();
-                    releaseSession(s, false);
-                    refresh();
+                    endTrack(chain.getThisObject(), s, false);
                     return null;
                 }));
 
@@ -485,11 +531,8 @@ final class UsbExclusiveOutput implements UsbOutput {
                 AudioTrack.class.getDeclaredMethod("release"),
                 prio, false, chain -> {
                     Object recv = chain.getThisObject();
-                    VirtualSession s = recv instanceof AudioTrack ? sessions.remove(recv) : null;
-                    if (s != null) {
-                        releaseSession(s, true);
-                        refresh();
-                    }
+                    VirtualSession s = recv instanceof AudioTrack ? sessions.get(recv) : null;
+                    if (s != null) endTrack(recv, s, true);
                     return chain.proceed();
                 }));
 
@@ -630,7 +673,7 @@ final class UsbExclusiveOutput implements UsbOutput {
         if (stream.fallback) {
             if (!stream.released.get()) return 0;
             synchronized (s) {
-                if (s.stream != stream || s.retired || !devices.mayFallback(stream))
+                if (s.stream != stream || s.retired || !enabled || !devices.mayFallback(stream))
                     return AudioTrack.ERROR_DEAD_OBJECT;
                 s.fallbackToAndroid = true;
                 s.stream = null;
@@ -661,7 +704,7 @@ final class UsbExclusiveOutput implements UsbOutput {
     }
 
     private VirtualSession activeSession(Object receiver) {
-        if (!enabled || closed || !(receiver instanceof AudioTrack)) return null;
+        if (closed || !(receiver instanceof AudioTrack)) return null;
         VirtualSession s = sessions.get(receiver);
         if (s == null || s.fallbackToAndroid) return null;
         return s;
@@ -711,7 +754,7 @@ final class UsbExclusiveOutput implements UsbOutput {
 
     private UsbAudioDeviceController.ActiveStream ensureStreamOpen(VirtualSession s) {
         synchronized (s) {
-            if (s.retired || closed || !enabled || s.fallbackToAndroid) return null;
+            if (s.retired || closed || (!enabled && !draining) || s.fallbackToAndroid) return null;
             if (s.stream != null) {
                 if (!s.stream.retiring && !s.stream.released.get()) return s.stream;
                 // A terminal transport error must never become a silent retry or
@@ -764,7 +807,7 @@ final class UsbExclusiveOutput implements UsbOutput {
         UsbAudioDeviceController.DeviceSnapshot snap = devices.snapshot();
         VirtualSession playing = findPlayingSession();
         UsbAudioDeviceController.ActiveStream stream = playing != null ? playing.stream : null;
-        if (enabled && !hookFailed && stream != null && !stream.released.get() && !stream.failed
+        if ((enabled || draining) && !hookFailed && stream != null && !stream.released.get() && !stream.failed
                 && !stream.retiring && !stream.detached && snap.authorized && NeriSession.USB.ensureLoaded()) {
             UsbVolume.View volume = stream.volume;
             String volNote = volume == null ? "" : volume.muted || volume.value == 0
@@ -779,9 +822,10 @@ final class UsbExclusiveOutput implements UsbOutput {
                     + fidelityLabel(spatialRendering, stream.perfect && !stream.processed);
             String format = stream.ready ? " (UAC " + stream.uacVersion + ".0) · "
                     + stream.sampleRate + " Hz / " + stream.targetBits + "-bit" : "";
+            if (draining) prefix = "当前音轨停止后退出独占 · " + prefix;
             observers.publish(new UsbOutput.Status(true, prefix + stream.deviceName + format + path
                     + volNote + underrunNote + (stream.queueTargetMs > stream.durationMs
-                    ? " · 后台缓冲 " + stream.queueTargetMs + " ms" : ""), volume, true));
+                    ? " · 后台缓冲 " + stream.queueTargetMs + " ms" : ""), volume, enabled));
             return;
         }
 
@@ -840,6 +884,9 @@ final class UsbExclusiveOutput implements UsbOutput {
         synchronized (this) {
             if (closed) return;
             closed = true;
+            draining = false;
+            afterDrain = null;
+            main.removeCallbacksAndMessages(null);
             detachHooks();
             devices.close();
         }

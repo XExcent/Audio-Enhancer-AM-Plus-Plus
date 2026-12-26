@@ -167,7 +167,6 @@ class SingModelManager(
      */
     @Throws(IOException::class)
     fun refreshCatalog(cancelFlag: AtomicBoolean = AtomicBoolean(false)): SingCatalogUpdateResult {
-        val currentVersion = cachedCatalog.version
         val catalogText = fetchText(SingModelCatalog.REMOTE_CATALOG_URL, cancelFlag)
         val lfsText = try {
             fetchText(SingModelCatalog.REMOTE_LFS_TREE_URL, cancelFlag)
@@ -185,6 +184,16 @@ class SingModelManager(
             emptyMap()
         }
         val parsed = SingModelCatalog.parseCatalogJson(catalogText, lfsMap)
+        return acceptCatalog(parsed, catalogText, lfsText)
+    }
+
+    @Synchronized
+    fun acceptCatalog(parsed: SingCatalogSnapshot, catalogText: String, lfsText: String?): SingCatalogUpdateResult {
+        val currentVersion = cachedCatalog.version
+        if (parsed.version < currentVersion) {
+            return SingCatalogUpdateResult(currentVersion, parsed.version, false, cachedCatalog,
+                "远端目录版本较旧，已保留本地模型目录 v$currentVersion")
+        }
         if (parsed.models.isEmpty()) {
             throw IOException("远端模型清单为空")
         }

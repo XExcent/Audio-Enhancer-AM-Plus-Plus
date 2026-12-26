@@ -2,7 +2,7 @@ package com.excent.audioenhancer;
 
 import android.app.Application;
 import com.excent.audioenhancer.UsbExclusiveOutput.VirtualSession;
-import dev.amenhancer.plugin.api.PluginContext;
+import dev.amenhancer.plugin.api.*;
 import java.io.File;
 import java.lang.reflect.Field;
 import java.lang.reflect.Proxy;
@@ -317,7 +317,67 @@ public final class UsbHandoffChecks {
                 "stale enumeration cannot reactivate detached DAC or forward PCM");
     }
 
-    public static void main(String[] args) throws Exception {
+    private static void mixerLifecycle() throws Throwable {
+        var audio = new android.media.AudioManager();
+        var mixerApp = new Application() {
+            @Override public Object getSystemService(String name) {
+                return "audio".equals(name) ? audio : super.getSystemService(name);
+            }
+        };
+        var registered = new java.util.concurrent.atomic.AtomicInteger();
+        PluginInterceptor[] write = {null};
+        PluginHooks hooks = (PluginHooks) Proxy.newProxyInstance(PluginHooks.class.getClassLoader(),
+                new Class<?>[]{PluginHooks.class}, (proxy, method, params) -> {
+                    if (method.getName().equals("intercept"))
+                        write[0] = (PluginInterceptor) params[params.length - 1];
+                    registered.incrementAndGet();
+                    return (PluginRegistration) () -> registered.decrementAndGet();
+                });
+        PluginContext runtime = (PluginContext) Proxy.newProxyInstance(PluginContext.class.getClassLoader(),
+                new Class<?>[]{PluginContext.class}, (proxy, method, params) -> switch (method.getName()) {
+                    case "getApplication" -> mixerApp;
+                    case "getHooks" -> hooks;
+                    default -> null;
+                });
+        UsbOutput34 mixer = new UsbOutput34(runtime);
+        check(audio.registered != null, "mixer device callback registered");
+        var attach = UsbOutput34.class.getDeclaredMethod("ensureWriteHooks");
+        attach.setAccessible(true);
+        check(Boolean.TRUE.equals(attach.invoke(mixer)), "write and release hooks installed");
+        field(mixer, "converting").setInt(mixer, 1);
+        mixer.close();
+        mixer.close();
+        check(audio.registered == null && audio.removals == 1 && registered.get() == 3,
+                "master close unregisters devices exactly once but preserves in-flight converter");
+        Class<?> pending = Class.forName(UsbOutput34.class.getName() + "$PendingCreation");
+        var ctor = pending.getDeclaredConstructor(UsbPcmConverter.Mode.class);
+        ctor.setAccessible(true);
+        var finish = UsbOutput34.class.getDeclaredMethod("finishCreatedTrack", pending, Object.class, Throwable.class);
+        finish.setAccessible(true);
+        var track = new android.media.AudioTrack();
+        finish.invoke(mixer, ctor.newInstance(UsbPcmConverter.Mode.FLOAT_TO_PCM_32), track, null);
+        var data = ByteBuffer.allocateDirect(4).order(java.nio.ByteOrder.nativeOrder());
+        data.putFloat(0, 0.001f);
+        Object wrote = write[0].intercept(new PluginChain() {
+            public java.lang.reflect.Executable getExecutable() { throw new AssertionError(); }
+            public Object getThisObject() { return track; }
+            public Object[] getArgs() { return new Object[]{data, 4, 1}; }
+            public Object getArg(int i) { return getArgs()[i]; }
+            public Object proceed() { throw new AssertionError("raw float leaked after close"); }
+            public Object proceed(Object[] args) {
+                int pcm = ((ByteBuffer)args[0]).order(java.nio.ByteOrder.nativeOrder()).getInt(0);
+                check(Math.abs(pcm - 2147484) <= 1, "old integer track still gets converted PCM");
+                return 4;
+            }
+        });
+        check(wrote.equals(4) && data.position() == 4, "converted write consumed exactly once");
+        var release = UsbOutput34.class.getDeclaredMethod("releaseConversion", android.media.AudioTrack.class);
+        release.setAccessible(true);
+        release.invoke(mixer, track);
+        check(registered.get() == 0, "last converted track released all remaining hooks");
+    }
+
+    public static void main(String[] args) throws Throwable {
         PluginContext runtime = (PluginContext) Proxy.newProxyInstance(PluginContext.class.getClassLoader(),
                 new Class<?>[]{PluginContext.class}, (proxy, method, params) -> {
                     if ("getApplication".equals(method.getName())) return app;
@@ -335,6 +395,7 @@ public final class UsbHandoffChecks {
             ((AtomicBoolean) field(devices, "disabled").get(devices)).set(false);
             refresh();
             check(output.status().active, "authorized idle DAC");
+            mixerLifecycle();
             AtomicBoolean lostRoute = new AtomicBoolean();
             try (var subscription = output.observe(status -> {
                 if (!status.active) lostRoute.set(true);
@@ -346,7 +407,27 @@ public final class UsbHandoffChecks {
                 recoverInput();
                 check(!lostRoute.get(), "no false disconnect published during handoffs or priming");
             }
+            var live = new VirtualSession(48000, 2, 4, 48000);
+            play(live);
+            var owner = live.stream;
             output.setEnabled(false);
+            check(output.isDraining() && live.stream == owner && !owner.retiring,
+                    "disable keeps only the existing virtual route until stop");
+            check(send(live, ByteBuffer.allocateDirect(1536 * 8)) == 1536 * 8 && !live.fallbackToAndroid,
+                    "disable cannot switch a running stream to a stopped system track");
+            output.pauseSession(live);
+            output.setEnabled(true);
+            output.playSession(live);
+            sync();
+            check(!output.isDraining() && live.stream == owner, "re-enable keeps paused native queue");
+            output.setEnabled(false);
+            var finished = new AtomicBoolean();
+            check(output.whenDrained(() -> finished.set(true)), "master cleanup waits for playback");
+            output.endTrack(null, live, false);
+            sync();
+            check(!output.isDraining() && finished.get() && live.retired, "stop completes deferred exit");
+            ByteBuffer leftover = ByteBuffer.allocateDirect(512);
+            check(send(live, leftover) == -6 && leftover.position() == 0, "no retired PCM leaks to Android");
             check(!output.status().active, "disabled exclusive output");
             field(output, "enabled").setBoolean(output, true);
             ((AtomicBoolean) field(devices, "disabled").get(devices)).set(false);

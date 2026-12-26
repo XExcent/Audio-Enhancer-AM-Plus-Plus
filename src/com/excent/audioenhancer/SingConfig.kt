@@ -136,6 +136,33 @@ data class SingConfig(
 class SingConfigStore(private val directory: File) {
     private val file = File(directory, "sing-v1.properties")
     private val tempFile = File(directory, "sing-v1.properties.tmp")
+    private val writer = java.util.concurrent.ScheduledThreadPoolExecutor(1) { r ->
+        Thread(r, "AM++_SingSettings").apply { isDaemon = true }
+    }.apply { removeOnCancelPolicy = true }
+    private var pending: SingConfig? = null
+    private var save: java.util.concurrent.ScheduledFuture<*>? = null
+
+    // Slider updates affect playback immediately. Persist the last position after the gesture.
+    @Synchronized
+    fun writeLater(config: SingConfig, onError: (Throwable) -> Unit) {
+        if (writer.isShutdown) return
+        pending = config
+        save?.cancel(false)
+        save = writer.schedule({
+            try { flush() } catch (t: Throwable) { onError(t) }
+        }, 250, java.util.concurrent.TimeUnit.MILLISECONDS)
+    }
+
+    @Synchronized
+    private fun flush() {
+        pending?.let { write(it) }
+    }
+
+    @Synchronized
+    fun close() {
+        writer.shutdownNow()
+        flush()
+    }
 
     @Synchronized
     @Throws(IOException::class)
@@ -150,11 +177,14 @@ class SingConfigStore(private val directory: File) {
         if (!directory.exists() && !directory.mkdirs() && !directory.isDirectory) {
             throw IOException("Failed to create Sing config directory: ${directory.absolutePath}")
         }
+        save?.cancel(false)
+        save = null
         val payload = config.encode()
         tempFile.writeBytes(payload)
         if (!tempFile.renameTo(file)) {
             file.writeBytes(payload)
             tempFile.delete()
         }
+        pending = null
     }
 }

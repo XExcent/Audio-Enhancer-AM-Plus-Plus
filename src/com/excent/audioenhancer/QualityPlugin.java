@@ -279,6 +279,8 @@ public final class QualityPlugin extends AmppPlugin {
         try {
             apply(module, next);
             errors.remove(module);
+            if (!checked && (feature == USB || feature == Settings.Feature.USB_EXCLUSIVE)
+                    && usb != null && usb.isDraining()) return "已保存，当前音轨停止后退出 USB 独占";
             return saveToast(feature, checked);
         } catch (Exception | LinkageError failure) {
             config = previous;
@@ -340,7 +342,14 @@ public final class QualityPlugin extends AmppPlugin {
                     usb.apply(next);
                     exclusiveActive = usb.exclusiveStatus().active;
                 } else if (usb != null) {
-                    disconnectUsb();
+                    AudioOutputController old = usb;
+                    old.apply(next);
+                    exclusiveActive = false;
+                    if (!old.whenDrained(() -> {
+                        synchronized (QualityPlugin.this) {
+                            if (usb == old && !config.checked(USB) && !old.isDraining()) disconnectUsb();
+                        }
+                    })) disconnectUsb();
                 }
                 break;
             case TOAST:

@@ -313,30 +313,19 @@ final class PlaybackSession {
         final ControlMode controlMode;
         final boolean automaticApplied;
         final Mode automaticMode;
-        final boolean switching;
-        final boolean awaitingReloadSelection;
-        final boolean singStereoOnly;
-        final boolean singForcedStereoOnCurrentSession;
-        final Mode singTargetStereoMode;
-        final OverrideSnapshot preSingOverride;
-
+        final boolean manualSpatial;
+        final boolean spatialFailed;
         OverrideSnapshot(ControlMode override, Mode manualMode, int manualRateHz, ControlMode controlMode,
                          boolean automaticApplied, Mode automaticMode,
-                         boolean switching, boolean awaitingReloadSelection,
-                         boolean singStereoOnly, boolean singForcedStereoOnCurrentSession,
-                         Mode singTargetStereoMode, OverrideSnapshot preSingOverride) {
+                         boolean manualSpatial, boolean spatialFailed) {
             this.override = override;
             this.manualRateHz = manualRateHz;
             this.manualMode = manualMode;
             this.controlMode = controlMode;
             this.automaticApplied = automaticApplied;
             this.automaticMode = automaticMode;
-            this.switching = switching;
-            this.awaitingReloadSelection = awaitingReloadSelection;
-            this.singStereoOnly = singStereoOnly;
-            this.singForcedStereoOnCurrentSession = singForcedStereoOnCurrentSession;
-            this.singTargetStereoMode = singTargetStereoMode;
-            this.preSingOverride = preSingOverride;
+            this.manualSpatial = manualSpatial;
+            this.spatialFailed = spatialFailed;
         }
     }
 
@@ -470,6 +459,25 @@ final class PlaybackSession {
         return error;
     }
 
+    long pendingSpatialCommand() {
+        synchronized (lock) {
+            return manualSpatial && spatialPending && !singStereoOnly ? commands.get() : -1L;
+        }
+    }
+
+    boolean expireSpatial(long expectedSession, long cmd) {
+        Snapshot notify;
+        synchronized (lock) {
+            if (cmd < 0 || sessionId != expectedSession || pendingSpatialCommand() != cmd) return false;
+            clearSpatialLocked();
+            spatialFailed = true;
+            revision++;
+            notify = buildSnapshotLocked();
+        }
+        dispatch(notify);
+        return true;
+    }
+
     boolean failedSpatial(long expected) {
         synchronized (lock) { return sessionId == expected && spatialFailed; }
     }
@@ -514,6 +522,7 @@ final class PlaybackSession {
     private boolean switching;
     private boolean awaitingReloadSelection;
     private long activeReloadToken = 0L;
+    private OverrideSnapshot pendingRollback;
     private long singReloadToken = -1L;
     private FormatInfo selectedFormat;
     private FormatInfo actualFormat;
@@ -749,6 +758,7 @@ final class PlaybackSession {
                         this.actualFormat = null;
                     }
                     awaitingReloadSelection = false;
+                    pendingRollback = null;
                 }
                 if (plan.excludeAtmos && singStereoOnly && cleanModes.contains(Mode.ATMOS)
                         && chosenFormat != null && !chosenFormat.isDolby()) {
@@ -988,9 +998,9 @@ final class PlaybackSession {
                         new SwitchResult(SwitchResult.Status.NO_OP, sessionId, snap, "当前已使用此音质"), null);
             }
 
+            OverrideSnapshot rollback = captureOverrideLocked();
             clearSpatialLocked();
             if (mode != Mode.ATMOS) commands.incrementAndGet();
-            OverrideSnapshot rollback = captureOverrideLocked();
             // A tier tap after a pinned rate restores its ordinary best candidate.
             boolean resetToDefault = rateHz == 0 && manualRateHz > 0 && manualMode == mode
                     && candidateFormats.containsKey(mode) && candidateFormats.get(mode).sampleRate != manualRateHz;
@@ -1024,6 +1034,7 @@ final class PlaybackSession {
                 switching = true;
                 awaitingReloadSelection = true;
                 activeReloadToken = token;
+                pendingRollback = rollback;
                 revision++;
                 Snapshot snap = buildSnapshotLocked();
                 notify = snap;
@@ -1079,6 +1090,7 @@ final class PlaybackSession {
             switching = !keepClock;
             awaitingReloadSelection = !keepClock;
             activeReloadToken = token;
+            pendingRollback = keepClock ? null : rollback;
             revision++;
             Snapshot snap = buildSnapshotLocked();
             notify = snap;
@@ -1139,28 +1151,21 @@ final class PlaybackSession {
                             new SwitchResult(SwitchResult.Status.NO_OP, sessionId, snap, "当前已是立体声音轨"), null);
                 } else {
                     Mode bestStereo = findBestStereoModeLocked(preferredAutoRoute);
-                    if (bestStereo == null) {
+                    if (bestStereo == null || !hostSwitchAvailable) {
+                        boolean changed = singStereoOnly || singForcedStereoOnCurrentSession;
                         changeSingLocked(false);
                         singForcedStereoOnCurrentSession = false;
                         singTargetStereoMode = null;
                         preSingOverride = null;
-                        revision++;
-                        Snapshot snap = buildSnapshotLocked();
-                        notify = snap;
-                        req = new ReloadRequest(sessionId, activeReloadToken, activeQueueId, false,
-                                new SwitchResult(SwitchResult.Status.MODE_UNAVAILABLE, sessionId, snap,
-                                        "这首歌没有可用的立体声音轨，无法开启人声分离"), null);
-                    } else if (!hostSwitchAvailable) {
-                        changeSingLocked(false);
-                        singForcedStereoOnCurrentSession = false;
-                        singTargetStereoMode = null;
-                        preSingOverride = null;
-                        revision++;
-                        Snapshot snap = buildSnapshotLocked();
-                        notify = snap;
-                        req = new ReloadRequest(sessionId, activeReloadToken, activeQueueId, false,
-                                new SwitchResult(SwitchResult.Status.HOST_UNAVAILABLE, sessionId, snap,
-                                        "无法切换杜比音轨（" + (hostSwitchUnavailableReason != null ? hostSwitchUnavailableReason : "宿主不可用") + "）"), null);
+                        if (changed) {
+                            revision++;
+                            notify = buildSnapshotLocked();
+                        }
+                        req = bestStereo == null
+                                ? rejected(SwitchResult.Status.MODE_UNAVAILABLE,
+                                        "这首歌没有可用的立体声音轨，无法开启人声分离")
+                                : rejected(SwitchResult.Status.HOST_UNAVAILABLE,
+                                        "无法切换杜比音轨（" + (hostSwitchUnavailableReason != null ? hostSwitchUnavailableReason : "宿主不可用") + "）");
                     } else {
                         OverrideSnapshot rollback = captureOverrideLocked();
                         long token = ++reloadTokenSequence;
@@ -1172,6 +1177,7 @@ final class PlaybackSession {
                         switching = true;
                         awaitingReloadSelection = true;
                         activeReloadToken = token;
+                        pendingRollback = rollback;
                         revision++;
                         Snapshot snap = buildSnapshotLocked();
                         notify = snap;
@@ -1187,9 +1193,8 @@ final class PlaybackSession {
                     return new ReloadRequest(sessionId, activeReloadToken, activeQueueId, false,
                             new SwitchResult(SwitchResult.Status.NO_OP, sessionId, snap, "当前使用原有音质设置"), null);
                 }
-                OverrideSnapshot rollback = captureOverrideLocked();
                 // The two decks already have their tracks. Never rebuild either during a fade.
-                if (!allowReload && singReloadToken == activeReloadToken && awaitingReloadSelection) {
+                if (singReloadToken == activeReloadToken && awaitingReloadSelection) {
                     activeReloadToken = ++reloadTokenSequence;
                     awaitingReloadSelection = false;
                     switching = false;
@@ -1209,6 +1214,9 @@ final class PlaybackSession {
                     manualRateHz = restoreTarget.manualRateHz;
                 }
                 if (shouldRestoreAtmos) {
+                    // Rolling back a host reload must never turn the microphone back on.
+                    OverrideSnapshot rollback = currentOverrideLocked();
+                    pendingRollback = rollback;
                     long token = ++reloadTokenSequence;
                     switching = true;
                     awaitingReloadSelection = true;
@@ -1269,12 +1277,17 @@ final class PlaybackSession {
      * Rolls back an accepted reload request if dispatching or executing on the host player failed.
      */
     SwitchResult failReload(ReloadRequest req, String reason) {
+        return failReload(req, reason, true);
+    }
+
+    SwitchResult failReload(ReloadRequest req, String reason, boolean canRestoreSpatial) {
         Snapshot notify = null;
         SwitchResult failed;
         synchronized (lock) {
             if (req != null && req.rollbackState != null
                     && this.sessionId == req.sessionId
-                    && this.activeReloadToken == req.reloadToken) {
+                    && this.activeReloadToken == req.reloadToken && awaitingReloadSelection
+                    && req.queueId == activeQueueId && req.needsHostReload) {
                 OverrideSnapshot prev = req.rollbackState;
                 this.overrideState = prev.override;
                 this.manualMode = prev.manualMode;
@@ -1282,12 +1295,25 @@ final class PlaybackSession {
                 this.controlMode = prev.controlMode;
                 this.automaticApplied = prev.automaticApplied;
                 this.automaticMode = prev.automaticMode;
-                this.switching = prev.switching;
-                this.awaitingReloadSelection = prev.awaitingReloadSelection;
-                changeSingLocked(prev.singStereoOnly);
-                this.singForcedStereoOnCurrentSession = prev.singForcedStereoOnCurrentSession;
-                this.singTargetStereoMode = prev.singTargetStereoMode;
-                this.preSingOverride = prev.preSingOverride;
+                switching = false;
+                awaitingReloadSelection = false;
+                pendingRollback = null;
+                // Never resurrect an older pending task. Only the Sing activation itself
+                // can undo its guard on failure, independent of later microphone changes.
+                if (req.reloadToken == singReloadToken) {
+                    changeSingLocked(false);
+                    singForcedStereoOnCurrentSession = false;
+                    singTargetStereoMode = null;
+                    preSingOverride = null;
+                }
+                if (!manualSpatial && interactiveEnabled) {
+                    spatialFailed = prev.spatialFailed;
+                    if (prev.manualSpatial && canRestoreSpatial) {
+                        manualSpatial = true;
+                        spatialPending = !singStereoOnly;
+                        commands.incrementAndGet();
+                    }
+                }
                 revision++;
                 notify = buildSnapshotLocked();
             }
@@ -1306,9 +1332,13 @@ final class PlaybackSession {
     }
 
     private OverrideSnapshot captureOverrideLocked() {
+        // Superseded pending selections are not committed and their tokens cannot run again.
+        return awaitingReloadSelection && pendingRollback != null ? pendingRollback : currentOverrideLocked();
+    }
+
+    private OverrideSnapshot currentOverrideLocked() {
         return new OverrideSnapshot(overrideState, manualMode, manualRateHz, controlMode,
-                automaticApplied, automaticMode, switching, awaitingReloadSelection,
-                singStereoOnly, singForcedStereoOnCurrentSession, singTargetStereoMode, preSingOverride);
+                automaticApplied, automaticMode, manualSpatial, spatialFailed);
     }
 
     private void startNewSessionLocked(long queueId, Item item, long windowSeq) {
@@ -1328,6 +1358,7 @@ final class PlaybackSession {
         this.automaticMode = null;
         this.switching = false;
         this.awaitingReloadSelection = false;
+        pendingRollback = null;
         this.selectedFormat = null;
         this.actualFormat = null;
         this.singForcedStereoOnCurrentSession = false;
@@ -1356,6 +1387,7 @@ final class PlaybackSession {
         this.automaticMode = null;
         this.switching = false;
         this.awaitingReloadSelection = false;
+        pendingRollback = null;
         this.selectedFormat = null;
         this.actualFormat = null;
         this.singForcedStereoOnCurrentSession = false;

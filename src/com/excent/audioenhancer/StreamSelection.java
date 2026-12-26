@@ -72,6 +72,7 @@ final class StreamSelection implements AutoCloseable {
     StreamSelection(PluginContext runtime, Supplier<Settings> settings, DolbyCapabilityManager dolbyCapability,
                     AtomicLong commands) {
         session = new PlaybackSession(commands);
+        session.addListener(ignored -> syncSpatialTimeout());
         this.runtime = Objects.requireNonNull(runtime, "runtime");
         this.settingsSupplier = Objects.requireNonNull(settings, "settings");
         if (dolbyCapability != null) {
@@ -142,6 +143,7 @@ final class StreamSelection implements AutoCloseable {
     @Override public void close() {
         synchronized (lifecycleLock) {
             started = false;
+            syncSpatialTimeout();
             closeAllLocked();
         }
         if (ownsDolbyCapability) {
@@ -195,6 +197,31 @@ final class StreamSelection implements AutoCloseable {
         if (!automaticEnabled) return SpatialBadgeBridge.FOLLOW;
         return snap.item != null && snap.item.isStreamingAutoEligible() && dolbyCapability.isSoftwareDolbySupported()
                 && preferSpatial(currentRoute(), snap.availableModes) ? SpatialBadgeBridge.PREFER : SpatialBadgeBridge.DEFER;
+    }
+
+    private static final long SPATIAL_TIMEOUT_MS = 15_000L;
+    private final Object timeoutLock = new Object();
+    private android.os.Handler timeoutHandler;
+    private Runnable spatialTimeout;
+    private long armedCommand = -1;
+
+    private void syncSpatialTimeout() {
+        synchronized (timeoutLock) {
+            long cmd = started ? session.pendingSpatialCommand() : -1;
+            if (armedCommand == cmd) return;
+            if (spatialTimeout != null) timeoutHandler.removeCallbacks(spatialTimeout);
+            armedCommand = cmd;
+            spatialTimeout = null;
+            if (cmd < 0) return;
+            long id = snapshot().sessionId;
+            if (timeoutHandler == null) timeoutHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+            spatialTimeout = () -> {
+                if (started && session.expireSpatial(id, cmd) && session.failedSpatial(id))
+                    android.widget.Toast.makeText(runtime.getApplication(),
+                            "空间音频切换超时，已恢复原音轨", android.widget.Toast.LENGTH_LONG).show();
+            };
+            timeoutHandler.postDelayed(spatialTimeout, SPATIAL_TIMEOUT_MS);
+        }
     }
 
     void onSpatialChanged(SpatialBadgeBridge.ExternalSpatialState se) {
@@ -455,6 +482,14 @@ final class StreamSelection implements AutoCloseable {
         }
     }
 
+    private PlaybackSession.SwitchResult failReload(PlaybackSession.ReloadRequest req, String reason) {
+        SpatialBadgeBridge.ExternalSpatialState se = dolbyCapability.externalSpatial();
+        PlaybackSession.Item item = req.result.snapshot.item;
+        boolean restore = se.ready && se.canTakeover && item != null
+                && !se.probed(item.storeId, "UNAVAILABLE");
+        return session.failReload(req, reason, restore);
+    }
+
     private PlaybackSession.SwitchResult executeHostReload(PlaybackSession.ReloadRequest req) {
         return executeHostReload(req, 0L);
     }
@@ -463,15 +498,15 @@ final class StreamSelection implements AutoCloseable {
         HostTargets t = this.targets;
         Object exoPlayer = activePlayer();
         if (t == null || t.reload == null) {
-            return session.failReload(req, t == null ? "选轨目标未初始化" : t.reloadUnavailableReason);
+            return failReload(req, t == null ? "选轨目标未初始化" : t.reloadUnavailableReason);
         }
         if (exoPlayer == null) {
-            return session.failReload(req, "播放器尚未就绪");
+            return failReload(req, "播放器尚未就绪");
         }
         try {
             Object eventHandler = t.exoEventHandler.get(exoPlayer);
             if (eventHandler == null) {
-                return session.failReload(req, "播放器事件处理器不可用");
+                return failReload(req, "播放器事件处理器不可用");
             }
             CountDownLatch done = waitReloadMs > 0L ? new CountDownLatch(1) : null;
             Runnable reloadAction = () -> {
@@ -483,7 +518,7 @@ final class StreamSelection implements AutoCloseable {
             };
             boolean posted = (boolean) t.reload.handlerPost.invoke(eventHandler, reloadAction);
             if (!posted) {
-                return session.failReload(req, "播放已结束，请重新播放后再试");
+                return failReload(req, "播放已结束，请重新播放后再试");
             }
             if (done != null) {
                 try {
@@ -495,7 +530,7 @@ final class StreamSelection implements AutoCloseable {
             return req.result;
         } catch (Throwable error) {
             runtime.log("派发音质切换重载失败", error);
-            return session.failReload(req, "无法切换音质，请重试");
+            return failReload(req, "无法切换音质，请重试");
         }
     }
 
@@ -513,7 +548,7 @@ final class StreamSelection implements AutoCloseable {
                 return;
             }
             if (innerPlayer == null || dynamic || state == 1 || state == 4 || windowCount <= 0) {
-                session.failReload(req, "播放状态已更改，请重新打开音质菜单");
+                failReload(req, "播放状态已更改，请重新打开音质菜单");
                 return;
             }
             long posMs = (long) t.exoGetCurrentPosition.invoke(exoPlayer);
@@ -543,7 +578,7 @@ final class StreamSelection implements AutoCloseable {
             Throwable root = error instanceof InvocationTargetException && error.getCause() != null
                     ? error.getCause() : error;
             runtime.log("执行音质切换重载失败", root);
-            session.failReload(req, "无法切换音质，请重试");
+            failReload(req, "无法切换音质，请重试");
         }
     }
 
