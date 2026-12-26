@@ -531,5 +531,15 @@ public final class UsbOutputChecks {
         check(migrated.withHardwareVolume(true).withBufferDurationMs(120).equals(def),
                 "active settings copy independently of retired flags");
         check(UsbExclusiveConfig.decode(new byte[0]).equals(def), "empty config falls back to defaults");
+        var block = UsbExclusiveConfig.SpatialAudioPolicy.BLOCK_SPATIAL;
+        var system = UsbExclusiveConfig.SpatialAudioPolicy.SYSTEM_FALLBACK;
+        check(migrated.spatialAudioPolicy == block && def.spatialAudioPolicy == block, "USB spatial defaults blocked");
+        var allow = migrated.withSpatialAudioPolicy(system);
+        check(UsbExclusiveConfig.decode(allow.encode()).equals(allow) && !allow.equals(migrated),
+                "USB system fallback round-trip");
+        check(allow.withHardwareVolume(true).withBufferDurationMs(180).spatialAudioPolicy == system,
+                "volume and buffer settings preserve route policy");
+        check(UsbExclusiveConfig.decode("spatialAudioPolicy=INVALID".getBytes()).spatialAudioPolicy == block,
+                "invalid policy fails closed");
     }
 }

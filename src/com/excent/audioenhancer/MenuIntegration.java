@@ -112,7 +112,7 @@ public final class MenuIntegration implements AutoCloseable {
                 () -> this.config,
                 () -> this.snapshot,
                 this::pullAndStoreSnapshot,
-                () -> this.externalSpatialBadge.active);
+                () -> this.externalSpatialBadge.active && !usbDefersSpatial());
     }
 
     /**
@@ -193,10 +193,18 @@ public final class MenuIntegration implements AutoCloseable {
                 base.switchUnavailableReason, base.sessionId);
     }
 
+    private boolean usbDefersSpatial() {
+        return dolbyCapability != null && dolbyCapability.deferSpatialForUsb();
+    }
+
     private synchronized void storeBase(MenuPlaybackSnapshot next) {
         baseSnapshot = next;
         StreamSelection selection = boundSelection;
         SpatialBadgeBridge.ExternalSpatialState se = externalSpatialBadge;
+        if (usbDefersSpatial()) {
+            snapshot = next;
+            return;
+        }
         if (selection != null && se.version == 2) {
             PlaybackSession.Snapshot current = selection.snapshot();
             if (current.item != null && !current.item.storeId.isEmpty() && !se.activeFor(current.item.storeId)) {
@@ -313,7 +321,7 @@ public final class MenuIntegration implements AutoCloseable {
     }
 
     private MenuPlaybackSnapshot adaptBound(StreamSelection selection) {
-        return adaptSessionSnapshot(selection.snapshot(), dolbyCapability == null || dolbyCapability.isHardwareDolbySupported(),
+        return adaptSessionSnapshot(selection.snapshot(), dolbyCapability == null ? null : dolbyCapability.currentSnapshot(),
                 externalSpatialBadge, selection.currentRoute().order);
     }
 
@@ -383,10 +391,21 @@ public final class MenuIntegration implements AutoCloseable {
 
     static MenuPlaybackSnapshot adaptSessionSnapshot(PlaybackSession.Snapshot s, boolean allowDolbyCandidate,
             SpatialBadgeBridge.ExternalSpatialState se, List<Mode> order) {
+        return adaptSessionSnapshot(s, allowDolbyCandidate, se, order, false);
+    }
+
+    static MenuPlaybackSnapshot adaptSessionSnapshot(PlaybackSession.Snapshot s, DolbyCapabilityManager.Snapshot caps,
+            SpatialBadgeBridge.ExternalSpatialState se, List<Mode> order) {
+        return adaptSessionSnapshot(s, caps == null || caps.nativeStreaming(), se, order,
+                caps != null && caps.isUsbSpatialBlocked());
+    }
+
+    private static MenuPlaybackSnapshot adaptSessionSnapshot(PlaybackSession.Snapshot s, boolean allowDolbyCandidate,
+            SpatialBadgeBridge.ExternalSpatialState se, List<Mode> order, boolean blocked) {
         if (s == null) return MenuPlaybackSnapshot.empty();
         String track = s.item == null ? "" : s.item.storeId;
         boolean manualAtmos = s.controlMode == PlaybackSession.ControlMode.MANUAL && s.manualMode == Mode.ATMOS;
-        boolean inject = !allowDolbyCandidate && se.ready && s.item != null && s.item.isSong()
+        boolean inject = !blocked && !allowDolbyCandidate && se.ready && s.item != null && s.item.isSong()
                 && (se.probed(track, "AVAILABLE") || se.activeFor(track));
         boolean spatialSelected = inject && (se.activeFor(track) || manualAtmos);
         PlaybackSession.FormatInfo fmt = s.actualFormat;
@@ -458,6 +477,11 @@ public final class MenuIntegration implements AutoCloseable {
             }
         }
 
+        if (blocked && (se.probed(track, "AVAILABLE") || se.activeFor(track) || s.availableModes.contains(Mode.ATMOS))) {
+            candidates.add(new MenuTrackCandidate(Mode.ATMOS.name(), MenuQualityTier.ATMOS, Mode.ATMOS.label,
+                    StreamSelection.USB_BLOCKED, 48000, 0, 0, "Dolby Atmos", false, false, "USB 限制"));
+            candidates.sort(java.util.Comparator.comparingInt(c -> order.indexOf(Mode.valueOf(c.id))));
+        }
         if (inject) {
             if (local && currentMode != null && currentMode != Mode.ATMOS && !s.availableModes.contains(currentMode)) {
                 candidates.add(new MenuTrackCandidate(currentMode.name(),

@@ -475,6 +475,13 @@ public final class SingChecks {
 
         SingModelVersion mdxFp16 = SingModelCatalog.selectRecommendedVersion(mdx, xiaomi17, SingConfig.HardwareTarget.AUTO);
         check("UVR_MDXNET_1_9703_fp16.onnx".equals(mdxFp16.getFileName()), "Xiaomi 17 AUTO picks ONNX FP16");
+        var loaded = new SingLoadedModel(mdx, mdxFp16);
+        var pending = new SingLoadedModel(vinet, vinet.getVersions().get(0));
+        check(loaded.getEntry() == mdx && loaded.getVersion() == mdxFp16
+                && !loaded.getVersion().equals(pending.getVersion()), "pending model cannot replace loaded version");
+        check(loaded.getMethod().contains("FFT " + mdx.getFftSize())
+                && loaded.getInputFormat().contains("44.1 kHz"), "running model supplies processing and input");
+        check(!pending.getMethod().equals(loaded.getMethod()), "applied model changes processing details");
 
         List<SingBackendPlanner.ProviderAttempt> qnnChain =
             SingBackendPlanner.planFallbackChain(SingConfig.HardwareTarget.AUTO, mdxFp16, xiaomi17);

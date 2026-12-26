@@ -40,6 +40,10 @@ final class AudioOutputController implements AutoCloseable {
 
     boolean whenDrained(Runnable callback) { return exclusive.whenDrained(callback); }
 
+    void setBypassUsbForNativeDolby(boolean bypass) {
+        if (!closed) exclusive.setBypassUsbForNativeDolby(bypass);
+    }
+
     void setSpatialRendering(boolean active) {
         if (closed) return;
         exclusive.setSpatialRendering(active);

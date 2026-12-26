@@ -359,7 +359,7 @@ internal fun QualityModulePage(
                                     Box(Modifier.weight(1f)) {
                                         SwitchPreference(
                                             title = tier.label,
-                                            summary = if (tier == Mode.ATMOS && dolbySnapshot.isSoftwareDolbySupported) {
+                                            summary = if (!download && tier == Mode.ATMOS && dolbySnapshot.isSoftwareDolbySupported) {
                                                 "Dolby Atmos · SpatialEnhancer"
                                             } else if (!active) "已关闭" else when (tier) {
                                                 Mode.HI_RES -> "ALAC · 高于 48 kHz"
@@ -389,6 +389,8 @@ internal fun QualityModulePage(
                     SettingsNoticeText(
                         text = if (download) {
                             "离线下载仅支持设备原生杜比全景声。SpatialEnhancer 仅用于联网播放。"
+                        } else if (dolbySnapshot.isUsbSpatialBlocked) {
+                            "当前 USB 独占策略使用立体声。可在 SpatialEnhancer 开启「允许 USB 独占输出空间音频」。"
                         } else if (dolbySnapshot.isUnknown) {
                             "暂时无法确认是否支持杜比全景声。已隐藏该选项，原设置保留。"
                         } else {
@@ -492,6 +494,11 @@ internal fun UsbModulePage(
     var usbStatus by remember { mutableStateOf(safeUsbStatus(plugin)) }
     var exclusiveStatus by remember { mutableStateOf(safeUsbExclusiveStatus(plugin)) }
     var exclusiveConfig by remember { mutableStateOf(safeUsbExclusiveConfig(plugin)) }
+    var seUsbSpatial by remember { mutableStateOf(safeDolbySnapshot(plugin).usbSpatialEnabled) }
+    DisposableEffect(plugin) {
+        val handle = plugin.observeDolbyCapability { next -> seUsbSpatial = next.usbSpatialEnabled }
+        onDispose { handle.close() }
+    }
 
     val usbEnabled = runner.saved.checked(Settings.Feature.USB)
     val exclusiveChecked = runner.saved.checked(Settings.Feature.USB_EXCLUSIVE)
@@ -562,7 +569,7 @@ internal fun UsbModulePage(
             UsbVolumeSlider(
                 plugin = plugin,
                 volume = exclusiveStatus.volume,
-                enabled = usbEnabled && exclusiveChecked && !runner.busy,
+                enabled = exclusiveStatus.active && !runner.busy,
             )
             SwitchPreference(
                 title = "DAC 硬件音量直控",
@@ -576,6 +583,27 @@ internal fun UsbModulePage(
                         .getOrDefault("更新设置失败")
                     exclusiveConfig = safeUsbExclusiveConfig(plugin)
                     toast.show(msg)
+                },
+            )
+            val fallback = exclusiveConfig.spatialAudioPolicy == UsbExclusiveConfig.SpatialAudioPolicy.SYSTEM_FALLBACK
+            SwitchPreference(
+                title = "空间音频回退策略",
+                checked = fallback,
+                enabled = usbEnabled && exclusiveChecked && !runner.busy,
+                summary = (if (fallback) "放行回 Android 系统音频" else "禁止空间音频（保持立体声 USB 独占）") +
+                    "\n" + if (seUsbSpatial) {
+                        "当前已由 SpatialEnhancer 开启「允许 USB 独占输出空间音频」，空间音频将由 SE 软解为 48 kHz PCM 并走 USB 独占直出。此回退策略仅在关闭 SE 该开关时生效。"
+                    } else {
+                        "关闭时使用立体声 USB 独占。开启后，原生支持杜比的设备播放空间音频时交由 Android 系统输出，其他设备仍使用立体声 USB 独占。"
+                    },
+                onCheckedChange = { allow ->
+                    if (!usbEnabled || !exclusiveChecked || runner.busy) return@SwitchPreference
+                    val policy = if (allow) UsbExclusiveConfig.SpatialAudioPolicy.SYSTEM_FALLBACK
+                        else UsbExclusiveConfig.SpatialAudioPolicy.BLOCK_SPATIAL
+                    val message = runCatching { plugin.updateUsbExclusiveConfig(exclusiveConfig.withSpatialAudioPolicy(policy)) }
+                        .getOrDefault("更新设置失败")
+                    exclusiveConfig = safeUsbExclusiveConfig(plugin)
+                    toast.show(message)
                 },
             )
         }

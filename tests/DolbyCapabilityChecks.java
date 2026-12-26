@@ -72,6 +72,28 @@ public final class DolbyCapabilityChecks {
         mgr.updateSpatial(SpatialBadgeBridge.ExternalSpatialState.read(wire, 12));
         check(mgr.isHardwareDolbySupported(new Object()) && !mgr.isSoftwareDolbySupported(), "ignore forced negative overload");
         check(method.invoke(policy).equals(List.of(Mode.ATMOS)), "real hardware download retained");
+        for (boolean nativeDevice : new boolean[]{false, true}) {
+            wire.put("se_native_dolby", nativeDevice ? "SUPPORTED" : "UNSUPPORTED");
+            for (var usbPolicy : UsbExclusiveConfig.SpatialAudioPolicy.values()) {
+                mgr.updateUsb(true, usbPolicy);
+                for (boolean enabled : new boolean[]{false, true}) {
+                    wire.put("se_usb_spatial_enabled", enabled);
+                    mgr.updateSpatial(SpatialBadgeBridge.ExternalSpatialState.read(wire, 12));
+                    var caps = mgr.currentSnapshot();
+                    boolean system = !enabled && nativeDevice && usbPolicy == UsbExclusiveConfig.SpatialAudioPolicy.SYSTEM_FALLBACK;
+                    check(caps.isSoftwareDolbySupported() == enabled && caps.nativeStreaming() == system
+                            && mgr.nativeStreaming(new Object()) == system, "USB streaming path matrix");
+                    check(caps.isStreamingDolbySupported() == (enabled || system)
+                            && caps.systemFallback() == system, "USB online visibility");
+                    check(mgr.isHardwareDolbySupported() == nativeDevice
+                            && method.invoke(policy).equals(nativeDevice ? List.of(Mode.ATMOS) : only.visibleOrder(false)),
+                            "hardware-only download across USB policies");
+                }
+            }
+            mgr.updateUsb(false, UsbExclusiveConfig.SpatialAudioPolicy.BLOCK_SPATIAL);
+            check(mgr.nativeStreaming() == nativeDevice && mgr.isSoftwareDolbySupported() != nativeDevice,
+                    "headphone or Bluetooth route unchanged on disconnect");
+        }
         wire.put("se_native_dolby", "UNKNOWN");
         mgr.updateSpatial(SpatialBadgeBridge.ExternalSpatialState.read(wire, 12));
         check(mgr.isHardwareDolbySupported() && !mgr.isHardwareDolbySupported(new Object()), "unknown falls back to probes");

@@ -17,6 +17,20 @@ import java.util.function.Consumer
 /**
  * Snapshot of Sing runtime state rendered by [SingModulePage] and [SingMixerOverlay].
  */
+/** Captured with the backend, independent of settings saved for the next load. */
+data class SingLoadedModel(val entry: SingModelEntry, val version: SingModelVersion) {
+    val method: String get() = when {
+        entry.isTimeDomain -> "时域分帧（${entry.blockSize} 个采样点）"
+        entry.isVrModel -> "三频段频谱分离"
+        else -> "频谱分离（FFT ${entry.fftSize}）"
+    }
+    val inputFormat: String get() = when (val rate = entry.sampleRate) {
+        0 -> "—"
+        else -> if (rate % 1000 == 0) "${rate / 1000} kHz · 立体声"
+                else String.format(java.util.Locale.US, "%.1f kHz · 立体声", rate / 1000.0)
+    }
+}
+
 data class SingUiState(
     val moduleEnabled: Boolean,
     val separationActive: Boolean,
@@ -36,7 +50,9 @@ data class SingUiState(
     val isDownloading: Boolean,
     val isCheckingCatalog: Boolean,
     val lastMessage: String,
-    val lastError: String
+    val lastError: String,
+    val loadedModel: SingLoadedModel? = null,
+    val backendDeferred: Boolean = false,
 )
 
 /**
@@ -65,7 +81,8 @@ internal class SingController(
     private val mainHandler = Handler(Looper.getMainLooper())
     private var activationCheck: Runnable? = null
     private var switchingForSing = false
-    private var backendDeferred = false
+    @Volatile private var backendDeferred = false
+    @Volatile private var loadedModel: SingLoadedModel? = null
     private var drainChecks = 0
     private val retryBackend = Runnable {
         synchronized(this) {
@@ -264,7 +281,9 @@ internal class SingController(
         isDownloading = isDownloading,
         isCheckingCatalog = isCheckingCatalog,
         lastMessage = lastMessage,
-        lastError = lastError
+        lastError = lastError,
+        loadedModel = loadedModel,
+        backendDeferred = backendDeferred,
     )
 
     fun observe(observer: Consumer<SingUiState>): AutoCloseable {
@@ -787,6 +806,7 @@ internal class SingController(
                         val previous = currentBackend
                         audioProcessor.attachBackend(backend)
                         currentBackend = backend
+                        loadedModel = SingLoadedModel(entry, version)
                         attached = true
                         if (previous !== backend) runCatching { previous?.close() }
                         engineLoading = false
@@ -848,6 +868,7 @@ internal class SingController(
         synchronized(this) {
             audioProcessor.detachBackend()
             currentBackend = null
+            loadedModel = null
         }
     }
 
@@ -884,6 +905,8 @@ internal class SingController(
         runCatching { audioProcessor.release() }
         runCatching { configStore.close() }.onFailure { runtime.log("保存 Sing 音量失败", it) }
         currentBackend = null
+        loadedModel = null
+        backendDeferred = false
         initExecutor.shutdownNow()
         downloadExecutor.shutdownNow()
         runtimeManager.close()

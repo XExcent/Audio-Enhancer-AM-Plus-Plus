@@ -56,6 +56,11 @@ final class UsbVolume {
             this.target = target;
         }
 
+        View attenuated(int index) {
+            int level = Math.max(0, Math.min(index, value));
+            return new View(token, level, max, following, verified, muted || level == 0, target);
+        }
+
         float ratio() { return muted ? 0f : (float) value / max; }
 
         boolean matches(View v) {

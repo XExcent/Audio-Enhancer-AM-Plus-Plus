@@ -186,8 +186,40 @@ final class StreamSelection implements AutoCloseable {
         return !SpatialBadgeBridge.ATMOS.equals(policy) && !SpatialBadgeBridge.PREFER.equals(policy);
     }
 
+    static final String USB_BLOCKED = "USB 独占已禁止空间音频（可在 SE 开启「允许 USB 独占输出空间音频」）";
+
+    private static boolean encodedDolby(PlaybackSession.Snapshot snap) {
+        PlaybackSession.FormatInfo format = snap.actualFormat != null ? snap.actualFormat : snap.selectedFormat;
+        return format != null && (format.mode == Mode.ATMOS || AudioFormatUtil.isDolby(format.mimeType, format.codecs));
+    }
+
+    // Only reprepare when the encoded track itself has to change. Switching
+    // between SE and an existing stereo clock requires no host seek/reload.
+    void onUsbPathChanged(boolean previouslySystem) {
+        if (!started || !dolbyCapability.usbActive()) return;
+        PlaybackSession.Snapshot now = snapshot();
+        if (now.item == null || !now.item.isStreamingAutoEligible() || now.singStereoOnly || now.switching
+                || now.actualFormat == null && now.selectedFormat == null) return;
+        boolean system = dolbyCapability.currentSnapshot().systemFallback();
+        if (encodedDolby(now)) {
+            if (system) return;
+        } else if (!system || previouslySystem || !automaticEnabled || now.manualMode != null
+                || now.nativeBypassed || !preferSpatial(currentRoute(), now.availableModes)) {
+            return;
+        }
+        refreshHostSwitchAvailability(activePlayer());
+        PlaybackSession.ReloadRequest reload = session.requestUsbReselection(now.sessionId, system);
+        if (reload != null) executeHostReload(reload);
+    }
+
+    boolean bypassUsbForNativeDolby(PlaybackSession.Snapshot snap) {
+        if (snap == null || snap.item == null || snap.singStereoOnly || !dolbyCapability.usbActive()) return false;
+        return encodedDolby(snap) && dolbyCapability.currentSnapshot().systemFallback();
+    }
+
     String spatialPolicy(PlaybackSession.Snapshot snap) {
         if (snap.singStereoOnly) return SpatialBadgeBridge.SING;
+        if (dolbyCapability.deferSpatialForUsb()) return SpatialBadgeBridge.DEFER;
         if (snap.nativeBypassed) return SpatialBadgeBridge.BYPASS;
         if (snap.manualMode != null) {
             if (snap.manualMode != Mode.ATMOS) return SpatialBadgeBridge.STEREO;
@@ -226,7 +258,8 @@ final class StreamSelection implements AutoCloseable {
 
     void onSpatialChanged(SpatialBadgeBridge.ExternalSpatialState se) {
         long requestedSession = snapshot().sessionId;
-        String error = session.acknowledgeSpatial(se);
+        String error = session.acknowledgeSpatial(dolbyCapability.deferSpatialForUsb()
+                ? SpatialBadgeBridge.ExternalSpatialState.INACTIVE : se);
         if (error != null) {
             new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
                 if (session.failedSpatial(requestedSession))
@@ -251,10 +284,15 @@ final class StreamSelection implements AutoCloseable {
     PlaybackSession.SwitchResult selectMode(long expectedSessionId, Mode mode, int rateHz) {
         refreshHostSwitchAvailability(activePlayer());
         SpatialBadgeBridge.ExternalSpatialState se = dolbyCapability.externalSpatial();
-        if (mode == Mode.ATMOS && rateHz == 0 && se.version == 2 && !dolbyCapability.isHardwareDolbySupported()) {
+        if (mode == Mode.ATMOS && dolbyCapability.currentSnapshot().isUsbSpatialBlocked()) {
+            return new PlaybackSession.SwitchResult(PlaybackSession.SwitchResult.Status.MODE_UNAVAILABLE,
+                    expectedSessionId, session.snapshot(), USB_BLOCKED);
+        }
+        if (mode == Mode.ATMOS && rateHz == 0 && se.version == 2 && (dolbyCapability.isSoftwareDolbySupported()
+                || !dolbyCapability.usbActive() && !dolbyCapability.isHardwareDolbySupported())) {
             return session.requestSpatial(expectedSessionId, se);
         }
-        if (mode == Mode.ATMOS && !dolbyCapability.isHardwareDolbySupported(activeSelectorAudioCapabilities())) {
+        if (mode == Mode.ATMOS && !dolbyCapability.nativeStreaming(activeSelectorAudioCapabilities())) {
             return new PlaybackSession.SwitchResult(
                     PlaybackSession.SwitchResult.Status.MODE_UNAVAILABLE,
                     expectedSessionId,
@@ -339,7 +377,7 @@ final class StreamSelection implements AutoCloseable {
     }
 
     private void reconcileHooksLocked() throws Exception {
-        boolean needShared = automaticEnabled || interactiveEnabled || singGuardEnabled;
+        boolean needShared = automaticEnabled || interactiveEnabled || singGuardEnabled || dolbyCapability.usbActive();
         if (!needShared) {
             closeAllLocked();
             return;
@@ -485,7 +523,7 @@ final class StreamSelection implements AutoCloseable {
     private PlaybackSession.SwitchResult failReload(PlaybackSession.ReloadRequest req, String reason) {
         SpatialBadgeBridge.ExternalSpatialState se = dolbyCapability.externalSpatial();
         PlaybackSession.Item item = req.result.snapshot.item;
-        boolean restore = se.ready && se.canTakeover && item != null
+        boolean restore = !dolbyCapability.deferSpatialForUsb() && se.ready && se.canTakeover && item != null
                 && !se.probed(item.storeId, "UNAVAILABLE");
         return session.failReload(req, reason, restore);
     }
@@ -709,7 +747,7 @@ final class StreamSelection implements AutoCloseable {
                     SelectionFrame frame = currentFrame();
                     if (frame == null || frame.selector != call.getReceiver()) return;
                     if (frame.plannedCandidate == null) return;
-                    if (!frame.singStereoEnforced
+                    if (!frame.stereoEnforced
                             && frame.effectiveDecision != PlaybackSession.ControlMode.MANUAL
                             && frame.effectiveDecision != PlaybackSession.ControlMode.AUTOMATIC) return;
                     Object[] args = call.getArguments();
@@ -731,7 +769,7 @@ final class StreamSelection implements AutoCloseable {
                     if (call.getThrowable() != null || !t.playerTrackSelector.isInstance(call.getReceiver())) return;
                     SelectionFrame frame = currentFrame();
                     if (frame == null || frame.selector != call.getReceiver()) return;
-                    if (!frame.singStereoEnforced
+                    if (!frame.stereoEnforced
                             && frame.effectiveDecision != PlaybackSession.ControlMode.MANUAL
                             && frame.effectiveDecision != PlaybackSession.ControlMode.AUTOMATIC) {
                         return;
@@ -944,13 +982,13 @@ final class StreamSelection implements AutoCloseable {
         // Apply the same fallback before the manifest is fetched as in the selector. Otherwise
         // requestStereo() would advertise efficient AAC and suppress the host's lossless setting.
         if (route.hasOnlyAtmosEnabled() && !dolbyCapability.isSoftwareDolbySupported()) {
-            if (!dolbyCapability.isHardwareDolbySupported()
+            if (!dolbyCapability.nativeStreaming()
                     || !(boolean) t.isEnhancedAudioEnabled.invoke(playerContext)) {
                 return EffectivePolicy.NATIVE;
             }
             // A preflight call can come from a different context than the active selector.
             Object caps = activeSelectorAudioCapabilities(t, playerContext);
-            if (caps != null && !dolbyCapability.isHardwareDolbySupported(caps)) return EffectivePolicy.NATIVE;
+            if (caps != null && !dolbyCapability.nativeStreaming(caps)) return EffectivePolicy.NATIVE;
         }
         return EffectivePolicy.auto(route);
     }
@@ -979,8 +1017,8 @@ final class StreamSelection implements AutoCloseable {
         if ((frame != null && frame.excludeAtmos) || session.isSingStereoOnly()) {
             return t.dolbyOff;
         }
-        if (!dolbyCapability.isHardwareDolbySupported()) {
-            return dolbyCapability.isSoftwareDolbySupported() ? t.dolbyOff : null;
+        if (!dolbyCapability.nativeStreaming()) {
+            return dolbyCapability.usbActive() || dolbyCapability.isSoftwareDolbySupported() ? t.dolbyOff : null;
         }
         EffectivePolicy policy = effectivePolicy(t, playerContext);
         if (policy.manualMode != null) return policy.manualMode == Mode.ATMOS ? t.dolbyAlwaysOn : t.dolbyOff;
@@ -1006,7 +1044,7 @@ final class StreamSelection implements AutoCloseable {
     private Integer policyVariant(HostTargets t, Object playerContext, boolean flag, boolean hls) throws Exception {
         SelectionFrame frame = currentFrame();
         boolean excludeAtmos = (frame != null && frame.excludeAtmos) || session.isSingStereoOnly();
-        boolean nativeDolby = dolbyCapability.isHardwareDolbySupported();
+        boolean nativeDolby = dolbyCapability.nativeStreaming();
         EffectivePolicy policy = effectivePolicy(t, playerContext);
         if (policy.manualMode != null) {
             if (!excludeAtmos && nativeDolby && policy.manualMode == Mode.ATMOS && (hls ? !flag : flag)
@@ -1022,7 +1060,7 @@ final class StreamSelection implements AutoCloseable {
             }
             return (int) t.audioQualityGetValue.invoke(t.qualities.get(stereoCeiling(policy.autoRoute)));
         }
-        if (dolbyCapability.isSoftwareDolbySupported() && playerContext != null) {
+        if ((dolbyCapability.isSoftwareDolbySupported() || dolbyCapability.usbActive() && !nativeDolby) && playerContext != null) {
             // FOLLOW_NATIVE and NATIVE_BYPASS must keep Apple's stereo ceiling. An
             // unconfigured AE route is empty and would otherwise force efficient AAC.
             Object quality = t.getAudioQualitySetting.invoke(playerContext);
@@ -1086,7 +1124,8 @@ final class StreamSelection implements AutoCloseable {
             Object audioCaps = t.selectorAudioCapabilities.get(selector);
             Object[] renderers = (Object[]) t.selectorRenderers.get(selector);
             hostEnhanced = (boolean) t.isEnhancedAudioEnabled.invoke(pc);
-            deviceAtmos = dolbyCapability.isHardwareDolbySupported(audioCaps);
+            deviceAtmos = item.downloaded ? dolbyCapability.isHardwareDolbySupported(audioCaps)
+                    : dolbyCapability.nativeStreaming(audioCaps);
             boolean exceedConstraints = t.exceedAudioConstraints.getBoolean(params);
             boolean preferIdle = shouldPreferIdleRenderer(t, selector);
 
@@ -1152,9 +1191,11 @@ final class StreamSelection implements AutoCloseable {
         Settings.Route autoRoute = null;
         Mode plannedMode = null;
         TrackCandidate plannedCandidate = null;
-        boolean excludeAtmos = plan.excludeAtmos;
-        boolean singStereoEnforced = false;
-        boolean softwareRoute = false;
+        boolean usbStereo = dolbyCapability.usbActive() && !deviceAtmos
+                && item != null && item.isStreamingAutoEligible();
+        boolean excludeAtmos = plan.excludeAtmos || usbStereo;
+        boolean stereoEnforced = false;
+        boolean stereoFallback = false;
 
         if (item == null || !item.isSong()) {
             effectiveDecision = PlaybackSession.ControlMode.NATIVE;
@@ -1163,10 +1204,10 @@ final class StreamSelection implements AutoCloseable {
             Mode targetManual = plan.manualTarget;
             if (excludeAtmos && targetManual == Mode.ATMOS) {
                 targetManual = pickBestStereoCandidateMode(candidates, plan.singPreferredStereo, null);
-                singStereoEnforced = targetManual != null;
+                stereoEnforced = targetManual != null;
             }
             TrackCandidate manualCandidate = targetManual == null ? null : candidates.get(targetManual);
-            if (manualCandidate != null && plan.manualRateHz > 0 && !singStereoEnforced) {
+            if (manualCandidate != null && plan.manualRateHz > 0 && !stereoEnforced) {
                 manualCandidate = byRate.get(targetManual).get(plan.manualRateHz);
             }
             if (manualCandidate != null) {
@@ -1184,8 +1225,10 @@ final class StreamSelection implements AutoCloseable {
 
         if (effectiveDecision == PlaybackSession.ControlMode.AUTOMATIC) {
             autoRoute = streamingRoute(pc);
-            softwareRoute = dolbyCapability.isSoftwareDolbySupported() && autoRoute.active().contains(Mode.ATMOS);
-            if (!softwareRoute && (!deviceAtmos || !hostEnhanced) && autoRoute.hasOnlyAtmosEnabled()) {
+            stereoFallback = (dolbyCapability.isSoftwareDolbySupported() || usbStereo
+                    || dolbyCapability.usbActive() && !candidates.containsKey(Mode.ATMOS))
+                    && autoRoute.active().contains(Mode.ATMOS);
+            if (!stereoFallback && (!deviceAtmos || !hostEnhanced) && autoRoute.hasOnlyAtmosEnabled()) {
                 // Let the independent Sing guard below request stereo on top of native playback.
                 effectiveDecision = PlaybackSession.ControlMode.NATIVE;
             }
@@ -1200,12 +1243,12 @@ final class StreamSelection implements AutoCloseable {
                     break;
                 }
             }
-            if ((excludeAtmos || softwareRoute) && plannedCandidate == null) {
+            if ((excludeAtmos || stereoFallback) && plannedCandidate == null) {
                 Mode fallbackStereo = pickBestStereoCandidateMode(candidates, plan.singPreferredStereo, autoRoute);
                 if (fallbackStereo != null) {
                     plannedMode = fallbackStereo;
                     plannedCandidate = candidates.get(fallbackStereo);
-                    singStereoEnforced = excludeAtmos && !softwareRoute;
+                    stereoEnforced = excludeAtmos && !stereoFallback;
                 }
             }
         } else if (excludeAtmos && plannedCandidate == null && item != null && item.isSong()) {
@@ -1213,13 +1256,13 @@ final class StreamSelection implements AutoCloseable {
             if (stereoTier != null) {
                 plannedMode = stereoTier;
                 plannedCandidate = candidates.get(stereoTier);
-                singStereoEnforced = true;
+                stereoEnforced = true;
             }
         }
 
         return new SelectionFrame(selector, periodId, pc, songObj, item, queueId, windowSeq, plan,
                 effectiveDecision, autoRoute, discoveredModes, discoveredFormats, discoveredRates,
-                plannedMode, plannedCandidate, excludeAtmos, singStereoEnforced, deviceAtmos, softwareRoute);
+                plannedMode, plannedCandidate, excludeAtmos, stereoEnforced, deviceAtmos, stereoFallback);
     }
 
     private static Mode pickBestStereoCandidateMode(
@@ -1254,7 +1297,7 @@ final class StreamSelection implements AutoCloseable {
         boolean exceed = t.exceedAudioConstraints.getBoolean(params);
 
         List<Mode> targetOrder;
-        if (frame.singStereoEnforced) {
+        if (frame.stereoEnforced) {
             if (frame.plannedMode == null) {
                 return;
             }
@@ -1267,7 +1310,7 @@ final class StreamSelection implements AutoCloseable {
             targetOrder = Collections.singletonList(frame.plannedMode);
         } else {
             List<Mode> baseOrder = frame.autoRoute == null ? Collections.emptyList() : frame.autoRoute.active();
-            if (frame.softwareRoute) {
+            if (frame.stereoFallback) {
                 // Only stereo formats enter the host selector. Prioritize enabled tiers, then
                 // fall back to any playable clock if Atmos would otherwise stop playback.
                 targetOrder = new ArrayList<>(frame.autoRoute.active(false));
@@ -1345,7 +1388,7 @@ final class StreamSelection implements AutoCloseable {
         if (winner == null) {
             boolean onlyHiddenAtmos = !spatial && frame.autoRoute != null && frame.autoRoute.hasOnlyAtmosEnabled();
             if (frame.effectiveDecision == PlaybackSession.ControlMode.AUTOMATIC
-                    && !frame.singStereoEnforced && !onlyHiddenAtmos && !frame.softwareRoute) {
+                    && !frame.stereoEnforced && !onlyHiddenAtmos && !frame.stereoFallback) {
                 rejectNoTrack(t, call);
             } else {
                 frame.effectiveDecision = PlaybackSession.ControlMode.NATIVE;
@@ -1387,7 +1430,7 @@ final class StreamSelection implements AutoCloseable {
         if (frame.effectiveDecision == PlaybackSession.ControlMode.AUTOMATIC) {
             if (multipleOrAdaptive || effective == null || frame.selectedTier == null
                     || !matchesMode(t, frame.selectedTier, owner, effective)) {
-                if (!frame.softwareRoute) {
+                if (!frame.stereoFallback) {
                     rejectNoTrack(t, call);
                     return;
                 }
@@ -1423,15 +1466,15 @@ final class StreamSelection implements AutoCloseable {
         }
 
         // NATIVE, NATIVE_BYPASS, or Sing temporary stereo enforcement on top of native playback.
-        if (frame.singStereoEnforced && effective != null) {
+        if (frame.stereoEnforced && effective != null) {
             updateTargetedFormat(t, owner, frame.songObj, effective);
         }
         PlaybackSession.FormatInfo observed = effective == null ? null : toFormatInfo(t, owner, effective);
-        String record = frame.singStereoEnforced && observed != null
-                ? "人声分离临时立体声：" + observed.summary()
+        String record = frame.stereoEnforced && observed != null
+                ? (frame.plan.excludeAtmos ? "人声分离临时立体声：" : "USB 独占立体声：") + observed.summary()
                 : (frame.effectiveDecision == PlaybackSession.ControlMode.NATIVE_BYPASS && observed != null
                 ? "本次已恢复原生：" + observed.summary() : null);
-        boolean missedRate = frame.plan.manualRateHz > 0 && !frame.singStereoEnforced;
+        boolean missedRate = frame.plan.manualRateHz > 0 && !frame.stereoEnforced;
         String warning = "所选采样率已不可用，已恢复原生选轨";
         boolean current = session.onSelectionCompleted(frame.plan, frame.item, frame.queueId, frame.windowSeq,
                 frame.discoveredModes, frame.discoveredFormats, frame.discoveredRates,
@@ -1609,13 +1652,13 @@ final class StreamSelection implements AutoCloseable {
         final Mode plannedMode;
         final TrackCandidate plannedCandidate;
         final boolean excludeAtmos;
-        final boolean singStereoEnforced;
-        final boolean deviceAtmos, softwareRoute;
+        final boolean stereoEnforced;
+        final boolean deviceAtmos, stereoFallback;
         Mode selectedTier;
 
         boolean requiresExactRate() {
             return effectiveDecision == PlaybackSession.ControlMode.MANUAL
-                    && !singStereoEnforced && plan.manualRateHz > 0;
+                    && !stereoEnforced && plan.manualRateHz > 0;
         }
 
         SelectionFrame(Object selector, Object periodId, Object playerContext, Object songObj,
@@ -1627,7 +1670,7 @@ final class StreamSelection implements AutoCloseable {
                        Map<Mode, PlaybackSession.FormatInfo> discoveredFormats,
                        Map<Mode, List<PlaybackSession.FormatInfo>> discoveredRates,
                        Mode plannedMode, TrackCandidate plannedCandidate,
-                       boolean excludeAtmos, boolean singStereoEnforced, boolean deviceAtmos, boolean softwareRoute) {
+                       boolean excludeAtmos, boolean stereoEnforced, boolean deviceAtmos, boolean stereoFallback) {
             this.selector = selector;
             this.periodId = periodId;
             this.playerContext = playerContext;
@@ -1644,9 +1687,9 @@ final class StreamSelection implements AutoCloseable {
             this.plannedMode = plannedMode;
             this.plannedCandidate = plannedCandidate;
             this.excludeAtmos = excludeAtmos;
-            this.singStereoEnforced = singStereoEnforced;
+            this.stereoEnforced = stereoEnforced;
             this.deviceAtmos = deviceAtmos;
-            this.softwareRoute = softwareRoute;
+            this.stereoFallback = stereoFallback;
         }
     }
 

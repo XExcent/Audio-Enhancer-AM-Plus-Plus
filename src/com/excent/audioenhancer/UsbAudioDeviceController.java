@@ -51,7 +51,11 @@ final class UsbAudioDeviceController implements AutoCloseable {
         final boolean hasDevice, authorized;
         final int deviceId;
         final String productName;
-        DeviceSnapshot(UsbDevice device, boolean authorized) {
+        final ActiveStream stream;
+        final boolean tail;
+        DeviceSnapshot(UsbDevice device, boolean authorized, ActiveStream stream, boolean tail) {
+            this.stream = stream;
+            this.tail = tail;
             this.hasDevice = device != null;
             this.authorized = authorized;
             this.deviceId = device == null ? -1 : device.getDeviceId();
@@ -69,7 +73,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
         volatile int targetBits, uacVersion;
         volatile boolean detached, fallback;
         // stateLock: a fresh reservation is not paused, even before its first play().
-        boolean paused;
+        volatile boolean paused;
         boolean handoff; // Finalized by the reserving session before play().
         ScheduledFuture<?> prefillRetry;
         long prefillProgressNs;
@@ -87,6 +91,8 @@ final class UsbAudioDeviceController implements AutoCloseable {
         long lastProgressNs;
         long lastHead, lastBase, recoveryHead;
         volatile boolean tailMuteRequested, checkTailVolume, cancelDrain;
+        private final java.util.concurrent.atomic.AtomicInteger tailLimit =
+                new java.util.concurrent.atomic.AtomicInteger(Integer.MAX_VALUE);
         boolean transferAnnounced;
         float hardwareFloor;
         long lastVerifiedNs;
@@ -114,6 +120,9 @@ final class UsbAudioDeviceController implements AutoCloseable {
     // UsbManager enumeration may lag a driver rebind. Only retain the device
     // for the lifetime of an actual connection, including a parked interface.
     private volatile UsbDevice connectedDevice;
+    private volatile boolean acceptingStreams = true;
+    private volatile boolean nativeDolby;
+    private volatile java.util.concurrent.Future<?> handback;
     private volatile ActiveStream activeStream;
     private volatile ActiveStream drainingStream;
     // Accessed only on the USB lane. Keep a muted, empty interface briefly
@@ -401,11 +410,16 @@ final class UsbAudioDeviceController implements AutoCloseable {
 
 
     DeviceSnapshot snapshot() {
-        ActiveStream owner = activeStream;
-        // A UI refresh never needs to enumerate every peripheral when a DAC
-        // is already reserved. Still verify the actual owner's permission.
-        UsbDevice dev = owner != null && !owner.detached ? owner.device : findPrimaryUsbAudioDevice();
-        return new DeviceSnapshot(dev, permitted(dev));
+        ActiveStream output;
+        boolean tail;
+        synchronized (stateLock) {
+            tail = activeStream == null && drainingStream != null;
+            output = tail ? drainingStream : activeStream;
+        }
+        // Check permission for the actual output, even if another DAC is
+        // enumerated while the previous one is confirming its final frames.
+        UsbDevice dev = output != null && !output.detached ? output.device : findPrimaryUsbAudioDevice();
+        return new DeviceSnapshot(dev, permitted(dev), output, tail);
     }
 
     private boolean permitted(UsbDevice dev) {
@@ -446,6 +460,45 @@ final class UsbAudioDeviceController implements AutoCloseable {
                 && permitted(findPrimaryUsbAudioDevice());
     }
 
+    // Serialize admission with the final ownership check, including paused handoffs.
+    void acceptStreams(boolean value) {
+        synchronized (stateLock) { acceptingStreams = value; }
+    }
+
+    // The USB lane owns every handle, including a parked interface. Never
+    // close it from a selection callback or steal a playing deck's queue.
+    void setNativeDolby(boolean bypass) {
+        synchronized (stateLock) {
+            if (closed || nativeDolby == bypass) return;
+            nativeDolby = bypass;
+            if (!bypass || lane.isShutdown()) return;
+            ActiveStream owner = activeStream;
+            if (owner != null && owner.paused) releaseStream(owner, false);
+            handback = lane.submit(this::discardParked);
+        }
+    }
+
+    // Give an already queued close a bounded head start before AudioFlinger
+    // creates a new output. Never wait for a playing deck or under stateLock.
+    void beforeSystemTrack() {
+        java.util.concurrent.Future<?> pending = handback;
+        if (!nativeDolby || pending == null || pending.isDone()) return;
+        try {
+            pending.get(120, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException
+                | java.util.concurrent.CancellationException e) {
+            runtime.log("USB interface handback pending or interrupted", e);
+        }
+    }
+
+    ActiveStream owner() { return activeStream; }
+
+    boolean outputPending() {
+        synchronized (stateLock) { return activeStream != null || drainingStream != null; }
+    }
+
     boolean busy() {
         synchronized (stateLock) {
             return activeStream != null && (activeStream.playing || !activeStream.paused);
@@ -460,7 +513,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
         UsbDevice device = findPrimaryUsbAudioDevice();
         if (!permitted(device)) return null;
         synchronized (stateLock) {
-            if (closed || disabled.get() || detachedIds.contains(device.getDeviceId())) return null;
+            if (!acceptingStreams || nativeDolby || closed || disabled.get() || detachedIds.contains(device.getDeviceId())) return null;
             boolean handoff = activeStream != null;
             if (handoff) {
                 if (activeStream.playing || !activeStream.paused) throw new Busy();
@@ -536,7 +589,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
     }
 
     private boolean park(ActiveStream s) {
-        if (closed || disabled.get() || s.failed || s.detached || s.cancelDrain || !s.ready
+        if (!acceptingStreams || nativeDolby || closed || disabled.get() || s.failed || s.detached || s.cancelDrain || !s.ready
                 || s.handle == 0 || s.fallback || parked != null || s.softwareOnly) return false;
         long h = s.handle;
         if (!USB.setPlayerFocusMuted(h, true) || !USB.flushPlayerPcm(h)
@@ -546,7 +599,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
         s.volume = null;
         releaseWakeLockLocked();
         synchronized (stateLock) {
-            if (closed || disabled.get() || s.detached || lane.isShutdown()) return false;
+            if (nativeDolby || closed || disabled.get() || s.detached || lane.isShutdown()) return false;
             parkTimeout = lane.schedule(this::discardParked, 750, TimeUnit.MILLISECONDS);
             parked = s;
         }
@@ -760,6 +813,10 @@ final class UsbAudioDeviceController implements AutoCloseable {
             s.updates.cancel();
             s.gate.close();
             s.paused = true;
+            if (nativeDolby) {
+                releaseStream(s, false);
+                return;
+            }
             execute(s, () -> {
                 if (!s.suspendWrites() || (s.started && !USB.pausePlayerPcm(s.handle))) {
                     fail(s, "USB 暂停未能保留队列"); return;
@@ -786,21 +843,28 @@ final class UsbAudioDeviceController implements AutoCloseable {
             s.gate.close();
             activeStream = null;
             if (stop) drainingStream = s;
+            boolean handBack = nativeDolby;
             lane.execute(() -> {
                 boolean retained = false;
                 try {
                     cancelChecks(s);
                     boolean clear = s.suspendWrites();
                     if (clear && stop && s.playing && s.ready && !s.failed) drain(s);
-                    if (clear) retained = park(s);
+                    if (clear && !handBack) retained = park(s);
                 } catch (RuntimeException | LinkageError error) {
                     runtime.log("USB drain interrupted", error);
                 } finally {
-                    if (drainingStream == s) drainingStream = null;
-                    if (!retained) dispose(s);
-                    notifyStateChanged();
+                    try {
+                        if (!retained) dispose(s);
+                    } finally {
+                        synchronized (stateLock) {
+                            if (drainingStream == s) drainingStream = null;
+                        }
+                        notifyStateChanged();
+                    }
                 }
             });
+            if (handBack) handback = lane.submit(this::discardParked);
         }
     }
 
@@ -822,9 +886,15 @@ final class UsbAudioDeviceController implements AutoCloseable {
                 UsbVolume.Reading next = system.read();
                 if (next != null && next.mute) s.tailMuteRequested = true;
             }
-            if (s.tailMuteRequested) {
-                s.tailMuteRequested = false;
-                if (!s.applySystemGain(0f, false)) return;
+            // The lane is occupied by drain(). Apply decreases here without
+            // moving hardware controls, increasing gain or reopening the stream.
+            UsbVolume.View level = s.volume;
+            int cap = s.tailMuteRequested ? 0 : s.tailLimit.get();
+            if ((cap == 0 && s.systemGain > 0f) || (level != null && cap < level.value)) {
+                float gain = cap == 0 ? 0f : s.systemGain * softwareVolume(cap, level.value);
+                if (!s.applySystemGain(gain, s.hardwareVolumeActive)) return;
+                if (level != null) s.volume = level.attenuated(cap);
+                notifyStateChanged();
             }
             java.util.concurrent.locks.LockSupport.parkNanos(4_000_000L);
         }
@@ -1156,8 +1226,10 @@ final class UsbAudioDeviceController implements AutoCloseable {
     void setVolume(UsbVolume.View origin, int index) {
         ActiveStream tail = drainingStream;
         UsbVolume.View tailVolume = tail != null ? tail.volume : null;
-        if (origin != null && tailVolume != null && origin.token == tailVolume.token && index == 0)
-            tail.tailMuteRequested = true;
+        if (origin != null && tailVolume != null && origin.token == tailVolume.token) {
+            if (index == 0) tail.tailMuteRequested = true;
+            else if (index > 0 && index < tailVolume.value) tail.tailLimit.accumulateAndGet(index, Math::min);
+        }
         ActiveStream s = activeStream;
         UsbVolume.View current = s == null ? null : s.volume;
         if (current == null || origin == null || origin.token != current.token

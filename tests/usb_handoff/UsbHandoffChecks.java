@@ -294,6 +294,43 @@ public final class UsbHandoffChecks {
         output.releaseSession(b, true);
     }
 
+    private static void nativeDolbyHandoff() throws Exception {
+        var attrs = new android.media.AudioAttributes();
+        var format = new android.media.AudioFormat();
+        var a = output.createEligibleSession(attrs, format, 1, false, 48000);
+        check(a != null, "ordinary 48 kHz stereo eligible");
+        play(a);
+        output.releaseSession(a, true);
+        sync();
+        check(INSTANCE.handle != 0, "stereo handle parked");
+        output.setBypassUsbForNativeDolby(true);
+        devices.beforeSystemTrack();
+        sync();
+        check(INSTANCE.handle == 0, "native Dolby releases parked DAC without waiting 750 ms");
+        check(output.createEligibleSession(attrs, format, 1, false, 48000) == null,
+                "binaural PCM gets no interception");
+        check(devices.openStream(48000, 2, 4, UsbExclusiveConfig.defaults()) == null, "no competing USB opens");
+        output.setBypassUsbForNativeDolby(false);
+        var b = output.createEligibleSession(attrs, format, 1, false, 48000);
+        play(b);
+        check(send(b, ByteBuffer.allocateDirect(8192)) > 0, "stereo restores DAC");
+        output.pauseSession(b);
+        output.setBypassUsbForNativeDolby(true);
+        sync();
+        check(INSTANCE.handle == 0 && b.stream.retiring, "paused owner relinquishes immediately");
+        output.playSession(b);
+        var retry = ByteBuffer.allocateDirect(2048);
+        check(send(b, retry) == -6 && retry.position() == 0, "old USB session cannot leak pending PCM");
+        output.setBypassUsbForNativeDolby(false);
+        var c = output.createEligibleSession(attrs, format, 1, false, 48000);
+        play(c);
+        output.setBypassUsbForNativeDolby(true);
+        output.pauseSession(c);
+        sync();
+        check(INSTANCE.handle == 0, "late pause during native handback skips park");
+        output.setBypassUsbForNativeDolby(false);
+    }
+
     private static void disconnect() throws Exception {
         var s = new VirtualSession(44100, 2, 2, 8192);
         play(s);
@@ -410,7 +447,28 @@ public final class UsbHandoffChecks {
             var live = new VirtualSession(48000, 2, 4, 48000);
             play(live);
             var owner = live.stream;
+            var standby = new VirtualSession(44100, 2, 2, 24000);
+            var staged = new VirtualSession(44100, 2, 2, 24000);
+            var firstKey = new android.media.AudioTrack();
+            var secondKey = new android.media.AudioTrack();
+            @SuppressWarnings("unchecked")
+            var sessions = (java.util.Map<android.media.AudioTrack, VirtualSession>) field(output, "sessions").get(output);
+            sessions.put(firstKey, standby);
+            sessions.put(secondKey, staged);
+            check(send(staged, ByteBuffer.allocateDirect(4096)) == 4096, "preloaded PCM staged");
             output.setEnabled(false);
+            check(output.status().active && output.status().volume != null, "owner keeps route and slider");
+            output.setVolume(output.status().volume, 10);
+            await(() -> owner.volume.value == 10, "independent volume still works after disable");
+            output.pauseSession(live);
+            sync();
+            output.playSession(standby);
+            output.playSession(staged);
+            ByteBuffer retry = ByteBuffer.allocateDirect(4096);
+            check(send(standby, retry) == -6 && send(staged, retry) == -6 && retry.position() == 0
+                    && staged.takePrefill() == null && devices.owner() == owner, "no paused handoff or speaker retry");
+            output.playSession(live);
+            sync();
             check(output.isDraining() && live.stream == owner && !owner.retiring,
                     "disable keeps only the existing virtual route until stop");
             check(send(live, ByteBuffer.allocateDirect(1536 * 8)) == 1536 * 8 && !live.fallbackToAndroid,
@@ -423,14 +481,58 @@ public final class UsbHandoffChecks {
             output.setEnabled(false);
             var finished = new AtomicBoolean();
             check(output.whenDrained(() -> finished.set(true)), "master cleanup waits for playback");
+            int drains = INSTANCE.drains, opens = INSTANCE.opens;
+            long tail = INSTANCE.queued, confirmed = INSTANCE.confirmedTail;
+            INSTANCE.holdDrain = true;
             output.endTrack(null, live, false);
+            await(() -> INSTANCE.drains == drains + 1, "normal stop requests native drain");
+            check(tail > 0 && output.isDraining() && output.status().active && !finished.get(),
+                    "route still active during native tail");
+            app.usb.enumerated = false;
+            app.usb.authorized = false;
+            refresh();
+            check(!output.status().active && output.status().volume == null, "tail cannot advertise revoked DAC");
+            app.usb.authorized = true;
+            refresh();
+            check(output.status().active && output.status().volume != null, "tail checks held USB permission");
+            app.usb.enumerated = true;
+            output.setVolume(output.status().volume, 5);
+            await(() -> owner.volume.value == 5 && owner.systemGain <= .00251f, "attenuate pending tail");
+            output.setVolume(output.status().volume, 20);
+            output.setVolume(output.status().volume, 0);
+            await(() -> owner.systemGain == 0f, "mute pending tail");
+            INSTANCE.confirmTail();
+            INSTANCE.holdDrain = false;
             sync();
+            check(!INSTANCE.amplifiedDrain, "pending tail cannot be amplified");
+            check(INSTANCE.confirmedTail == confirmed + tail && INSTANCE.handle == 0 && !output.isDraining()
+                    && !output.status().active, "all tail frames confirmed before disconnect despite preloaded decks");
+            output.playSession(standby);
+            check(send(standby, retry) == -6 && retry.position() == 0 && INSTANCE.opens == opens,
+                    "precreated track cannot reopen DAC after previous owner stops");
+            output.endTrack(firstKey, standby, true);
+            output.endTrack(secondKey, staged, true);
             check(!output.isDraining() && finished.get() && live.retired, "stop completes deferred exit");
             ByteBuffer leftover = ByteBuffer.allocateDirect(512);
             check(send(live, leftover) == -6 && leftover.position() == 0, "no retired PCM leaks to Android");
             check(!output.status().active, "disabled exclusive output");
             field(output, "enabled").setBoolean(output, true);
             ((AtomicBoolean) field(devices, "disabled").get(devices)).set(false);
+            devices.acceptStreams(true);
+            var solo = new VirtualSession(48000, 2, 4, 48000);
+            play(solo);
+            check(send(solo, ByteBuffer.allocateDirect(1536 * 8)) > 0, "fresh track after disable");
+            output.setEnabled(false);
+            AtomicBoolean inactiveAtCleanup = new AtomicBoolean();
+            check(output.whenDrained(() -> inactiveAtCleanup.set(!output.status().active)),
+                    "wait for single owner");
+            output.endTrack(null, solo, false);
+            sync();
+            check(inactiveAtCleanup.get() && INSTANCE.drains == drains + 2, "inactive before master disconnect");
+            field(output, "enabled").setBoolean(output, true);
+            ((AtomicBoolean) field(devices, "disabled").get(devices)).set(false);
+            devices.acceptStreams(true);
+            nativeDolbyHandoff();
             recoverTransport(false);
             recoverTransport(true);
             rejectUnsafeTransfers();

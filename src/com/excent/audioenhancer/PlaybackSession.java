@@ -389,6 +389,9 @@ final class PlaybackSession {
     // The companion override is layered over the real host clock. Decoder callbacks and
     // ExoPlayer READY cannot acknowledge a companion command or erase a previous Hz pin.
     private final AtomicLong commands;
+    // The host reload token and SE command are independent. Only the command
+    // which actually left SE can roll back the companion selection.
+    private long spatialExitCommand = -1L;
     private boolean manualSpatial;
     private boolean spatialPending;
     private boolean spatialFailed;
@@ -397,6 +400,7 @@ final class PlaybackSession {
     PlaybackSession(AtomicLong commands) { this.commands = commands; }
 
     private void clearSpatialLocked() {
+        spatialExitCommand = -1L;
         manualSpatial = false;
         spatialPending = false;
         spatialFailed = false;
@@ -421,6 +425,7 @@ final class PlaybackSession {
                     : !se.ready || !se.canTakeover ? (se.unavailableReason.isEmpty() ? "空间音频暂不可用" : se.unavailableReason)
                     : se.probed(currentItem.storeId, "UNAVAILABLE") ? "这首歌没有杜比全景声版本" : null;
             if (reason != null) return rejected(SwitchResult.Status.MODE_UNAVAILABLE, reason).result;
+            spatialExitCommand = -1L;
             manualSpatial = true;
             spatialFailed = false;
             commands.incrementAndGet();
@@ -955,6 +960,33 @@ final class PlaybackSession {
         if (notify != null) dispatch(notify);
     }
 
+    /** Re-evaluate an online period after a USB path change, without issuing a menu command. */
+    ReloadRequest requestUsbReselection(long expectedSessionId, boolean nativePath) {
+        Snapshot next;
+        ReloadRequest req;
+        synchronized (lock) {
+            if (!active || sessionId != expectedSessionId || !hostSwitchAvailable || activeQueueId < 0
+                    || currentItem == null || !currentItem.isStreamingAutoEligible() || singStereoOnly
+                    || awaitingReloadSelection || switching || spatialPending) return null;
+            OverrideSnapshot rollback = currentOverrideLocked();
+            if (!nativePath && manualMode == Mode.ATMOS) {
+                overrideState = controlMode = ControlMode.NATIVE;
+                manualMode = null;
+                manualRateHz = 0;
+            }
+            spatialExitCommand = -1L;
+            pendingRollback = rollback;
+            activeReloadToken = ++reloadTokenSequence;
+            switching = awaitingReloadSelection = true;
+            revision++;
+            next = buildSnapshotLocked();
+            req = new ReloadRequest(sessionId, activeReloadToken, activeQueueId, true,
+                    new SwitchResult(SwitchResult.Status.APPLIED, sessionId, next, "正在更新 USB 音频路径"), rollback);
+        }
+        dispatch(next);
+        return req;
+    }
+
     ReloadRequest requestManualMode(long expectedSessionId, Mode mode) {
         return requestManualMode(expectedSessionId, mode, 0);
     }
@@ -1000,7 +1032,7 @@ final class PlaybackSession {
 
             OverrideSnapshot rollback = captureOverrideLocked();
             clearSpatialLocked();
-            if (mode != Mode.ATMOS) commands.incrementAndGet();
+            if (mode != Mode.ATMOS) spatialExitCommand = commands.incrementAndGet();
             // A tier tap after a pinned rate restores its ordinary best candidate.
             boolean resetToDefault = rateHz == 0 && manualRateHz > 0 && manualMode == mode
                     && candidateFormats.containsKey(mode) && candidateFormats.get(mode).sampleRate != manualRateHz;
@@ -1079,7 +1111,7 @@ final class PlaybackSession {
 
             OverrideSnapshot rollback = captureOverrideLocked();
             clearSpatialLocked();
-            commands.incrementAndGet();
+            spatialExitCommand = commands.incrementAndGet();
             long token = ++reloadTokenSequence;
             overrideState = ControlMode.NATIVE_BYPASS;
             manualMode = null;
@@ -1306,7 +1338,8 @@ final class PlaybackSession {
                     singTargetStereoMode = null;
                     preSingOverride = null;
                 }
-                if (!manualSpatial && interactiveEnabled) {
+                if (interactiveEnabled && spatialExitCommand == commands.get()) {
+                    spatialExitCommand = -1L;
                     spatialFailed = prev.spatialFailed;
                     if (prev.manualSpatial && canRestoreSpatial) {
                         manualSpatial = true;
@@ -1332,8 +1365,13 @@ final class PlaybackSession {
     }
 
     private OverrideSnapshot captureOverrideLocked() {
-        // Superseded pending selections are not committed and their tokens cannot run again.
-        return awaitingReloadSelection && pendingRollback != null ? pendingRollback : currentOverrideLocked();
+        if (!awaitingReloadSelection || pendingRollback == null) return currentOverrideLocked();
+        OverrideSnapshot host = pendingRollback;
+        // Repeated stereo taps share the last stable choice. A newer SE request
+        // (including a rejection or timeout) replaces only the companion state.
+        if (spatialExitCommand == commands.get()) return host;
+        return new OverrideSnapshot(host.override, host.manualMode, host.manualRateHz, host.controlMode,
+                host.automaticApplied, host.automaticMode, manualSpatial, spatialFailed);
     }
 
     private OverrideSnapshot currentOverrideLocked() {

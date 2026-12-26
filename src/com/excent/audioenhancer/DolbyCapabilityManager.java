@@ -44,19 +44,22 @@ final class DolbyCapabilityManager implements AutoCloseable {
 
     static final class Snapshot {
         final Status status;
-        final boolean software;
+        final boolean software, usbSpatialEnabled;
+        final UsbExclusiveConfig.SpatialAudioPolicy usbPolicy; // null when no exclusive DAC
         final String source;
         final String detail;
         final long routeGeneration;
         final long evaluatedAtMs;
 
         Snapshot(Status status, String source, String detail, long routeGeneration, long evaluatedAtMs) {
-            this(status, source, detail, routeGeneration, evaluatedAtMs, false);
+            this(status, source, detail, routeGeneration, evaluatedAtMs, false, false, null);
         }
 
         private Snapshot(Status status, String source, String detail, long routeGeneration, long evaluatedAtMs,
-                         boolean software) {
+                         boolean software, boolean usbSpatialEnabled, UsbExclusiveConfig.SpatialAudioPolicy policy) {
             this.software = software;
+            this.usbSpatialEnabled = usbSpatialEnabled;
+            this.usbPolicy = policy;
             this.status = Objects.requireNonNull(status, "status");
             this.source = source == null ? "" : source;
             this.detail = detail;
@@ -71,7 +74,13 @@ final class DolbyCapabilityManager implements AutoCloseable {
 
         boolean isHardwareDolbySupported() { return isNativeDolbySupported(); }
         boolean isSoftwareDolbySupported() { return software; }
-        boolean isStreamingDolbySupported() { return isHardwareDolbySupported() || software; }
+        boolean nativeStreaming() {
+            return isHardwareDolbySupported() && !software
+                    && (usbPolicy == null || usbPolicy == UsbExclusiveConfig.SpatialAudioPolicy.SYSTEM_FALLBACK);
+        }
+        boolean isStreamingDolbySupported() { return nativeStreaming() || software; }
+        boolean isUsbSpatialBlocked() { return usbPolicy != null && !isStreamingDolbySupported(); }
+        boolean systemFallback() { return usbPolicy != null && nativeStreaming(); }
 
         boolean isKnownUnsupported() {
             return status == Status.UNSUPPORTED;
@@ -86,13 +95,14 @@ final class DolbyCapabilityManager implements AutoCloseable {
             if (!(o instanceof Snapshot)) return false;
             Snapshot other = (Snapshot) o;
             return software == other.software && status == other.status
+                    && usbPolicy == other.usbPolicy && usbSpatialEnabled == other.usbSpatialEnabled
                     && routeGeneration == other.routeGeneration
                     && Objects.equals(source, other.source)
                     && Objects.equals(detail, other.detail);
         }
 
         @Override public int hashCode() {
-            return Objects.hash(software, status, source, detail, routeGeneration);
+            return Objects.hash(software, usbPolicy, usbSpatialEnabled, status, source, detail, routeGeneration);
         }
 
         @Override public String toString() {
@@ -117,13 +127,29 @@ final class DolbyCapabilityManager implements AutoCloseable {
 
     private volatile SpatialBadgeBridge.ExternalSpatialState external = SpatialBadgeBridge.ExternalSpatialState.INACTIVE;
     private volatile Snapshot cachedNoArg;
+    private volatile UsbExclusiveConfig.SpatialAudioPolicy usbPolicy;
+
+    boolean updateUsb(boolean active, UsbExclusiveConfig.SpatialAudioPolicy policy) {
+        UsbExclusiveConfig.SpatialAudioPolicy next = active ? Objects.requireNonNull(policy) : null;
+        if (usbPolicy == next) return false;
+        usbPolicy = next;
+        notifyObservers(currentSnapshot());
+        return true;
+    }
+
+    boolean usbActive() { return usbPolicy != null; }
+    boolean deferSpatialForUsb() {
+        SpatialBadgeBridge.ExternalSpatialState se = external;
+        return usbActive() && !(se.ready && se.usbSpatialEnabled);
+    }
 
     SpatialBadgeBridge.ExternalSpatialState externalSpatial() { return external; }
 
     void updateSpatial(SpatialBadgeBridge.ExternalSpatialState next) {
         SpatialBadgeBridge.ExternalSpatialState previous = external;
         external = next;
-        if (previous.ready != next.ready || !previous.nativeDolby.equals(next.nativeDolby)
+        if (previous.ready != next.ready || previous.usbSpatialEnabled != next.usbSpatialEnabled
+                || !previous.nativeDolby.equals(next.nativeDolby)
                 || previous.version != next.version) notifyObservers(refresh());
     }
 
@@ -132,13 +158,18 @@ final class DolbyCapabilityManager implements AutoCloseable {
         SpatialBadgeBridge.ExternalSpatialState se = external;
         Status status = "SUPPORTED".equals(se.nativeDolby) ? Status.SUPPORTED :
                 "UNSUPPORTED".equals(se.nativeDolby) ? Status.UNSUPPORTED : null;
-        if (status == null && !se.ready) return raw;
+        UsbExclusiveConfig.SpatialAudioPolicy policy = usbPolicy;
+        if (status == null && !se.ready && !se.usbSpatialEnabled && policy == null) return raw;
+        boolean software = se.ready && (policy != null ? se.usbSpatialEnabled
+                : (status != null ? status : raw.status) != Status.SUPPORTED);
         return new Snapshot(status != null ? status : raw.status, status != null ? "SE pre-hook" : raw.source,
                 status != null ? null : raw.detail, raw.routeGeneration, raw.evaluatedAtMs,
-                se.ready && (status != null ? status : raw.status) != Status.SUPPORTED);
+                software, se.usbSpatialEnabled, policy);
     }
 
     boolean isHardwareDolbySupported() { return currentSnapshot().isHardwareDolbySupported(); }
+    boolean nativeStreaming() { return currentSnapshot().nativeStreaming(); }
+    boolean nativeStreaming(Object caps) { return capability(evaluateForAudioCapabilities(caps)).nativeStreaming(); }
     boolean isHardwareDolbySupported(Object caps) { return capability(evaluateForAudioCapabilities(caps)).isHardwareDolbySupported(); }
     boolean isSoftwareDolbySupported() { return external.ready && currentSnapshot().isSoftwareDolbySupported(); }
     boolean isStreamingDolbySupported() { return currentSnapshot().isStreamingDolbySupported(); }

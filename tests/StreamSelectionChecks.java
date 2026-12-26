@@ -144,6 +144,41 @@ public final class StreamSelectionChecks {
         check(session.snapshot().manualMode == Mode.HI_RES && !session.snapshot().switching,
                 "never reacquire an unavailable route");
 
+        var rejected = SpatialBadgeBridge.ExternalSpatialState.read(Map.of("se_version", 2,
+                "se_pid", 7, "se_ready", true, "se_active_track_id", "1001", "se_phase", "FAILED",
+                "se_error", "engine failed", "se_ack_cmd_seq", Long.MAX_VALUE), 7);
+        long id = s1.sessionId;
+        for (boolean timeout : new boolean[]{false, true}) {
+            session.requestSpatial(id, se);
+            session.acknowledgeSpatial(se);
+            var old = session.requestManualMode(id, Mode.LOSSLESS, 0, true);
+            session.requestSpatial(id, se);
+            if (timeout) check(session.expireSpatial(id, session.pendingSpatialCommand()), "new SE timeout");
+            else check("engine failed".equals(session.acknowledgeSpatial(rejected)), "new SE rejection");
+            session.failReload(old, "late host failure", true);
+            check(session.failedSpatial(id) && session.pendingSpatialCommand() == -1
+                    && session.snapshot().manualMode == Mode.HI_RES && !session.snapshot().switching,
+                    "host rollback cannot retry a newer failed SE command");
+        }
+
+        for (boolean restoreNative : new boolean[]{false, true}) {
+            var older = session.requestManualMode(id, Mode.LOSSLESS);
+            session.requestSpatial(id, se);
+            long confirmed = session.pendingSpatialCommand();
+            session.acknowledgeSpatial(se);
+            var leave = restoreNative ? session.requestRestoreNative(id, true)
+                    : session.requestManualMode(id, Mode.LOSSLESS, 0, true);
+            check(older.needsHostReload && leave.needsHostReload, "host reloads flank confirmed SE");
+            session.failReload(older, "superseded", true);
+            check(session.isReloadCurrent(id, leave.reloadToken, 101L), "new host token survives");
+            session.failReload(leave, "exit failed", true);
+            check(session.snapshot().manualMode == Mode.ATMOS && session.pendingSpatialCommand() > confirmed,
+                    "rollback restores latest confirmed SE over stable host");
+            session.acknowledgeSpatial(se);
+            check(!session.snapshot().switching, "restored command confirmed");
+            session.failReload(session.requestManualMode(id, Mode.LOSSLESS, 0, true), "unplugged", false);
+            check(session.snapshot().manualMode == Mode.HI_RES, "stable pin independent of pending host");
+        }
         unsub.run();
         check(!events.isEmpty(), "listener received snapshot updates");
     }
@@ -194,6 +229,7 @@ public final class StreamSelectionChecks {
             r.testAutomaticPriorityAndFailureStopHandler(loader);
             r.testAtmosOnlyNativePreflight(loader);
             r.testSpatialCompanion(loader);
+            r.testUsbSpatialRoutes(loader);
             r.testAtmosOnlyDownloadHooks(loader);
             r.testManualAndRestoreNativeAndPauseSeekRepeatAndPreload(loader);
             r.testDownloadedLocalTracks(loader);
@@ -656,6 +692,84 @@ public final class StreamSelectionChecks {
                 handler.getClass().getMethod("drain").invoke(handler);
                 ok(!ss.snapshot().switching && ss.snapshot().manualMode == Mode.LOSSLESS
                         && world.lastToast().contains("超时"), "missing SE callback times out and restores pinned stereo");
+            }
+        }
+
+        private void testUsbSpatialRoutes(ClassLoader loader) throws Throwable {
+            FakeRuntime rt = new FakeRuntime(loader);
+            HostWorld world = new HostWorld(loader, rt);
+            world.setNativePrefs("HIGH_RES_LOSSLESS", "ALWAYS_ON", true);
+            world.setDeviceCapabilities(true, true);
+            world.setWifi(true);
+            var only = Settings.defaults().stored(Settings.Scene.WIFI).toggle(Mode.ATMOS, true);
+            var normal = only.toggle(Mode.LOSSLESS, true).toggle(Mode.HIGH, true);
+            var cfg = new AtomicReference<>(Settings.defaults().withSwitch(Settings.Feature.QUALITY, true)
+                    .withSwitch(Settings.Feature.MENU, true).withSwitch(Settings.Feature.QUICK_MENU, true));
+            var packet = new HashMap<String,Object>(Map.of("se_version", 2, "se_pid", 56, "se_ready", true,
+                    "se_can_takeover", true, "se_probe_track_id", "987", "se_probe_status", "AVAILABLE"));
+            try (var mgr = DolbyCapabilityManager.forTesting(new DolbyCapabilityManager.ReflectiveHostProbe(loader));
+                 var ss = new StreamSelection(rt.contextProxy(), cfg::get, mgr)) {
+                ss.start();
+                var song = world.newSongItem("987", "USB", "Singer", false);
+                int queue = 1100;
+                for (boolean nativeDevice : new boolean[]{false, true}) {
+                    packet.put("se_native_dolby", nativeDevice ? "SUPPORTED" : "UNSUPPORTED");
+                    for (var policy : UsbExclusiveConfig.SpatialAudioPolicy.values()) {
+                        mgr.updateUsb(true, policy);
+                        packet.put("se_usb_spatial_enabled", false);
+                        mgr.updateSpatial(SpatialBadgeBridge.ExternalSpatialState.read(packet, 56));
+                        ss.onSpatialChanged(mgr.externalSpatial());
+                        boolean system = nativeDevice && policy == UsbExclusiveConfig.SpatialAudioPolicy.SYSTEM_FALLBACK;
+                        cfg.set(cfg.get().withRoute(Settings.Scene.WIFI, normal));
+                        world.playSong(++queue, song, world.allFiveFormats());
+                        ok(ss.snapshot().actualFormat.mode == (system ? Mode.ATMOS : Mode.LOSSLESS),
+                                "USB priority native fallback vs next stereo tier");
+                        ok(ss.bypassUsbForNativeDolby(ss.snapshot()) == system, "bypass only native Dolby");
+                        ok("AUTO_DEFER".equals(ss.spatialPolicy(ss.snapshot())), "USB disallows SE by default");
+                        ok((world.callGetHlsVariant(false) == 4) == system
+                                && (world.callGetPreferredVariant(true) == 4) == system, "native variant gate");
+                        if (!system) {
+                            ok(!ss.selectMode(ss.snapshot().sessionId, Mode.ATMOS).isAccepted(), "USB blocks manual SE");
+                            cfg.set(cfg.get().withRoute(Settings.Scene.WIFI, only));
+                            world.playSong(++queue, song, world.allFiveFormats());
+                            ok(world.stopCount() == 0 && ss.snapshot().actualFormat.mode != Mode.ATMOS
+                                    && world.callGetHlsVariant(false) != 4, "only hidden Atmos keeps stereo clock");
+                        }
+                        packet.put("se_usb_spatial_enabled", true);
+                        mgr.updateSpatial(SpatialBadgeBridge.ExternalSpatialState.read(packet, 56));
+                        cfg.set(cfg.get().withRoute(Settings.Scene.WIFI, normal));
+                        world.playSong(++queue, song, world.allFiveFormats());
+                        ok("AUTO_PREFER".equals(ss.spatialPolicy(ss.snapshot())) && !ss.bypassUsbForNativeDolby(ss.snapshot())
+                                && ss.snapshot().actualFormat.mode == Mode.LOSSLESS, "USB SE even on native device");
+                        ok(world.callGetHlsVariant(false) == 3 && world.callGetPreferredVariant(true) == 3
+                                && "OFF".equals(world.callGetDolbyAtmosState()), "SE always requests stereo");
+                        ok(ss.selectMode(ss.snapshot().sessionId, Mode.ATMOS).isAccepted()
+                                && "MANUAL_ATMOS".equals(ss.spatialPolicy(ss.snapshot())), "manual USB SE");
+                        packet.put("se_usb_spatial_enabled", false);
+                        mgr.updateSpatial(SpatialBadgeBridge.ExternalSpatialState.read(packet, 56));
+                        ss.onSpatialChanged(mgr.externalSpatial());
+                        ok(!ss.snapshot().switching && "AUTO_DEFER".equals(ss.spatialPolicy(ss.snapshot())),
+                                "live disable clears pending SE");
+                    }
+                }
+                int count = world.reloadPrepareCount();
+                ss.onUsbPathChanged(false);
+                world.drainEventHandler();
+                ok(world.reloadPrepareCount() == count + 1 && ss.bypassUsbForNativeDolby(ss.snapshot()),
+                        "live switch to native Dolby reselects active song");
+                mgr.updateUsb(true, UsbExclusiveConfig.SpatialAudioPolicy.BLOCK_SPATIAL);
+                ss.onUsbPathChanged(true);
+                world.drainEventHandler();
+                ok(ss.snapshot().actualFormat.mode == Mode.LOSSLESS && !ss.bypassUsbForNativeDolby(ss.snapshot()),
+                        "live block restores stereo USB");
+                packet.put("se_usb_spatial_enabled", true);
+                mgr.updateSpatial(SpatialBadgeBridge.ExternalSpatialState.read(packet, 56));
+                ss.onUsbPathChanged(false);
+                world.drainEventHandler();
+                ok(world.reloadPrepareCount() == count + 2 && "AUTO_PREFER".equals(ss.spatialPolicy(ss.snapshot())),
+                        "SE on existing stereo path does not reload");
+                mgr.updateUsb(false, UsbExclusiveConfig.SpatialAudioPolicy.BLOCK_SPATIAL);
+                ok(world.callGetHlsVariant(false) == 4, "non-USB device keeps native playback");
             }
         }
 

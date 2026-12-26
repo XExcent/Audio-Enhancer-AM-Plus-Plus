@@ -22,6 +22,11 @@ final class PlaybackNotifications implements AutoCloseable {
         private volatile boolean suppress;
 
         synchronized String update(SpatialBadgeBridge.AeOutboundState ae, SpatialBadgeBridge.ExternalSpatialState se) {
+            if (ae.usbExclusive && !(se.ready && se.usbSpatialEnabled)) {
+                suppress = false;
+                activeKey = null;
+                return null;
+            }
             String track = ae.trackId.isEmpty() ? se.activeTrackId : ae.trackId;
             boolean active = se.version == 2 && se.activeFor(track);
             boolean resolving = track.equals(se.activeTrackId)

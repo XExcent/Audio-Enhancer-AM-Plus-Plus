@@ -35,11 +35,13 @@ final class SpatialBadgeBridge implements AutoCloseable {
         final Map<String, Object> values;
         final String policy, trackId;
         final long queueId, cmdSeq;
+        final boolean usbExclusive;
 
         AeOutboundState(boolean quality, boolean menu, boolean sing, boolean usb, boolean toast,
                         long sessionId, PlaybackSession.Item item, String policy, long cmdSeq) {
             this.policy = sing ? SING : policy;
             this.cmdSeq = cmdSeq;
+            usbExclusive = usb;
             queueId = item == null ? -1L : item.queueId;
             trackId = item != null && item.storeId.matches("[0-9]+") ? item.storeId : "";
             Map<String, Object> map = new LinkedHashMap<>();
@@ -67,7 +69,7 @@ final class SpatialBadgeBridge implements AutoCloseable {
     static final class ExternalSpatialState {
         static final ExternalSpatialState INACTIVE = new ExternalSpatialState(Collections.emptyMap(), 0);
         final int version, sampleRateHz, probeBitrate;
-        final boolean active, ready, canTakeover;
+        final boolean active, ready, canTakeover, usbSpatialEnabled;
         final String codec, engine, sourceNote, nativeDolby, unavailableReason, probeTrackId,
                 probeStatus, phase, activeTrackId, error;
         final long ackCmdSeq, seq;
@@ -81,6 +83,7 @@ final class SpatialBadgeBridge implements AutoCloseable {
             sourceNote = text(v.get(SE_SOURCE_NOTE), engine.isEmpty() ? "SpatialEnhancer" : "SpatialEnhancer · " + engine);
             seq = number(v.get(SE_SEQ));
             if (version < 2) v = Collections.emptyMap();
+            usbSpatialEnabled = Boolean.TRUE.equals(v.get("se_usb_spatial_enabled"));
             ready = Boolean.TRUE.equals(v.get("se_ready"));
             canTakeover = Boolean.TRUE.equals(v.get("se_can_takeover"));
             nativeDolby = text(v.get("se_native_dolby"), "UNKNOWN");
@@ -122,7 +125,7 @@ final class SpatialBadgeBridge implements AutoCloseable {
         // se_seq alone has no effect on presentation or policy.
         @Override public boolean equals(Object other) {
             return other instanceof ExternalSpatialState s && version == s.version && active == s.active
-                    && ready == s.ready && canTakeover == s.canTakeover && sampleRateHz == s.sampleRateHz
+                    && ready == s.ready && usbSpatialEnabled == s.usbSpatialEnabled && canTakeover == s.canTakeover && sampleRateHz == s.sampleRateHz
                     && probeBitrate == s.probeBitrate && ackCmdSeq == s.ackCmdSeq && codec.equals(s.codec)
                     && engine.equals(s.engine) && sourceNote.equals(s.sourceNote) && nativeDolby.equals(s.nativeDolby)
                     && unavailableReason.equals(s.unavailableReason) && probeTrackId.equals(s.probeTrackId)
@@ -131,7 +134,7 @@ final class SpatialBadgeBridge implements AutoCloseable {
         }
 
         @Override public int hashCode() {
-            return Objects.hash(version, active, ready, canTakeover, sampleRateHz, probeBitrate, ackCmdSeq,
+            return Objects.hash(version, active, ready, usbSpatialEnabled, canTakeover, sampleRateHz, probeBitrate, ackCmdSeq,
                     codec, engine, sourceNote, nativeDolby, unavailableReason, probeTrackId, probeStatus,
                     phase, activeTrackId, error);
         }

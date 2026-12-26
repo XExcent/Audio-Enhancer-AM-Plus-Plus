@@ -50,7 +50,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import java.util.Locale
 import java.util.function.Consumer
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -365,8 +364,6 @@ private fun SingMainScreen(
                 // 6. Processing & Pipeline Details Card (Upstream PipelineDetailsCard)
                 SingPipelineDetailsSection(
                     singState = singState,
-                    selectedEntry = selectedEntry,
-                    selectedVersion = selectedVersion,
                     deviceProfile = deviceProfile,
                 )
 
@@ -587,7 +584,11 @@ private fun SingStatusAndModelSection(
                     Spacer(Modifier.width(14.dp))
                     Column(Modifier.weight(1f)) {
                         SingText(
-                            text = "分离模型",
+                            text = when {
+                                !singState.backendDeferred -> "分离模型"
+                                singState.separationActive -> "分离模型（关麦后应用）"
+                                else -> "分离模型（等待缓冲结束）"
+                            },
                             color = colors.onSurface,
                             fontSize = 15.5.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -1057,23 +1058,10 @@ private fun SingPerformanceSection(
 @Composable
 private fun SingPipelineDetailsSection(
     singState: SingUiState,
-    selectedEntry: SingModelEntry?,
-    selectedVersion: SingModelVersion?,
     deviceProfile: SingDeviceProfile,
 ) {
     val colors = LocalSingM3eColors.current
-    val method = when {
-        selectedEntry == null -> "—"
-        selectedEntry.isTimeDomain -> "时域分帧（${selectedEntry.blockSize} 个采样点）"
-        selectedEntry.isVrModel -> "三频段频谱分离"
-        else -> "频谱分离（FFT ${selectedEntry.fftSize}）"
-    }
-    val rate = selectedEntry?.sampleRate ?: 0
-    val format = when {
-        rate <= 0 -> "—"
-        rate % 1000 == 0 -> "${rate / 1000} kHz · 立体声"
-        else -> String.format(Locale.US, "%.1f kHz · 立体声", rate / 1000.0)
-    }
+    val loaded = singState.loadedModel
 
     SingGroupedSection(title = "运行详情") {
         item(key = "pipeline_details") {
@@ -1104,12 +1092,13 @@ private fun SingPipelineDetailsSection(
                 SingM3eDivider(alpha = 0.45f)
                 Spacer(Modifier.height(8.dp))
 
-                SingPipelineSpecRow(label = "模型版本", value = selectedVersion?.shortDisplayTitle ?: "未选择")
-                SingPipelineSpecRow(label = "当前引擎", value = singState.backendSummary)
-                if (selectedEntry != null) {
-                    SingPipelineSpecRow(label = "处理方式", value = method)
-                    SingPipelineSpecRow(label = "模型输入", value = format)
+                SingPipelineSpecRow(label = "已加载模型", value = loaded?.entry?.name ?: "未加载")
+                if (loaded != null) {
+                    SingPipelineSpecRow(label = "模型版本", value = loaded.version.shortDisplayTitle)
+                    SingPipelineSpecRow(label = "处理方式", value = loaded.method)
+                    SingPipelineSpecRow(label = "模型输入", value = loaded.inputFormat)
                 }
+                SingPipelineSpecRow(label = "当前引擎", value = singState.backendSummary)
                 SingPipelineSpecRow(
                     label = "音轨选择",
                     value = when {

@@ -9,6 +9,20 @@ public final class UsbExclusiveNativeBridge {
     public static final UsbExclusiveNativeBridge INSTANCE = new UsbExclusiveNativeBridge();
     public final ByteArrayOutputStream pcm = new ByteArrayOutputStream();
     public volatile long handle, completed, queued;
+    public volatile int drains;
+    public volatile long confirmedTail;
+    public volatile boolean holdDrain, amplifiedDrain;
+    public boolean drainPlayerPcm(long h) {
+        check(h);
+        drains++;
+        if (!holdDrain) confirmTail();
+        return true;
+    }
+    public void confirmTail() {
+        confirmedTail += queued;
+        completed += queued;
+        queued = 0;
+    }
     public volatile int opens, closes, flushes, pauses, rate, writes, maxRequest;
     public volatile int limitFrames = Integer.MAX_VALUE;
     public volatile boolean stall, rejectFormat, loaded = true;
@@ -52,7 +66,12 @@ public final class UsbExclusiveNativeBridge {
     public boolean hasHardwareVolume(long h) { check(h); return false; }
     public boolean setPlayerFocusMuted(long h, boolean muted) { check(h); return true; }
     public boolean setPlayerBitPerfect(long h, boolean exact) { check(h); return true; }
-    public boolean setPlayerVolume(long h, float value) { check(h); level = value; return true; }
+    public boolean setPlayerVolume(long h, float value) {
+        check(h);
+        if (holdDrain && value > level) amplifiedDrain = true;
+        level = value;
+        return true;
+    }
     public boolean configurePlayerBufferDuration(long h, int ms) { check(h); bufferMs = ms; return true; }
     public Long playerPcmFreeBytes(long h) {
         check(h);

@@ -41,7 +41,7 @@ public final class QualityPlugin extends AmppPlugin {
     private volatile Settings config = Settings.defaults();
     private final EnumMap<Settings.Feature, String> errors = new EnumMap<>(Settings.Feature.class);
     private QualityTakeover quality;
-    private AudioOutputController usb;
+    private volatile AudioOutputController usb;
     private volatile PlaybackNotifications notifications;
     private AutoCloseable usbSubscription, networkSubscription;
     private volatile boolean exclusiveActive;
@@ -123,7 +123,7 @@ public final class QualityPlugin extends AmppPlugin {
         return new SpatialBadgeBridge.AeOutboundState(settings.checked(QUALITY), interactive(settings),
                 snap != null && snap.singStereoOnly, exclusiveActive, notifications != null,
                 snap == null ? 0 : snap.sessionId, snap == null ? null : snap.item,
-                snap != null ? sel.spatialPolicy(snap) : settings.checked(QUALITY)
+                snap != null ? sel.spatialPolicy(snap) : settings.checked(QUALITY) || dolbyCapability.deferSpatialForUsb()
                         ? SpatialBadgeBridge.DEFER : SpatialBadgeBridge.FOLLOW, command);
     }
 
@@ -134,6 +134,12 @@ public final class QualityPlugin extends AmppPlugin {
         if (closed || bridge == null) return;
         synchronized (bridge) {
             if (closed || bridge != spatialBadgeBridge) return;
+            // Selection listeners run before the renderer creates its AudioTrack.
+            // Only the active item's encoded format can identify a stereo Dolby render.
+            AudioOutputController output = usb;
+            StreamSelection current = selection;
+            if (output != null) output.setBypassUsbForNativeDolby(exclusiveActive && current != null
+                    && current.bypassUsbForNativeDolby(current.snapshot()));
             SpatialBadgeBridge.AeOutboundState state = outbound(bridge);
             PlaybackNotifications observer = notifications;
             if (observer != null) observer.updateSpatial(state, externalSpatialBadge);
@@ -148,11 +154,35 @@ public final class QualityPlugin extends AmppPlugin {
         selection = null;
     }
 
+    private synchronized void updateUsbRoute(boolean active) {
+        AudioOutputController output = usb;
+        if (closed || output == null) return;
+        boolean previouslySystem = exclusiveActive && dolbyCapability.currentSnapshot().systemFallback();
+        exclusiveActive = active;
+        if (!dolbyCapability.updateUsb(active, output.exclusiveConfig().spatialAudioPolicy)) return;
+        try {
+            // USB alone needs to recognize native playback, without enabling
+            // quality preferences, menu gestures or the microphone.
+            if (selection == null || (quality == null && !interactive(config) && sing == null)) {
+                configureSelection(quality != null, interactive(config), sing != null);
+            }
+            if (selection != null) {
+                selection.onSpatialChanged(externalSpatialBadge);
+                selection.onUsbPathChanged(previouslySystem);
+            }
+            if (menu != null || externalSpatialBadge.active) configureMenu(config, true);
+        } catch (Exception | LinkageError failure) {
+            runtime.log("无法更新 USB 空间音频策略", failure);
+        }
+        publishSpatial();
+    }
+
     private void disconnectUsb() {
         if (usbSubscription != null) {
             try { usbSubscription.close(); } catch (Exception ignored) {}
             usbSubscription = null;
         }
+        if (!closed && exclusiveActive) updateUsbRoute(false);
         exclusiveActive = false;
         if (usb != null) usb.close();
         usb = null;
@@ -209,7 +239,10 @@ public final class QualityPlugin extends AmppPlugin {
         if (closed) return "设置页面已关闭";
         String saved = "已更新硬件音量设置";
         if (usb != null) {
-            return usb.updateExclusiveConfig(next) ? saved : "保存设置失败，请重试";
+            boolean policyChanged = next != null && usb.exclusiveConfig().spatialAudioPolicy != next.spatialAudioPolicy;
+            if (!usb.updateExclusiveConfig(next)) return "保存设置失败，请重试";
+            updateUsbRoute(usb.exclusiveStatus().active);
+            return policyChanged ? "已更新 USB 空间音频回退策略" : saved;
         }
         if (runtime == null) return "设置尚未就绪";
         try {
@@ -252,7 +285,9 @@ public final class QualityPlugin extends AmppPlugin {
                 false,
                 false,
                 "",
-                ""
+                "",
+                null,
+                false
         );
     }
 
@@ -334,20 +369,20 @@ public final class QualityPlugin extends AmppPlugin {
                         usb = new AudioOutputController(
                                 runtime, new UsbExclusiveConfig.Store(runtime.getDataDirectory()));
                         usb.setSpatialRendering(externalSpatialBadge.active);
-                        usbSubscription = usb.observeExclusiveStatus(status -> {
-                            exclusiveActive = status.active;
-                            publishSpatial();
-                        });
+                        usbSubscription = usb.observeExclusiveStatus(status -> updateUsbRoute(status.active));
                     }
                     usb.apply(next);
-                    exclusiveActive = usb.exclusiveStatus().active;
+                    updateUsbRoute(usb.exclusiveStatus().active);
                 } else if (usb != null) {
                     AudioOutputController old = usb;
                     old.apply(next);
-                    exclusiveActive = false;
+                    updateUsbRoute(old.exclusiveStatus().active);
                     if (!old.whenDrained(() -> {
                         synchronized (QualityPlugin.this) {
-                            if (usb == old && !config.checked(USB) && !old.isDraining()) disconnectUsb();
+                            if (usb == old && !config.checked(USB) && !old.isDraining()) {
+                                disconnectUsb();
+                                publishSpatial();
+                            }
                         }
                     })) disconnectUsb();
                 }
@@ -393,7 +428,7 @@ public final class QualityPlugin extends AmppPlugin {
     }
 
     private void configureSelection(boolean automatic, boolean interactive, boolean singGuard) throws Exception {
-        if (!automatic && !interactive && !singGuard) {
+        if (!automatic && !interactive && !singGuard && !exclusiveActive) {
             disconnectSelection();
             if (sing != null) sing.refreshSelectionBinding();
             return;
@@ -453,9 +488,15 @@ public final class QualityPlugin extends AmppPlugin {
 
     synchronized void onExternalSpatialBadgeChanged(SpatialBadgeBridge.ExternalSpatialState next) {
         if (closed || externalSpatialBadge.equals(next)) return;
+        boolean usbPathChanged = exclusiveActive && (externalSpatialBadge.usbSpatialEnabled != next.usbSpatialEnabled
+                || externalSpatialBadge.ready != next.ready || !externalSpatialBadge.nativeDolby.equals(next.nativeDolby));
+        boolean previouslySystem = usbPathChanged && dolbyCapability.currentSnapshot().systemFallback();
         externalSpatialBadge = next;
         if (dolbyCapability != null) dolbyCapability.updateSpatial(next);
-        if (selection != null) selection.onSpatialChanged(next);
+        if (selection != null) {
+            selection.onSpatialChanged(next);
+            if (usbPathChanged) selection.onUsbPathChanged(previouslySystem);
+        }
         watchNetwork();
         if (usb != null) usb.setSpatialRendering(next.active);
         publishSpatial();
@@ -478,7 +519,8 @@ public final class QualityPlugin extends AmppPlugin {
     private void configureMenu(Settings next, boolean externalChange) throws Exception {
         boolean interactive = interactive(next);
         boolean menuConfigured = interactive || next.enabled(EXTENDED_BADGE);
-        boolean active = menuConfigured || externalSpatialBadge.active;
+        boolean active = menuConfigured || externalSpatialBadge.active
+                && (dolbyCapability == null || !dolbyCapability.deferSpatialForUsb());
         if (!active && menu != null) {
             menu.close();
             menu = null;

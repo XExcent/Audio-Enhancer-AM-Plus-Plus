@@ -17,10 +17,24 @@ final class UsbExclusiveConfig {
     static final int MIN_BUFFER_MS = 40;
     static final int MAX_BUFFER_MS = 400;
 
+    enum SpatialAudioPolicy {
+        BLOCK_SPATIAL, SYSTEM_FALLBACK;
+
+        static SpatialAudioPolicy parse(String value) {
+            return SYSTEM_FALLBACK.name().equals(value) ? SYSTEM_FALLBACK : BLOCK_SPATIAL;
+        }
+    }
+
+    final SpatialAudioPolicy spatialAudioPolicy;
     final boolean hardwareVolume;
     final int bufferDurationMs;
 
     UsbExclusiveConfig(boolean hardwareVolume, int bufferDurationMs) {
+        this(hardwareVolume, bufferDurationMs, SpatialAudioPolicy.BLOCK_SPATIAL);
+    }
+
+    private UsbExclusiveConfig(boolean hardwareVolume, int bufferDurationMs, SpatialAudioPolicy policy) {
+        this.spatialAudioPolicy = Objects.requireNonNull(policy);
         this.hardwareVolume = hardwareVolume;
         this.bufferDurationMs = clampBufferMs(bufferDurationMs);
     }
@@ -34,16 +48,21 @@ final class UsbExclusiveConfig {
     }
 
     UsbExclusiveConfig withHardwareVolume(boolean enabled) {
-        return new UsbExclusiveConfig(enabled, bufferDurationMs);
+        return new UsbExclusiveConfig(enabled, bufferDurationMs, spatialAudioPolicy);
     }
 
     UsbExclusiveConfig withBufferDurationMs(int ms) {
-        return new UsbExclusiveConfig(hardwareVolume, ms);
+        return new UsbExclusiveConfig(hardwareVolume, ms, spatialAudioPolicy);
+    }
+
+    UsbExclusiveConfig withSpatialAudioPolicy(SpatialAudioPolicy policy) {
+        return new UsbExclusiveConfig(hardwareVolume, bufferDurationMs, policy);
     }
 
     byte[] encode() throws IOException {
         Properties props = new Properties();
         props.setProperty("version", "1");
+        props.setProperty("spatialAudioPolicy", spatialAudioPolicy.name());
         props.setProperty("hardwareVolume", Boolean.toString(hardwareVolume));
         props.setProperty("bufferDurationMs", Integer.toString(bufferDurationMs));
         ByteArrayOutputStream out = new ByteArrayOutputStream();
@@ -63,18 +82,19 @@ final class UsbExclusiveConfig {
                 bufMs = Integer.parseInt(rawMs.trim());
             } catch (NumberFormatException ignored) {}
         }
-        return new UsbExclusiveConfig(hwVol, bufMs);
+        return new UsbExclusiveConfig(hwVol, bufMs, SpatialAudioPolicy.parse(props.getProperty("spatialAudioPolicy")));
     }
 
     @Override public boolean equals(Object other) {
         if (this == other) return true;
         if (!(other instanceof UsbExclusiveConfig)) return false;
         UsbExclusiveConfig that = (UsbExclusiveConfig) other;
-        return hardwareVolume == that.hardwareVolume && bufferDurationMs == that.bufferDurationMs;
+        return hardwareVolume == that.hardwareVolume && bufferDurationMs == that.bufferDurationMs
+                && spatialAudioPolicy == that.spatialAudioPolicy;
     }
 
     @Override public int hashCode() {
-        return Objects.hash(hardwareVolume, bufferDurationMs);
+        return Objects.hash(hardwareVolume, bufferDurationMs, spatialAudioPolicy);
     }
 
     static final class Store {

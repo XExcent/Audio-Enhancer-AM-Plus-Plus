@@ -792,7 +792,16 @@ public final class MenuAndPlayerBadgeTest {
                     && se.probeBitrate == 768000 && se.phase.equals("ACTIVE") && se.error.equals("测试失败")
                     && se.nativeDolby.equals("UNSUPPORTED") && se.unavailableReason.equals("测试")
                     && se.sourceNote.equals("SE · Rosella") && se.engine.equals("Rosella"), "SE v2 telemetry");
+            assertTrue(!se.usbSpatialEnabled, "SE v2 missing new key defaults to false");
             var ann = new PlaybackNotifications.SpatialAnnouncements();
+            assertTrue(ann.update(out, se) == null && !ann.suppressClock(), "old SE USB leaves stereo visible");
+            prefs.publish(Map.of("se_usb_spatial_enabled", true));
+            var disabled = se;
+            se = bridge.currentState();
+            assertTrue(se.usbSpatialEnabled && !disabled.equals(se) && events.size() == 2, "USB toggle alone dispatched");
+            prefs.publish(Map.of("se_usb_spatial_enabled", false));
+            assertTrue(!bridge.currentState().usbSpatialEnabled && events.size() == 3, "v2 false dispatched");
+            prefs.publish(Map.of("se_usb_spatial_enabled", true));
             assertEquals("正在播放：空间音频 · Dolby Atmos · 48000 Hz（SpatialEnhancer）", ann.update(out, se), "SE announcement");
             assertTrue(ann.suppressClock() && ann.update(out, se) == null, "no duplicate AAC or Atmos");
             var nextPlay = new SpatialBadgeBridge.AeOutboundState(true, true, false, true, true, 11,
@@ -807,6 +816,27 @@ public final class MenuAndPlayerBadgeTest {
             session.onAudioInputFormatChanged(36, fmt);
             var order = List.of(Mode.ATMOS, Mode.HIGH);
             var menu = MenuIntegration.adaptSessionSnapshot(session.snapshot(), false, se, order);
+            try (var mgr = DolbyCapabilityManager.forTesting(new DolbyCapabilityManager.ReflectiveHostProbe(MenuAndPlayerBadgeTest.class.getClassLoader()))) {
+                var nativePacket = new java.util.HashMap<String,Object>(published);
+                nativePacket.put("se_native_dolby", "SUPPORTED");
+                var raw = SpatialBadgeBridge.ExternalSpatialState.read(nativePacket, 81);
+                mgr.updateSpatial(raw);
+                mgr.updateUsb(true, UsbExclusiveConfig.SpatialAudioPolicy.BLOCK_SPATIAL);
+                var blocked = MenuIntegration.adaptSessionSnapshot(session.snapshot(), mgr.currentSnapshot(), raw, order);
+                var row = blocked.orderedCandidates.get(0);
+                assertTrue(!row.available && !row.selected && row.subtitle.contains("USB 独占")
+                        && blocked.orderedCandidates.get(1).selected, "stale active SE disabled under USB block");
+                mgr.updateUsb(true, UsbExclusiveConfig.SpatialAudioPolicy.SYSTEM_FALLBACK);
+                var system = MenuIntegration.adaptSessionSnapshot(session.snapshot(), mgr.currentSnapshot(), raw, order);
+                assertTrue(system.orderedCandidates.get(1).available && !system.orderedCandidates.get(1).subtitle.contains("SpatialEnhancer"),
+                        "native Atmos available for Android");
+                nativePacket.put("se_usb_spatial_enabled", true);
+                var allowed = SpatialBadgeBridge.ExternalSpatialState.read(nativePacket, 81);
+                mgr.updateSpatial(allowed);
+                var soft = MenuIntegration.adaptSessionSnapshot(session.snapshot(), mgr.currentSnapshot(), allowed, order);
+                assertTrue(soft.orderedCandidates.get(0).available && soft.orderedCandidates.get(0).selected
+                        && soft.orderedCandidates.get(0).subtitle.contains("SpatialEnhancer"), "USB SE takes native device menu");
+            }
             var atmos = menu.orderedCandidates.get(0);
             assertEquals(2, menu.orderedCandidates.size(), "only one Atmos choice");
             assertTrue(atmos.id.equals("ATMOS") && atmos.available && atmos.selected && "当前".equals(atmos.badgeTag)
@@ -849,7 +879,7 @@ public final class MenuAndPlayerBadgeTest {
             ann.update(out, bridge.currentState());
             assertTrue(!ann.suppressClock(), "failed takeover releases clock");
             prefs.publish(Map.of("se_version", 1, "se_active", true));
-            assertTrue(!bridge.currentState().ready && bridge.currentState().active, "v1 ignores stale v2 flags");
+            assertTrue(!bridge.currentState().ready && !bridge.currentState().usbSpatialEnabled && bridge.currentState().active, "v1 ignores stale v2 flags");
         }
         assertTrue(prefs.listener == null && Boolean.FALSE.equals(prefs.values.get("ae_active")), "closed companion");
     }
