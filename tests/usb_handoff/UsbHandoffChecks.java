@@ -294,6 +294,28 @@ public final class UsbHandoffChecks {
         output.releaseSession(b, true);
     }
 
+    @SuppressWarnings("unchecked")
+    private static int writeThroughHook(android.media.AudioTrack track, UsbExclusiveOutput.SystemTrack state,
+                                        ByteBuffer pcm) throws Exception {
+        var tracks = (java.util.Map<android.media.AudioTrack, UsbExclusiveOutput.SystemTrack>)
+                field(output, "systemTracks").get(output);
+        tracks.put(track, state);
+        var hook = UsbExclusiveOutput.class.getDeclaredMethod("handleWriteByteBuffer", PluginChain.class);
+        hook.setAccessible(true);
+        return (int) hook.invoke(output, new PluginChain() {
+            public java.lang.reflect.Executable getExecutable() { throw new AssertionError(); }
+            public Object getThisObject() { return track; }
+            public Object[] getArgs() { return new Object[]{pcm, pcm.remaining(), 1}; }
+            public Object getArg(int i) { return getArgs()[i]; }
+            public Object proceed() {
+                int count = pcm.remaining();
+                pcm.position(pcm.limit());
+                return count;
+            }
+            public Object proceed(Object[] args) { throw new AssertionError("unexpected PCM conversion"); }
+        });
+    }
+
     private static void nativeDolbyHandoff() throws Exception {
         var attrs = new android.media.AudioAttributes();
         var format = new android.media.AudioFormat();
@@ -324,11 +346,62 @@ public final class UsbHandoffChecks {
         output.setBypassUsbForNativeDolby(false);
         var c = output.createEligibleSession(attrs, format, 1, false, 48000);
         play(c);
-        output.setBypassUsbForNativeDolby(true);
+        var state = new UsbExclusiveOutput.SystemTrack();
+        var track = new android.media.AudioTrack();
+        var systemPcm = ByteBuffer.allocateDirect(512);
+        var standby = output.createEligibleSession(attrs, format, 1, false, 48000);
+        output.setNativeDolbyRoute(true, false);
+        check(output.systemRoute(true) && !output.systemRoute(false), "Dolby preload has independent output");
+        output.setNativeDolbyRoute(true, true);
+        sync();
+        check(!devices.beforeSystemTrack() && !devices.systemTrackReady() && INSTANCE.handle != 0,
+                "completed park task cannot authorize playback before late pause");
+        check(writeThroughHook(track, state, systemPcm) == 0 && systemPcm.position() == 0,
+                "late pause blocks AudioTrack.write before USB release");
+        var input = ByteBuffer.allocateDirect(8192);
+        output.playSession(standby);
+        check(send(standby, input) == 0 && input.position() == 0 && !standby.retired,
+                "prebuilt stereo waits without losing its session or PCM");
+        check(!output.systemRoute(false) && output.systemRoute(true), "stereo preload retains USB route");
         output.pauseSession(c);
         sync();
-        check(INSTANCE.handle == 0, "late pause during native handback skips park");
+        check(INSTANCE.handle == 0 && devices.systemTrackReady(), "late pause releases before system playback");
+        output.setNativeDolbyRoute(true, false);
+        await(() -> input.position() > 0 || send(standby, input) > 0, "prebuilt stereo resumes without dead object");
+        output.pauseSession(standby);
+        sync();
+        var latch = new java.util.concurrent.CountDownLatch(1);
+        lane.execute(() -> {
+            try { latch.await(2, TimeUnit.SECONDS); }
+            catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        });
+        try {
+            output.setNativeDolbyRoute(true, true);
+            check(!devices.beforeSystemTrack() && !devices.systemTrackReady() && INSTANCE.handle != 0,
+                    "timeout cannot authorize a write while the old handle is live");
+            check(writeThroughHook(track, state, systemPcm) == 0 && systemPcm.position() == 0,
+                    "timeout cannot consume system PCM");
+        } finally {
+            latch.countDown();
+        }
+        sync();
+        check(devices.systemTrackReady() && INSTANCE.handle == 0, "slow close eventually authorizes route check");
+        var manager = new android.media.AudioManager();
+        var speaker = new android.media.AudioDeviceInfo(2, 1);
+        var usb = new android.media.AudioDeviceInfo(11, 2);
+        manager.outputs = new android.media.AudioDeviceInfo[]{speaker};
+        check(!state.pin(track, manager), "speaker cannot substitute for a reattaching DAC");
+        manager.outputs = new android.media.AudioDeviceInfo[]{speaker, usb};
+        check(state.pin(track, manager) && state.routed(track), "system playback pinned to USB");
+        track.routed = speaker;
+        check(!state.routed(track), "route change to speaker rejected");
+        check(writeThroughHook(track, state, systemPcm) == 0 && systemPcm.position() == 0,
+                "system write refuses a speaker route");
+        track.routed = usb;
+        check(writeThroughHook(track, state, systemPcm) == 512 && systemPcm.position() == 512,
+                "USB system write proceeds exactly once after handback");
         output.setBypassUsbForNativeDolby(false);
+        check(!devices.systemTrackReady(), "previous handback cannot authorize a new epoch");
     }
 
     private static void disconnect() throws Exception {

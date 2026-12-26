@@ -93,6 +93,7 @@ public final class SingChecks {
         testHostVocalsGuard();
         testSingProxyAudioProcessor();
         testPcmTimeline();
+        testPrimingDeadlines();
         testLosslessFloatConfigurationExtraction();
         testRuntimeArtifactDigests();
         testRuntimeCache();
@@ -847,6 +848,88 @@ public final class SingChecks {
         public void runTimeDomain(float[] input, float[] output, int frames) {
             if (fail) throw new IllegalStateException("synthetic inference failure");
             Arrays.fill(output, 0.125f);
+        }
+    }
+
+    private static void testPrimingDeadlines() throws Exception {
+        // A delayed worker and a controllable monotonic clock keep deadline checks deterministic.
+        for (int frames : new int[]{1, 6001, 20480}) {
+            boolean shortTail = frames < 20480;
+            var time = new java.util.concurrent.atomic.AtomicLong();
+            var core = new SingAudioProcessor(time::get);
+            var entered = new CountDownLatch(1);
+            var release = new CountDownLatch(1);
+            int[] notices = {0};
+            core.setOnFallback(() -> { notices[0]++; return kotlin.Unit.INSTANCE; });
+            core.attachBackend(new TestBackend(false) {
+                @Override public void runTimeDomain(float[] in, float[] out, int count) {
+                    entered.countDown();
+                    try { release.await(10, TimeUnit.SECONDS); }
+                    catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                    Arrays.fill(out, 0.125f);
+                }
+            });
+            core.setEnabled(true);
+            core.setVocalVolume(0f);
+            core.setSmoothRamp(false);
+            var holder = new SingProxyAudioProcessor(core, FakeExoAudioProcessor.class, FakeAudioFormat.class, () -> false);
+            var proxy = (FakeExoAudioProcessor) holder.getProxyInstance();
+            proxy.configure(new FakeAudioFormat(44100, 2, PcmOutput.ENCODING_PCM_16BIT));
+            try {
+                var input = ByteBuffer.allocateDirect(frames * 4).order(ByteOrder.LITTLE_ENDIAN);
+                for (int i = 1; i <= frames; i++) input.putShort((short) i).putShort((short) -i);
+                input.flip();
+                while (input.hasRemaining()) {
+                    proxy.queueInput(input);
+                    check(!proxy.getOutput().hasRemaining(), "SFA withholds dry PCM until inference");
+                }
+                if (shortTail) {
+                    time.addAndGet(8000);
+                    check(!proxy.getOutput().hasRemaining(), "partial context alone cannot trigger fallback");
+                    proxy.queueEndOfStream();
+                }
+                check(entered.await(2, TimeUnit.SECONDS), "short EOS and full input both run inference");
+                time.addAndGet(shortTail ? 999 : 3999);
+                if (shortTail) proxy.queueEndOfStream();
+                check(!proxy.getOutput().hasRemaining() && !proxy.isEnded(), "deadline never releases early");
+                time.incrementAndGet();
+                if (shortTail) {
+                    check(!proxy.isEnded(), "polling EOS cannot discard the unheard tail");
+                    time.addAndGet(10000);
+                    check(!proxy.isEnded(), "unpulled PCM still belongs to this stream");
+                }
+                int heard = 0;
+                while (heard < frames) {
+                    var out = proxy.getOutput().order(ByteOrder.LITTLE_ENDIAN);
+                    check(out.hasRemaining(), "output-only poll drains watchdog fallback");
+                    while (out.hasRemaining()) {
+                        int i = ++heard;
+                        if (out.getShort() != i || out.getShort() != -i)
+                            throw new AssertionError("missing or repeated fallback frame " + i);
+                    }
+                }
+                if (!shortTail) proxy.queueEndOfStream();
+                check(proxy.isEnded() && !proxy.getOutput().hasRemaining() && heard == frames,
+                        "drain completes without duplicate PCM");
+                check(notices[0] == (shortTail ? 0 : 1) && core.getSeparatedFrames() == 0,
+                        "short tail does not trip global mic failure");
+                proxy.flush();
+                release.countDown();
+                proxy.queueInput(ByteBuffer.allocateDirect(4));
+                proxy.queueEndOfStream();
+                long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+                ByteBuffer next;
+                while (!(next = proxy.getOutput()).hasRemaining() && System.nanoTime() < until)
+                    Thread.sleep(1);
+                check(next.remaining() == 4 && next.order(ByteOrder.LITTLE_ENDIAN).getShort() == -4096
+                        && proxy.isEnded(), "next one-frame stream separates after a timeout");
+                proxy.flush();
+                proxy.queueEndOfStream();
+                check(proxy.isEnded() && !proxy.getOutput().hasRemaining(), "empty EOS needs no worker output");
+            } finally {
+                release.countDown();
+                core.release();
+            }
         }
     }
 

@@ -174,8 +174,10 @@ internal class SingProxyAudioProcessor(
                 null
             }
             "getOutput" -> {
-                if (inputEnded && !outputBuffer.hasRemaining() && ownsStream()) {
-                    processor?.drainPendingDirect(
+                if (!outputBuffer.hasRemaining() && (inputEnded || playbackStarted) && ownsStream() && isConfiguredStereo()) {
+                    processor?.pullPending(
+                        owner = proxy,
+                        inputEnded = inputEnded,
                         sampleRate = configuredSampleRate,
                         channelCount = configuredChannelCount,
                         encoding = configuredEncoding,

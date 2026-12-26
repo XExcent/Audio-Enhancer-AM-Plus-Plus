@@ -34,7 +34,9 @@ abstract class TestPluginHooks implements PluginHooks {
     }
 
     @Override public PluginRegistration hook(Executable target, int priority, boolean exclusive, PluginHook callback) {
-        if (priority != PRIORITY_DEFAULT) throw new AssertionError("Unexpected priority: " + priority);
+        boolean variant = target.getName().equals("getHlsVariant") || target.getName().equals("getPreferredVariant");
+        if (priority != (variant ? PRIORITY_HIGH : PRIORITY_DEFAULT))
+            throw new AssertionError("Unexpected hook priority: " + target + " " + priority);
         return hook(target, exclusive, callback);
     }
 

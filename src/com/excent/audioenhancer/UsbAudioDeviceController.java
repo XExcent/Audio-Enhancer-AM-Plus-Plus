@@ -478,18 +478,36 @@ final class UsbAudioDeviceController implements AutoCloseable {
         }
     }
 
-    // Give an already queued close a bounded head start before AudioFlinger
-    // creates a new output. Never wait for a playing deck or under stateLock.
-    void beforeSystemTrack() {
+    // A marker queued before a late pause cannot certify the subsequent close.
+    // Recheck the current marker and both owners after waiting outside stateLock.
+    boolean beforeSystemTrack() {
         java.util.concurrent.Future<?> pending = handback;
-        if (!nativeDolby || pending == null || pending.isDone()) return;
+        if (!nativeDolby || pending == null || activeStream != null) return false;
         try {
             pending.get(120, TimeUnit.MILLISECONDS);
+            return systemTrackReady();
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException
                 | java.util.concurrent.CancellationException e) {
             runtime.log("USB interface handback pending or interrupted", e);
+        }
+        return false;
+    }
+
+    boolean systemTrackReady() {
+        synchronized (stateLock) {
+            if (!nativeDolby || closed || disabled.get() || activeStream != null
+                    || drainingStream != null || handback == null || !handback.isDone()) return false;
+            try {
+                handback.get(); // Already completed. Also reject failed and cancelled closes.
+                return parked == null;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            } catch (java.util.concurrent.ExecutionException | java.util.concurrent.CancellationException e) {
+                return false;
+            }
         }
     }
 

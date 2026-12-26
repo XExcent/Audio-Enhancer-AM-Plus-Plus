@@ -138,7 +138,9 @@ public final class QualityPlugin extends AmppPlugin {
             // Only the active item's encoded format can identify a stereo Dolby render.
             AudioOutputController output = usb;
             StreamSelection current = selection;
-            if (output != null) output.setBypassUsbForNativeDolby(exclusiveActive && current != null
+            if (output != null) output.setBypassUsbForNativeDolby(
+                    exclusiveActive && dolbyCapability.currentSnapshot().systemFallback(),
+                    exclusiveActive && current != null
                     && current.bypassUsbForNativeDolby(current.snapshot()));
             SpatialBadgeBridge.AeOutboundState state = outbound(bridge);
             PlaybackNotifications observer = notifications;

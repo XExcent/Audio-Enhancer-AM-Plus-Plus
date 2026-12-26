@@ -19,7 +19,9 @@ import java.util.Arrays
  * Bridges ExoPlayer's proxy PCM lifecycle (`queueInput`, `queueEndOfStream`,
  * `getOutput`, `isEnded`, `onFlush`/`onReset`) to [SingSeparationEngine].
  */
-class SingAudioProcessor {
+class SingAudioProcessor(
+    private val clockMs: java.util.function.LongSupplier = java.util.function.LongSupplier { System.nanoTime() / 1_000_000L }
+) {
     companion object {
         private const val TAG = "AM++_Sing_Processor"
         private const val OWNER_HANDOFF_IDLE_MS = 450L
@@ -125,7 +127,7 @@ class SingAudioProcessor {
             aiEngine?.bypass == true
 
     private fun reportFallback() {
-        if (!reportedFallback && !resumeAfterDrain && isEnabled) {
+        if (!reportedFallback && !resumeAfterDrain && isEnabled && aiEngine?.shortTailBypass != true) {
             reportedFallback = true
             fallbackGeneration++
             onFallback?.invoke()
@@ -156,7 +158,7 @@ class SingAudioProcessor {
         check(existing == null || (!isEnabled && !backendBusy)) { "Defer backend replacement until separation has stopped" }
         isEngineReady = false
         if (existing == null) {
-            val created = SingSeparationEngine(backend)
+            val created = SingSeparationEngine(backend, clockMs)
             created.preserveSide = preserveSide
             created.ecoMode = ecoMode
             aiEngine = created
@@ -432,6 +434,26 @@ class SingAudioProcessor {
             out.position(outBytes)
             out.flip()
         }
+    }
+
+    // A burst may stop just after submitting the first runnable block. In
+    // that case getOutput() can be the only callback while the worker runs.
+    @Synchronized
+    fun pullPending(owner: Any, inputEnded: Boolean, sampleRate: Int, channelCount: Int,
+                    encoding: Int, allocator: OutputBufferAllocator) {
+        val engine = aiEngine ?: return
+        if (activeOwnerRef?.get() !== owner || !engine.active) return
+        if (!inputEnded && !engine.isEndOfStream) {
+            if (!isEnabled || !engine.awaitingFirstOutput) return
+            engine.checkProgress()
+            if (!engine.bypass) {
+                val ready = minOf(2048L, engine.availableVocalFrames).toInt()
+                if (ready > 0) writeAvailableOutput(allocator, engine, sampleRate, encoding, ready)
+                return
+            }
+            onEndOfStream()
+        }
+        drainPendingDirect(sampleRate, channelCount, encoding, allocator)
     }
 
     @Synchronized

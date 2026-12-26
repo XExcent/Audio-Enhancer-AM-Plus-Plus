@@ -99,8 +99,9 @@ object SingStemMixer {
  * Real-time streaming stem separation engine running STFT (MDX-Net/Kim), VR 3-band,
  * or Time-Domain (Vi-NNet) inference on a dedicated background worker thread.
  */
-class SingSeparationEngine(
-    initialBackend: InferenceBackend
+class SingSeparationEngine @JvmOverloads constructor(
+    initialBackend: InferenceBackend,
+    private val clockMs: java.util.function.LongSupplier = java.util.function.LongSupplier { System.nanoTime() / 1_000_000L }
 ) {
     companion object {
         private const val TAG = "AM++_Sing_Engine"
@@ -115,6 +116,7 @@ class SingSeparationEngine(
         private const val RING_MASK = RING_SIZE - 1
         private const val VINET_LOOKAHEAD = 16384
         private const val STALL_MS = 4000L
+        private const val SHORT_EOS_MS = 1000L
     }
 
     private val stft = lazy { StftEngine() }
@@ -170,8 +172,11 @@ class SingSeparationEngine(
 
     @Volatile var active: Boolean = false
     @Volatile private var pendingPipelineReset = false
-    private var isBufferingInitialChunk = false
-    private var starveSinceMs = 0L
+    @Volatile private var isBufferingInitialChunk = false
+    val awaitingFirstOutput: Boolean get() = active && isBufferingInitialChunk
+    private var starveSinceMs = Long.MIN_VALUE
+    @Volatile var shortTailBypass = false
+        private set
     @Volatile var bypass = false
         private set
     @Volatile private var endOfStreamSignaled = false
@@ -269,20 +274,27 @@ class SingSeparationEngine(
     // Start the deadline once the model has enough context, even if the input
     // ring has not yet hit its limit. A short final block is runnable at EOS.
     fun checkProgress() {
-        val needed = when {
-            isTimeDomain -> VINET_LOOKAHEAD + currentBackend.modelSpec.blockSize * (if (preserveSide) 2 else 1)
-            isVr3Band -> vrDspEngine.chunkSamples
-            else -> CHUNK_SAMPLES
-        }
-        if (cushionFrames >= needed) checkStall()
+        if (endOfStreamSignaled || cushionFrames >= firstOutputFrames()) checkStall()
     }
 
-    fun checkStall(nowMs: Long = System.nanoTime() / 1_000_000L) = lock.withLock {
+    private fun firstOutputFrames(): Int = when {
+        isTimeDomain -> VINET_LOOKAHEAD + currentBackend.modelSpec.blockSize * (if (preserveSide) 2 else 1)
+        isVr3Band -> vrDspEngine.chunkSamples - VrDspEngine.OFFSET_FRAMES * 512
+        else -> CHUNK_SAMPLES
+    }
+
+    fun checkStall(nowMs: Long = clockMs.asLong) = lock.withLock {
         if (!active || bypass || vocalWriteFrames > vocalReadFrames || vocalReadFrames >= inWriteFrames) {
-            starveSinceMs = 0L
-        } else if (starveSinceMs == 0L) {
-            starveSinceMs = nowMs
-        } else if (nowMs - starveSinceMs >= STALL_MS) {
+            starveSinceMs = Long.MIN_VALUE
+            return@withLock
+        }
+        if (starveSinceMs == Long.MIN_VALUE) starveSinceMs = nowMs
+        // Only an actual EOS proves a partial window will never fill. Give its
+        // zero-padded inference a chance; do not turn a short tail into a mic error.
+        val short = endOfStreamSignaled && vocalWriteFrames == 0L && inWriteFrames < firstOutputFrames()
+        val timeout = if (short) SHORT_EOS_MS else STALL_MS
+        if (nowMs - starveSinceMs >= timeout) {
+            shortTailBypass = short
             bypassRemaining()
             Log.w(TAG, "Sing stalled, draining original PCM")
         }
@@ -368,7 +380,8 @@ class SingSeparationEngine(
             endOfStreamSignaled = false
             pendingPipelineReset = false
             bypass = false
-            starveSinceMs = 0L
+            shortTailBypass = false
+            starveSinceMs = Long.MIN_VALUE
             isBufferingInitialChunk = active
             newBackend.resetStates()
             if (newBackend.modelSpec.isVrModel) vrDspEngine.reset()
@@ -387,7 +400,8 @@ class SingSeparationEngine(
                 isBufferingInitialChunk = true
                 endOfStreamSignaled = false
                 bypass = false
-                starveSinceMs = 0L
+                shortTailBypass = false
+                starveSinceMs = Long.MIN_VALUE
                 inWriteFrames = 0L
                 inProcessedFrames = 0L
                 vocalWriteFrames = 0L
@@ -409,7 +423,8 @@ class SingSeparationEngine(
                 isBufferingInitialChunk = false
                 endOfStreamSignaled = false
                 bypass = false
-                starveSinceMs = 0L
+                shortTailBypass = false
+                starveSinceMs = Long.MIN_VALUE
                 workCond.signalAll()
                 pacingCond.signalAll()
             }
@@ -448,15 +463,21 @@ class SingSeparationEngine(
 
     fun onEndOfStream() {
         lock.withLock {
+            if (!active || endOfStreamSignaled) return
             endOfStreamSignaled = true
+            // Start the deadline at EOS even if the sink delays its first pull.
+            // An existing inference deadline must not restart on repeated EOS.
+            checkStall()
             workCond.signalAll()
             pacingCond.signalAll()
         }
     }
 
     fun isEnded(): Boolean = lock.withLock {
+        if (endOfStreamSignaled) checkStall()
+        // STFT/VR advance the worker by a hop. The last overlap can already
+        // have been delivered even though the worker cursor trails the input.
         !active || (endOfStreamSignaled &&
-            inProcessedFrames >= inWriteFrames &&
             vocalReadFrames >= inWriteFrames &&
             vocalReadFrames >= vocalWriteFrames)
     }
@@ -481,7 +502,8 @@ class SingSeparationEngine(
 
         val framesToOutput = minOf(frameCount.toLong(), vocalWriteFrames - vocalReadFrames).toInt()
         if (framesToOutput <= 0) return@withLock 0
-        starveSinceMs = 0L
+        // A stalled next block must be timed from the last real output.
+        starveSinceMs = Long.MIN_VALUE
         var rp = vocalReadFrames
 
         val isInst = isInstrumental
@@ -513,6 +535,7 @@ class SingSeparationEngine(
         }
 
         vocalReadFrames = rp
+        if (endOfStreamSignaled && rp == vocalWriteFrames && rp < inWriteFrames) starveSinceMs = clockMs.asLong
         pacingCond.signalAll()
         framesToOutput
     }
@@ -528,7 +551,8 @@ class SingSeparationEngine(
             centerEndFrame = 0L
             endOfStreamSignaled = false
             bypass = false
-            starveSinceMs = 0L
+            shortTailBypass = false
+            starveSinceMs = Long.MIN_VALUE
             isBufferingInitialChunk = active
             pendingPipelineReset = true
             workCond.signalAll()
@@ -697,7 +721,7 @@ class SingSeparationEngine(
 
         lock.withLock {
             while (running && !pendingPipelineReset && (!active || bypass || (
-                if (endOfStreamSignaled) inProcessedFrames >= inWriteFrames
+                if (endOfStreamSignaled) vocalWriteFrames >= inWriteFrames
                 else (inWriteFrames - inProcessedFrames) < minInputNeeded
             ))) {
                 val genBefore = seekGeneration.get()
@@ -775,7 +799,7 @@ class SingSeparationEngine(
 
         lock.withLock {
             while (running && !pendingPipelineReset && (!active || bypass || (
-                if (endOfStreamSignaled) inProcessedFrames >= inWriteFrames
+                if (endOfStreamSignaled) vocalWriteFrames >= inWriteFrames
                 else (inWriteFrames - inProcessedFrames) < CHUNK_SAMPLES
             ))) {
                 val genBefore = seekGeneration.get()

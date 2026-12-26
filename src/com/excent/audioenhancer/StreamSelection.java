@@ -665,7 +665,7 @@ final class StreamSelection implements AutoCloseable {
                 }
             }
         }));
-        out.add(hooks.hook(t.getHlsVariant, false, new PluginHook() {
+        out.add(hooks.hook(t.getHlsVariant, PluginHooks.PRIORITY_HIGH, false, new PluginHook() {
             @Override public void before(PluginCall call) {
                 try {
                     Object[] args = call.getArguments();
@@ -677,7 +677,7 @@ final class StreamSelection implements AutoCloseable {
                 }
             }
         }));
-        out.add(hooks.hook(t.getPreferredVariant, false, new PluginHook() {
+        out.add(hooks.hook(t.getPreferredVariant, PluginHooks.PRIORITY_HIGH, false, new PluginHook() {
             @Override public void before(PluginCall call) {
                 try {
                     Object[] args = call.getArguments();
@@ -1126,6 +1126,10 @@ final class StreamSelection implements AutoCloseable {
             hostEnhanced = (boolean) t.isEnhancedAudioEnabled.invoke(pc);
             deviceAtmos = item.downloaded ? dolbyCapability.isHardwareDolbySupported(audioCaps)
                     : dolbyCapability.nativeStreaming(audioCaps);
+            // Keep supported native candidates for a live USB policy change. Eligibility
+            // is checked again below and on every menu selection.
+            boolean discoverAtmos = deviceAtmos || dolbyCapability.usbActive()
+                    && dolbyCapability.isHardwareDolbySupported(audioCaps);
             boolean exceedConstraints = t.exceedAudioConstraints.getBoolean(params);
             boolean preferIdle = shouldPreferIdleRenderer(t, selector);
 
@@ -1149,7 +1153,7 @@ final class StreamSelection implements AutoCloseable {
                         }
                         Mode mode = classifyFormat(t, selector, f);
                         if (mode == null) continue;
-                        if (mode == Mode.ATMOS && (!hostEnhanced || !deviceAtmos)) continue;
+                        if (mode == Mode.ATMOS && (!hostEnhanced || !discoverAtmos)) continue;
                         if ((mode == Mode.LOSSLESS || mode == Mode.HI_RES) && !hostEnhanced) continue;
 
                         int hz = t.formatSampleRate.getInt(f);
@@ -1185,6 +1189,7 @@ final class StreamSelection implements AutoCloseable {
                 }
             }
             discoveredModes = ordered;
+            if (!deviceAtmos) candidates.remove(Mode.ATMOS);
         }
 
         PlaybackSession.ControlMode effectiveDecision = plan.decision;
@@ -1193,7 +1198,9 @@ final class StreamSelection implements AutoCloseable {
         TrackCandidate plannedCandidate = null;
         boolean usbStereo = dolbyCapability.usbActive() && !deviceAtmos
                 && item != null && item.isStreamingAutoEligible();
-        boolean excludeAtmos = plan.excludeAtmos || usbStereo;
+        // The native Atmos preference and variant hooks already exclude Dolby.
+        // Only Sing may override an otherwise valid native stereo selection.
+        boolean excludeAtmos = plan.excludeAtmos;
         boolean stereoEnforced = false;
         boolean stereoFallback = false;
 
@@ -1202,7 +1209,7 @@ final class StreamSelection implements AutoCloseable {
             excludeAtmos = false;
         } else if (effectiveDecision == PlaybackSession.ControlMode.MANUAL) {
             Mode targetManual = plan.manualTarget;
-            if (excludeAtmos && targetManual == Mode.ATMOS) {
+            if ((excludeAtmos || usbStereo) && targetManual == Mode.ATMOS) {
                 targetManual = pickBestStereoCandidateMode(candidates, plan.singPreferredStereo, null);
                 stereoEnforced = targetManual != null;
             }

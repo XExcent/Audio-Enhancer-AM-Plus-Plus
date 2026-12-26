@@ -230,6 +230,7 @@ public final class StreamSelectionChecks {
             r.testAtmosOnlyNativePreflight(loader);
             r.testSpatialCompanion(loader);
             r.testUsbSpatialRoutes(loader);
+            r.testUsbPolicyChanges(loader);
             r.testAtmosOnlyDownloadHooks(loader);
             r.testManualAndRestoreNativeAndPauseSeekRepeatAndPreload(loader);
             r.testDownloadedLocalTracks(loader);
@@ -597,7 +598,7 @@ public final class StreamSelectionChecks {
                  var ss = new StreamSelection(rt.contextProxy(), config::get, mgr, seq)) {
                 mgr.updateSpatial(SpatialBadgeBridge.ExternalSpatialState.read(packet, 56));
                 ss.start();
-                ok(world.callGetHlsVariant(false) == 3 && world.callGetPreferredVariant(true) == 3
+                ok(world.callGetHlsVariant(false) == 2 && world.callGetPreferredVariant(true) == 2
                         && world.callGetDolbyAtmosState().equals("OFF"), "SE never requests DolbyForce variant 4");
                 var song = world.newSongItem("987", "SE", "Singer", false);
                 world.playSong(901, song, world.allFiveFormats());
@@ -677,7 +678,7 @@ public final class StreamSelectionChecks {
                 ss.configure(false, true);
                 world.playSong(907, song, world.allFiveFormats());
                 ok("FOLLOW_NATIVE".equals(ss.spatialPolicy(ss.snapshot()))
-                        && world.callGetPreferredVariant(true) == 3, "menu-only preserves Apple stereo setting");
+                        && world.callGetPreferredVariant(true) == 2, "menu-only preserves Apple stereo setting");
                 long launch = ss.snapshot().sessionId;
                 ss.selectMode(launch, Mode.ATMOS);
                 var rateSwitch = ss.selectMode(launch, Mode.LOSSLESS, 48000);
@@ -692,6 +693,71 @@ public final class StreamSelectionChecks {
                 handler.getClass().getMethod("drain").invoke(handler);
                 ok(!ss.snapshot().switching && ss.snapshot().manualMode == Mode.LOSSLESS
                         && world.lastToast().contains("超时"), "missing SE callback times out and restores pinned stereo");
+            }
+        }
+
+        private void testUsbPolicyChanges(ClassLoader loader) throws Throwable {
+            enum Scenario { USB_ONLY, MENU, RESTORE, EMPTY_ROUTE, MISSING_HIGH }
+            for (Scenario scenario : Scenario.values()) {
+                FakeRuntime rt = new FakeRuntime(loader);
+                HostWorld w = new HostWorld(loader, rt);
+                w.setNativePrefs("HIGH_QUALITY", "OFF", false);
+                w.setDeviceCapabilities(true, true);
+                w.setWifi(true);
+                var policy = UsbExclusiveConfig.SpatialAudioPolicy.BLOCK_SPATIAL;
+                var system = UsbExclusiveConfig.SpatialAudioPolicy.SYSTEM_FALLBACK;
+                boolean menu = scenario != Scenario.USB_ONLY;
+                boolean auto = menu && scenario != Scenario.MENU;
+                var cfg = Settings.defaults().withSwitch(Settings.Feature.MENU, menu)
+                        .withSwitch(Settings.Feature.QUICK_MENU, menu).withSwitch(Settings.Feature.QUALITY, auto);
+                var empty = cfg.stored(Settings.Scene.WIFI);
+                var chosen = cfg.withRoute(Settings.Scene.WIFI, switch (scenario) {
+                    case EMPTY_ROUTE -> empty;
+                    case MISSING_HIGH -> empty.toggle(Mode.HIGH, true);
+                    default -> empty.toggle(Mode.ATMOS, true).toggle(Mode.HIGH, true);
+                });
+                var wire = new HashMap<String, Object>(Map.of("se_version", 2, "se_pid", 7, "se_native_dolby", "SUPPORTED",
+                       "se_ready", true, "se_probe_track_id", "987", "se_probe_status", "AVAILABLE", "se_can_takeover", false));
+                try (var mgr = DolbyCapabilityManager.forTesting(new DolbyCapabilityManager.ReflectiveHostProbe(loader));
+                    var ss = new StreamSelection(rt.contextProxy(), () -> chosen, mgr)) {
+                    mgr.updateSpatial(SpatialBadgeBridge.ExternalSpatialState.read(wire, 7));
+                    if (!menu) mgr.updateUsb(true, policy);
+                    ss.configure(auto, menu, false);
+                    ss.start();
+                    var song = w.newSongItem("987", "Test", "Test", false);
+                    var all = w.allFiveFormats();
+                    if (scenario == Scenario.MISSING_HIGH) all = List.of(w.fmtLossless(), w.fmtEfficient());
+                    if (scenario == Scenario.MENU) {
+                        var err = w.playSongCatchingError(100, song, all);
+                        ok(err == null && ss.snapshot().actualFormat.mode == Mode.HIGH, "native control");
+                    }
+                    mgr.updateUsb(true, policy);
+                    if (scenario == Scenario.EMPTY_ROUTE || scenario == Scenario.MISSING_HIGH) {
+                        ok(w.playSongCatchingError(101, song, all) != null, "USB preserves user tier exclusions");
+                        continue;
+                    }
+                    w.playSong(101, song, all);
+                    var s = ss.snapshot();
+                    ok(s.actualFormat.mode == Mode.HIGH, "USB preserves stereo preference");
+                    if (scenario == Scenario.MENU) {
+                        var se = mgr.externalSpatial();
+                        mgr.updateUsb(true, system);
+                        ss.onSpatialChanged(se);
+                        ss.onUsbPathChanged(false);
+                        w.drainEventHandler();
+                        var after = MenuIntegration.adaptSessionSnapshot(ss.snapshot(), mgr.currentSnapshot(), se, Settings.TIERS);
+                        ok(after.orderedCandidates.stream().anyMatch(x -> x.id.equals("ATMOS") && x.available),
+                                "native Atmos becomes available without song change");
+                        ok(ss.selectMode(s.sessionId, Mode.ATMOS).isAccepted(), "native Atmos switch accepted");
+                        w.drainEventHandler();
+                        ok(ss.snapshot().actualFormat.mode == Mode.ATMOS, "manual native Atmos after unblock");
+                    }
+                    if (scenario == Scenario.RESTORE) {
+                        ss.restoreNative(s.sessionId);
+                        w.drainEventHandler();
+                        ok(ss.snapshot().actualFormat.mode == Mode.HIGH, "USB preserves restored default");
+                    }
+                }
             }
         }
 
@@ -741,7 +807,7 @@ public final class StreamSelectionChecks {
                         world.playSong(++queue, song, world.allFiveFormats());
                         ok("AUTO_PREFER".equals(ss.spatialPolicy(ss.snapshot())) && !ss.bypassUsbForNativeDolby(ss.snapshot())
                                 && ss.snapshot().actualFormat.mode == Mode.LOSSLESS, "USB SE even on native device");
-                        ok(world.callGetHlsVariant(false) == 3 && world.callGetPreferredVariant(true) == 3
+                        ok(world.callGetHlsVariant(false) == 2 && world.callGetPreferredVariant(true) == 2
                                 && "OFF".equals(world.callGetDolbyAtmosState()), "SE always requests stereo");
                         ok(ss.selectMode(ss.snapshot().sessionId, Mode.ATMOS).isAccepted()
                                 && "MANUAL_ATMOS".equals(ss.spatialPolicy(ss.snapshot())), "manual USB SE");
@@ -795,7 +861,7 @@ public final class StreamSelectionChecks {
                             "unavailable Atmos-only must not lower the native quality ceiling or switch off lossless");
                     ok("AUTOMATIC".equals(world.callGetDolbyAtmosState()), "host space preference preserved");
                     for (boolean flag : new boolean[]{false, true}) {
-                        ok(world.callGetHlsVariant(flag) == 5 && world.callGetPreferredVariant(flag) == 5,
+                        ok(world.callGetHlsVariant(flag) == 3 && world.callGetPreferredVariant(flag) == 3,
                                 "native streaming variants in both directions");
                     }
                     ok(!world.callShouldStreamHlsAlways()
@@ -820,13 +886,13 @@ public final class StreamSelectionChecks {
                 ok(ss.selectMode(ss.snapshot().sessionId, Mode.HIGH).isAccepted(), "manual stereo allowed");
                 world.drainEventHandler();
                 ok("HIGH_QUALITY".equals(world.callGetAudioQualitySetting()) && !world.callIsLosslessEnabled()
-                        && world.callGetHlsVariant(false) == 2, "manual policy has priority over fallback");
+                        && world.callGetHlsVariant(false) == 1, "manual policy has priority over fallback");
                 ss.configure(true, false, true);
                 ok(world.callShouldStreamHlsAlways() && world.callGetDedicateDownloadedPlaylist("cache", false) == null
                         && "download".equals(world.callGetDedicateDownloadedPlaylist("download", true))
-                        && world.callGetHlsVariant(false) == 5, "idle Sing can discover without mutating preferences");
+                        && world.callGetHlsVariant(false) == 3, "idle Sing can discover without mutating preferences");
                 ss.setSingStereoOnly(true);
-                ok("OFF".equals(world.callGetDolbyAtmosState()) && world.callGetPreferredVariant(true) == 3,
+                ok("OFF".equals(world.callGetDolbyAtmosState()) && world.callGetPreferredVariant(true) == 2,
                         "active Sing guard keeps independent stereo policy");
                 world.playSong(207L, world.newSongItem("2070", "Sing", "Artist", false), world.allFiveFormats());
                 ok(ss.snapshot().actualFormat.mode == Mode.HI_RES && !ss.snapshot().automaticApplied,
@@ -843,7 +909,7 @@ public final class StreamSelectionChecks {
                 world.setDeviceCapabilities(false, true);
                 ok("HIGH_RES_LOSSLESS".equals(world.callGetAudioQualitySetting())
                         && "AUTOMATIC".equals(world.callGetDolbyAtmosState()) && !world.callIsLosslessEnabled()
-                        && world.callGetHlsVariant(false) == 5 && world.callGetPreferredVariant(true) == 5,
+                        && world.callGetHlsVariant(false) == 3 && world.callGetPreferredVariant(true) == 3,
                         "disabled enhanced audio leaves native quality and variants despite native Dolby capability");
                 ok(!world.callShouldStreamHlsAlways()
                         && "cache".equals(world.callGetDedicateDownloadedPlaylist("cache", false)),
@@ -857,14 +923,14 @@ public final class StreamSelectionChecks {
                 world.setEnhancedAudioProbeFails(true);
                 ok("HIGH_RES_LOSSLESS".equals(world.callGetAudioQualitySetting()) && world.callIsLosslessEnabled()
                         && "AUTOMATIC".equals(world.callGetDolbyAtmosState())
-                        && world.callGetHlsVariant(false) == 5 && world.callGetPreferredVariant(true) == 5
+                        && world.callGetHlsVariant(false) == 3 && world.callGetPreferredVariant(true) == 3
                         && !world.callShouldStreamHlsAlways()
                         && "cache".equals(world.callGetDedicateDownloadedPlaylist("cache", false)),
                         "failed enhanced-audio probe leaves all preflight calls native");
                 world.setEnhancedAudioProbeFails(false);
 
                 host.getField("routeBlocked").setBoolean(null, true);
-                ok(!world.callShouldStreamHlsAlways() && world.callGetHlsVariant(false) == 5
+                ok(!world.callShouldStreamHlsAlways() && world.callGetHlsVariant(false) == 3
                         && world.callIsLosslessEnabled(), "active selector can veto general device support");
                 HostWorld other = new HostWorld(loader, rt);
                 ok(other.callShouldStreamHlsAlways() && other.callGetHlsVariant(false) == 4,
@@ -1242,7 +1308,7 @@ public final class StreamSelectionChecks {
                     "off-frame menu-only manual HI_RES disables Atmos");
             ok(world.callIsLosslessEnabled(),
                     "off-frame menu-only manual HI_RES enables Lossless");
-            ok(world.callGetHlsVariant(false) == 5 && world.callGetPreferredVariant(false) == 5,
+            ok(world.callGetHlsVariant(false) == 3 && world.callGetPreferredVariant(false) == 3,
                     "off-frame menu-only manual HI_RES returns variant 5");
 
             // Switch to MANUAL(ATMOS) and check off-frame getters
@@ -2305,7 +2371,7 @@ public final class StreamSelectionChecks {
         s.put("com.apple.android.music.playback.model.AudioQuality",
                 "package com.apple.android.music.playback.model;\n"
               + "public enum AudioQuality {\n"
-              + "  HIGH_EFFICIENCY(1), HIGH_QUALITY(2), LOSSLESS(3), HIGH_RES_LOSSLESS(5);\n"
+              + "  HIGH_EFFICIENCY(0), HIGH_QUALITY(1), LOSSLESS(2), HIGH_RES_LOSSLESS(3), DOLBY_ATMOS(4), DOLBY_AUDIO(5);\n"
               + "  private final int v; AudioQuality(int v) { this.v = v; } public int getValue() { return v; }\n"
               + "}");
         s.put("com.apple.android.music.playback.model.DolbyAtmosState",
