@@ -1,6 +1,7 @@
 from pathlib import Path
 import zipfile,subprocess,os,re,json,tempfile,sys,shutil
 import argparse
+from build_artifacts import resolve_build_artifacts
 parser=argparse.ArgumentParser()
 parser.add_argument('--sdk',required=True,type=Path)
 parser.add_argument('--ndk',default=None,type=Path,help='Path to Android NDK (default: newest under <sdk>/ndk/)')
@@ -16,26 +17,7 @@ java_sources=sorted(source.rglob('*.java'))
 kotlin_sources=sorted(source.rglob('*.kt'))
 cache=args.gradle_cache
 out=(root/'build').resolve();out.mkdir(exist_ok=True)
-refs=[]
-bundled_jars=[]
-pinned=json.loads((root/'build-dependencies.json').read_text(encoding='utf8'))
-groups=['org.jetbrains.compose','androidx.compose','androidx.lifecycle','androidx.savedstate','androidx.annotation','androidx.collection','androidx.core','androidx.activity','androidx.navigationevent','top.yukonga.miuix.kmp','org.jetbrains.kotlinx','org.jetbrains.kotlin','org.jetbrains','com.microsoft.onnxruntime']
-for group in cache.iterdir():
- if not any(group.name==g or group.name.startswith(g+'.') for g in groups):continue
- for artifact in group.iterdir():
-  if any(x in artifact.name for x in ['desktop','compiler','gradle','plugin','klib','metadata','tooling']):continue
-  version=pinned.get(group.name+'/'+artifact.name)
-  versions=[] if version is None else [artifact/version]
-  if not versions:continue
-  for f in versions[0].rglob('*'):
-   if f.name.endswith(('-sources.jar','-javadoc.jar')):continue
-   if f.suffix=='.jar':refs.append(f)
-   if f.suffix=='.aar':
-    with zipfile.ZipFile(f) as z:
-     if 'classes.jar' in z.namelist():
-      target=out/(group.name+'-'+artifact.name+'.jar');target.write_bytes(z.read('classes.jar'));refs.append(target)
-      if group.name=='com.microsoft.onnxruntime':
-       bundled_jars.append(target)
+refs,bundled_jars,compiler,compose=resolve_build_artifacts(root,cache,out)
 sdk=args.sdk
 ndk=args.ndk
 if ndk is None:
@@ -78,46 +60,55 @@ for abi in ('arm64-v8a','armeabi-v7a'):
 android=sdk/'platforms/android-37.0/android.jar'
 sdkjar=root/'lib/ampp-plugin-api-v2.jar'
 refs+=[android,sdkjar]
-compiler=next((cache/'org.jetbrains.kotlin/kotlin-compiler-embeddable/2.4.10').rglob('*.jar'))
-compose=next((cache/'org.jetbrains.kotlin/kotlin-compose-compiler-plugin-embeddable/2.4.10').rglob('*.jar'))
 jdk=args.jdk_bin if args.jdk_bin is not None else Path(__import__('shutil').which('javac')).parent
 classes_directory=tempfile.TemporaryDirectory(prefix='compile-',dir=out)
 classes=Path(classes_directory.name)
 cp=os.pathsep.join(map(str,refs))
 def run(args):
  argfile=out/'args.txt';argfile.write_text('\n'.join('"'+str(a).replace('\\','/').replace('"','\\"')+'"' for a in args),encoding='utf8')
- subprocess.run([str(jdk/'java.exe'),'@'+str(argfile)],check=True)
+ subprocess.run([str(jdk/('java'+exe_suffix)),'@'+str(argfile)],check=True)
 run(['-Xmx2g','-cp',os.pathsep.join([str(compiler),cp]),'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler','-no-stdlib','-no-reflect','-jvm-target','21','-Xno-param-assertions','-Xno-call-assertions','-Xno-receiver-assertions','-Xplugin='+str(compose),'-P','plugin:androidx.compose.compiler.plugins.kotlin:sourceInformation=false','-classpath',cp,'-d',str(classes),*map(str,kotlin_sources),*map(str,java_sources)])
 javac_args=out/'javac.txt';javac_args.write_text('\n'.join('"'+str(a).replace('\\','/')+'"' for a in ['--release','21','-encoding','UTF-8','-cp',str(classes)+os.pathsep+cp,'-d',str(classes),*map(str,java_sources)]),encoding='utf8')
-subprocess.run([str(jdk/'javac.exe'),'@'+str(javac_args)],check=True)
+subprocess.run([str(jdk/('javac'+exe_suffix)),'@'+str(javac_args)],check=True)
+def archive_bytes(z,name,data,compression=zipfile.ZIP_DEFLATED):
+ info=zipfile.ZipInfo(name,date_time=(1980,1,1,0,0,0))
+ info.create_system=3
+ info.external_attr=0o100644<<16
+ z.writestr(info,data,compress_type=compression,compresslevel=9 if compression==zipfile.ZIP_DEFLATED else None)
+
+def archive_file(z,path,name,text=False,compression=zipfile.ZIP_DEFLATED):
+ data=path.read_bytes()
+ if text:data=data.replace(b"\r\n",b"\n")
+ archive_bytes(z,name,data,compression)
+
 with zipfile.ZipFile(out/'plugin.jar','w') as z:
  written=set()
  for f in sorted(classes.rglob('*.class')):
   rel=f.relative_to(classes).as_posix()
-  z.write(f,rel);written.add(rel)
+  archive_file(z,f,rel,compression=zipfile.ZIP_STORED);written.add(rel)
  for jar in bundled_jars:
   with zipfile.ZipFile(jar) as src_jar:
    for info in sorted(src_jar.infolist(),key=lambda e:e.filename):
     if info.filename.startswith('ai/onnxruntime/') and info.filename.endswith('.class') and info.filename not in written:
-     z.writestr(info.filename,src_jar.read(info.filename));written.add(info.filename)
+     archive_bytes(z,info.filename,src_jar.read(info.filename),zipfile.ZIP_STORED);written.add(info.filename)
 r8_jar=out/'code-raw.jar'
 r8_libs=[f for f in refs if f not in bundled_jars]
 run(['-Xmx2g','-cp',str(sdk/'build-tools/37.0.0/lib/d8.jar'),'com.android.tools.r8.R8','--release','--min-api','26','--pg-conf',str(root/'proguard-rules.pro'),*[v for f in r8_libs for v in ('--lib',str(f))],'--output',str(r8_jar),str(out/'plugin.jar')])
 with zipfile.ZipFile(r8_jar) as src, zipfile.ZipFile(out/'code.jar','w',zipfile.ZIP_DEFLATED,compresslevel=9) as dst:
  for entry in sorted(src.infolist(), key=lambda e: e.filename):
   if re.fullmatch(r'classes(?:[2-9]|[1-9][0-9]+)?\.dex', entry.filename):
-   dst.writestr(entry.filename, src.read(entry.filename), compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+   archive_bytes(dst,entry.filename,src.read(entry.filename))
 destination=args.output_dir or root
 destination.mkdir(parents=True,exist_ok=True)
 with zipfile.ZipFile(destination/('AudioEnhancer-'+manifest['versionName']+'.zip'),'w',zipfile.ZIP_DEFLATED,compresslevel=9) as z:
- z.write(root/'plugin.json','plugin.json');z.write(out/'code.jar','code.jar');z.write(root/'LICENSE','assets/licenses/LICENSE');z.write(root/'THIRD_PARTY_NOTICES.md','assets/licenses/THIRD_PARTY_NOTICES.md')
+ archive_file(z,root/'plugin.json','plugin.json',text=True);archive_file(z,out/'code.jar','code.jar');archive_file(z,root/'LICENSE','assets/licenses/LICENSE',text=True);archive_file(z,root/'THIRD_PARTY_NOTICES.md','assets/licenses/THIRD_PARTY_NOTICES.md',text=True);archive_file(z,root/'vendor/onnxruntime/LICENSE','assets/licenses/ONNXRUNTIME-MIT.txt',text=True)
  vendor = root / "vendor" / "neriplayer"
  for name,relative in {
      "NERIPLAYER-USB-GPL-3.0.txt":"LICENSE",
      "NERIPLAYER-USB-LIBUSB-LGPL-2.1.txt":"libusb-LGPL-2.1.txt",
      "NERIPLAYER-USB-NATIVE-LICENSE.md":"modules/native/src/main/cpp/README.md",
  }.items():
-  z.write(vendor/relative, "assets/licenses/" + name)
+  archive_file(z,vendor/relative,"assets/licenses/" + name,text=True)
  for abi,so_path in native_libs:
-  z.write(so_path,f'lib/{abi}/{so_path.name}',compress_type=zipfile.ZIP_DEFLATED,compresslevel=9)
+  archive_file(z,so_path,f'lib/{abi}/{so_path.name}')
 print('BUILT')

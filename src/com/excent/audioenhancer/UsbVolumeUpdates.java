@@ -9,20 +9,33 @@ import java.util.concurrent.TimeUnit;
 final class UsbVolumeUpdates {
     interface Sink { void apply(UsbVolume.View origin, int index); }
     private final ScheduledThreadPoolExecutor lane;
-    private final Sink sink;
+    interface StepSink { void apply(UsbVolume.View origin, int index, UsbVolume.Step step); }
+    private final StepSink sink;
     private ScheduledFuture<?> task;
     private long generation;
     private UsbVolume.View gesture;
+    private UsbVolume.Step step;
     private int index, pendingMutes;
 
     UsbVolumeUpdates(ScheduledThreadPoolExecutor lane, Sink sink) {
+        this(lane, (origin, index, step) -> sink.apply(origin, index));
+    }
+
+    UsbVolumeUpdates(ScheduledThreadPoolExecutor lane, StepSink sink) {
         this.lane = lane;
         this.sink = sink;
     }
 
     synchronized void hint() { schedule(12); }
+    synchronized void invalidateStep() { step = null; schedule(12); }
+    synchronized void step(UsbVolume.Step incoming) {
+        // Latest observation only: never replay a queue of old key hints.
+        if (gesture == null && pendingMutes == 0) step = incoming;
+        schedule(12);
+    }
 
     synchronized void gesture(UsbVolume.View origin, int value) {
+        step = null;
         if (value == 0) {
             // Explicit mute takes priority. A later positive drag cannot replace
             // this command while a slow USB operation is holding the lane.
@@ -30,7 +43,7 @@ final class UsbVolumeUpdates {
             ++pendingMutes;
             try {
                 lane.execute(() -> {
-                    try { sink.apply(origin, 0); }
+                    try { sink.apply(origin, 0, null); }
                     finally { synchronized (this) { --pendingMutes; } }
                 });
             } catch (RejectedExecutionException ignored) { --pendingMutes; }
@@ -53,14 +66,17 @@ final class UsbVolumeUpdates {
             task = lane.schedule(() -> {
                 UsbVolume.View origin;
                 int value;
+                UsbVolume.Step incoming;
                 synchronized (this) {
                     if (generation != token) return;
                     task = null;
                     origin = gesture;
                     value = index;
                     gesture = null;
+                    incoming = step;
+                    step = null;
                 }
-                sink.apply(origin, value);
+                sink.apply(origin, value, incoming);
             }, ms, TimeUnit.MILLISECONDS);
         } catch (RejectedExecutionException ignored) { cancel(); }
     }
@@ -70,6 +86,7 @@ final class UsbVolumeUpdates {
         if (task != null) task.cancel(false);
         task = null;
         gesture = null;
+        step = null;
         return pendingMutes > 0;
     }
 }

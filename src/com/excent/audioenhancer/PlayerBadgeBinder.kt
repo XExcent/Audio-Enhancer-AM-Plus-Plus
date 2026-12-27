@@ -132,7 +132,7 @@ internal class PlayerBadgeBinder(
 ) {
     private val main = Handler(Looper.getMainLooper())
     private val bindings = Collections.synchronizedMap(WeakHashMap<Any, WeakReference<BoundBadge>>())
-    private val hooks = HookGroup()
+    private val hooks = HookGroup(runtime)
     @Volatile private var singBadgeSub: AutoCloseable? = null
     @Volatile private var singBinderOwnership: AutoCloseable? = null
     @Volatile private var hostTarget: HostResolver.PlayerBadgeTarget? = null
@@ -140,6 +140,7 @@ internal class PlayerBadgeBinder(
 
     @Throws(ReflectiveOperationException::class)
     fun install() {
+        hooks.requireInstallAllowed()
         val target = resolver.resolvePlayerBadge()
             ?: throw ReflectiveOperationException("无法解析宿主播放器音质标识绑定类")
         hostTarget = target
@@ -277,6 +278,53 @@ internal class PlayerBadgeBinder(
         bound.apply(configSupplier(), snapshotSupplier(), force = false, fromHostBind = true)
     }
 
+    // Android does not expose click/touch getters. Use best-effort identity inspection
+    // only for these two known host badge views; no global setter hooks or hidden-API policy changes.
+    private data class ListenerRead<T>(val known: Boolean, val value: T?)
+
+    private class ListenerLease<T : Any>(
+        val own: T,
+        val read: () -> ListenerRead<T>,
+        val write: (T?) -> Unit,
+        val fallback: () -> T?,
+    ) {
+        private var installed = false
+        private var previous: T? = null
+        fun install() {
+            val current = read()
+            if (current.known && current.value === own) return
+            if (!installed || current.known) previous = if (current.known) current.value else fallback()
+            write(own)
+            installed = true
+        }
+        fun release() {
+            if (!installed) return
+            val current = read()
+            // If the host or a second plugin has rebound this view, leave its new listener untouched.
+            if (!current.known || current.value === own) write(previous)
+            installed = false
+            previous = null
+        }
+    }
+
+    private fun <T : Any> readViewListener(view: View, field: String, type: Class<T>): ListenerRead<T> =
+        runCatching {
+            val infoField = View::class.java.getDeclaredField("mListenerInfo").apply { isAccessible = true }
+            val info = infoField.get(view)
+            if (info == null) ListenerRead<T>(true, null) else {
+                val listenerField = info.javaClass.getDeclaredField(field).apply { isAccessible = true }
+                ListenerRead(true, type.cast(listenerField.get(info)))
+            }
+        }.getOrElse { ListenerRead(false, null) }
+
+    private fun readAccessibilityDelegate(view: View): ListenerRead<View.AccessibilityDelegate> =
+        runCatching {
+            val current = if (Build.VERSION.SDK_INT >= 29) view.accessibilityDelegate
+                else View::class.java.getDeclaredField("mAccessibilityDelegate")
+                    .apply { isAccessible = true }.get(view) as? View.AccessibilityDelegate
+            ListenerRead(true, current)
+        }.getOrElse { ListenerRead(false, null) }
+
     private inner class BoundBadge(
         val noTextBadge: ImageView,
         val badgeText: TextView,
@@ -310,10 +358,9 @@ internal class PlayerBadgeBinder(
 
         private var visualMutated = false
         private var listenersInstalled = false
-        private var ownsTouch = false
-        private var ownsClick = false
         private val openShortMenu = View.OnClickListener { anchor ->
-            if (SingBadgeState.isSingBadgeAvoidanceActive) return@OnClickListener
+            if (closed || SingBadgeState.isSingBadgeAvoidanceActive || !configSupplier().shortPressMenuEnabled)
+                return@OnClickListener
             openMenu(anchor, MenuPresentationMode.SHORT_PRESS_FULL, isTouchDrag = false)
         }
         private var lastConfig: MenuConfig? = null
@@ -334,6 +381,32 @@ internal class PlayerBadgeBinder(
         private val noTextTouch = BadgeTouchController(noTextBadge, isNoTextDolby = true)
         private val withTextA11y = BadgeAccessibilityDelegate(withTextBadge)
         private val noTextA11y = BadgeAccessibilityDelegate(noTextBadge)
+        private val withTextTouchLease = ListenerLease<View.OnTouchListener>(
+            withTextTouch, { readViewListener(withTextBadge, "mOnTouchListener", View.OnTouchListener::class.java) },
+            { withTextBadge.setOnTouchListener(it) }, { null },
+        )
+        private val noTextTouchLease = ListenerLease<View.OnTouchListener>(
+            noTextTouch, { readViewListener(noTextBadge, "mOnTouchListener", View.OnTouchListener::class.java) },
+            { noTextBadge.setOnTouchListener(it) }, { null },
+        )
+        private val withTextClickLease = ListenerLease<View.OnClickListener>(
+            openShortMenu, { readViewListener(withTextBadge, "mOnClickListener", View.OnClickListener::class.java) },
+            { withTextBadge.setOnClickListener(it) }, { nativeClickListener },
+        )
+        private val noTextClickLease = ListenerLease<View.OnClickListener>(
+            openShortMenu, { readViewListener(noTextBadge, "mOnClickListener", View.OnClickListener::class.java) },
+            { noTextBadge.setOnClickListener(it) }, { null },
+        )
+        private val withTextA11yLease = ListenerLease<View.AccessibilityDelegate>(
+            withTextA11y, { readAccessibilityDelegate(withTextBadge) },
+            { withTextBadge.accessibilityDelegate = it }, { null },
+        )
+        private val noTextA11yLease = ListenerLease<View.AccessibilityDelegate>(
+            noTextA11y, { readAccessibilityDelegate(noTextBadge) },
+            { noTextBadge.accessibilityDelegate = it }, { null },
+        )
+        private var installedDescription: String? = null
+
 
         fun apply(
             config: MenuConfig,
@@ -619,34 +692,34 @@ internal class PlayerBadgeBinder(
             externalDescription = false
 
             if (config.longPressMenuEnabled) {
-                withTextBadge.setOnTouchListener(withTextTouch)
-                noTextBadge.setOnTouchListener(noTextTouch)
-            } else if (ownsTouch) {
+                withTextTouchLease.install()
+                noTextTouchLease.install()
+            } else {
                 withTextTouch.cancelPending()
                 noTextTouch.cancelPending()
-                withTextBadge.setOnTouchListener(null)
-                noTextBadge.setOnTouchListener(null)
+                withTextTouchLease.release()
+                noTextTouchLease.release()
             }
-            ownsTouch = config.longPressMenuEnabled
             if (config.shortPressMenuEnabled) {
-                withTextBadge.setOnClickListener(openShortMenu)
-                noTextBadge.setOnClickListener(openShortMenu)
-            } else if (ownsClick) {
-                withTextBadge.setOnClickListener(nativeClickListener)
-                noTextBadge.setOnClickListener(null)
+                withTextClickLease.install()
+                noTextClickLease.install()
+            } else {
+                withTextClickLease.release()
+                noTextClickLease.release()
             }
-            ownsClick = config.shortPressMenuEnabled
+
             withTextBadge.isClickable = true
             withTextBadge.isLongClickable = config.longPressMenuEnabled || originalWithTextLongClickable
-            if (withTextBadge.accessibilityDelegate !== withTextA11y) {
-                withTextBadge.accessibilityDelegate = withTextA11y
-            }
+            // Preserve a foreign delegate when we can identify it; native clicks/touch remain accessible.
+            val withTextDelegate = readAccessibilityDelegate(withTextBadge)
+            if (!withTextDelegate.known || withTextDelegate.value == null || withTextDelegate.value === withTextA11y)
+                withTextA11yLease.install()
 
             noTextBadge.isClickable = true
             noTextBadge.isLongClickable = config.longPressMenuEnabled || originalNoTextLongClickable
-            if (noTextBadge.accessibilityDelegate !== noTextA11y) {
-                noTextBadge.accessibilityDelegate = noTextA11y
-            }
+            val noTextDelegate = readAccessibilityDelegate(noTextBadge)
+            if (!noTextDelegate.known || noTextDelegate.value == null || noTextDelegate.value === noTextA11y)
+                noTextA11yLease.install()
 
             val description = buildAccessibilityDescription(snapshot)
             withTextBadge.contentDescription.let { existing ->
@@ -655,31 +728,29 @@ internal class PlayerBadgeBinder(
             noTextBadge.contentDescription.let { existing ->
                 if (existing?.toString() != description) noTextBadge.contentDescription = description
             }
+            installedDescription = description
             listenersInstalled = true
         }
 
         private fun clearInteractionHooks() {
             withTextTouch.cancelPending()
             noTextTouch.cancelPending()
-            if (ownsTouch) {
-                withTextBadge.setOnTouchListener(null)
-                noTextBadge.setOnTouchListener(null)
-                ownsTouch = false
-            }
-            if (ownsClick) {
-                withTextBadge.setOnClickListener(nativeClickListener)
-                noTextBadge.setOnClickListener(null)
-                ownsClick = false
-            }
+            withTextTouchLease.release()
+            noTextTouchLease.release()
+            withTextClickLease.release()
+            noTextClickLease.release()
+            withTextA11yLease.release()
+            noTextA11yLease.release()
             withTextBadge.isClickable = originalWithTextClickable
-            withTextBadge.accessibilityDelegate = null
             withTextBadge.isLongClickable = originalWithTextLongClickable
-            withTextBadge.contentDescription = originalWithTextContentDescription
+            if (withTextBadge.contentDescription?.toString() == installedDescription)
+                withTextBadge.contentDescription = originalWithTextContentDescription
 
-            noTextBadge.accessibilityDelegate = null
             noTextBadge.isClickable = originalNoTextClickable
             noTextBadge.isLongClickable = originalNoTextLongClickable
-            noTextBadge.contentDescription = originalNoTextContentDescription
+            if (noTextBadge.contentDescription?.toString() == installedDescription)
+                noTextBadge.contentDescription = originalNoTextContentDescription
+            installedDescription = null
             listenersInstalled = false
         }
 
@@ -759,6 +830,10 @@ internal class PlayerBadgeBinder(
         }
 
         private fun openMenu(anchor: View, mode: MenuPresentationMode, isTouchDrag: Boolean) {
+            if (closed || !anchor.isAttachedToWindow || SingBadgeState.isSingBadgeAvoidanceActive) return
+            val latest = configSupplier()
+            if (mode == MenuPresentationMode.SHORT_PRESS_FULL && !latest.shortPressMenuEnabled ||
+                mode == MenuPresentationMode.LONG_PRESS_QUICK && !latest.longPressMenuEnabled) return
             val hostContext = resolveHostContext(anchor)
             val rawSnapshot = onRefreshRequest()
             val effectiveFormat = PlayerBadgePolicy.resolveEffectiveFormat(

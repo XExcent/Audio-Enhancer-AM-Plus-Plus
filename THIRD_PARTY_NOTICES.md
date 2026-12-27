@@ -60,12 +60,12 @@ adapted from Sing for Android:
 ### ONNX Runtime (MIT License)
 
 Java API classes (`ai.onnxruntime.*`) from `com.microsoft.onnxruntime:onnxruntime-android-qnn:1.29.0`
-are bundled in `code.jar`; native `.so` binaries (`onnxruntime-android-qnn:1.29.0` / `onnxruntime-android:1.30.0`)
+are bundled in `code.jar`; native `.so` binaries (`onnxruntime-android-qnn:1.29.0` / `onnxruntime-android:1.29.0`)
 are downloaded on demand by the user from Maven Central.
 
 - Project: https://github.com/microsoft/onnxruntime
 - Copyright (c) Microsoft Corporation
-- License: MIT License
+- License: MIT License; full text from upstream v1.29.0 is bundled as [vendor/onnxruntime/LICENSE](vendor/onnxruntime/LICENSE).
 
 ---
 
@@ -83,7 +83,7 @@ from upstream official releases / Maven Central into the app cache directory:
 3. **SpeexDSP (statically linked inside `libsing_dsp.so`)** — BSD-3-Clause License
    - Copyright (c) Jean-Marc Valin / Xiph.Org Foundation
    - Project: https://github.com/xiph/speexdsp
-4. **Qualcomm QNN Runtime (`com.qualcomm.qti:qnn-runtime:2.51.0`)** — Qualcomm Proprietary Software License
+4. **Qualcomm QNN Runtime (`com.qualcomm.qti:qnn-runtime:2.51.0`)** — [Qualcomm AI Hub Model License](https://softwarecenter.qualcomm.com/api/download/software/licenses/ai_model_hub/v1/LICENSE.pdf), as identified in the official QNN Runtime 2.51.0 Maven POM
    - NOT bundled in this plugin package. Downloaded directly by the end user from Maven Central only on supported Qualcomm Snapdragon devices when QNN HTP NPU acceleration is enabled.
 
 ---
@@ -91,7 +91,7 @@ from upstream official releases / Maven Central into the app cache directory:
 ### Model Weights Downloaded On Demand (Not Bundled in Base Plugin ZIP)
 
 Separation model weights are hosted externally at `https://huggingface.co/Francasio/sing-android-weights-db`
-and are downloaded strictly on demand by the user with SHA-256 integrity verification:
+and are downloaded strictly on demand by the user. The plugin requires an expected SHA-256 and valid size/path before installing a model. This verifies file identity, not permission to redistribute the weights:
 
 - **UVR-MDX-NET / Kim Instrumental / UVR-VR 3-Band / UVR-MDX-NET Karaoke 1 & 2**:
   Open-source community weights from the Ultimate Vocal Remover (UVR) / MDX-Net ecosystem (MIT License).

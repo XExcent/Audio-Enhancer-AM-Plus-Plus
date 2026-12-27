@@ -79,6 +79,12 @@ def bridge(data):
                          """    private external fun nativeHasHardwareVolume(handle: Long): Boolean
     private external fun nativeHardwareFloorGain(handle: Long): Float
     private external fun nativeRestoreHardwareVolume(handle: Long): Boolean""")
+    data = exact_replace(data, '    private const val TAG = "NERI-UsbExclusiveNative"',
+                         '    const val CLOSE_UNKNOWN = 0\n    const val CLOSE_PENDING = 1\n    const val CLOSE_CONFIRMED = 2\n    const val CLOSE_DETACHED = 3\n    const val CLOSE_FAILED = 4\n    const val CLOSE_UNSAFE = 5\n    private const val TAG = "NERI-UsbExclusiveNative"')
+    data = exact_replace(data, '    fun close(handle: Long) {',
+                         '    fun closeVerified(handle: Long): Int {\n        if (handle == 0L || !ensureLoaded()) return CLOSE_UNKNOWN\n        return callNative("nativeCloseVerified", context = { "handle=$handle" }) { nativeCloseVerified(handle) } ?: CLOSE_FAILED\n    }\n\n    fun closeStatus(handle: Long): Int {\n        if (handle == 0L || !ensureLoaded()) return CLOSE_UNKNOWN\n        return callNative("nativeCloseStatus", context = { "handle=$handle" }) { nativeCloseStatus(handle) } ?: CLOSE_FAILED\n    }\n\n    fun closeBarrier(): Int {\n        if (!ensureLoaded()) return CLOSE_FAILED\n        return callNative("nativeCloseBarrier") { nativeCloseBarrier() } ?: CLOSE_FAILED\n    }\n\n    fun forgetClose(handle: Long) {\n        if (handle != 0L && ensureLoaded()) callNative("nativeForgetClose") { nativeForgetClose(handle) }\n    }\n\n    fun close(handle: Long) {')
+    data = exact_replace(data, '    private external fun nativeClose(handle: Long)',
+                         '    private external fun nativeClose(handle: Long)\n\n    @JvmStatic private external fun nativeCloseVerified(handle: Long): Int\n    @JvmStatic private external fun nativeCloseStatus(handle: Long): Int\n    @JvmStatic private external fun nativeForgetClose(handle: Long)\n    @JvmStatic private external fun nativeCloseBarrier(): Int')
     return data
 
 def segment(data, start, end):

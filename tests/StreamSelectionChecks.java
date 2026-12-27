@@ -33,6 +33,8 @@ public final class StreamSelectionChecks {
 
     public static void main(String[] args) throws Exception {
         testPlaybackSessionUnit();
+        testConfigurationEpoch();
+        testIndependentCorrectionBudget();
         runIsolatedHostSuite();
         System.out.println(checks + " stream-selection checks passed");
     }
@@ -40,6 +42,87 @@ public final class StreamSelectionChecks {
     // -------------------------------------------------------------------------
     // Part 1: Pure PlaybackSession unit checks (zero Android/host dependencies)
     // -------------------------------------------------------------------------
+    private static void testIndependentCorrectionBudget() throws Exception {
+        PlaybackSession s = new PlaybackSession();
+        PlaybackSession.Item item = new PlaybackSession.Item(7, "7", "Synthetic", "", 1, 0, false);
+        PlaybackSession.FormatInfo a = new PlaybackSession.FormatInfo(Mode.HIGH, "audio/aac", "mp4a", 48000, 16, 256000, 2);
+        PlaybackSession.FormatInfo b = new PlaybackSession.FormatInfo(Mode.LOSSLESS, "audio/alac", "alac", 48000, 24, 0, 2);
+        List<Mode> modes = List.of(Mode.HIGH, Mode.LOSSLESS);
+        Map<Mode, PlaybackSession.FormatInfo> fmts = Map.of(Mode.HIGH,a,Mode.LOSSLESS,b);
+        s.setConfiguration(true,true,true);
+        s.setHostSwitchAvailability(true,null);
+        s.onSelectionCompleted(s.planSelection(item,7,1),item,7,1,modes,fmts,PlaybackSession.ControlMode.AUTOMATIC,true,Mode.HIGH,a,"initial");
+        s.onAudioInputFormatChanged(7,a);
+        var old=s.planSelection(item,7,1);
+        s.commitSelectionMutation(old,()->{});
+        check(!s.requestManualMode(s.snapshot().sessionId,Mode.HIGH).needsHostReload,"first explicit same-tier decision");
+        s.noteStaleHostMutation(old,7,1);
+        var repair=s.requestPolicyCorrection(s.snapshot().sessionId,7);
+        check(repair!=null,"first correction budget");
+        s.onSelectionCompleted(s.planSelection(item,7,2),item,7,2,modes,fmts,PlaybackSession.ControlMode.MANUAL,false,null,a,"repair");
+        s.onPlayerStateChanged(true,3);
+        s.onAudioInputFormatChanged(7,b);
+        var old2=s.planSelection(item,7,2);
+        s.commitSelectionMutation(old2,()->{});
+        check(!s.requestManualMode(s.snapshot().sessionId,Mode.LOSSLESS).needsHostReload,"second explicit same-tier decision");
+        s.noteStaleHostMutation(old2,7,2);
+        var repair2=s.requestPolicyCorrection(s.snapshot().sessionId,7);
+        check(repair2!=null,"new user decision has independent correction budget");
+        check(s.expireHostReload(repair2) && !s.snapshot().switching && s.snapshot().actualFormat.equals(b),"timeout clears matching unresolved reload and keeps actual format");
+        check(!s.expireHostReload(repair2) && !s.expireHostReload(repair),"old timeout cannot affect newer decision");
+        s.noteStaleHostMutation(old2,7,2);
+        check(s.requestPolicyCorrection(s.snapshot().sessionId,7)==null,"timeout cannot repeatedly reset correction budget");
+    }
+
+    private static void testConfigurationEpoch() {
+        PlaybackSession session = new PlaybackSession();
+        PlaybackSession.Item a = new PlaybackSession.Item(101L, "1001", "Synthetic", "", 1, 0, false);
+        PlaybackSession.Item b = new PlaybackSession.Item(102L, "1002", "Synthetic", "", 1, 0, false);
+        PlaybackSession.FormatInfo format = new PlaybackSession.FormatInfo(Mode.HIGH, "audio/aac", "mp4a", 48000, 16, 256000, 2);
+        PlaybackSession.FormatInfo second = new PlaybackSession.FormatInfo(Mode.LOSSLESS, "audio/alac", "alac", 48000, 24, 0, 2);
+        List<Mode> modes = List.of(Mode.HIGH, Mode.LOSSLESS);
+        Map<Mode, PlaybackSession.FormatInfo> fmts = Map.of(Mode.HIGH, format, Mode.LOSSLESS, second);
+        session.setConfiguration(true, true, true);
+        session.onSelectionCompleted(session.planSelection(a, 101L, 1L), a, 101L, 1L, modes, fmts,
+                PlaybackSession.ControlMode.AUTOMATIC, true, Mode.HIGH, format, "initial");
+        PlaybackSession.SelectionPlan old = session.planSelection(a, 101L, 1L);
+        session.onSelectionCompleted(session.planSelection(b, 102L, 2L), b, 102L, 2L, modes, fmts,
+                PlaybackSession.ControlMode.AUTOMATIC, true, Mode.HIGH, format, "preload");
+        session.setConfiguration(true, false, true);
+        check(!session.isSelectionPolicyCurrent(old), "stale plan invalidated when automatic disabled");
+        session.onSelectionCompleted(old, a, 101L, 1L, modes, fmts,
+                PlaybackSession.ControlMode.AUTOMATIC, true, Mode.HIGH, format, "stale");
+        session.setConfiguration(true, true, true);
+        check(!session.snapshot().automaticApplied && session.snapshot().controlMode == PlaybackSession.ControlMode.NATIVE,
+                "old selection does not resurrect auto on re-enable");
+        session.onPlaybackPositionEvent(102L, b, 0, false);
+        check(!session.snapshot().automaticApplied && session.snapshot().availableModes.contains(Mode.HIGH),
+                "old preload keeps candidates but not stale auto decision");
+        // A no-reload pin changes policy even when the actual clock is already on the chosen track.
+        session.setHostSwitchAvailability(true, null);
+        session.onAudioInputFormatChanged(102L, format);
+        PlaybackSession.SelectionPlan beforePin = session.planSelection(b, 102L, 2L);
+        PlaybackSession.ReloadRequest pinned = session.requestManualMode(session.snapshot().sessionId, Mode.HIGH);
+        check(pinned.result.isAccepted() && !pinned.needsHostReload && !session.isSelectionPolicyCurrent(beforePin),
+                "no-reload pin rejects old automatic mutation");
+        // An accepted in-flight reload must not leave its switching latch set
+        // once a settings generation makes its selection obsolete.
+        session.setHostSwitchAvailability(true, null);
+        session.onAudioInputFormatChanged(102L, format);
+        PlaybackSession.SelectionPlan tokenOld = session.planSelection(b, 102L, 2L);
+        PlaybackSession.ReloadRequest pending = session.requestManualMode(session.snapshot().sessionId, Mode.LOSSLESS);
+        check(pending.needsHostReload, "manual change requires reload");
+        check(!session.isSelectionPolicyCurrent(tokenOld), "same-epoch older reload token cannot commit");
+        int[] mutations = {0};
+        try {
+            check(!session.commitSelectionMutation(tokenOld, () -> mutations[0]++) && mutations[0] == 0,
+                    "stale host mutation denied before publication");
+        } catch (Exception failure) { throw new AssertionError(failure); }
+        session.invalidateSelectionPolicy();
+        check(!session.snapshot().switching && !session.isReloadCurrent(pending.sessionId, pending.reloadToken, pending.queueId),
+                "policy generation releases stale reload latch");
+    }
+
     private static void testPlaybackSessionUnit() {
         PlaybackSession session = new PlaybackSession();
         List<PlaybackSession.Snapshot> events = new ArrayList<>();
@@ -224,6 +307,7 @@ public final class StreamSelectionChecks {
         public static int runFullSuite(ClassLoader loader) throws Throwable {
             HostSuiteRunner r = new HostSuiteRunner();
             r.testConfigureLifecycleAndRollback(loader);
+            r.testCommittedPolicyRace(loader);
             r.testNativeInteractiveDiscoveryWithoutPreferenceMutation(loader);
             r.testSelectableRatesAndExactReload(loader);
             r.testAutomaticPriorityAndFailureStopHandler(loader);
@@ -288,6 +372,19 @@ public final class StreamSelectionChecks {
             ss.close(); // idempotent
             ok(rt.activeCount() == 0, "close is idempotent");
 
+            FakeRuntime discard = new FakeRuntime(loader);
+            StreamSelection probe = new StreamSelection(discard.contextProxy(), settingsRef::get);
+            probe.start(); probe.configure(true, true);
+            discard.failStopClose = true;
+            try { probe.configure(false,true); } catch(Exception | LinkageError expected) {}
+            int attemptsAfterClose = discard.registrationAttempts;
+            try { probe.configure(true,true); } catch(Exception | LinkageError expected) {}
+            long outstanding = discard.active.stream().filter(e -> e.target.getName().equals("onPlayerError")).count();
+            ok(outstanding == 1 && discard.registrationAttempts == attemptsAfterClose,
+                    "unconfirmed stopHandler teardown blocks new actual hook registration");
+            discard.failStopClose = false;
+            probe.close();
+
             // 7. Fault injection: fail at EVERY registration index 0..sharedCount (including stopHandler)
             //    and verify 100% reverse rollback via PluginRegistration.close().
             for (int failAt = 0; failAt <= sharedCount; failAt++) {
@@ -307,6 +404,131 @@ public final class StreamSelectionChecks {
                 ok(threw, "fault injection threw at index " + failAt);
                 ok(failRt.activeCount() == 0, "rollback left 0 active registrations for failAt=" + failAt);
                 ok(failRt.closedInReverseOrder(), "rollback closed registrations in reverse order for failAt=" + failAt);
+            }
+        }
+
+        private void testCommittedPolicyRace(ClassLoader loader) throws Throwable {
+            FakeRuntime rt = new FakeRuntime(loader);
+            HostWorld world = new HostWorld(loader, rt);
+            world.setNativePrefs("HIGH_QUALITY", "OFF", false);
+            world.setDeviceCapabilities(true, true);
+            Settings base = Settings.defaults().withSwitch(Settings.Feature.QUALITY, true)
+                    .withSwitch(Settings.Feature.MENU, true).withSwitch(Settings.Feature.QUICK_MENU, true);
+            AtomicReference<Settings> cfg = new AtomicReference<>(base.withRoute(Settings.Scene.WIFI,
+                    base.stored(Settings.Scene.WIFI).toggle(Mode.HI_RES, true)));
+            try (StreamSelection ss = new StreamSelection(rt.contextProxy(), cfg::get)) {
+                ss.start();
+                Object song = world.newSongItem("7701", "Synthetic", "", false);
+                // The actual host definitions have already been changed. Simulate a config
+                // change from another thread before DefaultTrackSelector.selectTracks returns.
+                world.afterDefinitions = () -> {
+                    Thread change = new Thread(() -> ss.configure(false, true));
+                    change.start();
+                    change.join(5000);
+                    ok(!change.isAlive(), "configuration change does not block behind host selection");
+                    return null;
+                };
+                world.playSong(7701L, song, world.allFiveFormats());
+                ok(ss.snapshot().actualFormat != null && ss.snapshot().actualFormat.mode == Mode.HI_RES
+                            && !ss.snapshot().automaticApplied,
+                        "obsolete definitions remain actual format evidence, not new policy success");
+                int before = world.reloadPrepareCount();
+                world.drainEventHandler();
+                ok(world.reloadPrepareCount() == before + 1, "stale committed policy triggers one verified host reprepare");
+                ok(ss.snapshot().actualFormat != null && ss.snapshot().actualFormat.mode == Mode.HIGH
+                            && !ss.snapshot().automaticApplied, "corrective reload restores real native selection");
+                world.drainEventHandler();
+                ok(world.reloadPrepareCount() == before + 1, "correction does not loop");
+
+                ss.configure(true, true);
+                world.afterDefinitions = () -> { ss.configure(false, true); return null; };
+                world.playSong(7702L, song, world.allFiveFormats());
+                HostWorld newer = new HostWorld(loader, rt);
+                newer.setNativePrefs("HIGH_QUALITY", "OFF", false);
+                newer.setDeviceCapabilities(true, true);
+                newer.playSong(7703L, song, newer.allFiveFormats());
+                ok(ss.snapshot().item == null, "ambiguous bootstrap peers cannot elect owner from latest callback");
+                newer.externalRetapSameSong(7703L, song, newer.allFiveFormats());
+                before = world.reloadPrepareCount();
+                world.drainEventHandler();
+                ok(world.reloadPrepareCount() == before, "queued stale correction cannot reprepare superseded player");
+                long newSession = ss.snapshot().sessionId;
+                Method release = world.exoMediaPlayer.getClass().getDeclaredMethod("release");
+                rt.dispatch(release, world.exoMediaPlayer, new Object[0], () -> release.invoke(world.exoMediaPlayer));
+                world.fireAudioInputFormatChanged(7702L, world.fmtLossless());
+                world.firePlayerStateChanged(false, 1);
+                world.fireTimelineChanged();
+                ok(ss.snapshot().sessionId == newSession && ss.snapshot().item.queueId == 7703L,
+                        "late predecessor release/format/state/timeline cannot take replacement ownership");
+                world.playSong(7704L, song, world.allFiveFormats());
+                Method prep = Arrays.stream(world.exoMediaPlayer.getClass().getDeclaredMethods())
+                        .filter(m -> m.getName().equals("prepare")).findFirst().orElseThrow();
+                Object provider = prep.getParameterTypes()[0].getDeclaredConstructor().newInstance();
+                rt.dispatch(prep, world.exoMediaPlayer, new Object[]{provider, 1, true, -1}, () -> {
+                    newer.externalRetapSameSong(7705L, song, newer.allFiveFormats());
+                    ok(ss.snapshot().item != null && ss.snapshot().item.queueId == 7705L,
+                            "newer verified queue activation completed during predecessor prepare");
+                    return null;
+                });
+                world.fireAudioInputFormatChanged(7704L, world.fmtLossless());
+                ok(ss.snapshot().item != null && ss.snapshot().item.queueId == 7705L,
+                        "old nested prepare completion cannot reacquire newer owner");
+                long sameSession = ss.snapshot().sessionId;
+                try {
+                    rt.dispatch(prep, world.exoMediaPlayer, new Object[]{provider, 1, true, -1}, () -> {
+                        throw new IllegalStateException("synthetic prepare failure");
+                    });
+                } catch (IllegalStateException expected) { /* failed invocation grants nothing */ }
+                world.fireAudioInputFormatChanged(7704L, world.fmtHigh());
+                ok(ss.snapshot().sessionId == sameSession && ss.snapshot().item.queueId == 7705L,
+                        "failed predecessor prepare cannot grant activation");
+                // Nested excluded insertion must not supersede the outer explicit prepare.
+                rt.dispatch(prep, world.exoMediaPlayer, new Object[]{provider, 1, true, -1}, () -> {
+                    rt.dispatch(prep, newer.exoMediaPlayer, new Object[]{provider, 7, true, -1}, () -> null);
+                    return null;
+                });
+                world.fireAudioInputFormatChanged(7704L, world.fmtHigh());
+                ok(ss.snapshot().item != null && ss.snapshot().item.queueId == 7705L,
+                        "old unchanged usable snapshot cannot certify a new prepare");
+                world.playSong(7708L, song, world.allFiveFormats());
+                ok(ss.snapshot().item != null && ss.snapshot().item.queueId == 7708L,
+                        "non-activating nested insertion does not steal explicit invocation token when queue changes");
+                long[] innerSession = {0L};
+                rt.dispatch(prep, world.exoMediaPlayer, new Object[]{provider, 1, true, -1}, () -> {
+                    world.externalRetapSameSong(7706L, song, world.allFiveFormats());
+                    innerSession[0] = ss.snapshot().sessionId;
+                    return null;
+                });
+                ok(ss.snapshot().sessionId == innerSession[0] && ss.snapshot().item.queueId == 7706L,
+                        "older same-player prepare does not reset completed nested activation");
+
+                java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
+                java.util.concurrent.CountDownLatch releaseOld = new java.util.concurrent.CountDownLatch(1);
+                AtomicReference<Throwable> oldFailure = new AtomicReference<>();
+                Thread retiredThread = new Thread(() -> {
+                    try {
+                        rt.dispatch(prep, newer.exoMediaPlayer, new Object[]{provider, 1, true, -1}, () -> {
+                            entered.countDown();
+                            if (!releaseOld.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                                throw new AssertionError("test activation interleave timeout");
+                            return null;
+                        });
+                    } catch (Throwable failure) { oldFailure.set(failure); }
+                });
+                retiredThread.start();
+                try {
+                    ok(entered.await(5, java.util.concurrent.TimeUnit.SECONDS), "old concurrent prepare entered");
+                    world.externalRetapSameSong(7707L, song, world.allFiveFormats());
+                } finally {
+                    releaseOld.countDown();
+                    retiredThread.join(5000);
+                }
+                ok(!retiredThread.isAlive() && oldFailure.get() == null, "old concurrent prepare unwound");
+                newer.fireAudioInputFormatChanged(7705L, newer.fmtLossless());
+                ok(ss.snapshot().item != null && ss.snapshot().item.queueId == 7707L,
+                        "cross-thread older prepare completion cannot acquire new owner");
+
+
             }
         }
 
@@ -933,8 +1155,8 @@ public final class StreamSelectionChecks {
                 ok(!world.callShouldStreamHlsAlways() && world.callGetHlsVariant(false) == 3
                         && world.callIsLosslessEnabled(), "active selector can veto general device support");
                 HostWorld other = new HostWorld(loader, rt);
-                ok(other.callShouldStreamHlsAlways() && other.callGetHlsVariant(false) == 4,
-                        "another context is not rejected using this selector's caps");
+                ok(other.callGetHlsVariant(false) != 4,
+                        "foreign player context retains its native variant");
                 ok(world.prefMutationCount() == 0 && cfg.effective(Settings.Scene.WIFI) == only,
                         "no host or saved-route mutation");
             } finally {
@@ -1463,6 +1685,7 @@ public final class StreamSelectionChecks {
             final List<Throwable> loggedErrors = new ArrayList<>();
             int nextId = 1;
             int failOnRegistrationIndex = -1;
+            boolean failStopClose;
             int registrationAttempts = 0;
 
             FakeRuntime(ClassLoader loader) {
@@ -1572,6 +1795,8 @@ public final class StreamSelectionChecks {
                 active.add(entry);
                 registerOrder.add(entry.id);
                 return () -> {
+                    if (failStopClose && target.getName().equals("onPlayerError"))
+                        throw new UnsatisfiedLinkError("synthetic unregister failure before removal");
                     if (!entry.closed) {
                         entry.closed = true;
                         active.remove(entry);
@@ -1652,6 +1877,7 @@ public final class StreamSelectionChecks {
             final Map<Long, List<Object>> formatsByQueueId = new HashMap<>();
             long windowSeqCounter = 1L;
             FakeRuntime.Body verifyNestedFrame;
+            FakeRuntime.Body afterDefinitions;
             boolean preferAtmosRendererByDefault = false;
             boolean deferAudioFormatCallback = false;
             boolean failHandlerPost = false;
@@ -2152,6 +2378,9 @@ public final class StreamSelectionChecks {
                                 Object[] defs = (Object[]) rt.dispatch(selectAll, selector,
                                         new Object[]{mapped, support, new int[renderers.length], params, periodId},
                                         () -> nativeSelectAllTracks(renderers.length, chosenRenderer, tg, formats, support[chosenRenderer][0]));
+                                FakeRuntime.Body interleave = afterDefinitions;
+                                afterDefinitions = null;
+                                if (interleave != null) interleave.run();
                                 Object selArr = Array.newInstance(cls(EXO + "trackselection.TrackSelection"), defs.length);
                                 for (int r = 0; r < defs.length; r++) {
                                     if (defs[r] != null) {

@@ -221,7 +221,7 @@ final class DolbyCapabilityManager implements AutoCloseable {
             return evaluateNoArg(true);
         }
         long gen = routeGeneration.get();
-        long now = System.currentTimeMillis();
+        long now = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime());
         Snapshot fresh;
         try {
             fresh = probe.probeWithAudioCapabilities(audioCapabilities, gen, now);
@@ -288,7 +288,7 @@ final class DolbyCapabilityManager implements AutoCloseable {
 
     private Snapshot evaluateNoArg(boolean forceRefresh, boolean recheckNegative) {
         long gen = routeGeneration.get();
-        long now = System.currentTimeMillis();
+        long now = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime());
         Snapshot previous = cachedNoArg;
         if (!forceRefresh
                 && previous != null

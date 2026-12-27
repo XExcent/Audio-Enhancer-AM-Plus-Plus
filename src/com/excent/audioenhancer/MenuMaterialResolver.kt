@@ -471,8 +471,14 @@ internal object MenuMaterialResolver {
                 resolved.viewBackdropCtor3 != null -> resolved.viewBackdropCtor3.newInstance(sourceView, onFailure, null)
                 else -> return null
             }
-            resolved.viewBackdropStart.invoke(instance)
-            AmppBackdropSession(instance, resolved.viewBackdropClose)
+            val session = AmppBackdropSession(instance, resolved.viewBackdropClose)
+            try {
+                resolved.viewBackdropStart.invoke(instance)
+                session
+            } catch (failure: Throwable) {
+                session.close()
+                throw failure
+            }
         }.getOrNull()
     }
 

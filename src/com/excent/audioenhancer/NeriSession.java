@@ -101,6 +101,25 @@ class NeriSession {
         }
     }
 
+    /** Transient zero guard before the new native PCM epoch is open. With
+     * zero accepted frames in that epoch and a closed write gate, this
+     * cannot have processed any delivered source PCM. Preserve all previous
+     * processing history; actual subsequent volume/mute uses applySystemGain. */
+    boolean applyStartupMute() {
+        writer.lock();
+        try {
+            boolean temporary = !ready && !gate.isOpen() && acceptedFrames == baseFrames;
+            boolean alreadyProcessed = processed;
+            systemGain = 0f;
+            hardwareVolumeActive = false;
+            boolean ok = applyLocked();
+            if (ok && temporary) processed = alreadyProcessed;
+            return ok;
+        } finally {
+            writer.unlock();
+        }
+    }
+
     // Every change still reaches the gain guard. Only changes to the visible
     // fidelity label or a failure need a main-thread USB status refresh.
     boolean playerGain(float gain) {

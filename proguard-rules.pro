@@ -7,6 +7,8 @@
 -keep class com.excent.audioenhancer.UsbOutput34 {
     <init>(dev.amenhancer.plugin.api.PluginContext);
 }
+# Multi-route query is API 36+, so do not inline across the SDK guard.
+-keep class com.excent.audioenhancer.UsbOutput34$Api36 { *; }
 
 # Preserve distinct NavDisplay KClass keys so R8 does not merge empty route objects/classes.
 -keep class com.excent.audioenhancer.SettingsWindowRootKey

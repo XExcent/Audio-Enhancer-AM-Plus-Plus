@@ -11,6 +11,7 @@ import android.media.AudioManager;
 import android.media.AudioMixerAttributes;
 import android.media.AudioRouting;
 import android.media.AudioTrack;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 
@@ -37,11 +38,12 @@ import java.util.function.Consumer;
 
 /** Android 14+ USB DAC bit-perfect mixer request with pre-creation hook and lossless Float PCM alignment. */
 final class UsbOutput34 implements UsbOutput {
-    private static final String[] STOP_METHODS = {"pause", "stop", "release"};
+    private static final String[] STOP_METHODS = {"pause", "stop"};
     private static final int MAX_REFRESH_PASSES = 4;
 
     private final PluginContext runtime;
     private final AudioManager manager;
+    private final UsbAudioDeviceController physical;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Executor mainExecutor = main::post;
     private final Observers observers;
@@ -52,8 +54,17 @@ final class UsbOutput34 implements UsbOutput {
     private final Map<AudioTrack, UsbWriteInterceptor> conversions = new WeakHashMap<>();
     private final Map<AudioTrack.Builder, BuilderState> builders = new WeakHashMap<>();
     private final Set<AudioTrack> routed = Collections.newSetFromMap(new WeakHashMap<>());
-    private final HookGroup playbackHooks = new HookGroup();
-    private final HookGroup writeHooks = new HookGroup();
+    private final HookGroup playbackHooks;
+    private final HookGroup writeHooks;
+    // Old system tracks must complete release before the controller may claim the
+    // same USB output in direct mode. A stopped/paused track can still own PCM.
+    private final HookGroup releaseHooks;
+    private final Set<AudioTrack> ownedSystemTracks =
+            Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+    private final Set<AudioTrack> retiringTracks =
+            Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+    private boolean releaseHookInstalled;
+    private Runnable afterOutputReleased;
     private final ThreadLocal<Deque<PendingCreation>> pendingCreations = ThreadLocal.withInitial(ArrayDeque::new);
     private volatile boolean enabled, closed;
     private int converting;
@@ -61,6 +72,7 @@ final class UsbOutput34 implements UsbOutput {
     private boolean refreshing, dirty, mixerListening, hookFailed, writeHooksInstalled;
     /** Our live request, with the preference that existed before it so it can be put back. */
     private Request applied;
+    private boolean mixerInFlight;
     /** Last request the system refused; not retried until device, attributes or format change. */
     private Request rejected;
 
@@ -80,15 +92,20 @@ final class UsbOutput34 implements UsbOutput {
         final AudioAttributes attributes;
         final AudioDeviceInfo device;
         final AudioMixerAttributes desired, previous;
+        final UsbAudioDeviceController.Attachment attachment;
+        UsbAudioDeviceController.MixerLease lease;
         Request(AudioAttributes attributes, AudioDeviceInfo device,
-                AudioMixerAttributes desired, AudioMixerAttributes previous) {
+                AudioMixerAttributes desired, AudioMixerAttributes previous,
+                UsbAudioDeviceController.Attachment attachment) {
+            this.attachment = attachment;
             this.attributes = attributes;
             this.device = device;
             this.desired = desired;
             this.previous = previous;
         }
-        boolean same(AudioAttributes attributes, AudioDeviceInfo device, AudioMixerAttributes desired) {
-            return this.device.getId() == device.getId()
+        boolean same(AudioAttributes attributes, AudioDeviceInfo device, AudioMixerAttributes desired,
+                     UsbAudioDeviceController.Attachment attachment) {
+            return this.device.getId() == device.getId() && this.attachment.equals(attachment)
                     && this.attributes.equals(attributes) && this.desired.equals(desired);
         }
     }
@@ -102,11 +119,13 @@ final class UsbOutput34 implements UsbOutput {
     }
 
     private static final class PendingCreation {
-        static final PendingCreation EMPTY = new PendingCreation(null);
+        static final PendingCreation EMPTY = new PendingCreation(null, 1);
         final UsbPcmConverter.Mode mode;
+        final int channels;
 
-        PendingCreation(UsbPcmConverter.Mode mode) {
+        PendingCreation(UsbPcmConverter.Mode mode, int channels) {
             this.mode = mode;
+            this.channels = channels;
         }
     }
 
@@ -135,7 +154,15 @@ final class UsbOutput34 implements UsbOutput {
     }
 
     UsbOutput34(PluginContext runtime) throws Exception {
+        this(runtime, null); // isolated lifecycle fixtures; no mixer request without physical authority
+    }
+
+    UsbOutput34(PluginContext runtime, UsbAudioDeviceController physical) throws Exception {
         this.runtime = runtime;
+        playbackHooks = new HookGroup(runtime);
+        writeHooks = new HookGroup(runtime);
+        releaseHooks = new HookGroup(runtime);
+        this.physical = physical;
         manager = (AudioManager)runtime.getApplication().getSystemService(Context.AUDIO_SERVICE);
         if (manager == null) throw new IllegalStateException("Audio service unavailable");
         observers = new Observers(runtime, new Status(false, "正在检测 USB 音频设备"));
@@ -156,10 +183,17 @@ final class UsbOutput34 implements UsbOutput {
         if (closed) return;
         // Turning on again after a failed hook installation retries it.
         if (enabled == value && !(value && hookFailed)) return;
-        if (!value) restore();
+        if (!value) {
+            captureRetiringTracks();
+        } else {
+            afterOutputReleased = null; // A newer route request supersedes the old callback.
+        }
         enabled = value;
         if (value) attach();
-        else detach();
+        else {
+            try { restore(); } catch (RuntimeException error) { failed(error); }
+            detach();
+        }
         refresh();
         if (value && hookFailed) throw new IllegalStateException("USB 播放监听未能启用");
     }
@@ -167,6 +201,10 @@ final class UsbOutput34 implements UsbOutput {
     private void attach() {
         detach();
         try {
+            if (playbackHooks.closeUnconfirmed() || writeHooks.closeUnconfirmed() || releaseHooks.closeUnconfirmed())
+                throw new IllegalStateException("旧系统 USB 监听卸载未确认，请重启 Apple Music");
+            playbackHooks.requireInstallAllowed();
+            if (!ensureReleaseHook()) throw new IllegalStateException("USB system track release observer unavailable");
             attachCreationHooks();
             playbackHooks.add(runtime.getHooks().observe(AudioTrack.class.getDeclaredMethod("play"), new PluginObserver() {
                 @Override public void before(PluginObservation call) {
@@ -177,10 +215,9 @@ final class UsbOutput34 implements UsbOutput {
                 }
             }));
             for (String name : STOP_METHODS) {
-                boolean release = name.equals("release");
                 playbackHooks.add(runtime.getHooks().observe(AudioTrack.class.getDeclaredMethod(name), new PluginObserver() {
                     @Override public void after(PluginObservation call) {
-                        if (call.getThrowable() == null) stopped((AudioTrack)call.getReceiver(), release);
+                        if (call.getThrowable() == null) stopped((AudioTrack)call.getReceiver(), false);
                     }
                 }));
             }
@@ -222,23 +259,30 @@ final class UsbOutput34 implements UsbOutput {
     }
 
     private void finishCreatedTrack(PendingCreation pending, Object created, Throwable error) {
-        if (pending == null || pending.mode == null || pending.mode == UsbPcmConverter.Mode.NONE) return;
+        if (pending == null || pending.mode == null) return;
         synchronized (this) {
-            converting--;
-            if (error == null && created instanceof AudioTrack) {
-                synchronized (conversionLock) {
-                    conversions.put((AudioTrack) created, new UsbWriteInterceptor(pending.mode));
+            converting--; // Both exact-format and converted creations count as pending ownership.
+            if (error == null && created instanceof AudioTrack trackInitialized
+                    && AudioRouteAuthority.platformInitialized(trackInitialized)) {
+                AudioTrack track = (AudioTrack) created;
+                ownedSystemTracks.add(track);
+                if (pending.mode != UsbPcmConverter.Mode.NONE) {
+                    synchronized (conversionLock) {
+                        conversions.put(track, new UsbWriteInterceptor(pending.mode, pending.channels));
+                    }
                 }
+                if (!enabled) retiringTracks.add(track);
                 return;
             }
             maybeDetachWriteHooks();
+            maybeFinishOutputRelease();
             if (closed) return;
         }
         if (error != null) {
             runtime.log("USB converted AudioTrack creation failed", error);
             synchronized (this) {
                 if (applied != null) {
-                    rejected = new Request(applied.attributes, applied.device, applied.desired, null);
+                    rejected = new Request(applied.attributes, applied.device, applied.desired, null, applied.attachment);
                     try { restore(); }
                     catch (RuntimeException restoreError) {
                         runtime.log("USB restore after creation failure failed", restoreError);
@@ -271,7 +315,7 @@ final class UsbOutput34 implements UsbOutput {
                                         (AudioFormat) args[1],
                                         (Integer) args[2]);
                                 if (prep != null) {
-                                    pending = new PendingCreation(prep.mode);
+                                    pending = new PendingCreation(prep.mode, prep.format.getChannelCount());
                                     if (prep.mode != UsbPcmConverter.Mode.NONE) {
                                         args[1] = prep.format;
                                         args[2] = prep.bufferSize;
@@ -313,11 +357,15 @@ final class UsbOutput34 implements UsbOutput {
                     }
                     if (attrs == null || format == null) return chain.proceed();
                     PreparedTrack prep = prepareTrackCreation(attrs, format, Math.max(0, size));
-                    if (prep == null || prep.mode == UsbPcmConverter.Mode.NONE) return chain.proceed();
+                    if (prep == null) return chain.proceed();
 
-                    // Each invocation owns its conversion. A nested constructor has a
+                    // Each invocation owns its creation. A nested constructor has a
                     // separate before/after stack and cannot consume the builder state.
-                    PendingCreation pending = new PendingCreation(prep.mode);
+                    PendingCreation pending = new PendingCreation(prep.mode, prep.format.getChannelCount());
+                    if (prep.mode == UsbPcmConverter.Mode.NONE) {
+                        return buildConverted(chain, () -> {}, () -> {},
+                                (track, error) -> finishCreatedTrack(pending, track, error));
+                    }
                     boolean resize = size > 0 && prep.bufferSize > 0 && size != prep.bufferSize;
                     return buildConverted(chain,
                             () -> adjustBuilder(builder, prep.format, resize ? prep.bufferSize : 0),
@@ -374,7 +422,9 @@ final class UsbOutput34 implements UsbOutput {
     }
 
     private boolean ensureWriteHooks() {
+        if (writeHooks.closeUnconfirmed()) return false;
         if (writeHooksInstalled) return true;
+        if (HookGroup.installBlocked(runtime)) return false;
         PluginInterceptor writeHook = chain -> {
             Object track = chain.getThisObject();
             if (!(track instanceof AudioTrack)) return chain.proceed();
@@ -391,17 +441,20 @@ final class UsbOutput34 implements UsbOutput {
             writeHooks.add(runtime.getHooks().intercept(
                     AudioTrack.class.getDeclaredMethod("write", ByteBuffer.class, int.class, int.class, long.class),
                     false, writeHook));
-            // Keep release observed while converted tracks stay open after Bit-perfect is switched off mid-track.
-            writeHooks.add(runtime.getHooks().observe(
-                    AudioTrack.class.getDeclaredMethod("release"),
-                    new PluginObserver() {
-                        @Override public void after(PluginObservation call) {
-                            if (call.getThrowable() != null) return;
-                            if (call.getReceiver() instanceof AudioTrack) {
-                                releaseConversion((AudioTrack) call.getReceiver());
-                            }
-                        }
-                    }));
+            // A converted AudioTrack has an integer encoding for its entire life.
+            // Guard the other overloads too so raw Float bytes cannot enter it.
+            // Install these only while conversion is possible/owned; normal tracks
+            // still proceed unchanged, and nested platform delegation proceeds once.
+            for (Class<?> type : new Class<?>[]{byte[].class, short[].class, float[].class}) {
+                if (type != float[].class) {
+                    writeHooks.add(runtime.getHooks().intercept(
+                            AudioTrack.class.getDeclaredMethod("write", type, int.class, int.class),
+                            false, writeHook));
+                }
+                writeHooks.add(runtime.getHooks().intercept(
+                        AudioTrack.class.getDeclaredMethod("write", type, int.class, int.class, int.class),
+                        false, writeHook));
+            }
             writeHooksInstalled = true;
             return true;
         } catch (Exception | LinkageError error) {
@@ -411,6 +464,76 @@ final class UsbOutput34 implements UsbOutput {
             writeHooksInstalled = false;
             return false;
         }
+    }
+
+    private boolean ensureReleaseHook() {
+        if (releaseHooks.closeUnconfirmed()) return false;
+        if (releaseHookInstalled) return true;
+        if (HookGroup.installBlocked(runtime)) return false;
+        try {
+            releaseHooks.add(runtime.getHooks().observe(AudioTrack.class.getDeclaredMethod("release"),
+                    new PluginObserver() {
+                        @Override public void after(PluginObservation call) {
+                            if (call.getThrowable() == null && call.getReceiver() instanceof AudioTrack track
+                                    && AudioRouteAuthority.platformReleased(track)) {
+                                stopped(track, true);
+                            }
+                        }
+                    }));
+            releaseHookInstalled = true;
+            return true;
+        } catch (Exception | LinkageError error) {
+            runtime.log("USB release observation unavailable", error);
+            try { releaseHooks.close(); } catch (RuntimeException cleanup) {
+                runtime.log("USB release observation cleanup failed", cleanup);
+            }
+            return false;
+        }
+    }
+
+    // Call under this monitor, before disabling playback hooks. Track references
+    // are retained only for an already observed owner until actual release.
+    private void captureRetiringTracks() {
+        retiringTracks.addAll(tracks.keySet());
+        retiringTracks.addAll(ownedSystemTracks);
+        synchronized (conversionLock) {
+            retiringTracks.addAll(conversions.keySet());
+        }
+    }
+
+    static boolean canReleaseOutput(boolean enabled, int inFlight, int oldTracks) {
+        return !enabled && inFlight == 0 && oldTracks == 0;
+    }
+
+    @Override public synchronized boolean whenOutputReleased(Runnable callback) {
+        if (enabled) throw new IllegalStateException("System output must stop accepting before handoff");
+        if (applied == null && canReleaseOutput(enabled, converting, retiringTracks.size())) return false;
+        afterOutputReleased = callback;
+        return true;
+    }
+
+    @Override public synchronized void reconcilePlatformReleased() {
+        var known = Collections.newSetFromMap(new java.util.IdentityHashMap<AudioTrack, Boolean>());
+        known.addAll(retiringTracks);
+        known.addAll(ownedSystemTracks);
+        known.addAll(tracks.keySet());
+        for (AudioTrack track : known)
+            if (AudioRouteAuthority.platformReleased(track)) stopped(track, true);
+        if (!enabled && retiringTracks.isEmpty() && applied != null)
+            try { restore(); } catch (RuntimeException error) { failed(error); }
+        maybeFinishOutputRelease();
+    }
+
+    private synchronized void maybeFinishOutputRelease() {
+        if (applied != null || !canReleaseOutput(enabled, converting, retiringTracks.size())) return;
+        if (releaseHookInstalled) {
+            try { releaseHooks.close(); }
+            catch (RuntimeException error) { runtime.log("USB release hook cleanup failed", error); }
+            releaseHookInstalled = false;
+        }
+        Runnable ready = afterOutputReleased;
+        afterOutputReleased = null;
+        if (ready != null) main.post(ready); // Never re-enter controller while holding an output lock.
     }
 
     private void releaseConversion(AudioTrack track) {
@@ -456,6 +579,7 @@ final class UsbOutput34 implements UsbOutput {
             builders.clear();
         }
         maybeDetachWriteHooks();
+        maybeFinishOutputRelease();
     }
 
     private void listen(AudioTrack track) {
@@ -479,7 +603,9 @@ final class UsbOutput34 implements UsbOutput {
             return null;
         }
         synchronized (this) {
-            if (closed || !enabled) return null;
+            // If partial hook registration could not be fully removed, it
+            // must not admit another converted AudioTrack after setup failed.
+            if (closed || !enabled || hookFailed) return null;
             AudioDeviceInfo device = plannedUsbDevice(attributes);
             if (device == null) return null;
             SelectedMixer selected = selectBestMixerAttributes(device, format);
@@ -489,6 +615,7 @@ final class UsbOutput34 implements UsbOutput {
                 return null;
             }
             if (selected.mode == UsbPcmConverter.Mode.NONE) {
+                converting++;
                 return new PreparedTrack(format, bufferSize, UsbPcmConverter.Mode.NONE);
             }
             if (!ensureWriteHooks()) return null;
@@ -509,7 +636,7 @@ final class UsbOutput34 implements UsbOutput {
     }
 
     private synchronized void prepare(AudioTrack track) {
-        if (closed || !enabled) return;
+        if (closed || !enabled || hookFailed) return;
         try {
             if (track.getAudioAttributes().getUsage() != AudioAttributes.USAGE_MEDIA) return;
             tracks.put(track, true); // The play call is about to start this stream.
@@ -525,7 +652,14 @@ final class UsbOutput34 implements UsbOutput {
         refresh();
     }
     private synchronized void stopped(AudioTrack track, boolean released) {
-        if (released) releaseConversion(track);
+        if (released) {
+            releaseConversion(track);
+            ownedSystemTracks.remove(track);
+            retiringTracks.remove(track);
+            if (!enabled && retiringTracks.isEmpty() && applied != null)
+                try { restore(); } catch (RuntimeException error) { failed(error); }
+            maybeFinishOutputRelease();
+        }
         if (closed || !tracks.containsKey(track)) return;
         if (released) {
             tracks.remove(track);
@@ -540,7 +674,7 @@ final class UsbOutput34 implements UsbOutput {
     }
 
     private static boolean usb(AudioDeviceInfo device) {
-        return device.isSink() && (device.getType() == AudioDeviceInfo.TYPE_USB_DEVICE
+        return device != null && device.isSink() && (device.getType() == AudioDeviceInfo.TYPE_USB_DEVICE
                 || device.getType() == AudioDeviceInfo.TYPE_USB_HEADSET
                 || device.getType() == AudioDeviceInfo.TYPE_USB_ACCESSORY);
     }
@@ -583,11 +717,35 @@ final class UsbOutput34 implements UsbOutput {
         return planned.size() == 1 && usb(planned.get(0)) ? planned.get(0) : null;
     }
     private AudioDeviceInfo destination(AudioTrack track) {
-        AudioDeviceInfo routed = track.getRoutedDevice();
-        if (routed != null) return routed;
-        // Before play(), routing may not yet exist. Query the system's planned media route.
+        if (Build.VERSION.SDK_INT >= 36) {
+            List<AudioDeviceInfo> actual = Api36.routes(track);
+            if (actual.size() > 1) return null;
+            if (actual.size() == 1) return actual.get(0);
+        } else {
+            AudioDeviceInfo routed = track.getRoutedDevice();
+            if (routed != null) return routed;
+        }
+        // Before play(), routing may not yet exist. Query only the planned route.
         List<AudioDeviceInfo> planned = manager.getAudioDevicesForAttributes(track.getAudioAttributes());
         return planned.size() == 1 ? planned.get(0) : null;
+    }
+
+    private static final class Api36 {
+        static List<AudioDeviceInfo> routes(AudioTrack track) {
+            List<AudioDeviceInfo> routes = track.getRoutedDevices();
+            return routes == null ? Collections.emptyList() : routes;
+        }
+    }
+
+    static boolean confirmsSingleRoute(int expected, int... actual) {
+        return expected >= 0 && actual.length == 1 && actual[0] == expected;
+    }
+
+    private boolean confirmedUsbRoute(AudioTrack track, AudioDeviceInfo expected) {
+        if (physical == null || applied == null || applied.lease == null) return false;
+        List<AudioDeviceInfo> actual = Build.VERSION.SDK_INT >= 36
+                ? Api36.routes(track) : java.util.Collections.singletonList(track.getRoutedDevice());
+        return applied.lease.proof.matches(expected) && physical.validRouteProof(applied.lease.proof, actual);
     }
     private boolean connected(int id) {
         for (AudioDeviceInfo device : manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
@@ -598,21 +756,57 @@ final class UsbOutput34 implements UsbOutput {
 
     private boolean requestMixerAttributes(
             AudioAttributes attributes, AudioDeviceInfo device, AudioMixerAttributes matched) {
-        if (applied != null && applied.same(attributes, device, matched)) {
-            return true;
+        if (mixerInFlight) return false;
+        mixerInFlight = true;
+        try { return requestMixerInternal(attributes, device, matched); }
+        finally { mixerInFlight = false; }
+    }
+
+    private boolean requestMixerInternal(
+            AudioAttributes attributes, AudioDeviceInfo device, AudioMixerAttributes matched) {
+        UsbAudioDeviceController.Attachment attachment = physical == null ? null : physical.captureSystemAttachment(device);
+        if (attachment == null) return false;
+        if (applied != null && applied.same(attributes, device, matched, attachment)) {
+            return physical.validMixerLease(applied.lease, device)
+                    && matched.equals(manager.getPreferredMixerAttributes(attributes, device));
         }
-        if (rejected != null && rejected.same(attributes, device, matched)) {
-            restore();
+        if (rejected != null && rejected.same(attributes, device, matched, attachment)) {
+            restoreInternal();
             return false;
         }
-        restore();
+        restoreInternal();
+        if (applied != null) return false;
         rejected = null;
-        AudioMixerAttributes previous = manager.getPreferredMixerAttributes(attributes, device);
-        if (!manager.setPreferredMixerAttributes(attributes, device, matched)) {
-            rejected = new Request(attributes, device, matched, null);
+        UsbAudioDeviceController.MixerLease lease = physical.reserveMixerLease(attachment, device);
+        if (lease == null) return false;
+        AudioMixerAttributes previous;
+        try {
+            if (!physical.validMixerLease(lease, device)) {
+                physical.releaseMixerLease(lease);
+                return false;
+            }
+            previous = manager.getPreferredMixerAttributes(attributes, device);
+        } catch (RuntimeException error) {
+            physical.releaseMixerLease(lease); // no mutating call occurred
+            throw error;
+        }
+        if (!physical.validMixerLease(lease, device)) {
+            physical.releaseMixerLease(lease);
             return false;
         }
-        applied = new Request(attributes, device, matched, previous);
+        // Publish ownership before invoking even a potentially side-effecting false/throw.
+        Request request = new Request(attributes, device, matched, previous, attachment);
+        request.lease = lease;
+        applied = request;
+        boolean accepted = manager.setPreferredMixerAttributes(attributes, device, matched);
+        if (!physical.validMixerLease(lease, device)) return false;
+        AudioMixerAttributes observed = manager.getPreferredMixerAttributes(attributes, device);
+        if (!physical.validMixerLease(lease, device)) return false;
+        if (!accepted || !matched.equals(observed)) {
+            rejected = new Request(attributes, device, matched, null, attachment);
+            restoreInternal(); // verifies any side effect before releasing admission
+            return false;
+        }
         return true;
     }
 
@@ -626,7 +820,7 @@ final class UsbOutput34 implements UsbOutput {
 
     private synchronized void refresh() {
         if (closed) return;
-        if (refreshing) { // Re-entrant callback: run one more pass instead of dropping it.
+        if (refreshing || mixerInFlight) { // Re-entrant callback: run one more pass instead of dropping it.
             dirty = true;
             return;
         }
@@ -636,7 +830,10 @@ final class UsbOutput34 implements UsbOutput {
             do {
                 dirty = false;
                 try {
+                    if (physical != null && physical.listenerReady())
+                        physical.reconcilePorts(physical.routeGeneration(), manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS));
                     refreshState();
+                    if (!enabled) maybeFinishOutputRelease();
                 } catch (RuntimeException error) {
                     failed(error);
                 }
@@ -674,7 +871,9 @@ final class UsbOutput34 implements UsbOutput {
         if (!enabled) {
             restore();
             rejected = null;
-            publish(true, "已连接支持逐比特输出的 USB 设备。");
+            publish(true, canReleaseOutput(enabled, converting, retiringTracks.size())
+                    ? "已连接支持逐比特输出的 USB 设备。"
+                    : "等待旧系统音轨释放后切换输出；如停顿请重新播放或切歌。");
             return;
         }
         if (hookFailed) {
@@ -689,6 +888,11 @@ final class UsbOutput34 implements UsbOutput {
             AudioDeviceInfo output;
             try {
                 if (!entry.getValue() && track.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) continue;
+                if (Build.VERSION.SDK_INT >= 36 && Api36.routes(track).size() > 1) {
+                    restore();
+                    publish(true, "系统正在同时向多个设备输出，未请求逐比特输出。");
+                    return;
+                }
                 output = destination(track);
             } catch (RuntimeException error) {
                 continue; // Released or otherwise unusable track.
@@ -724,7 +928,8 @@ final class UsbOutput34 implements UsbOutput {
             SelectedMixer fallback = actual.getEncoding() == AudioFormat.ENCODING_PCM_FLOAT
                     ? selectBestMixerAttributes(device, actual) : null;
             if (fallback != null && rejected != null
-                    && rejected.same(current.getAudioAttributes(), device, fallback.mixer)) {
+                    && rejected.same(current.getAudioAttributes(), device, fallback.mixer,
+                        physical == null ? null : physical.captureSystemAttachment(device))) {
                 publish(true, "系统未接受逐比特输出请求，正在使用默认输出。");
             } else if (fallback != null) {
                 publish(true, "当前音轨为浮点 PCM，切歌或重新播放时将重试 · "
@@ -740,21 +945,21 @@ final class UsbOutput34 implements UsbOutput {
             return;
         }
         AudioMixerAttributes preference = manager.getPreferredMixerAttributes(attributes, device);
-        if (!matched.equals(preference)) {
+        if (applied == null || !physical.validSystemAttachment(applied.attachment)
+                || !matched.equals(preference)) {
             // Someone else changed it; do not fight back, and restore() will leave theirs alone.
             publish(true, "系统输出设置已更改，请重新播放。");
             return;
         }
-        AudioDeviceInfo route = current.getRoutedDevice();
-        String progress = route != null && route.getId() == device.getId()
-                ? "系统已接受逐比特输出请求，USB 设备和音频格式匹配"
+        String progress = confirmedUsbRoute(current, device)
+                ? "系统已接受逐比特请求，USB 路由及格式匹配（未验证实际逐比特传输）"
                 : "系统已接受逐比特输出请求，正在确认输出设备";
         UsbWriteInterceptor conv;
         synchronized (conversionLock) {
             conv = conversions.get(current);
         }
         String detail = conv != null
-                ? " · " + actual.getSampleRate() + " Hz (" + UsbPcmConverter.encodingLabel(conv.mode.outputEncoding) + " 已对齐)"
+                ? " · " + actual.getSampleRate() + " Hz (Float 已对齐至 " + UsbPcmConverter.encodingLabel(conv.mode.outputEncoding) + "，非原始位深证明)"
                 : " · " + actual.getSampleRate() + " Hz";
         publish(true, (spatialRendering ? "SpatialEnhancer 空间渲染 PCM（非原始音轨逐比特）" : progress) + detail);
     }
@@ -764,21 +969,40 @@ final class UsbOutput34 implements UsbOutput {
      * so a value another plugin set afterwards is never overwritten.
      */
     private void restore() {
+        if (mixerInFlight) throw new IllegalStateException("USB 混音器请求仍在执行");
+        mixerInFlight = true;
+        try { restoreInternal(); }
+        finally { mixerInFlight = false; }
+    }
+
+    private void restoreInternal() {
         Request request = applied;
         if (request == null) return;
-        boolean present = connected(request.device.getId());
-        try {
+        if (!enabled && !retiringTracks.isEmpty()) return; // actual platform release first
+        // The old request belongs to an attachment, not a reusable AudioPort ID.
+        // Never restore its settings onto a replacement DAC.
+        if (physical == null) throw new IllegalStateException("USB attachment authority unavailable");
+        if (!physical.mixerPhysicallyRemoved(request.lease)) {
+            if (!physical.validMixerLease(request.lease, request.device))
+                throw new IllegalStateException("旧 USB 系统混音器归属未确认，等待设备路由");
             AudioMixerAttributes current = manager.getPreferredMixerAttributes(request.attributes, request.device);
-            if (request.desired.equals(current)) {
+            if (!physical.validMixerLease(request.lease, request.device))
+                throw new IllegalStateException("USB 混音器查询期间路由已变化");
+            if (request.desired.equals(current) && !java.util.Objects.equals(current, request.previous)) {
+                if (!physical.validMixerLease(request.lease, request.device))
+                    throw new IllegalStateException("USB 混音器恢复前路由已变化");
                 boolean success = request.previous == null
                         ? manager.clearPreferredMixerAttributes(request.attributes, request.device)
                         : manager.setPreferredMixerAttributes(request.attributes, request.device, request.previous);
-                if (!success) throw new IllegalStateException("Could not restore preferred USB mixer");
+                if (!physical.validMixerLease(request.lease, request.device))
+                    throw new IllegalStateException("USB 混音器恢复期间路由已变化");
+                AudioMixerAttributes observed = manager.getPreferredMixerAttributes(request.attributes, request.device);
+                if (!physical.validMixerLease(request.lease, request.device)
+                        || !success || !java.util.Objects.equals(observed, request.previous))
+                    throw new IllegalStateException("Could not verify restored preferred USB mixer");
             }
-        } catch (RuntimeException error) {
-            if (present) throw error; // Keep the record and retry on the next refresh.
-            runtime.log("Disconnected USB preference cleanup skipped", error);
         }
+        physical.releaseMixerLease(request.lease);
         applied = null;
     }
     private void failed(RuntimeException error) {
@@ -790,7 +1014,9 @@ final class UsbOutput34 implements UsbOutput {
         synchronized (this) {
             if (closed) return;
             closed = true;
+            captureRetiringTracks();
             enabled = false;
+            afterOutputReleased = null;
             if (devicesRegistered) {
                 devicesRegistered = false;
                 try { manager.unregisterAudioDeviceCallback(devices); }
@@ -801,10 +1027,11 @@ final class UsbOutput34 implements UsbOutput {
             detach();
             try { restore(); }
             catch (RuntimeException error) { runtime.log("USB settings restoration failed", error); }
-            applied = null;
+            // If restore failed, retain the record for a real retirement/route event.
             tracks.clear();
             main.removeCallbacksAndMessages(null);
             maybeDetachWriteHooks();
+            maybeFinishOutputRelease();
         }
         observers.close();
     }

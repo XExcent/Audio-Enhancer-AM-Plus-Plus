@@ -1,0 +1,705 @@
+diff --git a/modules/native/src/main/cpp/tests/usb/control/usb_feature_unit_test.cpp b/modules/native/src/main/cpp/tests/usb/control/usb_feature_unit_test.cpp
+index a990013..a10934b 100644
+--- a/modules/native/src/main/cpp/tests/usb/control/usb_feature_unit_test.cpp
++++ b/modules/native/src/main/cpp/tests/usb/control/usb_feature_unit_test.cpp
+@@ -53,7 +53,71 @@ void keepsRequestedVolumeWithoutUsableResolution() {
+ 
+ } // namespace
+ 
++static void provesStreamingRoute() {
++    using neri::usb::control::provenPlaybackVolumeControls;
++    // UAC1 input terminal 1, two channels, feature unit 2, physical output 3.
++    uint8_t descriptors[] = {
++        12,0x24,2,1,1,1,0,2,3,0,0,0,
++        10,0x24,6,2,1,1,0,2,0,0,
++        9,0x24,3,3,1,3,0,2,0
++    };
++    auto proof = [&](int link=1, int channels=2) {
++        return provenPlaybackVolumeControls(descriptors,sizeof descriptors,1,link,channels);
++    };
++    assert(proof().empty()); // left only: original AE false positive
++    descriptors[20]=2; // all per-channel controls
++    assert(proof().size()==2);
++    assert(proof(4).empty() && proof(1,1).empty());
++    descriptors[18]=2; // master
++    assert(proof().size()==1 && proof()[0].channel==0);
++    descriptors[29]=1; // physical output bypasses feature unit
++    assert(proof().empty());
++    descriptors[29]=2;
++    descriptors[16]=9; // dangling source
++    assert(proof().empty());
++    descriptors[16]=1;
++    // A second physical output, potentially bypassing the selected attenuation.
++    uint8_t branched[sizeof descriptors+9];
++    for (size_t i=0;i<sizeof descriptors;++i) branched[i]=descriptors[i];
++    const uint8_t second[]={9,0x24,3,4,1,3,0,1,0};
++    for (size_t i=0;i<sizeof second;++i) branched[sizeof descriptors+i]=second[i];
++    assert(provenPlaybackVolumeControls(branched,sizeof branched,1,1,2).empty());
++}
++
++static void rejectsMalformedFeatureSlots() {
++    using neri::usb::control::provenPlaybackVolumeControls;
++    const uint8_t shortUac1[] = {
++        12,0x24,2,1,1,1,0,2,3,0,0,0,
++        10,0x24,6,2,1,2,2,0,0,0, // 3-byte payload, two-byte slot
++        9,0x24,3,3,1,3,0,2,0
++    };
++    assert(provenPlaybackVolumeControls(shortUac1,sizeof shortUac1,1,1,2).empty());
++    uint8_t onlyMasterUac1[] = {
++        12,0x24,2,1,1,1,0,2,3,0,0,0,
++        8,0x24,6,2,1,1,2,0, // lacks both channel slots
++        9,0x24,3,3,1,3,0,2,0
++    };
++    assert(provenPlaybackVolumeControls(onlyMasterUac1,sizeof onlyMasterUac1,1,1,2).empty());
++    onlyMasterUac1[17]=0;
++    assert(provenPlaybackVolumeControls(onlyMasterUac1,sizeof onlyMasterUac1,1,1,2).empty());
++    const uint8_t shortUac2[] = {
++        17,0x24,2,1,1,1,0,10,2,3,0,0,0,0,0,0,0,
++        11,0x24,6,2,1,12,0,0,0,0,0, // malformed 5-byte payload
++        12,0x24,3,3,1,3,0,2,10,0,0,0
++    };
++    assert(provenPlaybackVolumeControls(shortUac2,sizeof shortUac2,2,1,2).empty());
++    const uint8_t validUac2[] = {
++        17,0x24,2,1,1,1,0,10,2,3,0,0,0,0,0,0,0,
++        18,0x24,6,2,1,12,0,0,0,0,0,0,0,0,0,0,0,0,
++        12,0x24,3,3,1,3,0,2,10,0,0,0
++    };
++    const auto master = provenPlaybackVolumeControls(validUac2,sizeof validUac2,2,1,2);
++    assert(master.size()==1 && master[0].channel==0);
++}
++
+ int main() {
++    provesStreamingRoute();
++    rejectsMalformedFeatureSlots();
+     restoresUnmutedOriginalAfterVolumeMute();
+     restoresMutedOriginal();
+     restoresUnknownOriginalAsUnmuted();
+diff --git a/modules/native/src/main/cpp/usb/control/usb_feature_unit.cpp b/modules/native/src/main/cpp/usb/control/usb_feature_unit.cpp
+index fa557c7..1a1411e 100644
+--- a/modules/native/src/main/cpp/usb/control/usb_feature_unit.cpp
++++ b/modules/native/src/main/cpp/usb/control/usb_feature_unit.cpp
+@@ -133,6 +133,79 @@ std::vector<FeatureUnitControl> findPlaybackFeatureUnitControls(
+     return controls;
+ }
+ 
++std::vector<FeatureUnitControl> provenPlaybackVolumeControls(
++    const uint8_t* descriptors, size_t length, int uacVersion, int terminalLink, int channelCount
++) {
++    if (!descriptors || terminalLink <= 0 || channelCount <= 0 || channelCount > 8 ||
++        (uacVersion != 1 && uacVersion != 2)) return {};
++    // Do not infer routing through unknown/mixer/selector/processing units.
++    // A simple complete linear route is sufficient; anything else is software volume.
++    std::unordered_set<int> entityIds;
++    std::unordered_map<int, int> featureChannelSlots;
++    int inputChannels = 0;
++    bool inputFound = false;
++    for (size_t offset = 0; offset < length;) {
++        if (length - offset < 3) return {};
++        const auto* d = descriptors + offset;
++        const size_t n = d[0];
++        if (n < 3 || n > length - offset) return {};
++        if (d[1] == kClassSpecificInterface && d[2] != 1) {
++            if (n < 4 || !entityIds.insert(d[3]).second) return {};
++            if ((d[2] == 2 && n < (uacVersion == 2 ? 17u : 12u)) ||
++                (d[2] == 3 && n < (uacVersion == 2 ? 12u : 9u)) ||
++                (d[2] == 6 && n < (uacVersion == 2 ? 10u : 8u))) return {};
++            if (d[2] == 6) {
++                // Feature Unit descriptors have one control slot for master
++                // (channel 0) plus one for each logical channel of the source
++                // cluster, even when an individual channel has no controls.
++                // Reject truncated fields instead of letting the legacy parser
++                // round the slot count down and treat the master as proven.
++                const size_t width = uacVersion == 2 ? 4 : d[5];
++                const size_t payload = n - (uacVersion == 2 ? 6 : 7);
++                if (width == 0 || width > 4 || payload == 0 || payload % width != 0) return {};
++                featureChannelSlots.emplace(d[3], static_cast<int>(payload / width));
++            }
++            if (d[2] == 2 && d[3] == terminalLink) {
++                const size_t channelOffset = uacVersion == 2 ? 8 : 7;
++                if (n <= channelOffset || readLittleEndian(d + 4, 2) != 0x0101) return {};
++                inputFound = true;
++                inputChannels = d[channelOffset];
++            }
++        }
++        offset += n;
++    }
++    if (!inputFound || inputChannels != channelCount) return {};
++    const Topology topology = parseTopology(descriptors, length, uacVersion);
++    if (topology.physicalOutputSources.size() != 1) return {};
++    int source = topology.physicalOutputSources.front();
++    std::unordered_set<int> visited;
++    std::vector<FeatureUnitControl> selected;
++    // Require exactly one usable control unit, and prove it covers every channel.
++    // Prefer master, otherwise each channel 1..N must be independently writable.
++    while (source != terminalLink) {
++        auto unit = topology.featureUnits.find(source);
++        const auto slots = featureChannelSlots.find(source);
++        if (unit == topology.featureUnits.end() || !visited.insert(source).second ||
++            slots == featureChannelSlots.end() || slots->second != channelCount + 1) return {};
++        if (selected.empty()) {
++            std::vector<FeatureUnitControl> volume;
++            for (const auto& control : unit->second.controls)
++                if (control.selector == kFeatureUnitVolumeSelector) volume.push_back(control);
++            auto master = std::find_if(volume.begin(), volume.end(), [](const auto& c) { return c.channel == 0; });
++            if (master != volume.end()) selected = {*master};
++            else if (static_cast<int>(volume.size()) == channelCount) {
++                bool complete = true;
++                for (int ch = 1; ch <= channelCount; ++ch)
++                    complete = complete && std::any_of(volume.begin(), volume.end(),
++                        [ch](const auto& c) { return c.channel == ch; });
++                if (complete) selected = volume;
++            }
++        }
++        source = unit->second.sourceId;
++    }
++    return selected;
++}
++
+ int16_t unityVolumeWithinRange(int16_t minimum, int16_t maximum) {
+     const int16_t low = std::min(minimum, maximum);
+     const int16_t high = std::max(minimum, maximum);
+diff --git a/modules/native/src/main/cpp/usb/control/usb_feature_unit.h b/modules/native/src/main/cpp/usb/control/usb_feature_unit.h
+index 64f74a5..a0372c0 100644
+--- a/modules/native/src/main/cpp/usb/control/usb_feature_unit.h
++++ b/modules/native/src/main/cpp/usb/control/usb_feature_unit.h
+@@ -31,6 +31,11 @@ std::vector<FeatureUnitControl> findPlaybackFeatureUnitControls(
+  * 硬件音量取 0 dB（单位 1/256 dB）：比特完美要求 DAC 既不额外衰减也不放大，
+  * 设备范围不含 0 dB 时取最接近的端点
+  */
++// AE conservative proof: exactly one physical output, direct Feature Unit chain
++// from the active AS USB streaming Input Terminal; unknown entities fail closed.
++std::vector<FeatureUnitControl> provenPlaybackVolumeControls(const uint8_t* descriptors, size_t length,
++    int uacVersion, int terminalLink, int channelCount);
++
+ int16_t unityVolumeWithinRange(int16_t minimum, int16_t maximum);
+ 
+ /**
+diff --git a/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_bridge.cpp b/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_bridge.cpp
+index 2910875..339a50e 100644
+--- a/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_bridge.cpp
++++ b/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_bridge.cpp
+@@ -74,7 +74,7 @@ Java_moe_ouom_neriplayer_core_player_usb_transport_UsbExclusiveNativeBridge_nati
+     jlong handleValue
+ ) {
+     static_cast<void>(env);
+-    const auto holder = acquireHandle(handleValue);
++    const auto holder = acquireHandleForDetach(handleValue);
+     if (holder == nullptr) {
+         return;
+     }
+diff --git a/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_device_session.cpp b/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_device_session.cpp
+index b486b8e..28bc8a7 100644
+--- a/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_device_session.cpp
++++ b/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_device_session.cpp
+@@ -516,17 +516,20 @@ bool parkStreamingAlternate(
+             handle->device.audioStreamingInterface,
+             handle->device.alternateSetting
+         )) {
+-        handle->device.streamingAlternateActive = false;
+-        handle->device.streamingAlternateStatus =
+-            std::string(operation != nullptr ? operation : "park") + ":skipped_offline";
+-        return true;
++        if (handle->recovery.detachBroadcastConfirmed.load()) {
++            handle->device.streamingAlternateActive = false;
++            handle->device.streamingAlternateStatus = "park:detached";
++            return true;
++        }
++        // No-device observation alone is not a completed interface transition.
++        return !handle->device.streamingAlternateActive;
+     }
+     if (!handle->device.streamingAlternateActive) {
+         return true;
+     }
+     std::lock_guard<std::mutex> transitionGuard(g_usbInterfaceTransitionLock);
+     const int rc = setStreamingAlternateLocked(handle, 0, operation);
+-    return rc != LIBUSB_ERROR_NO_DEVICE;
++    return rc == LIBUSB_SUCCESS;
+ }
+ 
+ // UAC2 sets its clock before activation; some DACs reset it on SET_INTERFACE.
+@@ -744,6 +747,11 @@ bool reconfigureOpenedPlayerPcmOutput(
+         }
+         return false;
+     }
++    if (hasHardwareVolume(handle) && (selection.alternateSetting != handle->device.alternateSetting ||
++            channelCount != handle->device.channelCount)) {
++        if (error != nullptr) *error = "reconfigure_requires_reopen:volume_route_changed";
++        return false;
++    }
+     if (!parkStreamingAlternate(handle, "reconfigure_idle")) {
+         if (error != nullptr) {
+             *error = "reconfigure_idle_alt_failed:LIBUSB_ERROR_NO_DEVICE";
+@@ -920,6 +928,7 @@ void releaseClaimedAudioInterfaces(UsbExclusiveHandle* handle) {
+          ++entry) {
+         const int releaseRc = libusb_release_interface(handle->device.devh, entry->interfaceNumber);
+         if (releaseRc != LIBUSB_SUCCESS) {
++            handle->releaseError = true;
+             LOGW(
+                 "release interface failed: iface=%d err=%s",
+                 entry->interfaceNumber,
+@@ -983,10 +992,10 @@ bool claimAudioFunction(
+     return true;
+ }
+ 
+-void finishClosedUsbResources(UsbExclusiveHandle* handle) {
+-    if (handle == nullptr) {
+-        return;
+-    }
++CloseResult finishClosedUsbResources(UsbExclusiveHandle* handle) {
++    if (handle == nullptr) return CLOSE_FAILED;
++    const bool detached = handle->recovery.detachBroadcastConfirmed.load();
++    bool safe = detached || !handle->releaseError;
+     if (handle->device.devh != nullptr && !handle->recovery.detachBroadcastConfirmed.load()) {
+         const bool streamingInterfaceClaimed = std::any_of(
+             handle->device.claimedAudioInterfaces.begin(),
+@@ -1001,6 +1010,7 @@ void finishClosedUsbResources(UsbExclusiveHandle* handle) {
+                 0,
+                 "close"
+             );
++            if (idleAltRc != LIBUSB_SUCCESS) safe = false;
+             if (idleAltRc == LIBUSB_SUCCESS) {
+                 LOGI(
+                     "restored idle alt setting: iface=%d alt=0",
+@@ -1008,8 +1018,10 @@ void finishClosedUsbResources(UsbExclusiveHandle* handle) {
+                 );
+             }
+         }
+-        releaseFeatureUnits(handle, true);
++        // Never raise gain to the original value if parking could not be verified.
++        safe = releaseFeatureUnits(handle, safe) && safe;
+         releaseClaimedAudioInterfaces(handle);
++        safe = safe && !handle->releaseError;
+         libusb_close(handle->device.devh);
+         handle->device.devh = nullptr;
+     } else if (handle->device.devh != nullptr) {
+@@ -1026,10 +1038,11 @@ void finishClosedUsbResources(UsbExclusiveHandle* handle) {
+         handle->device.ctx = nullptr;
+     }
+     if (handle->device.dupFd >= 0) {
+-        close(handle->device.dupFd);
++        if (close(handle->device.dupFd) != 0) safe = false;
+         handle->device.dupFd = -1;
+     }
+     LOGI("closeHandleInternal done");
++    return !safe ? CLOSE_UNSAFE : detached ? CLOSE_DETACHED : CLOSE_CONFIRMED;
+ }
+ 
+ extern "C"
+@@ -1045,6 +1058,10 @@ Java_moe_ouom_neriplayer_core_player_usb_transport_UsbExclusiveNativeBridge_nati
+ ) {
+     static_cast<void>(env);
+     serviceParkedHandlesOnce();
++    if (closeBarrier() != CLOSE_CONFIRMED) {
++        rememberLastOpenError("previous_usb_close_unconfirmed");
++        return 0L;
++    }
+     LOGI(
+         "nativeOpen request: fd=%d sampleRate=%d channels=%d bits=%d subslot=%d",
+         fd,
+@@ -1093,6 +1110,14 @@ Java_moe_ouom_neriplayer_core_player_usb_transport_UsbExclusiveNativeBridge_nati
+             std::this_thread::sleep_for(std::chrono::milliseconds(remainingCooldownMs));
+             transitionGuard.lock();
+         }
++        // The cooldown can temporarily release the transition lock. Recheck
++        // receipts before acquiring any new USB resources. Lock order is
++        // transition -> registry, as in close completion; do not service the
++        // parked handles while holding this lock.
++        if (closeBarrier() != CLOSE_CONFIRMED) {
++            rememberLastOpenError("previous_usb_close_unconfirmed");
++            return 0L;
++        }
+         handle->device.frameBytes.store(
+             handle->device.channelCount * handle->device.subslotBytes, std::memory_order_release
+         );
+@@ -1336,8 +1361,8 @@ Java_moe_ouom_neriplayer_core_player_usb_transport_UsbExclusiveNativeBridge_nati
+             0,
+             "open_ready"
+         );
+-        if (idleAltRc == LIBUSB_ERROR_NO_DEVICE) {
+-            const std::string error = "open_ready_idle_failed:LIBUSB_ERROR_NO_DEVICE";
++        if (idleAltRc != LIBUSB_SUCCESS) {
++            const std::string error = std::string("open_ready_idle_failed:") + libusbErrName(idleAltRc);
+             rememberLastOpenError(error);
+             setError(handle.get(), error);
+             closeHandleInternal(handle);
+diff --git a/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_feature_units.cpp b/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_feature_units.cpp
+index 6dd0bc2..c6ed575 100644
+--- a/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_feature_units.cpp
++++ b/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_feature_units.cpp
+@@ -25,6 +25,7 @@ using neri::usb::control::FeatureUnitVolume;
+ // 部分 DAC 不支持某些请求会直接 STALL，超时放短避免拖慢打开
+ constexpr unsigned int kFeatureUnitTimeoutMs = 300;
+ constexpr uint8_t kAudioControlSubclass = 0x01;
++constexpr uint8_t kAudioStreamingSubclass = 0x02;
+ constexpr uint8_t kSetCur = 0x01;
+ constexpr uint8_t kUac1GetCur = 0x81;
+ constexpr uint8_t kUac1GetMin = 0x82;
+@@ -64,6 +65,35 @@ std::vector<uint8_t> audioControlDescriptors(libusb_device_handle* devh, int int
+     return descriptors;
+ }
+ 
++int streamingTerminalLink(UsbExclusiveHandle* handle) {
++    libusb_config_descriptor* config = nullptr;
++    if (libusb_get_active_config_descriptor(libusb_get_device(handle->device.devh), &config) != LIBUSB_SUCCESS || !config)
++        return 0;
++    int terminal = 0;
++    for (int i=0; i<config->bNumInterfaces; ++i) {
++        const auto& iface = config->interface[i];
++        for (int j=0; j<iface.num_altsetting; ++j) {
++            const auto& alt = iface.altsetting[j];
++            if (alt.bInterfaceNumber != handle->device.audioStreamingInterface ||
++                alt.bAlternateSetting != handle->device.alternateSetting ||
++                alt.bInterfaceClass != LIBUSB_CLASS_AUDIO || alt.bInterfaceSubClass != kAudioStreamingSubclass) continue;
++            for (int off=0; alt.extra && off+3<=alt.extra_length;) {
++                const auto* d = alt.extra+off;
++                const int n = d[0];
++                if (n<3 || n>alt.extra_length-off) { terminal=0; break; }
++                // AS_GENERAL bTerminalLink, UAC1/UAC2.
++                if (d[1]==0x24 && d[2]==1) {
++                    if (n<4 || terminal!=0) { terminal=0; break; }
++                    terminal=d[3];
++                }
++                off+=n;
++            }
++        }
++    }
++    libusb_free_config_descriptor(config);
++    return terminal;
++}
++
+ int controlRequest(
+     libusb_device_handle* devh,
+     uint8_t direction,
+@@ -178,8 +208,9 @@ void applyBitPerfectFeatureUnits(UsbExclusiveHandle* handle) {
+         return;
+     }
+     const std::vector<uint8_t> descriptors = audioControlDescriptors(handle->device.devh, state.interfaceNumber);
+-    const auto controls = neri::usb::control::findPlaybackFeatureUnitControls(
+-        descriptors.data(), descriptors.size(), handle->device.uacVersion
++    const auto controls = neri::usb::control::provenPlaybackVolumeControls(
++        descriptors.data(), descriptors.size(), handle->device.uacVersion,
++        streamingTerminalLink(handle), handle->device.channelCount
+     );
+     std::vector<FeatureUnitVolume> volumes;
+     for (const auto& control : controls) {
+@@ -196,6 +227,7 @@ void applyBitPerfectFeatureUnits(UsbExclusiveHandle* handle) {
+         });
+         if (static_cast<size_t>(declared) != state.hardwareVolume.size()) state.hardwareVolume.clear();
+     }
++    if (state.hardwareVolume.size() != controls.size()) state.hardwareVolume.clear();
+     for (const auto& volume : state.hardwareVolume) {
+         int16_t original = 0;
+         if (!readVolume(handle, volume.control, &original)) {
+@@ -262,7 +294,8 @@ bool setHardwareVolumeFraction(UsbExclusiveHandle* handle, float fraction) {
+ bool restoreHardwareVolume(UsbExclusiveHandle* handle) {
+     UsbFeatureUnitState& state = handle->featureUnits;
+     std::lock_guard<std::mutex> guard(state.lock);
+-    if (handle->transfer.running.load() || handle->transfer.inFlightTransfers.load() != 0) return false;
++    if (handle->transfer.running.load() || handle->transfer.inFlightTransfers.load() != 0 ||
++        streamResourcesPending(handle) || streamTransfersOutstanding(handle)) return false;
+     return restoreVolumeLocked(handle);
+ }
+ 
+@@ -289,12 +322,13 @@ bool hasHardwareVolume(UsbExclusiveHandle* handle) {
+     return state.active && !state.hardwareVolume.empty();
+ }
+ 
+-void releaseFeatureUnits(UsbExclusiveHandle* handle, bool restoreDevice) {
+-    if (handle == nullptr) return;
++bool releaseFeatureUnits(UsbExclusiveHandle* handle, bool restoreDevice) {
++    if (handle == nullptr) return false;
+     UsbFeatureUnitState& state = handle->featureUnits;
+     std::lock_guard<std::mutex> guard(state.lock);
+-    if (restoreDevice) restoreVolumeLocked(handle);
++    const bool restored = !restoreDevice || restoreVolumeLocked(handle);
+     resetFeatureUnitStateLocked(&state);
++    return restored;
+ }
+ 
+ } // namespace neri::usb::exclusive
+@@ -311,7 +345,9 @@ Java_moe_ouom_neriplayer_core_player_usb_transport_UsbExclusiveNativeBridge_nati
+ ) {
+     static_cast<void>(env);
+     const auto holder = acquireHandle(handleValue);
+-    if (holder == nullptr || holder->recovery.closing.load() || !holder->recovery.deviceOnline.load()) {
++    if (holder == nullptr) return JNI_FALSE;
++    std::lock_guard<std::mutex> apiGuard(holder->apiLock);
++    if (holder->recovery.closing.load() || !holder->recovery.deviceOnline.load()) {
+         return JNI_FALSE;
+     }
+     return neri::usb::exclusive::setHardwareVolumeFraction(holder.get(), static_cast<float>(fraction)) ? JNI_TRUE : JNI_FALSE;
+@@ -337,7 +373,9 @@ Java_moe_ouom_neriplayer_core_player_usb_transport_UsbExclusiveNativeBridge_nati
+     JNIEnv*, jclass, jlong handleValue
+ ) {
+     const auto holder = acquireHandle(handleValue);
+-    if (holder == nullptr || holder->recovery.closing.load() || !holder->recovery.deviceOnline.load()) {
++    if (holder == nullptr) return JNI_FALSE;
++    std::lock_guard<std::mutex> apiGuard(holder->apiLock);
++    if (holder->recovery.closing.load() || !holder->recovery.deviceOnline.load()) {
+         return JNI_FALSE;
+     }
+     return neri::usb::exclusive::restoreHardwareVolume(holder.get()) ? JNI_TRUE : JNI_FALSE;
+diff --git a/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_handle_registry.cpp b/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_handle_registry.cpp
+index a1f7c20..2d9da7a 100644
+--- a/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_handle_registry.cpp
++++ b/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_handle_registry.cpp
+@@ -30,6 +30,49 @@ struct ParkedHandleSlot {
+ std::mutex g_handleRegistryLock;
+ std::unordered_map<jlong, std::shared_ptr<UsbExclusiveHandle>> g_handleRegistry;
+ std::atomic<jlong> g_nextHandleToken { 1 };
++std::unordered_map<jlong, int> g_closeReceipts;
++std::unordered_map<jlong, std::weak_ptr<UsbExclusiveHandle>> g_closingHandles;
++int g_unregisteredPending = 0;
++int g_unregisteredFailure = CLOSE_CONFIRMED;
++
++int closeBarrier() {
++    std::lock_guard<std::mutex> guard(g_handleRegistryLock);
++    if (g_unregisteredFailure != CLOSE_CONFIRMED) return g_unregisteredFailure;
++    bool pending = g_unregisteredPending != 0;
++    for (const auto& entry : g_closeReceipts) {
++        if (entry.second == CLOSE_FAILED || entry.second == CLOSE_UNSAFE) return entry.second;
++        pending = pending || entry.second == CLOSE_PENDING;
++    }
++    return pending ? CLOSE_PENDING : CLOSE_CONFIRMED;
++}
++
++static int receipt(jlong token) {
++    std::lock_guard<std::mutex> guard(g_handleRegistryLock);
++    const auto it = g_closeReceipts.find(token);
++    return it == g_closeReceipts.end() ? CLOSE_UNKNOWN : it->second;
++}
++
++static void completeClose(UsbExclusiveHandle* handle, CloseResult result) {
++    std::lock_guard<std::mutex> guard(g_handleRegistryLock);
++    if (handle->closeResult.load() != CLOSE_PENDING) return;
++    if (handle->closeToken != 0) {
++        auto it = g_closeReceipts.find(handle->closeToken);
++        if (it != g_closeReceipts.end()) it->second = result;
++        else g_unregisteredFailure = CLOSE_FAILED;
++        g_closingHandles.erase(handle->closeToken);
++    } else {
++        --g_unregisteredPending;
++        if (result == CLOSE_FAILED || result == CLOSE_UNSAFE) g_unregisteredFailure = result;
++    }
++    handle->closeResult.store(result);
++}
++
++static void forgetReceipt(jlong token) {
++    std::lock_guard<std::mutex> guard(g_handleRegistryLock);
++    auto it = g_closeReceipts.find(token);
++    if (it != g_closeReceipts.end() && (it->second == CLOSE_CONFIRMED || it->second == CLOSE_DETACHED))
++        g_closeReceipts.erase(it);
++}
+ std::atomic<int> g_nextQuarantineIndex { 1 };
+ std::atomic<int> g_quarantinedDrainHandles { 0 };
+ std::mutex g_parkedHandlesLock;
+@@ -54,6 +97,15 @@ std::shared_ptr<UsbExclusiveHandle> acquireHandle(jlong token) {
+     return entry != g_handleRegistry.end() ? entry->second : nullptr;
+ }
+ 
++std::shared_ptr<UsbExclusiveHandle> acquireHandleForDetach(jlong token) {
++    if (token <= 0) return {};
++    std::lock_guard<std::mutex> guard(g_handleRegistryLock);
++    const auto live = g_handleRegistry.find(token);
++    if (live != g_handleRegistry.end()) return live->second;
++    const auto closing = g_closingHandles.find(token);
++    return closing == g_closingHandles.end() ? nullptr : closing->second.lock();
++}
++
+ jlong registerHandle(const std::shared_ptr<UsbExclusiveHandle>& handle) {
+     if (handle == nullptr) {
+         return 0L;
+@@ -74,6 +126,10 @@ std::shared_ptr<UsbExclusiveHandle> takeHandle(jlong token) {
+         return {};
+     }
+     auto handle = entry->second;
++    g_closeReceipts.emplace(token, CLOSE_PENDING);
++    g_closingHandles.emplace(token, handle);
++    handle->closeToken = token;
++    handle->closeResult.store(CLOSE_PENDING);
+     g_handleRegistry.erase(entry);
+     return handle;
+ }
+@@ -248,14 +304,20 @@ void finishParkedHandle(
+         freeTransfers(handle.get());
+         {
+             std::lock_guard<std::mutex> transitionGuard(g_usbInterfaceTransitionLock);
+-            finishClosedUsbResources(handle.get());
++            const CloseResult result = finishClosedUsbResources(handle.get());
+             markInterfaceTransitionLocked();
++            completeClose(handle.get(), result);
+         }
+         releaseParkedHandle(slotIndex, handle.get(), source);
+     } catch (const std::exception& error) {
++        // Finalization may have partially freed USB transfers or closed an interface.
++        // Retain the parked slot; never repeat that destructive operation or erase
++        // the failed receipt just because the remaining fields look empty.
++        completeClose(handle.get(), CLOSE_FAILED);
+         setParkedPumpActive(slotIndex, handle.get(), false);
+         LOGE("failed to finalize parked USB handle slot=%zu error=%s", slotIndex, error.what());
+     } catch (...) {
++        completeClose(handle.get(), CLOSE_FAILED);
+         setParkedPumpActive(slotIndex, handle.get(), false);
+         LOGE("failed to finalize parked USB handle slot=%zu error=unknown", slotIndex);
+     }
+@@ -356,7 +418,8 @@ void serviceParkedHandlesOnce() noexcept {
+         try {
+             std::lock_guard<std::mutex> guard(g_parkedHandlesLock);
+             ParkedHandleSlot& slot = g_parkedHandles[slotIndex];
+-            if (slot.handle == nullptr || slot.pumpActive) {
++            if (slot.handle == nullptr || slot.pumpActive ||
++                slot.handle->closeResult.load() != CLOSE_PENDING) {
+                 continue;
+             }
+             slot.pumpActive = true;
+@@ -405,6 +468,7 @@ void quarantineCloseHandle(const std::shared_ptr<UsbExclusiveHandle>& handle) no
+     );
+     if (parkedSlot < 0) {
+         hardRetainHandle(handle, quarantineIndex, "parked_registry_full");
++        completeClose(handle.get(), CLOSE_FAILED);
+         g_quarantinedDrainHandles.fetch_sub(1);
+         return;
+     }
+@@ -449,8 +513,14 @@ bool closeHandleInternal(const std::shared_ptr<UsbExclusiveHandle>& handle) {
+     bool expected = false;
+     if (!handle->recovery.closing.compare_exchange_strong(expected, true)) {
+         LOGW("closeHandleInternal ignored duplicate close");
+-        return true;
++        return handle->closeResult.load() == CLOSE_CONFIRMED || handle->closeResult.load() == CLOSE_DETACHED;
++    }
++    if (handle->closeToken == 0) {
++        std::lock_guard<std::mutex> guard(g_handleRegistryLock);
++        ++g_unregisteredPending;
++        handle->closeResult.store(CLOSE_PENDING);
+     }
++    try {
+     LOGI(
+         "closeHandleInternal begin: iface=%d alt=%d claimed=%zu running=%d source=%s",
+         handle->device.audioStreamingInterface,
+@@ -459,7 +529,7 @@ bool closeHandleInternal(const std::shared_ptr<UsbExclusiveHandle>& handle) {
+         handle->transfer.running.load() ? 1 : 0,
+         sourceName(handle->transfer.streamSource.load())
+     );
+-    if (!stopStreamingInternal(handle.get())) {
++    if (!stopStreamingInternal(handle.get()) || streamTransfersOutstanding(handle.get())) {
+         LOGE(
+             "closeHandleInternal quarantines active USB transfers: inFlight=%d",
+             handle->transfer.inFlightTransfers.load()
+@@ -468,22 +538,22 @@ bool closeHandleInternal(const std::shared_ptr<UsbExclusiveHandle>& handle) {
+         return false;
+     }
+ 
+-    finishClosedUsbResources(handle.get());
+-    return true;
++    const CloseResult result = finishClosedUsbResources(handle.get());
++    completeClose(handle.get(), result);
++    return result == CLOSE_CONFIRMED || result == CLOSE_DETACHED;
++    } catch (...) {
++        hardRetainHandle(handle, g_nextQuarantineIndex.fetch_add(1), "close_finalize_exception");
++        completeClose(handle.get(), CLOSE_FAILED);
++        return false;
++    }
+ }
+ 
+-extern "C"
+-JNIEXPORT void JNICALL
+-Java_moe_ouom_neriplayer_core_player_usb_transport_UsbExclusiveNativeBridge_nativeClose(
+-    JNIEnv* env,
+-    jclass /*clazz*/,
+-    jlong handleValue
+-) {
+-    static_cast<void>(env);
+-    const auto holder = takeHandle(handleValue);
++static int closeVerified(jlong handleValue) {
++    std::shared_ptr<UsbExclusiveHandle> holder;
++    try {
++    holder = takeHandle(handleValue);
+     if (holder == nullptr) {
+-        LOGW("nativeClose ignored invalid handle=%lld", static_cast<long long>(handleValue));
+-        return;
++        return receipt(handleValue);
+     }
+     std::lock_guard<std::mutex> apiGuard(holder->apiLock);
+     std::lock_guard<std::mutex> transitionGuard(g_usbInterfaceTransitionLock);
+@@ -502,6 +572,41 @@ Java_moe_ouom_neriplayer_core_player_usb_transport_UsbExclusiveNativeBridge_nati
+         LOGW("nativeClose returned with USB resources quarantined");
+     }
+     markInterfaceTransitionLocked();
++    return receipt(handleValue);
++    } catch (...) {
++        // Keep an unconfirmed transaction protected even if allocation/close fails.
++        if (holder) {
++            hardRetainHandle(holder, g_nextQuarantineIndex.fetch_add(1), "close_exception");
++            completeClose(holder.get(), CLOSE_FAILED);
++        }
++        std::lock_guard<std::mutex> guard(g_handleRegistryLock);
++        g_unregisteredFailure = CLOSE_FAILED;
++        return CLOSE_FAILED;
++    }
++}
++
++extern "C" JNIEXPORT jint JNICALL
++Java_moe_ouom_neriplayer_core_player_usb_transport_UsbExclusiveNativeBridge_nativeCloseVerified(JNIEnv*, jclass, jlong token) {
++    return closeVerified(token);
++}
++extern "C" JNIEXPORT jint JNICALL
++Java_moe_ouom_neriplayer_core_player_usb_transport_UsbExclusiveNativeBridge_nativeCloseStatus(JNIEnv*, jclass, jlong token) {
++    serviceParkedHandlesOnce();
++    return receipt(token);
++}
++extern "C" JNIEXPORT void JNICALL
++Java_moe_ouom_neriplayer_core_player_usb_transport_UsbExclusiveNativeBridge_nativeForgetClose(JNIEnv*, jclass, jlong token) {
++    forgetReceipt(token);
++}
++extern "C" JNIEXPORT jint JNICALL
++Java_moe_ouom_neriplayer_core_player_usb_transport_UsbExclusiveNativeBridge_nativeCloseBarrier(JNIEnv*, jclass) {
++    serviceParkedHandlesOnce();
++    return closeBarrier();
++}
++extern "C" JNIEXPORT void JNICALL
++Java_moe_ouom_neriplayer_core_player_usb_transport_UsbExclusiveNativeBridge_nativeClose(JNIEnv*, jclass, jlong token) {
++    closeVerified(token);
++    forgetReceipt(token);
+ }
+ 
+ } // namespace neri::usb::exclusive
+diff --git a/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_session_internal.h b/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_session_internal.h
+index 72854ab..3006f62 100644
+--- a/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_session_internal.h
++++ b/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_session_internal.h
+@@ -46,6 +46,7 @@ inline constexpr auto kLibusbEndpointIn =
+ extern std::mutex g_usbInterfaceTransitionLock;
+ 
+ std::shared_ptr<UsbExclusiveHandle> acquireHandle(jlong token);
++std::shared_ptr<UsbExclusiveHandle> acquireHandleForDetach(jlong token);
+ jlong registerHandle(const std::shared_ptr<UsbExclusiveHandle>& handle);
+ std::shared_ptr<UsbExclusiveHandle> takeHandle(jlong token);
+ bool closeHandleInternal(const std::shared_ptr<UsbExclusiveHandle>& handle);
+@@ -129,9 +130,11 @@ bool reconfigureOpenedPlayerPcmOutput(
+     int subslotBytes,
+     std::string* error
+ );
+-void finishClosedUsbResources(UsbExclusiveHandle* handle);
++enum CloseResult : int { CLOSE_UNKNOWN=0, CLOSE_PENDING=1, CLOSE_CONFIRMED=2, CLOSE_DETACHED=3, CLOSE_FAILED=4, CLOSE_UNSAFE=5 };
++int closeBarrier();
++CloseResult finishClosedUsbResources(UsbExclusiveHandle* handle);
+ void applyBitPerfectFeatureUnits(UsbExclusiveHandle* handle);
+-void releaseFeatureUnits(UsbExclusiveHandle* handle, bool restoreDevice);
++bool releaseFeatureUnits(UsbExclusiveHandle* handle, bool restoreDevice);
+ bool setHardwareVolumeFraction(UsbExclusiveHandle* handle, float fraction);
+ bool verifyAppliedHardwareVolume(UsbExclusiveHandle* handle);
+ bool hasHardwareVolume(UsbExclusiveHandle* handle);
+diff --git a/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_session_state.h b/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_session_state.h
+index 3a435e5..8ac0378 100644
+--- a/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_session_state.h
++++ b/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_session_state.h
+@@ -180,6 +180,9 @@ struct UsbFeatureUnitState {
+ };
+ 
+ struct UsbExclusiveHandle {
++    int64_t closeToken = 0;
++    std::atomic<int> closeResult {0};
++    bool releaseError = false;
+     std::mutex apiLock;
+     UsbDeviceState device;
+     UsbFeatureUnitState featureUnits;

@@ -98,6 +98,26 @@ public final class NeriSessionChecks {
     }
 
     private static void gainBeforeFirstFrame() {
+        var initial = ready(AudioFormat.ENCODING_PCM_16BIT);
+        initial.ready = false;
+        check(initial.applyStartupMute() && !initial.processed && !initial.perfect
+                        && JNI.lastGain == 0f && JNI.writes == 0,
+                "zero guard before any accepted PCM does not falsely label processed data");
+        check(initial.applySystemGain(1f, true) && initial.perfect && !initial.processed,
+                "verified integer unity after temporary guard may remain bit-perfect");
+        initial.ready = true;
+        initial.allowWrites();
+        JNI.nextWrite = 4;
+        check(initial.write(ByteBuffer.allocateDirect(4), 4, false) == 4 && JNI.lastGain == 1f,
+                "first actual integer PCM follows final confirmed unity, not startup mute");
+        check(initial.applySystemGain(0f, false) && initial.processed,
+                "mute with live PCM may affect data and must record processed state");
+        JNI.nextWrite = 4;
+        check(initial.write(ByteBuffer.allocateDirect(4), 4, false) == 4 && JNI.lastGain == 0f,
+                "actual delivered zero gain remains processing");
+        initial.ready = false;
+        initial.gate.close();
+        check(initial.applyStartupMute() && initial.processed, "temporary guard never erases already processed PCM history");
         var s = ready(AudioFormat.ENCODING_PCM_16BIT);
         check(s.applySystemGain(.25f, false)
                 && JNI.calls.equals(List.of("mute:true", "exact:false", "gain:0.25", "mute:false")),

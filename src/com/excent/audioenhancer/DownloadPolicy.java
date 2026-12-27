@@ -7,7 +7,7 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
 final class DownloadPolicy implements AutoCloseable {
-    private final HookGroup registrations = new HookGroup();
+    private final HookGroup registrations;
     private final PluginContext runtime;
     private final HostResolver resolver;
     private final Supplier<Settings.Route> route;
@@ -34,6 +34,7 @@ final class DownloadPolicy implements AutoCloseable {
                    BooleanSupplier nativeDolbySupported, BooleanSupplier companionConnected) {
         this.companionConnected = companionConnected;
         this.runtime = runtime;
+        registrations = new HookGroup(runtime);
         this.resolver = resolver;
         this.route = route;
         this.nativeDolbySupported = nativeDolbySupported != null ? nativeDolbySupported : () -> false;
@@ -61,6 +62,7 @@ final class DownloadPolicy implements AutoCloseable {
     }
 
     void install() throws Exception {
+        registrations.requireInstallAllowed();
         HostResolver.DownloadSelectorTarget selector = resolver.resolveDownloadSelector();
         if (selector == null) {
             throw new IllegalStateException("未找到下载音质选择器目标");

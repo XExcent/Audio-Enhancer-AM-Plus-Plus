@@ -43,6 +43,9 @@ interface UsbOutput extends AutoCloseable {
 
     Status status();
     void setEnabled(boolean enabled);
+    /** Disabled output may still own old tracks. True registers a completion callback; false is already idle. */
+    default boolean whenOutputReleased(Runnable ready) { return false; }
+    default void reconcilePlatformReleased() {}
     default void setSpatialRendering(boolean active) {}
     /**
      * Delivers the current status immediately, then again only when it substantively changes.
@@ -52,10 +55,10 @@ interface UsbOutput extends AutoCloseable {
     AutoCloseable observe(Consumer<Status> observer);
     void close();
 
-    static UsbOutput create(PluginContext context) {
+    static UsbOutput create(PluginContext context, UsbAudioDeviceController physical) {
         if (Build.VERSION.SDK_INT < 34) return unavailable("需要 Android 14 或更高版本");
         try {
-            return new UsbOutput34(context);
+            return new UsbOutput34(context, physical);
         } catch (Exception | LinkageError failure) {
             context.log("USB output initialization failed", failure);
             throw new IllegalStateException("无法初始化 USB 输出检测，请查看插件日志", failure);

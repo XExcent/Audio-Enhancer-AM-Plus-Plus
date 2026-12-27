@@ -222,7 +222,13 @@ class SingSeparationEngine @JvmOverloads constructor(
         }
     }, "AM++_SingWorker").apply { isDaemon = true }
 
+    @Volatile var fatalError: Throwable? = null
+        private set
+    @Volatile var onFatal: ((Throwable) -> Unit)? = null
+    val isRunning: Boolean get() = running
+
     init {
+        require(SingModelCatalog.validGeometry(initialBackend.modelSpec)) { "Unsupported DSP geometry" }
         if (!initialBackend.modelSpec.isTimeDomain) stftEngine.configure(
             initialBackend.modelSpec.fftSize.takeIf { it > 0 } ?: StftEngine.N_FFT,
             initialBackend.modelSpec.compensation,
@@ -368,8 +374,10 @@ class SingSeparationEngine @JvmOverloads constructor(
 
     fun updateBackend(newBackend: InferenceBackend) {
         if (currentBackend === newBackend) return
+        require(SingModelCatalog.validGeometry(newBackend.modelSpec)) { "Unsupported DSP geometry" }
         withPipelineState {
-            if (!running || currentBackend === newBackend) return@withPipelineState
+            check(running) { "Separation worker has stopped" }
+            if (currentBackend === newBackend) return@withPipelineState
             check(!active || cushionFrames == 0L) { "Cannot replace a backend with pending PCM" }
             if (!newBackend.modelSpec.isTimeDomain) stftEngine.configure(
                 newBackend.modelSpec.fftSize.takeIf { it > 0 } ?: StftEngine.N_FFT,
@@ -392,7 +400,9 @@ class SingSeparationEngine @JvmOverloads constructor(
             newBackend.resetStates()
             if (newBackend.modelSpec.isVrModel) vrDspEngine.reset()
             flushAllBuffersLocked()
+            val previous = currentBackend
             currentBackend = newBackend
+            runCatching { previous.close() }
             workCond.signalAll()
             pacingCond.signalAll()
         }
@@ -573,15 +583,29 @@ class SingSeparationEngine @JvmOverloads constructor(
             val generation = seekGeneration.get()
             try {
                 applyPendingPipelineResetIfNeeded()
+                if (!running) break
+                when {
+                    isTimeDomain -> runTimeDomainIteration()
+                    isVr3Band -> runVrIteration()
+                    else -> runStftIteration()
+                }
             } catch (t: Throwable) {
-                failGeneration(generation, t)
-                continue
-            }
-            if (!running) break
-            when {
-                isTimeDomain -> runTimeDomainIteration()
-                isVr3Band -> runVrIteration()
-                else -> runStftIteration()
+                // The iteration can fail outside the inference call (packing, reset,
+                // cursors, DSP geometry). There is no safe way to guess which PCM
+                // was accepted. Retire this generation and notify its owner.
+                val failed = lock.withLock {
+                    if (!running || generation != seekGeneration.get()) false
+                    else {
+                        fatalError = t
+                        running = false
+                        active = false
+                        seekGeneration.incrementAndGet()
+                        workCond.signalAll()
+                        pacingCond.signalAll()
+                        true
+                    }
+                }
+                if (failed) runCatching { onFatal?.invoke(t) }
             }
         }
     }

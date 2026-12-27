@@ -163,6 +163,56 @@ object SingModelCatalog {
         "vi_nnet_fp32.vinet" to (30386316L to "0a88d710faad69d24b45a77d2ffadb55b9ef2982cf9af0c7c57606643aec8a29")
     )
 
+    @JvmStatic
+    fun validFileName(name: String): Boolean =
+        name.matches(Regex("[A-Za-z0-9][A-Za-z0-9_.-]{0,199}\\.(onnx|mnn|vinet)", RegexOption.IGNORE_CASE))
+
+    @JvmStatic
+    fun validDigest(hash: String): Boolean = hash.matches(Regex("[0-9a-fA-F]{64}"))
+
+    /** Geometry supported by the actual fixed-size DSP pipelines, independent of model provenance. */
+    @JvmStatic
+    fun validGeometry(spec: SingModelSpec): Boolean {
+        if (spec.sampleRate != 44100 || !spec.compensation.isFinite() || spec.compensation <= 0f ||
+            spec.compensation > 4f || (spec.isTimeDomain && spec.isVrModel)) return false
+        return when {
+            spec.isTimeDomain -> spec.blockSize == 4096 && spec.fftSize == 0 && spec.numBins == 0
+            spec.isVrModel -> !spec.isInstrumental && spec.blockSize == 0 && spec.fftSize == 768 && spec.numBins == 769
+            else -> spec.blockSize == 0 && ((spec.fftSize == 6144 && spec.numBins == 2048) ||
+                (spec.fftSize == 7680 && spec.numBins == 3072) || (spec.fftSize == 5120 && spec.numBins == 2048))
+        }
+    }
+
+    @JvmStatic
+    fun validResolvedModel(entry: SingModelEntry, version: SingModelVersion): Boolean {
+        if (!validFileName(version.fileName) || version.sizeBytes <= 0L ||
+            !validDigest(version.sha256) || version.url != HF_BASE_URL + version.fileName ||
+            !version.fileName.endsWith("." + version.format, true)) return false
+        val precision = version.precision.lowercase()
+        return validGeometry(entry.toModelSpec(version)) && when (version.format.lowercase()) {
+            "vinet" -> entry.isTimeDomain && precision == "fp32"
+            "mnn" -> !entry.isTimeDomain && precision in setOf("fp16", "fp32")
+            "onnx" -> !entry.isTimeDomain && precision in setOf("fp16", "fp32", "qdq16")
+            else -> false
+        }
+    }
+
+    @JvmStatic
+    fun validCatalogReplacement(previous: SingCatalogSnapshot, next: SingCatalogSnapshot): Boolean {
+        if (next.version < previous.version || next.models.isEmpty()) return false
+        val files = HashSet<String>()
+        val ids = HashSet<String>()
+        if (!next.models.all { model ->
+            ids.add(model.id) && model.versions.isNotEmpty() && model.versions.all {
+                files.add(it.fileName) && validResolvedModel(model, it)
+            }
+        }) return false
+        return previous.models.all { model ->
+            val replacement = next.findModel(model.id)
+            replacement != null && model.versions.all { v -> replacement.versions.any { it.fileName == v.fileName } }
+        }
+    }
+
     private fun ver(precision: String, fileName: String, format: String): SingModelVersion {
         val meta = KNOWN_SHA256[fileName] ?: (0L to "")
         return SingModelVersion(
@@ -206,7 +256,7 @@ object SingModelCatalog {
                 description = "以提取伴奏为主，适合需要降低原唱音量的歌曲。",
                 fftSize = 7680,
                 numBins = 3072,
-                compensation = 1.035f,
+                compensation = 1.02f,
                 isInstrumental = true,
                 isTimeDomain = false,
                 isVrModel = false,
@@ -248,7 +298,7 @@ object SingModelCatalog {
                 fftSize = 6144,
                 numBins = 2048,
                 compensation = 1.035f,
-                isInstrumental = true,
+                isInstrumental = false,
                 isTimeDomain = false,
                 isVrModel = false,
                 keepsBackingVocals = true,
@@ -265,10 +315,10 @@ object SingModelCatalog {
                 id = "uvr_mdxnet_kara_2",
                 name = "UVR-MDX-NET Karaoke 2",
                 description = "单独提取主唱，尽量将和声保留在伴奏中。",
-                fftSize = 7680,
-                numBins = 3072,
-                compensation = 1.035f,
-                isInstrumental = false,
+                fftSize = 5120,
+                numBins = 2048,
+                compensation = 1.065f,
+                isInstrumental = true,
                 isTimeDomain = false,
                 isVrModel = false,
                 keepsBackingVocals = true,
@@ -288,7 +338,7 @@ object SingModelCatalog {
                 fftSize = 0,
                 numBins = 0,
                 compensation = 1.0f,
-                isInstrumental = false,
+                isInstrumental = true,
                 isTimeDomain = true,
                 isVrModel = false,
                 keepsBackingVocals = false,
@@ -315,16 +365,42 @@ object SingModelCatalog {
         val builtInById = builtInCatalog().models.associateBy { it.id }
         val entries = ArrayList<SingModelEntry>(modelsArr.size)
         for (rawModel in modelsArr) {
-            val obj = rawModel as? Map<*, *> ?: continue
-            val id = obj.strOr("id", "").trim()
-            if (id.isEmpty()) continue
+            val obj = rawModel as? Map<*, *> ?: return SingCatalogSnapshot(version, emptyList())
+            val sourceId = obj.strOr("id", "").trim()
+            val id = when (sourceId) {
+                "uvr_mdxnet_1_9703" -> "uvr_mdxnet_1"
+                "12_sp_uvr_3b_44100" -> "vr_3b_44100"
+                else -> sourceId
+            }
+            // Band-SCNet is explicitly an upstream v1.3+ model; this v1.2
+            // native bridge has no implementation of that network or geometry.
+            if (sourceId == "band_scnet" && obj["networkType"] == "band_scnet" &&
+                obj["minVersion"] == "1.3") continue
+            if (id.isEmpty()) return SingCatalogSnapshot(version, emptyList())
             val fallback = builtInById[id]
+            // Unknown model IDs must explicitly supply the ABI, not silently inherit MDX defaults.
+            val integerFields = listOf("fftSize", "numBins", "sampleRate", "blockSize")
+            val networkType = obj["networkType"] as? String
+            val targetStem = obj["targetStem"] as? String
+            if (networkType != null && networkType !in setOf("stft", "vr_3band", "time_domain") ||
+                targetStem != null && targetStem !in setOf("vocal", "instrumental"))
+                return SingCatalogSnapshot(version, emptyList())
+            val booleanFields = listOf("isInstrumental", "isTimeDomain", "isVrModel", "keepsBackingVocals")
+            if (integerFields.any { key ->
+                    val x = obj[key]
+                    (x == null && fallback == null) || (x != null && (x !is Number ||
+                        x.toDouble() < 0 || x.toDouble() > Int.MAX_VALUE || x.toDouble() != x.toInt().toDouble()))
+                } || booleanFields.any { key ->
+                    val x = obj[key]; (x == null && fallback == null) || (x != null && x !is Boolean)
+                } || (fallback == null && obj["compensation"] !is Number) ||
+                (obj.containsKey("compensation") && obj["compensation"] !is Number))
+                return SingCatalogSnapshot(version, emptyList())
             val versionsArr = obj.listOrEmpty("versions")
             val versions = ArrayList<SingModelVersion>(versionsArr.size)
             for (rawVer in versionsArr) {
-                val vObj = rawVer as? Map<*, *> ?: continue
+                val vObj = rawVer as? Map<*, *> ?: return SingCatalogSnapshot(version, emptyList())
                 val fileName = vObj.strOr("file", vObj.strOr("fileName", "")).trim()
-                if (fileName.isEmpty()) continue
+                if (!validFileName(fileName)) return SingCatalogSnapshot(version, emptyList())
                 val fmt = vObj.strOr("format", "").trim().ifEmpty {
                     when {
                         fileName.endsWith(".mnn", true) -> "mnn"
@@ -332,13 +408,19 @@ object SingModelCatalog {
                         else -> "onnx"
                     }
                 }
-                val lfs = lfsChecksums[fileName] ?: KNOWN_SHA256[fileName]
-                val sizeBytes = vObj.longOr("sizeBytes", 0L).takeIf { it > 0L }
-                    ?: lfs?.first
-                    ?: (vObj.doubleOr("sizeMb", 0.0) * 1024.0 * 1024.0).toLong()
-                val sha256 = vObj.strOr("sha256", "").trim().lowercase()
-                    .ifEmpty { lfs?.second ?: "" }
-                val url = vObj.strOr("url", "").trim().ifEmpty { HF_BASE_URL + fileName }
+                // Use the independent upstream LFS object identity or the pinned built-in table,
+                // never accept an unverified digest supplied only by the catalog.
+                val lfs = lfsChecksums[fileName] ?: KNOWN_SHA256[fileName] ?: return SingCatalogSnapshot(version, emptyList())
+                val sizeBytes = lfs.first
+                val sha256 = lfs.second.lowercase()
+                if (sizeBytes <= 0L || !validDigest(sha256)) return SingCatalogSnapshot(version, emptyList())
+                val declaredSize = vObj.longOr("sizeBytes", 0L)
+                val declaredHash = vObj.strOr("sha256", "").trim()
+                if (declaredSize > 0L && declaredSize != sizeBytes) return SingCatalogSnapshot(version, emptyList())
+                if (declaredHash.isNotBlank() && !declaredHash.equals(sha256, true)) return SingCatalogSnapshot(version, emptyList())
+                if (!fileName.endsWith("." + fmt, true) || fmt.lowercase() !in setOf("onnx", "mnn", "vinet")) return SingCatalogSnapshot(version, emptyList())
+                // Ignore arbitrary catalog download endpoints. Only this repository may supply weights.
+                val url = HF_BASE_URL + fileName
                 versions.add(
                     SingModelVersion(
                         precision = vObj.strOr("precision", "fp32").trim(),
@@ -351,25 +433,41 @@ object SingModelCatalog {
                     )
                 )
             }
-            if (versions.isEmpty()) continue
-            entries.add(
-                SingModelEntry(
+            if (versions.isEmpty()) return SingCatalogSnapshot(version, emptyList())
+            val entry = SingModelEntry(
                     id = id,
                     name = fallback?.name ?: obj.strOr("name", id),
                     description = fallback?.description ?: obj.strOr("description", ""),
                     fftSize = obj.intOr("fftSize", fallback?.fftSize ?: 6144),
                     numBins = obj.intOr("numBins", fallback?.numBins ?: 2048),
                     compensation = obj.doubleOr("compensation", (fallback?.compensation ?: 1.035f).toDouble()).toFloat(),
-                    isInstrumental = obj.boolOr("isInstrumental", fallback?.isInstrumental ?: false),
-                    isTimeDomain = obj.boolOr("isTimeDomain", fallback?.isTimeDomain ?: false),
-                    isVrModel = obj.boolOr("isVrModel", fallback?.isVrModel ?: false),
+                    isInstrumental = obj.boolOr("isInstrumental", targetStem?.let { it == "instrumental" } ?: fallback?.isInstrumental ?: false),
+                    isTimeDomain = obj.boolOr("isTimeDomain", networkType?.let { it == "time_domain" } ?: fallback?.isTimeDomain ?: false),
+                    isVrModel = obj.boolOr("isVrModel", networkType?.let { it == "vr_3band" } ?: fallback?.isVrModel ?: false),
                     keepsBackingVocals = obj.boolOr("keepsBackingVocals", fallback?.keepsBackingVocals ?: false),
                     blockSize = obj.intOr("blockSize", fallback?.blockSize ?: 0),
                     sampleRate = obj.intOr("sampleRate", fallback?.sampleRate ?: 44100),
                     versions = versions
                 )
-            )
+            if (fallback != null && entry.copy(name = fallback.name, description = fallback.description,
+                    versions = fallback.versions) != fallback)
+                return SingCatalogSnapshot(version, emptyList())
+            val expectedShape = when {
+                entry.isTimeDomain -> mapOf("lookaheadSize" to 16384)
+                entry.isVrModel -> mapOf("numFrames" to 512, "hopSize" to 512, "chunkSamples" to 261632,
+                    "crossfadeSamples" to 0, "hopSamples" to 131072)
+                else -> mapOf("numFrames" to 256, "hopSize" to 1024, "chunkSamples" to 261120,
+                    "crossfadeSamples" to 44100, "hopSamples" to 217020)
+            }
+            if (expectedShape.any { (key, expected) -> obj.containsKey(key) &&
+                    (obj[key] as? Number)?.toDouble() != expected.toDouble() }) return SingCatalogSnapshot(version, emptyList())
+            if (entry.versions.any { !validResolvedModel(entry, it) })
+                return SingCatalogSnapshot(version, emptyList())
+            entries.add(entry)
         }
+        if (entries.map { it.id }.distinct().size != entries.size ||
+            entries.flatMap { it.versions }.map { it.fileName }.distinct().size != entries.sumOf { it.versions.size })
+            return SingCatalogSnapshot(version, emptyList())
         return SingCatalogSnapshot(version, entries)
     }
 
@@ -386,7 +484,7 @@ object SingModelCatalog {
             val lfs = item["lfs"] as? Map<*, *> ?: continue
             val oid = lfs.strOr("oid", "").trim().lowercase()
             val size = lfs.longOr("size", 0L)
-            if (path.isNotEmpty() && oid.length == 64 && size > 0L) {
+            if (validFileName(path) && validDigest(oid) && size > 0L) {
                 out[path] = size to oid
             }
         }
@@ -601,10 +699,12 @@ object SingModelCatalog {
     @JvmStatic
     fun verifyIntegrity(file: File, version: SingModelVersion): SingModelIntegrity {
         if (!file.isFile || file.length() <= 0L) return SingModelIntegrity.MISSING
-        if (version.sizeBytes > 0L && file.length() != version.sizeBytes) {
+        if (!validFileName(version.fileName) || version.sizeBytes <= 0L || !validDigest(version.sha256))
+            return SingModelIntegrity.CORRUPTED
+        if (file.length() != version.sizeBytes) {
             return SingModelIntegrity.SIZE_MISMATCH
         }
-        if (version.sha256.isNotBlank()) {
+        run {
             val actual = try {
                 computeSha256(file)
             } catch (_: Throwable) {

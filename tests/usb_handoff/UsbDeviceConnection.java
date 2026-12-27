@@ -2,5 +2,6 @@ package android.hardware.usb;
 
 public class UsbDeviceConnection {
     public int getFileDescriptor() { return 123; }
-    public void close() {}
+    public boolean closed;
+    public void close() { closed = true; }
 }

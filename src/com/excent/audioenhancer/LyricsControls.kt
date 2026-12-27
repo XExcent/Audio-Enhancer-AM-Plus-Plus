@@ -98,8 +98,8 @@ internal class LyricsControls private constructor(
         }
     }
 
-    private val hooks = HookGroup()
-    private val extraHooks = HookGroup()
+    private val hooks = HookGroup(runtime)
+    private val extraHooks = HookGroup(runtime)
     @Volatile private var extrasEnabled = false
     private val main = Handler(Looper.getMainLooper())
     private val loader = runtime.hostClassLoader
@@ -147,6 +147,7 @@ internal class LyricsControls private constructor(
     }
 
     private fun register() {
+        hooks.requireInstallAllowed()
         after(pageClass.getDeclaredMethod("onResume")) { page, _ ->
             bind(page)
             if (extrasEnabled && (popup.get(page) as? PopupWindow)?.isShowing == true) translation(page)
@@ -188,6 +189,7 @@ internal class LyricsControls private constructor(
     }
 
     private fun registerExtras() {
+        extraHooks.requireInstallAllowed()
         check(buttonId != 0)
         val clickClass = loader.loadClass(checkNotNull(targets.click))
         val touchClass = loader.loadClass(checkNotNull(targets.touch))

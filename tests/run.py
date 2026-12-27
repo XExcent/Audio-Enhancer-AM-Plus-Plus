@@ -719,6 +719,10 @@ NERI_JNI = {
     "Stop": "(J)V",
     "MarkDeviceDetached": "(J)V",
     "Close": "(J)V",
+    "CloseVerified": "(J)I",
+    "CloseStatus": "(J)I",
+    "ForgetClose": "(J)V",
+    "CloseBarrier": "()I",
     "RuntimeReport": "(J)Ljava/lang/String;",
     "LastOpenError": "()Ljava/lang/String;",
     "AcknowledgeRecoveryAction": "(JJJ)Ljava/lang/String;",
@@ -785,16 +789,21 @@ def verify_plugin_zip(zip_path: Path):
                 raise AssertionError(f"Unsupported plugin ZIP entry: {n}")
         if set(found_libs) != set(expected_libs):
             raise AssertionError(f"Missing expected USB native libs: {sorted(set(expected_libs) - set(found_libs))}")
-        license_root = Path(__file__).resolve().parents[1] / "vendor/neriplayer"
+        license_root = Path(__file__).resolve().parents[1]
         licenses = {
-            "NERIPLAYER-USB-GPL-3.0.txt": "LICENSE",
-            "NERIPLAYER-USB-LIBUSB-LGPL-2.1.txt": "libusb-LGPL-2.1.txt",
-            "NERIPLAYER-USB-NATIVE-LICENSE.md": "modules/native/src/main/cpp/README.md",
+            "LICENSE": "LICENSE",
+            "THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md",
+            "NERIPLAYER-USB-GPL-3.0.txt": "vendor/neriplayer/LICENSE",
+            "NERIPLAYER-USB-LIBUSB-LGPL-2.1.txt": "vendor/neriplayer/libusb-LGPL-2.1.txt",
+            "NERIPLAYER-USB-NATIVE-LICENSE.md": "vendor/neriplayer/modules/native/src/main/cpp/README.md",
+            "ONNXRUNTIME-MIT.txt": "vendor/onnxruntime/LICENSE",
         }
+        def canonical_license(data):
+            return data.replace(b"\r\n", b"\n") # Windows checkout CRLF is not a text alteration.
         for name, source in licenses.items():
             asset = f"assets/licenses/{name}"
-            if asset not in names or z.read(asset) != (license_root / source).read_bytes():
-                raise AssertionError(f"Missing or altered upstream license asset: {asset}")
+            if asset not in names or canonical_license(z.read(asset)) != canonical_license((license_root / source).read_bytes()):
+                raise AssertionError(f"Missing or altered license asset: {asset}")
         manifest = json.loads(z.read("plugin.json").decode("utf8"))
         for field in ("formatVersion", "apiVersion", "versionCode", "minAndroidApi"):
             if type(manifest.get(field)) is not int:
@@ -946,49 +955,19 @@ def main():
     repo = Path(__file__).resolve().parent.parent
     jdk_bin = args.jdk_bin or Path(shutil.which("javac")).parent
     java_exe = str(jdk_bin / ("java.exe" if os.name == "nt" else "java"))
+    subprocess.run([sys.executable, str(repo / "tests/artifact_lock_checks.py")], check=True)
     subprocess.run([sys.executable, str(repo / "tests/sing_tablet_badge.py"),
                     "--jdk-bin", str(jdk_bin)], check=True)
     javac_exe = str(jdk_bin / ("javac.exe" if os.name == "nt" else "javac"))
 
     with tempfile.TemporaryDirectory(prefix="audioenhancer-menu-verify-") as tmp:
         out = Path(tmp)
-        pinned = json.loads((repo / "build-dependencies.json").read_text(encoding="utf8"))
-        groups = [
-            "org.jetbrains.compose", "androidx.compose", "androidx.lifecycle", "androidx.savedstate",
-            "androidx.annotation", "androidx.collection", "androidx.core", "androidx.activity",
-            "androidx.navigationevent", "top.yukonga.miuix.kmp", "org.jetbrains.kotlinx",
-            "org.jetbrains.kotlin", "org.jetbrains", "com.microsoft.onnxruntime",
-        ]
-        refs = []
-        for group in args.gradle_cache.iterdir():
-            if not any(group.name == g or group.name.startswith(g + ".") for g in groups):
-                continue
-            for artifact in group.iterdir():
-                if any(x in artifact.name for x in ["desktop", "compiler", "gradle", "plugin", "klib", "metadata", "tooling"]):
-                    continue
-                version = pinned.get(group.name + "/" + artifact.name)
-                if version is None:
-                    continue
-                vdir = artifact / version
-                if not vdir.exists():
-                    continue
-                for f in vdir.rglob("*"):
-                    if f.name.endswith(("-sources.jar", "-javadoc.jar")):
-                        continue
-                    if f.suffix == ".jar":
-                        refs.append(f)
-                    elif f.suffix == ".aar":
-                        with zipfile.ZipFile(f) as z:
-                            if "classes.jar" in z.namelist():
-                                target = out / (group.name + "-" + artifact.name + ".jar")
-                                target.write_bytes(z.read("classes.jar"))
-                                refs.append(target)
-
+        sys.path.insert(0, str(repo))
+        from build_artifacts import resolve_build_artifacts
+        refs, _, compiler, compose = resolve_build_artifacts(repo, args.gradle_cache, out)
         android = args.sdk / "platforms/android-37.0/android.jar"
         sdkjar = repo / "lib/ampp-plugin-api-v2.jar"
         refs += [android, sdkjar]
-        compiler = next((args.gradle_cache / "org.jetbrains.kotlin/kotlin-compiler-embeddable/2.4.10").rglob("*.jar"))
-        compose = next((args.gradle_cache / "org.jetbrains.kotlin/kotlin-compose-compiler-plugin-embeddable/2.4.10").rglob("*.jar"))
         classes = out / "classes"
         classes.mkdir()
         cp = os.pathsep.join(map(str, refs))
@@ -1073,6 +1052,7 @@ def main():
             str(repo / "tests/NeriPolicyChecks.java"),
             str(repo / "tests/SingChecks.java"),
             str(repo / "tests/DolbyCapabilityChecks.java"),
+            str(repo / "tests/HookGroupChecks.java"),
             str(repo / "tests/HostCompatibilityChecks.java"),
         ]
         tjavac = out / "test-javac.args"
@@ -1120,7 +1100,7 @@ def main():
         if args.backdrop_host_jar:
             test_cmd.append(str(args.backdrop_host_jar))
         run_java(test_cmd[1:], "menu-test")
-        for suite in ("SettingsChecks", "StreamSelectionChecks", "NativeQualityPageChecks", "UsbOutputChecks", "NeriPolicyChecks", "SingChecks", "DolbyCapabilityChecks"):
+        for suite in ("SettingsChecks", "StreamSelectionChecks", "NativeQualityPageChecks", "UsbOutputChecks", "NeriPolicyChecks", "SingChecks", "DolbyCapabilityChecks", "HookGroupChecks"):
             run_java(["-cp", run_cp, "com.excent.audioenhancer." + suite], suite)
 
         # Do not let the fake JNI bridge shadow any other suite.
@@ -1140,6 +1120,10 @@ def main():
                   "com.excent.audioenhancer.UsbHandoffChecks"], "usb-handoff")
         run_java(["-cp", str(handoff) + os.pathsep + run_cp,
                   "com.excent.audioenhancer.UsbLifecycleChecks"], "usb-lifecycle")
+        run_java(["-cp", str(handoff) + os.pathsep + run_cp,
+                  "com.excent.audioenhancer.UsbAttachmentReceiptChecks"], "usb-attachment-receipt")
+        run_java(["-cp", str(handoff) + os.pathsep + run_cp,
+                  "com.excent.audioenhancer.UsbRouteAuthorityChecks"], "usb-route-authority")
 
         d8_jar = args.sdk / "build-tools/37.0.0/lib/d8.jar"
         kotlin_jars = [f for f in refs if "kotlin-stdlib" in f.name]

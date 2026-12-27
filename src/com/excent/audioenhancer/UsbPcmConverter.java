@@ -6,7 +6,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
 /**
- * Lossless linear PCM format selection and float-to-integer alignment for USB bit-perfect playback.
+ * Linear PCM format selection and native-byte-order float-to-integer alignment for USB playback.
  * Keeps Android 14+ AudioManager/AudioMixerAttributes symbols out of this class so JVM tests and
  * older Android releases can load it without verification errors.
  */
@@ -42,7 +42,7 @@ final class UsbPcmConverter {
                 || encoding == AudioFormat.ENCODING_PCM_32BIT;
     }
 
-    /** Returns {@code null} when {@code sourceEncoding} cannot be losslessly mapped to {@code targetEncoding}. */
+    /** Returns {@code null} when the encoding is unsupported. Float-to-integer conversion is exact only for representable source samples. */
     static Mode selectConversion(int sourceEncoding, int targetEncoding) {
         if (!isLinearPcm(sourceEncoding) || !isLinearPcm(targetEncoding)) return null;
         if (sourceEncoding == targetEncoding) return Mode.NONE;
@@ -91,7 +91,7 @@ final class UsbPcmConverter {
      * scaling back to an exact signed 24-bit sample in {@code [-8388608, 8388607]}.
      */
     static int floatToSigned24(float sample) {
-        if (Float.isNaN(sample)) return 0;
+        if (!Float.isFinite(sample)) return 0; // Invalid samples must never turn into full-scale noise.
         long rounded = Math.round(((double) sample) * SCALE_FLOAT_TO_24);
         if (rounded < MIN_24_BIT) return (int) MIN_24_BIT;
         if (rounded > MAX_24_BIT) return (int) MAX_24_BIT;
@@ -99,7 +99,7 @@ final class UsbPcmConverter {
     }
 
     static int floatToSigned32(float sample) {
-        if (Float.isNaN(sample)) return 0;
+        if (!Float.isFinite(sample)) return 0;
         long rounded = Math.round(((double) sample) * SCALE_FLOAT_TO_32);
         if (rounded < Integer.MIN_VALUE) return Integer.MIN_VALUE;
         if (rounded > Integer.MAX_VALUE) return Integer.MAX_VALUE;
@@ -122,7 +122,8 @@ final class UsbPcmConverter {
 
     /**
      * Reads up to {@code sizeInBytes} bytes from {@code src} starting at {@code src.position()} without
-     * mutating {@code src}'s position, limit, or byte order, and writes little-endian output into {@code dst}.
+     * mutating {@code src}'s position, limit, or byte order. Android PCM bytes are native-endian
+     * regardless of the ByteBuffer view metadata (duplicate/slice/read-only views may reset order).
      */
     static ByteBuffer convert(Mode mode, ByteBuffer src, int sizeInBytes, ByteBuffer dst) {
         if (mode == null || mode == Mode.NONE || src == null) return src;
@@ -133,17 +134,18 @@ final class UsbPcmConverter {
                 ? dst
                 : ByteBuffer.allocateDirect(Math.max(16, requiredOut));
         out.clear();
-        out.order(ByteOrder.LITTLE_ENDIAN);
+        out.order(mode == Mode.FLOAT_TO_PCM_32 ? ByteOrder.nativeOrder() : ByteOrder.LITTLE_ENDIAN);
 
+        ByteBuffer nativePcm = src.duplicate().order(ByteOrder.nativeOrder());
         int base = src.position();
         if (mode == Mode.FLOAT_TO_PCM_32) {
             for (int i = 0; i < sampleCount; i++) {
-                float sample = src.getFloat(base + (i << 2));
+                float sample = nativePcm.getFloat(base + (i << 2));
                 out.putInt(floatToSigned32(sample));
             }
         } else if (mode == Mode.FLOAT_TO_PCM_24_PACKED) {
             for (int i = 0; i < sampleCount; i++) {
-                float sample = src.getFloat(base + (i << 2));
+                float sample = nativePcm.getFloat(base + (i << 2));
                 int s24 = floatToSigned24(sample);
                 out.put((byte) (s24 & 0xFF));
                 out.put((byte) ((s24 >> 8) & 0xFF));

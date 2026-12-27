@@ -30,6 +30,49 @@ struct ParkedHandleSlot {
 std::mutex g_handleRegistryLock;
 std::unordered_map<jlong, std::shared_ptr<UsbExclusiveHandle>> g_handleRegistry;
 std::atomic<jlong> g_nextHandleToken { 1 };
+std::unordered_map<jlong, int> g_closeReceipts;
+std::unordered_map<jlong, std::weak_ptr<UsbExclusiveHandle>> g_closingHandles;
+int g_unregisteredPending = 0;
+int g_unregisteredFailure = CLOSE_CONFIRMED;
+
+int closeBarrier() {
+    std::lock_guard<std::mutex> guard(g_handleRegistryLock);
+    if (g_unregisteredFailure != CLOSE_CONFIRMED) return g_unregisteredFailure;
+    bool pending = g_unregisteredPending != 0;
+    for (const auto& entry : g_closeReceipts) {
+        if (entry.second == CLOSE_FAILED || entry.second == CLOSE_UNSAFE) return entry.second;
+        pending = pending || entry.second == CLOSE_PENDING;
+    }
+    return pending ? CLOSE_PENDING : CLOSE_CONFIRMED;
+}
+
+static int receipt(jlong token) {
+    std::lock_guard<std::mutex> guard(g_handleRegistryLock);
+    const auto it = g_closeReceipts.find(token);
+    return it == g_closeReceipts.end() ? CLOSE_UNKNOWN : it->second;
+}
+
+static void completeClose(UsbExclusiveHandle* handle, CloseResult result) {
+    std::lock_guard<std::mutex> guard(g_handleRegistryLock);
+    if (handle->closeResult.load() != CLOSE_PENDING) return;
+    if (handle->closeToken != 0) {
+        auto it = g_closeReceipts.find(handle->closeToken);
+        if (it != g_closeReceipts.end()) it->second = result;
+        else g_unregisteredFailure = CLOSE_FAILED;
+        g_closingHandles.erase(handle->closeToken);
+    } else {
+        --g_unregisteredPending;
+        if (result == CLOSE_FAILED || result == CLOSE_UNSAFE) g_unregisteredFailure = result;
+    }
+    handle->closeResult.store(result);
+}
+
+static void forgetReceipt(jlong token) {
+    std::lock_guard<std::mutex> guard(g_handleRegistryLock);
+    auto it = g_closeReceipts.find(token);
+    if (it != g_closeReceipts.end() && (it->second == CLOSE_CONFIRMED || it->second == CLOSE_DETACHED))
+        g_closeReceipts.erase(it);
+}
 std::atomic<int> g_nextQuarantineIndex { 1 };
 std::atomic<int> g_quarantinedDrainHandles { 0 };
 std::mutex g_parkedHandlesLock;
@@ -54,6 +97,15 @@ std::shared_ptr<UsbExclusiveHandle> acquireHandle(jlong token) {
     return entry != g_handleRegistry.end() ? entry->second : nullptr;
 }
 
+std::shared_ptr<UsbExclusiveHandle> acquireHandleForDetach(jlong token) {
+    if (token <= 0) return {};
+    std::lock_guard<std::mutex> guard(g_handleRegistryLock);
+    const auto live = g_handleRegistry.find(token);
+    if (live != g_handleRegistry.end()) return live->second;
+    const auto closing = g_closingHandles.find(token);
+    return closing == g_closingHandles.end() ? nullptr : closing->second.lock();
+}
+
 jlong registerHandle(const std::shared_ptr<UsbExclusiveHandle>& handle) {
     if (handle == nullptr) {
         return 0L;
@@ -74,6 +126,10 @@ std::shared_ptr<UsbExclusiveHandle> takeHandle(jlong token) {
         return {};
     }
     auto handle = entry->second;
+    g_closeReceipts.emplace(token, CLOSE_PENDING);
+    g_closingHandles.emplace(token, handle);
+    handle->closeToken = token;
+    handle->closeResult.store(CLOSE_PENDING);
     g_handleRegistry.erase(entry);
     return handle;
 }
@@ -248,14 +304,20 @@ void finishParkedHandle(
         freeTransfers(handle.get());
         {
             std::lock_guard<std::mutex> transitionGuard(g_usbInterfaceTransitionLock);
-            finishClosedUsbResources(handle.get());
+            const CloseResult result = finishClosedUsbResources(handle.get());
             markInterfaceTransitionLocked();
+            completeClose(handle.get(), result);
         }
         releaseParkedHandle(slotIndex, handle.get(), source);
     } catch (const std::exception& error) {
+        // Finalization may have partially freed USB transfers or closed an interface.
+        // Retain the parked slot; never repeat that destructive operation or erase
+        // the failed receipt just because the remaining fields look empty.
+        completeClose(handle.get(), CLOSE_FAILED);
         setParkedPumpActive(slotIndex, handle.get(), false);
         LOGE("failed to finalize parked USB handle slot=%zu error=%s", slotIndex, error.what());
     } catch (...) {
+        completeClose(handle.get(), CLOSE_FAILED);
         setParkedPumpActive(slotIndex, handle.get(), false);
         LOGE("failed to finalize parked USB handle slot=%zu error=unknown", slotIndex);
     }
@@ -356,7 +418,8 @@ void serviceParkedHandlesOnce() noexcept {
         try {
             std::lock_guard<std::mutex> guard(g_parkedHandlesLock);
             ParkedHandleSlot& slot = g_parkedHandles[slotIndex];
-            if (slot.handle == nullptr || slot.pumpActive) {
+            if (slot.handle == nullptr || slot.pumpActive ||
+                slot.handle->closeResult.load() != CLOSE_PENDING) {
                 continue;
             }
             slot.pumpActive = true;
@@ -405,6 +468,7 @@ void quarantineCloseHandle(const std::shared_ptr<UsbExclusiveHandle>& handle) no
     );
     if (parkedSlot < 0) {
         hardRetainHandle(handle, quarantineIndex, "parked_registry_full");
+        completeClose(handle.get(), CLOSE_FAILED);
         g_quarantinedDrainHandles.fetch_sub(1);
         return;
     }
@@ -449,8 +513,14 @@ bool closeHandleInternal(const std::shared_ptr<UsbExclusiveHandle>& handle) {
     bool expected = false;
     if (!handle->recovery.closing.compare_exchange_strong(expected, true)) {
         LOGW("closeHandleInternal ignored duplicate close");
-        return true;
+        return handle->closeResult.load() == CLOSE_CONFIRMED || handle->closeResult.load() == CLOSE_DETACHED;
     }
+    if (handle->closeToken == 0) {
+        std::lock_guard<std::mutex> guard(g_handleRegistryLock);
+        ++g_unregisteredPending;
+        handle->closeResult.store(CLOSE_PENDING);
+    }
+    try {
     LOGI(
         "closeHandleInternal begin: iface=%d alt=%d claimed=%zu running=%d source=%s",
         handle->device.audioStreamingInterface,
@@ -459,7 +529,7 @@ bool closeHandleInternal(const std::shared_ptr<UsbExclusiveHandle>& handle) {
         handle->transfer.running.load() ? 1 : 0,
         sourceName(handle->transfer.streamSource.load())
     );
-    if (!stopStreamingInternal(handle.get())) {
+    if (!stopStreamingInternal(handle.get()) || streamTransfersOutstanding(handle.get())) {
         LOGE(
             "closeHandleInternal quarantines active USB transfers: inFlight=%d",
             handle->transfer.inFlightTransfers.load()
@@ -468,22 +538,22 @@ bool closeHandleInternal(const std::shared_ptr<UsbExclusiveHandle>& handle) {
         return false;
     }
 
-    finishClosedUsbResources(handle.get());
-    return true;
+    const CloseResult result = finishClosedUsbResources(handle.get());
+    completeClose(handle.get(), result);
+    return result == CLOSE_CONFIRMED || result == CLOSE_DETACHED;
+    } catch (...) {
+        hardRetainHandle(handle, g_nextQuarantineIndex.fetch_add(1), "close_finalize_exception");
+        completeClose(handle.get(), CLOSE_FAILED);
+        return false;
+    }
 }
 
-extern "C"
-JNIEXPORT void JNICALL
-Java_moe_ouom_neriplayer_core_player_usb_transport_UsbExclusiveNativeBridge_nativeClose(
-    JNIEnv* env,
-    jclass /*clazz*/,
-    jlong handleValue
-) {
-    static_cast<void>(env);
-    const auto holder = takeHandle(handleValue);
+static int closeVerified(jlong handleValue) {
+    std::shared_ptr<UsbExclusiveHandle> holder;
+    try {
+    holder = takeHandle(handleValue);
     if (holder == nullptr) {
-        LOGW("nativeClose ignored invalid handle=%lld", static_cast<long long>(handleValue));
-        return;
+        return receipt(handleValue);
     }
     std::lock_guard<std::mutex> apiGuard(holder->apiLock);
     std::lock_guard<std::mutex> transitionGuard(g_usbInterfaceTransitionLock);
@@ -502,6 +572,41 @@ Java_moe_ouom_neriplayer_core_player_usb_transport_UsbExclusiveNativeBridge_nati
         LOGW("nativeClose returned with USB resources quarantined");
     }
     markInterfaceTransitionLocked();
+    return receipt(handleValue);
+    } catch (...) {
+        // Keep an unconfirmed transaction protected even if allocation/close fails.
+        if (holder) {
+            hardRetainHandle(holder, g_nextQuarantineIndex.fetch_add(1), "close_exception");
+            completeClose(holder.get(), CLOSE_FAILED);
+        }
+        std::lock_guard<std::mutex> guard(g_handleRegistryLock);
+        g_unregisteredFailure = CLOSE_FAILED;
+        return CLOSE_FAILED;
+    }
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_moe_ouom_neriplayer_core_player_usb_transport_UsbExclusiveNativeBridge_nativeCloseVerified(JNIEnv*, jclass, jlong token) {
+    return closeVerified(token);
+}
+extern "C" JNIEXPORT jint JNICALL
+Java_moe_ouom_neriplayer_core_player_usb_transport_UsbExclusiveNativeBridge_nativeCloseStatus(JNIEnv*, jclass, jlong token) {
+    serviceParkedHandlesOnce();
+    return receipt(token);
+}
+extern "C" JNIEXPORT void JNICALL
+Java_moe_ouom_neriplayer_core_player_usb_transport_UsbExclusiveNativeBridge_nativeForgetClose(JNIEnv*, jclass, jlong token) {
+    forgetReceipt(token);
+}
+extern "C" JNIEXPORT jint JNICALL
+Java_moe_ouom_neriplayer_core_player_usb_transport_UsbExclusiveNativeBridge_nativeCloseBarrier(JNIEnv*, jclass) {
+    serviceParkedHandlesOnce();
+    return closeBarrier();
+}
+extern "C" JNIEXPORT void JNICALL
+Java_moe_ouom_neriplayer_core_player_usb_transport_UsbExclusiveNativeBridge_nativeClose(JNIEnv*, jclass, jlong token) {
+    closeVerified(token);
+    forgetReceipt(token);
 }
 
 } // namespace neri::usb::exclusive

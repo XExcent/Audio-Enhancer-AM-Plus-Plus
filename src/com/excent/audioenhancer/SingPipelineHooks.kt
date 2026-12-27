@@ -222,7 +222,7 @@ internal class SingPipelineHooks(
     }
 
     private var fade: SingFadeObserver? = null
-    private val hooks = HookGroup()
+    private val hooks = HookGroup(runtime)
     private val mainHandler: Handler? by lazy {
         try {
             Looper.getMainLooper()?.let { Handler(it) }
@@ -297,6 +297,7 @@ internal class SingPipelineHooks(
     @Synchronized
     fun install() {
         if (installed) return
+        hooks.requireInstallAllowed()
         val cl = runtime.hostClassLoader
         vocalsProcessorClass = findClass(VOCALS_PROCESSOR, cl)
         audioProcessorClass = findClass(AUDIO_PROCESSOR, cl)
@@ -769,9 +770,14 @@ internal class SingPipelineHooks(
                     override fun before(call: PluginCall) {
                         val player = call.receiver ?: return
                         val mode = (call.arguments.firstOrNull() as? Number)?.toInt() ?: 0
-                        if (mode == 1 && (!processor.isEnabled || fade?.active() == true)) {
-                            call.returnResult(null)
-                            return
+                        if (mode == 1) {
+                            // Sing owns the audio processor. Never enable a second
+                            // native attenuation stage on an otherwise supported device.
+                            if (!processor.isEnabled || fade?.active() == true) {
+                                call.returnResult(null)
+                                return
+                            }
+                            call.arguments[0] = 0
                         }
                         val hasProcessor = vocalsCls != null &&
                             hasHostVocalsProcessor(player, vocalsCls)
@@ -794,6 +800,10 @@ internal class SingPipelineHooks(
                 hooks.add(runtime.hooks.hook(m, false, object : PluginHook {
                     override fun before(call: PluginCall) {
                         val player = call.receiver ?: return
+                        if (processor.isEnabled) {
+                            call.returnResult(null)
+                            return
+                        }
                         val hasProcessor = vocalsCls != null &&
                             hasHostVocalsProcessor(player, vocalsCls)
                         if (!hasProcessor) {

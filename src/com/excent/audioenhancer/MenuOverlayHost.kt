@@ -38,6 +38,7 @@ internal class MenuOverlayHost(
 
     @Volatile var lyricsTimer: LyricsControls? = null
     private var activeSession: Session? = null
+    @Volatile private var closed = false
     private var lifecycleCallbacks: Application.ActivityLifecycleCallbacks? = null
 
     val isOpen: Boolean get() = activeSession != null
@@ -66,6 +67,7 @@ internal class MenuOverlayHost(
         onDismissComplete: () -> Unit,
     ) {
         runOnMain {
+            if (closed || !anchorView.isAttachedToWindow) { onDismissComplete(); return@runOnMain }
             val activity = PlayerBadgeResources.findActivity(hostContext)
                 ?: PlayerBadgeResources.findActivity(anchorView.context)
             if (activity == null || activity.isFinishing || activity.isDestroyed) {
@@ -115,7 +117,12 @@ internal class MenuOverlayHost(
             )
             activeSession = session
             ensureLifecycleRegistered(activity.application)
-            session.mount()
+            try {
+                session.mount()
+            } catch (failure: Throwable) {
+                runtime.log("音质菜单挂载失败", failure)
+                dismissInternal(immediate = true)
+            }
         }
     }
 
@@ -145,11 +152,14 @@ internal class MenuOverlayHost(
     }
 
     fun close() {
-        dismiss(immediate = true)
-        lifecycleCallbacks?.let { cb ->
-            runCatching { runtime.application.unregisterActivityLifecycleCallbacks(cb) }
+        closed = true
+        runOnMain {
+            dismissInternal(immediate = true)
+            lifecycleCallbacks?.let { cb ->
+                runCatching { runtime.application.unregisterActivityLifecycleCallbacks(cb) }
+            }
+            lifecycleCallbacks = null
         }
-        lifecycleCallbacks = null
     }
 
     private fun dismissInternal(immediate: Boolean) {
@@ -220,6 +230,9 @@ internal class MenuOverlayHost(
         private var backdropSession: AmppBackdropSession? = null
         private var backCallback: Any? = null
         private var destroyed = false
+        private var actionInFlight = false
+        private fun permitsAction() = !destroyed && !closed && activeSession === this &&
+            uiState.value.visible && !actionInFlight
         private var exitAnimationDurationMs: Long = 200L
         private var prevFocusRef: java.lang.ref.WeakReference<View>? = null
         private var prevFocusWasEditText: Boolean = false
@@ -305,7 +318,7 @@ internal class MenuOverlayHost(
                     state = uiState.value,
                     hostContext = hostContext,
                     resources = resources,
-                    onMenuBoundsChanged = { bounds -> activeMenuBounds = bounds },
+                    onMenuBoundsChanged = { bounds -> if (activeSession === this@Session && !destroyed) activeMenuBounds = bounds },
                     onItemBoundsChanged = { id, bounds, enabled ->
                         if (activeSession === this@Session && !destroyed) {
                             if (bounds != null && bounds.isValid()) hitTargets[id] = MenuHitTarget(id, bounds, enabled)
@@ -505,14 +518,15 @@ internal class MenuOverlayHost(
                     }
                 }
                 clearStrayIme.run()
-                // Also guard the next traversal frame in case ViewRootImpl runs focus fallback after detach.
-                decor.post(clearStrayIme)
+                // Never post a global focus clear: a later frame may already belong to
+                // a new overlay or a legitimate host EditText interaction.
             }
             runCatching { onDismissComplete() }
         }
 
         private fun handleCandidateSelection(candidate: MenuTrackCandidate) {
-            if (destroyed) return
+            if (!permitsAction()) return
+            actionInFlight = true
             val result = runCatching { actionDelegate.onSelectCandidate(uiState.value.snapshot.sessionId, candidate) }
                 .getOrElse { MenuActionResult.rejected("无法切换音质，请重试。") }
             if (result.updatedSnapshot != null) {
@@ -520,13 +534,17 @@ internal class MenuOverlayHost(
             }
             if (result.accepted) {
                 requestDismiss()
-            } else if (!result.message.isNullOrBlank()) {
-                uiState.value = uiState.value.copy(feedbackMessage = result.message, dragging = false)
+            } else {
+                actionInFlight = false
+                if (!result.message.isNullOrBlank()) {
+                    uiState.value = uiState.value.copy(feedbackMessage = result.message, dragging = false)
+                }
             }
         }
 
         private fun handleExitTakeover() {
-            if (destroyed) return
+            if (!permitsAction()) return
+            actionInFlight = true
             val result = runCatching { actionDelegate.onExitTakeoverForCurrentPlay(uiState.value.snapshot.sessionId) }
                 .getOrElse { MenuActionResult.rejected("无法恢复默认音质，请重试。") }
             if (result.updatedSnapshot != null) {
@@ -534,12 +552,17 @@ internal class MenuOverlayHost(
             }
             if (result.accepted) {
                 requestDismiss()
-            } else if (!result.message.isNullOrBlank()) {
-                uiState.value = uiState.value.copy(feedbackMessage = result.message, dragging = false)
+            } else {
+                actionInFlight = false
+                if (!result.message.isNullOrBlank()) {
+                    uiState.value = uiState.value.copy(feedbackMessage = result.message, dragging = false)
+                }
             }
         }
 
         private fun handleOpenSettings() {
+            if (!permitsAction()) return
+            actionInFlight = true
             requestDismiss()
             val handled = runCatching { actionDelegate.onOpenAudioQualitySettings(hostContext) }.getOrDefault(false)
             if (!handled) {

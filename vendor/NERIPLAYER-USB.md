@@ -14,7 +14,8 @@ LGPL-2.1 licence text are packaged with the plugin.
 1. Clone the public upstream into a separate checkout and fetch the recorded commit.
    From the plugin checkout run `vendor/sync-neriplayer-usb.sh /path/to/NeriPlayer`.
 2. This restores the source files from the pinned tree and reapplies
-   `vendor/neriplayer-ampp-safety.patch`. The checked-in libusb COPYING text and
+   `vendor/neriplayer-ampp-safety.patch`, followed by
+   `vendor/neriplayer-ampp-close-contract.patch`. The checked-in libusb COPYING text and
    separately adapted Kotlin bridge/small policies are not changed by the script.
 3. To upgrade, compare the USB, libusb, tests, licences and Kotlin portions between
    pinned versions. Start with a clean vendored directory for the new snapshot
@@ -43,6 +44,31 @@ Pre-packed replay after pause is capped at the new digital-gain envelope using
 the highest applied gain in this pipeline epoch. This may conservatively soften
 that short replay prefix after a drop; fresh PCM is never attenuated twice. USB descriptor parsing, transport,
 feedback, ring, and recovery remain upstream.
+
+## AE close acknowledgement and hardware-volume routing
+
+The incremental close-contract patch leaves the upstream transfer callback,
+event-loop, feedback and PCM scheduling implementation unchanged. JNI close
+receipts distinguish pending quarantine, confirmed cleanup, confirmed physical
+detach, unconfirmed cleanup, and unsafe cleanup (e.g. failure to restore gain,
+park an alternate or release an interface). Only the confirmed states permit
+automatic handback; an unregistered/open-failure close is also represented by the
+global admission barrier. A later exact-token detach may update a quarantined
+handle. Unsafe/unconfirmed failures cannot be erased with forgetClose; recovery
+requires a controlled process restart. A failed USB release does not guarantee
+that an external DAC's analog output has stopped.
+
+Hardware volume is enabled only after the selected AudioStreaming alternate's
+terminal link identifies a matching USB streaming input terminal, with a
+complete simple Feature Unit chain to a single physical output and either
+master volume or writable volume for every output channel. Unsupported,
+ambiguous or branched topologies use software attenuation. Changing the
+selected alternate when such a hardware route exists requires reopening and
+re-proving the route; no cached route is inherited across that change.
+
+`tests/neri/close/run.sh` exercises the actual registry and close finalizer with
+mocked USB interface operations/cancellation completion on Linux; no physical
+USB driver calls or audio playback occur in this harness.
 
 ## Building with a replacement LGPL library
 

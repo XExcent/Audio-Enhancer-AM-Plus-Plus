@@ -120,17 +120,32 @@ class SingOnnxBackend(
         private const val TAG = "AM++_Sing_ONNX"
     }
 
-    override val numBins: Int = if (modelSpec.isTimeDomain) {
-        modelSpec.numBins
-    } else {
-        val inInfo = session.inputInfo.values.firstOrNull()?.info as? TensorInfo
-        val inShape = inInfo?.shape
-        if (inShape != null && inShape.size >= 4 && inShape[2] > 0) {
-            inShape[2].toInt()
-        } else {
-            modelSpec.numBins
+    // The only supported ONNX networks in the v1.2 DSP are MDX and VR.
+    // Validate provider-reported dimensions before allocating any tensor buffers.
+    private val abiValidated = try {
+        require(SingModelCatalog.validGeometry(modelSpec) && !modelSpec.isTimeDomain)
+        val channels = if (modelSpec.isVrModel) 2L else 4L
+        val bins = modelSpec.numBins.toLong()
+        val inputFrames = if (modelSpec.isVrModel) 512L else 256L
+        val expectedInput = longArrayOf(1L, channels, bins, inputFrames)
+        val expectedOutput = longArrayOf(1L, channels, bins, 256L)
+        fun matches(info: TensorInfo?, expected: LongArray): Boolean =
+            info != null && info.type in setOf(OnnxJavaType.FLOAT, OnnxJavaType.FLOAT16) &&
+                info.shape.size == expected.size && info.shape.indices.all { i ->
+                    info.shape[i] == expected[i] || info.shape[i] == -1L
+                }
+        require(session.inputInfo.size == 1 && session.outputInfo.size == 1 &&
+            matches(session.inputInfo.values.first().info as? TensorInfo, expectedInput) &&
+            matches(session.outputInfo.values.first().info as? TensorInfo, expectedOutput)) {
+            "ONNX provider tensor ABI does not match the admitted model"
         }
+        true
+    } catch (t: Throwable) {
+        runCatching { session.close() }
+        throw t
     }
+
+    override val numBins: Int = modelSpec.numBins
 
     private val isInputFp16: Boolean = run {
         val inInfo = session.inputInfo.values.firstOrNull()?.info as? TensorInfo
@@ -263,12 +278,14 @@ class SingOnnxBackend(
                 if (isOutputFp16) {
                     val sb = outputTensor.shortBuffer
                     sb.rewind()
+                    check(sb.remaining() == outCount) { "ONNX FP16 output shape changed" }
                     for (i in 0 until outCount) {
                         vocalOutput[i] = Half.toFloat(sb.get(i))
                     }
                 } else {
                     val fb = outputTensor.floatBuffer
                     fb.rewind()
+                    check(fb.remaining() == outCount) { "ONNX FP32 output shape changed" }
                     fb.get(vocalOutput, 0, outCount)
                 }
             } finally {
@@ -411,6 +428,15 @@ class SingBackendFactory(
 ) {
     companion object {
         private const val TAG = "AM++_Sing_Factory"
+
+        @JvmStatic
+        fun qnnCacheIdentity(modelHash: String, runtimeIdentity: String, arch: String,
+                             mode: String, precision: String, vr: Boolean, threads: Int, htpFp16: Boolean): String {
+            val identity = listOf("qnn-ep-v1", modelHash, runtimeIdentity, arch, mode, precision,
+                vr.toString(), threads.toString(), htpFp16.toString()).joinToString("|")
+            return java.security.MessageDigest.getInstance("SHA-256").digest(identity.toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+        }
     }
 
     @Volatile
@@ -423,6 +449,7 @@ class SingBackendFactory(
         modelFile: File,
         config: SingConfig
     ): InferenceBackend {
+        require(SingModelCatalog.validResolvedModel(modelEntry, version)) { "Unsupported model DSP ABI" }
         val spec = modelEntry.toModelSpec(version)
         val plan = SingBackendPlanner.planFallbackChain(config.hardwareTarget, version, profile)
         val threads = SingConfig.clampThreads(config.cpuThreads)
@@ -481,15 +508,19 @@ class SingBackendFactory(
         threads: Int,
         strict: Boolean
     ): SingOnnxBackend {
-        val qnnHtp = File(runtimeManager.runtimeDir, "libQnnHtp.so")
+        val qnnHtp = File(runtimeManager.qnnDir, "libQnnHtp.so")
         if (!qnnHtp.isFile) {
-            throw IllegalStateException("libQnnHtp.so unavailable in ${runtimeManager.runtimeDir.absolutePath}")
+            throw IllegalStateException("libQnnHtp.so unavailable in ${runtimeManager.qnnDir.absolutePath}")
         }
         val arch = profile.hexagonArch ?: "htp"
         val cacheDir = runtimeManager.qnnCacheDir.apply { mkdirs() }
         val modeTag = if (strict) "strict" else "part"
-        val cacheFile = File(cacheDir, "${spec.id}_${spec.precision}_${arch}_${modeTag}_ctx.onnx")
-        val tmpCacheFile = File(cacheDir, "${cacheFile.name}.tmp")
+        val modelHash = SingModelCatalog.computeSha256(modelFile)
+        val cacheKey = qnnCacheIdentity(modelHash, runtimeManager.qnnCacheRuntimeIdentity, arch,
+            modeTag, spec.precision, spec.isVrModel, threads, profile.supportsHtpFp16)
+        val cacheFile = File(cacheDir, "$cacheKey.ctx.onnx")
+        // ORT writes this path; reserve only a unique name, not an existing file.
+        val tmpCacheFile = File.createTempFile("qnn-", ".onnx", cacheDir).apply { delete() }
         val timeFrames = if (spec.isVrModel) 512L else StftEngine.N_FRAMES.toLong()
 
         fun buildOptions(contextOutputPath: String?): OrtSession.SessionOptions {
@@ -550,11 +581,8 @@ class SingBackendFactory(
         try {
             val session = env().createSession(modelFile.absolutePath, compileOpts)
             if (tmpCacheFile.isFile && tmpCacheFile.length() > 0L) {
-                if (!tmpCacheFile.renameTo(cacheFile)) {
-                    try {
-                        tmpCacheFile.copyTo(cacheFile, overwrite = true)
-                    } catch (_: Throwable) {}
-                }
+                // Never expose a partly copied compiled context to another controller.
+                tmpCacheFile.renameTo(cacheFile)
             }
             return SingOnnxBackend(
                 env = env(),

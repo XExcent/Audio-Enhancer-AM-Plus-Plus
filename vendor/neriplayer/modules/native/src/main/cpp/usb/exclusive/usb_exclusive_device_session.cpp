@@ -516,17 +516,20 @@ bool parkStreamingAlternate(
             handle->device.audioStreamingInterface,
             handle->device.alternateSetting
         )) {
-        handle->device.streamingAlternateActive = false;
-        handle->device.streamingAlternateStatus =
-            std::string(operation != nullptr ? operation : "park") + ":skipped_offline";
-        return true;
+        if (handle->recovery.detachBroadcastConfirmed.load()) {
+            handle->device.streamingAlternateActive = false;
+            handle->device.streamingAlternateStatus = "park:detached";
+            return true;
+        }
+        // No-device observation alone is not a completed interface transition.
+        return !handle->device.streamingAlternateActive;
     }
     if (!handle->device.streamingAlternateActive) {
         return true;
     }
     std::lock_guard<std::mutex> transitionGuard(g_usbInterfaceTransitionLock);
     const int rc = setStreamingAlternateLocked(handle, 0, operation);
-    return rc != LIBUSB_ERROR_NO_DEVICE;
+    return rc == LIBUSB_SUCCESS;
 }
 
 // UAC2 sets its clock before activation; some DACs reset it on SET_INTERFACE.
@@ -744,6 +747,11 @@ bool reconfigureOpenedPlayerPcmOutput(
         }
         return false;
     }
+    if (hasHardwareVolume(handle) && (selection.alternateSetting != handle->device.alternateSetting ||
+            channelCount != handle->device.channelCount)) {
+        if (error != nullptr) *error = "reconfigure_requires_reopen:volume_route_changed";
+        return false;
+    }
     if (!parkStreamingAlternate(handle, "reconfigure_idle")) {
         if (error != nullptr) {
             *error = "reconfigure_idle_alt_failed:LIBUSB_ERROR_NO_DEVICE";
@@ -920,6 +928,7 @@ void releaseClaimedAudioInterfaces(UsbExclusiveHandle* handle) {
          ++entry) {
         const int releaseRc = libusb_release_interface(handle->device.devh, entry->interfaceNumber);
         if (releaseRc != LIBUSB_SUCCESS) {
+            handle->releaseError = true;
             LOGW(
                 "release interface failed: iface=%d err=%s",
                 entry->interfaceNumber,
@@ -983,10 +992,10 @@ bool claimAudioFunction(
     return true;
 }
 
-void finishClosedUsbResources(UsbExclusiveHandle* handle) {
-    if (handle == nullptr) {
-        return;
-    }
+CloseResult finishClosedUsbResources(UsbExclusiveHandle* handle) {
+    if (handle == nullptr) return CLOSE_FAILED;
+    const bool detached = handle->recovery.detachBroadcastConfirmed.load();
+    bool safe = detached || !handle->releaseError;
     if (handle->device.devh != nullptr && !handle->recovery.detachBroadcastConfirmed.load()) {
         const bool streamingInterfaceClaimed = std::any_of(
             handle->device.claimedAudioInterfaces.begin(),
@@ -1001,6 +1010,7 @@ void finishClosedUsbResources(UsbExclusiveHandle* handle) {
                 0,
                 "close"
             );
+            if (idleAltRc != LIBUSB_SUCCESS) safe = false;
             if (idleAltRc == LIBUSB_SUCCESS) {
                 LOGI(
                     "restored idle alt setting: iface=%d alt=0",
@@ -1008,8 +1018,10 @@ void finishClosedUsbResources(UsbExclusiveHandle* handle) {
                 );
             }
         }
-        releaseFeatureUnits(handle, true);
+        // Never raise gain to the original value if parking could not be verified.
+        safe = releaseFeatureUnits(handle, safe) && safe;
         releaseClaimedAudioInterfaces(handle);
+        safe = safe && !handle->releaseError;
         libusb_close(handle->device.devh);
         handle->device.devh = nullptr;
     } else if (handle->device.devh != nullptr) {
@@ -1026,10 +1038,11 @@ void finishClosedUsbResources(UsbExclusiveHandle* handle) {
         handle->device.ctx = nullptr;
     }
     if (handle->device.dupFd >= 0) {
-        close(handle->device.dupFd);
+        if (close(handle->device.dupFd) != 0) safe = false;
         handle->device.dupFd = -1;
     }
     LOGI("closeHandleInternal done");
+    return !safe ? CLOSE_UNSAFE : detached ? CLOSE_DETACHED : CLOSE_CONFIRMED;
 }
 
 extern "C"
@@ -1045,6 +1058,10 @@ Java_moe_ouom_neriplayer_core_player_usb_transport_UsbExclusiveNativeBridge_nati
 ) {
     static_cast<void>(env);
     serviceParkedHandlesOnce();
+    if (closeBarrier() != CLOSE_CONFIRMED) {
+        rememberLastOpenError("previous_usb_close_unconfirmed");
+        return 0L;
+    }
     LOGI(
         "nativeOpen request: fd=%d sampleRate=%d channels=%d bits=%d subslot=%d",
         fd,
@@ -1092,6 +1109,14 @@ Java_moe_ouom_neriplayer_core_player_usb_transport_UsbExclusiveNativeBridge_nati
             transitionGuard.unlock();
             std::this_thread::sleep_for(std::chrono::milliseconds(remainingCooldownMs));
             transitionGuard.lock();
+        }
+        // The cooldown can temporarily release the transition lock. Recheck
+        // receipts before acquiring any new USB resources. Lock order is
+        // transition -> registry, as in close completion; do not service the
+        // parked handles while holding this lock.
+        if (closeBarrier() != CLOSE_CONFIRMED) {
+            rememberLastOpenError("previous_usb_close_unconfirmed");
+            return 0L;
         }
         handle->device.frameBytes.store(
             handle->device.channelCount * handle->device.subslotBytes, std::memory_order_release
@@ -1336,8 +1361,8 @@ Java_moe_ouom_neriplayer_core_player_usb_transport_UsbExclusiveNativeBridge_nati
             0,
             "open_ready"
         );
-        if (idleAltRc == LIBUSB_ERROR_NO_DEVICE) {
-            const std::string error = "open_ready_idle_failed:LIBUSB_ERROR_NO_DEVICE";
+        if (idleAltRc != LIBUSB_SUCCESS) {
+            const std::string error = std::string("open_ready_idle_failed:") + libusbErrName(idleAltRc);
             rememberLastOpenError(error);
             setError(handle.get(), error);
             closeHandleInternal(handle);

@@ -17,6 +17,8 @@ import java.lang.reflect.Modifier;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -38,7 +40,7 @@ import java.util.zip.ZipFile;
  * updates including 7.0.x, 7.1.0-beta (1629 -repackageclasses ""), and older releases.
  */
 final class HostResolver {
-    private static final String CACHE_FILE = "host-targets-v1.properties";
+    private static final String CACHE_FILE = "host-targets-v2.properties";
     private static final String MINIMAL_SEEK_BAR = "Lcom/apple/android/music/common/MinimalSeekBar;";
     private static final String FLEXBOX_LAYOUT = "Lcom/apple/android/music/common/views/FullWidthAlphaGradientFlexboxLayout;";
     private static final String VIEW_DATA_BINDING = "Landroidx/databinding/ViewDataBinding;";
@@ -456,8 +458,7 @@ final class HostResolver {
 
     private void ensureNames() {
         if (scanned) return;
-        scanned = true;
-        if (apkPaths.isEmpty()) return;
+        if (apkPaths.isEmpty()) { scanned = true; return; }
         String stamp = computeApkStamp();
         File cacheFile = cacheDir != null ? new File(cacheDir, CACHE_FILE) : null;
         if (cacheFile != null && cacheFile.isFile()) {
@@ -467,12 +468,15 @@ final class HostResolver {
                 ResolvedNames cached = ResolvedNames.fromProperties(p, stamp);
                 if (cached != null) {
                     names = cached;
+                    scanned = true;
                     return;
                 }
-            } catch (IOException ignored) {
+            } catch (IOException | IllegalArgumentException ignored) {
+                // Disposable cache, including malformed Properties unicode escapes.
             }
         }
         names = scanAllApks();
+        scanned = true;
         if (cacheFile != null && names != null) {
             writeCache(cacheFile, names.toProperties(stamp));
         }
@@ -497,8 +501,16 @@ final class HostResolver {
                 //noinspection ResultOfMethodCallIgnored
                 parent.mkdirs();
             }
-            try (FileOutputStream out = new FileOutputStream(cacheFile)) {
-                p.store(out, null);
+            File temp = File.createTempFile("host-targets-", ".tmp", parent);
+            try {
+                try (FileOutputStream out = new FileOutputStream(temp)) {
+                    p.store(out, null);
+                }
+                Files.move(temp.toPath(), cacheFile.toPath(),
+                        StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } finally {
+                // If atomic replacement is unavailable, retain the previous cache.
+                temp.delete();
             }
         } catch (IOException ignored) {
         }

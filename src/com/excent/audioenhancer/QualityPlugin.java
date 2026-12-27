@@ -40,14 +40,15 @@ public final class QualityPlugin extends AmppPlugin {
     private SettingsStore store;
     private volatile Settings config = Settings.defaults();
     private final EnumMap<Settings.Feature, String> errors = new EnumMap<>(Settings.Feature.class);
-    private QualityTakeover quality;
+    private volatile QualityTakeover quality;
     private volatile AudioOutputController usb;
+    private AudioRouteAuthority routeAuthority;
     private volatile PlaybackNotifications notifications;
     private AutoCloseable usbSubscription, networkSubscription;
     private volatile boolean exclusiveActive;
     private PluginRegistration spatialSelectionListener;
     private volatile StreamSelection selection;
-    private MenuIntegration menu;
+    private volatile MenuIntegration menu;
     private volatile SpatialBadgeBridge spatialBadgeBridge;
     private volatile SpatialBadgeBridge.ExternalSpatialState externalSpatialBadge =
             SpatialBadgeBridge.ExternalSpatialState.INACTIVE;
@@ -69,24 +70,50 @@ public final class QualityPlugin extends AmppPlugin {
             runtime.log("无法读取模块配置，本次使用默认设置", problem);
         }
         context.onClose(this::close);
+        // Host scope is still PREPARING during onLoad: callbacks registered
+        // here are not alive yet. Do not acquire a USB route or manufacture an
+        // observation window before AM++ calls onStart on its active scope.
         spatialBadgeBridge = new SpatialBadgeBridge(context, this::onExternalSpatialBadgeChanged);
-        for (Settings.Feature module : new Settings.Feature[]{QUALITY, USB, MENU, TOAST, SING, KEEP_LYRICS_CONTROLS}) {
-            if (!config.checked(module)) continue;
-            try {
-                apply(module, config);
-            } catch (Exception | LinkageError failure) {
-                try {
-                    apply(module, config.withSwitch(module, false));
-                } catch (Exception | LinkageError cleanup) {
-                    failure.addSuppressed(cleanup);
-                }
-                errors.put(module, "已保存的设置未能启用，请查看插件日志");
-                runtime.log("无法启动模块 " + module, failure);
-            }
-        }
+        for (Settings.Feature module : new Settings.Feature[]{QUALITY, MENU, TOAST, SING, KEEP_LYRICS_CONTROLS})
+            startSavedModule(module);
         spatialBadgeBridge.start(outbound(spatialBadgeBridge));
         publishSpatial();
     }
+
+    @Override public synchronized void onStart() {
+        if (closed || routeAuthority != null) return;
+        // Observe from the earliest active plugin lifecycle. Pre-start tracks
+        // are unknown and get the platform-idle check and guarded play/write
+        // upon first USB request, never an inferred USB grant.
+        routeAuthority = new AudioRouteAuthority(runtime);
+        try { routeAuthority.install(); }
+        catch (RuntimeException | LinkageError failure) {
+            runtime.log("USB 音轨生命周期监听未就绪", failure);
+        }
+        if (!closed) startSavedModule(USB);
+    }
+
+    private void startSavedModule(Settings.Feature module) {
+        if (closed || !config.checked(module)) return;
+        if (HookGroup.installBlocked(runtime)) {
+            errors.put(module, "Hook 注销未确认，请重启 Apple Music 后检查");
+            return;
+        }
+        try {
+            apply(module, config);
+            errors.remove(module);
+        } catch (Exception | LinkageError failure) {
+            try {
+                if (!closed) apply(module, config.withSwitch(module, false));
+            } catch (Exception | LinkageError cleanup) {
+                if (cleanup != failure) failure.addSuppressed(cleanup);
+            }
+            errors.put(module, "已保存的设置未能启用，请查看插件日志");
+            runtime.log("无法启动模块 " + module, failure);
+        }
+    }
+
+    @Override public void onStop() { close(); }
 
     private void watchNetwork() {
         boolean needed = !closed && config.checked(QUALITY) && externalSpatialBadge.ready;
@@ -120,10 +147,13 @@ public final class QualityPlugin extends AmppPlugin {
         long command = bridge.commands.get();
         StreamSelection sel = selection;
         PlaybackSession.Snapshot snap = sel == null ? null : sel.snapshot();
-        return new SpatialBadgeBridge.AeOutboundState(settings.checked(QUALITY), interactive(settings),
+        MenuIntegration currentMenu = menu;
+        MenuConfig effectiveMenu = currentMenu == null ? null : currentMenu.getConfig();
+        return new SpatialBadgeBridge.AeOutboundState(quality != null,
+                effectiveMenu != null && (effectiveMenu.shortPressMenuEnabled || effectiveMenu.longPressMenuEnabled),
                 snap != null && snap.singStereoOnly, exclusiveActive, notifications != null,
                 snap == null ? 0 : snap.sessionId, snap == null ? null : snap.item,
-                snap != null ? sel.spatialPolicy(snap) : settings.checked(QUALITY) || dolbyCapability.deferSpatialForUsb()
+                snap != null ? sel.spatialPolicy(snap) : quality != null || dolbyCapability.deferSpatialForUsb()
                         ? SpatialBadgeBridge.DEFER : SpatialBadgeBridge.FOLLOW, command);
     }
 
@@ -150,10 +180,15 @@ public final class QualityPlugin extends AmppPlugin {
     }
 
     private void disconnectSelection() {
-        if (spatialSelectionListener != null) spatialSelectionListener.close();
+        PluginRegistration listener = spatialSelectionListener;
+        StreamSelection old = selection;
         spatialSelectionListener = null;
-        if (selection != null) selection.close();
         selection = null;
+        try {
+            if (listener != null) listener.close();
+        } finally {
+            if (old != null) old.close();
+        }
     }
 
     private synchronized void updateUsbRoute(boolean active) {
@@ -181,13 +216,16 @@ public final class QualityPlugin extends AmppPlugin {
 
     private void disconnectUsb() {
         if (usbSubscription != null) {
-            try { usbSubscription.close(); } catch (Exception ignored) {}
+            try { usbSubscription.close(); }
+            catch (Exception | LinkageError failure) { runtime.log("USB 状态订阅注销未确认", failure); }
             usbSubscription = null;
         }
         if (!closed && exclusiveActive) updateUsbRoute(false);
         exclusiveActive = false;
         if (usb != null) usb.close();
+        else if (routeAuthority != null) routeAuthority.close();
         usb = null;
+        routeAuthority = null;
     }
 
     Settings currentSettings() { return config; }
@@ -302,6 +340,7 @@ public final class QualityPlugin extends AmppPlugin {
     synchronized String setSwitch(Settings.Feature feature, boolean checked) {
         if (closed) return "设置页面已关闭";
         if (feature.parent != null && !config.enabled(feature.parent)) return "请先启用上级设置";
+        if (checked && HookGroup.installBlocked(runtime)) return "Hook 注销未确认，请重启 Apple Music 后再启用";
         Settings previous = config;
         Settings next = previous.withSwitch(feature, checked);
         Settings.Feature module = feature;
@@ -315,11 +354,22 @@ public final class QualityPlugin extends AmppPlugin {
         config = next;
         try {
             apply(module, next);
+            if (HookGroup.installBlocked(runtime)) {
+                errors.put(module, "已保存设置；注销未确认，请重启 Apple Music 后检查");
+                return errors.get(module);
+            }
             errors.remove(module);
             if (!checked && (feature == USB || feature == Settings.Feature.USB_EXCLUSIVE)
                     && usb != null && usb.isDraining()) return "已保存，当前音轨停止后退出 USB 独占";
             return saveToast(feature, checked);
         } catch (Exception | LinkageError failure) {
+            if (HookGroup.installBlocked(runtime)) {
+                // Do not try to re-register into an unresolved cleanup scope.
+                // Persist the requested state for a fresh host lifetime.
+                errors.put(module, "已保存设置；注销未确认，请重启 Apple Music 后检查");
+                runtime.log("模块注销未确认", failure);
+                return errors.get(module);
+            }
             config = previous;
             try {
                 apply(module, previous);
@@ -341,6 +391,8 @@ public final class QualityPlugin extends AmppPlugin {
         try {
             store.write(next);
             config = next;
+            StreamSelection current = selection;
+            if (current != null) current.invalidateSelectionPolicy();
             publishSpatial();
             if (menu != null) menu.refresh();
             return "已保存音质设置";
@@ -366,10 +418,13 @@ public final class QualityPlugin extends AmppPlugin {
                 if (menu != null) menu.configure(next, interactive(next) ? selection : null);
                 break;
             case USB:
+                // SDK settings are normally exposed only after activation;
+                // a saved pre-start intent is still just a setting, not a grant.
+                if (routeAuthority == null) break;
                 if (next.checked(USB)) {
                     if (usb == null) {
                         usb = new AudioOutputController(
-                                runtime, new UsbExclusiveConfig.Store(runtime.getDataDirectory()));
+                                runtime, new UsbExclusiveConfig.Store(runtime.getDataDirectory()), routeAuthority);
                         usb.setSpatialRendering(externalSpatialBadge.active);
                         usbSubscription = usb.observeExclusiveStatus(status -> updateUsbRoute(status.active));
                     }
@@ -379,14 +434,9 @@ public final class QualityPlugin extends AmppPlugin {
                     AudioOutputController old = usb;
                     old.apply(next);
                     updateUsbRoute(old.exclusiveStatus().active);
-                    if (!old.whenDrained(() -> {
-                        synchronized (QualityPlugin.this) {
-                            if (usb == old && !config.checked(USB) && !old.isDraining()) {
-                                disconnectUsb();
-                                publishSpatial();
-                            }
-                        }
-                    })) disconnectUsb();
+                    // The coordinator survives a disabled USB master so later
+                    // toggles cannot start a second, blind track lifecycle window.
+                    publishSpatial();
                 }
                 break;
             case TOAST:
@@ -552,25 +602,44 @@ public final class QualityPlugin extends AmppPlugin {
         if (!externalChange && !interactive && !next.checked(KEEP_LYRICS_CONTROLS)) closeLyricsTimer();
     }
 
+    // Each independent feature gets its cleanup attempt, even when another hook registration fails.
+    static Throwable closeSteps(Runnable... steps) {
+        Throwable first = null;
+        for (Runnable step : steps) {
+            try { step.run(); }
+            catch (Throwable failure) {
+                if (first == null) first = failure;
+                else if (first != failure) first.addSuppressed(failure);
+            }
+        }
+        return first;
+    }
+
     private synchronized void close() {
+        if (closed) return;
         closed = true;
-        if (spatialBadgeBridge != null) spatialBadgeBridge.close();
-        spatialBadgeBridge = null;
-        watchNetwork();
+        // AM++ may already have revoked every logical hook before onStop /
+        // context.onClose. We cannot retain that scope. Retire our owned output
+        // first to limit the interval, without pretending to guard future host
+        // calls after scope revocation or bypassing the host's hook cleanup.
+        Throwable failure = closeSteps(
+                this::disconnectUsb,
+                () -> { if (spatialBadgeBridge != null) spatialBadgeBridge.close(); },
+                () -> { spatialBadgeBridge = null; watchNetwork(); },
+                this::closeLyricsTimer,
+                () -> { if (sing != null) sing.close(); },
+                () -> { if (menu != null) menu.close(); },
+                () -> { if (quality != null) quality.close(); },
+                this::disconnectSelection,
+                () -> { if (notifications != null) notifications.close(); },
+                () -> { if (dolbyCapability != null) dolbyCapability.close(); });
         externalSpatialBadge = SpatialBadgeBridge.ExternalSpatialState.INACTIVE;
-        closeLyricsTimer();
-        if (sing != null) sing.close();
-        if (menu != null) menu.close();
-        if (quality != null) quality.close();
-        disconnectSelection();
-        if (notifications != null) notifications.close();
-        disconnectUsb();
-        if (dolbyCapability != null) dolbyCapability.close();
         sing = null;
         menu = null;
         quality = null;
         notifications = null;
         dolbyCapability = null;
+        if (failure != null) runtime.log("模块关闭时部分清理失败", failure);
     }
 
     @Override public PluginSettingsSession createSettings(Context context) {

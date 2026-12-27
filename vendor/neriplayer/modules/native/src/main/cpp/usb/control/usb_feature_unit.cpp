@@ -133,6 +133,79 @@ std::vector<FeatureUnitControl> findPlaybackFeatureUnitControls(
     return controls;
 }
 
+std::vector<FeatureUnitControl> provenPlaybackVolumeControls(
+    const uint8_t* descriptors, size_t length, int uacVersion, int terminalLink, int channelCount
+) {
+    if (!descriptors || terminalLink <= 0 || channelCount <= 0 || channelCount > 8 ||
+        (uacVersion != 1 && uacVersion != 2)) return {};
+    // Do not infer routing through unknown/mixer/selector/processing units.
+    // A simple complete linear route is sufficient; anything else is software volume.
+    std::unordered_set<int> entityIds;
+    std::unordered_map<int, int> featureChannelSlots;
+    int inputChannels = 0;
+    bool inputFound = false;
+    for (size_t offset = 0; offset < length;) {
+        if (length - offset < 3) return {};
+        const auto* d = descriptors + offset;
+        const size_t n = d[0];
+        if (n < 3 || n > length - offset) return {};
+        if (d[1] == kClassSpecificInterface && d[2] != 1) {
+            if (n < 4 || !entityIds.insert(d[3]).second) return {};
+            if ((d[2] == 2 && n < (uacVersion == 2 ? 17u : 12u)) ||
+                (d[2] == 3 && n < (uacVersion == 2 ? 12u : 9u)) ||
+                (d[2] == 6 && n < (uacVersion == 2 ? 10u : 8u))) return {};
+            if (d[2] == 6) {
+                // Feature Unit descriptors have one control slot for master
+                // (channel 0) plus one for each logical channel of the source
+                // cluster, even when an individual channel has no controls.
+                // Reject truncated fields instead of letting the legacy parser
+                // round the slot count down and treat the master as proven.
+                const size_t width = uacVersion == 2 ? 4 : d[5];
+                const size_t payload = n - (uacVersion == 2 ? 6 : 7);
+                if (width == 0 || width > 4 || payload == 0 || payload % width != 0) return {};
+                featureChannelSlots.emplace(d[3], static_cast<int>(payload / width));
+            }
+            if (d[2] == 2 && d[3] == terminalLink) {
+                const size_t channelOffset = uacVersion == 2 ? 8 : 7;
+                if (n <= channelOffset || readLittleEndian(d + 4, 2) != 0x0101) return {};
+                inputFound = true;
+                inputChannels = d[channelOffset];
+            }
+        }
+        offset += n;
+    }
+    if (!inputFound || inputChannels != channelCount) return {};
+    const Topology topology = parseTopology(descriptors, length, uacVersion);
+    if (topology.physicalOutputSources.size() != 1) return {};
+    int source = topology.physicalOutputSources.front();
+    std::unordered_set<int> visited;
+    std::vector<FeatureUnitControl> selected;
+    // Require exactly one usable control unit, and prove it covers every channel.
+    // Prefer master, otherwise each channel 1..N must be independently writable.
+    while (source != terminalLink) {
+        auto unit = topology.featureUnits.find(source);
+        const auto slots = featureChannelSlots.find(source);
+        if (unit == topology.featureUnits.end() || !visited.insert(source).second ||
+            slots == featureChannelSlots.end() || slots->second != channelCount + 1) return {};
+        if (selected.empty()) {
+            std::vector<FeatureUnitControl> volume;
+            for (const auto& control : unit->second.controls)
+                if (control.selector == kFeatureUnitVolumeSelector) volume.push_back(control);
+            auto master = std::find_if(volume.begin(), volume.end(), [](const auto& c) { return c.channel == 0; });
+            if (master != volume.end()) selected = {*master};
+            else if (static_cast<int>(volume.size()) == channelCount) {
+                bool complete = true;
+                for (int ch = 1; ch <= channelCount; ++ch)
+                    complete = complete && std::any_of(volume.begin(), volume.end(),
+                        [ch](const auto& c) { return c.channel == ch; });
+                if (complete) selected = volume;
+            }
+        }
+        source = unit->second.sourceId;
+    }
+    return selected;
+}
+
 int16_t unityVolumeWithinRange(int16_t minimum, int16_t maximum) {
     const int16_t low = std::min(minimum, maximum);
     const int16_t high = std::max(minimum, maximum);

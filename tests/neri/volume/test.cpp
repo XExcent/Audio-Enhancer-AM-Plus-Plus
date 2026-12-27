@@ -8,6 +8,8 @@ namespace neri::usb::exclusive {
     uint8_t makeClassInterfaceRequestType(uint8_t direction) { return direction | 0x21; }
     float hardwareFloorGain(UsbExclusiveHandle*);
     bool restoreHardwareVolume(UsbExclusiveHandle*);
+    bool streamResourcesPending(const UsbExclusiveHandle* h) { return !h->transfer.transfers.empty() || h->transfer.eventThread.joinable(); }
+    bool streamTransfersOutstanding(const UsbExclusiveHandle* h) { return h->transfer.inFlightTransfers.load() != 0; }
 }
 extern "C" int __android_log_print(int, const char*, const char*, ...) { return 0; }
 static int sets, reads, failChannel;
@@ -58,6 +60,9 @@ static void liveControls() {
     h.transfer.inFlightTransfers.store(1);
     assert(!restoreHardwareVolume(&h) && sets == 6);
     h.transfer.inFlightTransfers.store(0);
+    h.transfer.transfers.push_back(nullptr);
+    assert(!restoreHardwareVolume(&h) && sets == 6);
+    h.transfer.transfers.clear();
     failChannel = 0;
     assert(restoreHardwareVolume(&h) && sets == 8 && levels[1] == 0 && levels[2] == 0);
     assert(!state.modified && h.player.focusMuted.load());

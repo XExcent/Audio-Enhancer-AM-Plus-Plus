@@ -8,6 +8,12 @@ import java.util.concurrent.atomic.AtomicReference
 import android.util.Log
 
 internal object UsbExclusiveNativeBridge {
+    const val CLOSE_UNKNOWN = 0
+    const val CLOSE_PENDING = 1
+    const val CLOSE_CONFIRMED = 2
+    const val CLOSE_DETACHED = 3
+    const val CLOSE_FAILED = 4
+    const val CLOSE_UNSAFE = 5
     private const val TAG = "NERI-UsbExclusiveNative"
     private const val BRIDGE_FAILURE_FALLBACK_REPORT =
         "running=false transportFailed=true lastError=jni_bridge_failure"
@@ -369,6 +375,25 @@ internal object UsbExclusiveNativeBridge {
         }
     }
 
+    fun closeVerified(handle: Long): Int {
+        if (handle == 0L || !ensureLoaded()) return CLOSE_UNKNOWN
+        return callNative("nativeCloseVerified", context = { "handle=$handle" }) { nativeCloseVerified(handle) } ?: CLOSE_FAILED
+    }
+
+    fun closeStatus(handle: Long): Int {
+        if (handle == 0L || !ensureLoaded()) return CLOSE_UNKNOWN
+        return callNative("nativeCloseStatus", context = { "handle=$handle" }) { nativeCloseStatus(handle) } ?: CLOSE_FAILED
+    }
+
+    fun closeBarrier(): Int {
+        if (!ensureLoaded()) return CLOSE_FAILED
+        return callNative("nativeCloseBarrier") { nativeCloseBarrier() } ?: CLOSE_FAILED
+    }
+
+    fun forgetClose(handle: Long) {
+        if (handle != 0L && ensureLoaded()) callNative("nativeForgetClose") { nativeForgetClose(handle) }
+    }
+
     fun close(handle: Long) {
         if (handle == 0L || !ensureLoaded()) return
         callNative(
@@ -511,6 +536,11 @@ internal object UsbExclusiveNativeBridge {
 
     @JvmStatic
     private external fun nativeClose(handle: Long)
+
+    @JvmStatic private external fun nativeCloseVerified(handle: Long): Int
+    @JvmStatic private external fun nativeCloseStatus(handle: Long): Int
+    @JvmStatic private external fun nativeForgetClose(handle: Long)
+    @JvmStatic private external fun nativeCloseBarrier(): Int
 
     @JvmStatic
     private external fun nativeRuntimeReport(handle: Long): String

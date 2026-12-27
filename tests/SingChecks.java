@@ -96,6 +96,7 @@ public final class SingChecks {
         testPrimingDeadlines();
         testPrimedOutputWithoutInput();
         testLateInferenceFailureWithoutInput();
+        testFatalPcmAllocatorFailure();
         testLosslessFloatConfigurationExtraction();
         testRuntimeArtifactDigests();
         testRuntimeCache();
@@ -525,9 +526,22 @@ public final class SingChecks {
                 totalVersions++;
                 check(v.getSizeBytes() > 0L, "positive size for " + v.getFileName());
                 check(v.getSha256().length() == 64, "64-hex SHA-256 for " + v.getFileName());
+                check(SingModelCatalog.validResolvedModel(m, v), "supported full ABI " + v.getFileName());
             }
         }
         check(totalVersions == 23, "all 23 upstream model variants have SHA-256 and sizes");
+        check(cat.findModel("uvr_mdxnet_kara_2").getFftSize() == 5120 &&
+            cat.findModel("uvr_mdxnet_kara_2").getNumBins() == 2048 &&
+            cat.findModel("uvr_mdxnet_kara_2").isInstrumental(), "Karaoke2 actual upstream ABI");
+        checkNear(cat.findModel("kim_inst").getCompensation(), 1.02f, 0.0001f, "Kim actual compensation");
+        check(!cat.findModel("uvr_mdxnet_kara").isInstrumental(), "Karaoke1 vocal stem contract");
+        check(cat.findModel("apple_sing").isInstrumental(), "Vi-NNet accompaniment stem contract");
+        String officialAlias = "{\"version\":3,\"models\":[{\"id\":\"uvr_mdxnet_1_9703\",\"networkType\":\"stft\",\"targetStem\":\"vocal\",\"sampleRate\":44100,\"fftSize\":6144,\"numBins\":2048,\"numFrames\":256,\"hopSize\":1024,\"versions\":[{\"file\":\"UVR_MDXNET_1_9703.onnx\",\"precision\":\"fp32\"}]}]}";
+        check(SingModelCatalog.parseCatalogJson(officialAlias, java.util.Collections.emptyMap()).findModel("uvr_mdxnet_1") != null,
+            "official upstream alias and DSP metadata recognized");
+        check(SingModelCatalog.parseCatalogJson(officialAlias.replace("6144", "5120"), java.util.Collections.emptyMap()).getModels().isEmpty(),
+            "known file identity cannot override historical model geometry");
+
         check(cat.findModel("apple_sing") != null, "apple_sing retained per user requirement");
 
         // Test remote catalog v4 + LFS tree parsing
@@ -535,11 +549,21 @@ public final class SingChecks {
         Map<String, kotlin.Pair<Long, String>> lfsMap = SingModelCatalog.parseLfsTreeJson(sampleLfs);
         check(lfsMap.containsKey("demo.onnx") && lfsMap.get("demo.onnx").getFirst() == 1234L, "LFS JSON parsed");
 
-        String sampleCat = "{\"version\":4,\"models\":[{\"id\":\"demo\",\"name\":\"Demo\",\"versions\":[{\"precision\":\"fp16\",\"file\":\"demo.onnx\",\"format\":\"onnx\"}]}]}";
+        String sampleCat = "{\"version\":4,\"models\":[{\"id\":\"demo\",\"name\":\"Demo\",\"fftSize\":6144,\"numBins\":2048,\"sampleRate\":44100,\"blockSize\":0,\"compensation\":1.035,\"isInstrumental\":false,\"isTimeDomain\":false,\"isVrModel\":false,\"keepsBackingVocals\":false,\"versions\":[{\"precision\":\"fp16\",\"file\":\"demo.onnx\",\"format\":\"onnx\"}]}]}";
         SingCatalogSnapshot parsed = SingModelCatalog.parseCatalogJson(sampleCat, lfsMap);
         check(parsed.getVersion() == 4 && parsed.findModel("demo") != null, "remote catalog v4 parsed");
         check(parsed.findVersion("demo", "demo.onnx").getSizeBytes() == 1234L, "remote catalog merges LFS size");
 
+        String badGeometry = sampleCat.replace("\"blockSize\":0", "\"blockSize\":8192");
+        check(SingModelCatalog.parseCatalogJson(badGeometry, lfsMap).getModels().isEmpty(), "reject oversized model geometry");
+        check(!SingModelCatalog.validCatalogReplacement(cat, parsed), "partial catalog cannot replace complete verified catalog");
+        var invalid = new TestBackend(false) {
+            @Override public SingModelSpec getModelSpec() { return new SingModelSpec("bad", "bad", "", "", 0, 0, 1f,
+                false, true, false, false, false, 8192, 44100); }
+        };
+        boolean rejectedGeometry = false;
+        try { new SingSeparationEngine(invalid); } catch (IllegalArgumentException expected) { rejectedGeometry = true; }
+        check(rejectedGeometry, "worker admission rejects oversized time domain geometry");
         // Test integrity checks: MISSING, SIZE_MISMATCH, CORRUPTED, READY
         File tmpDir = Files.createTempDirectory("sing-models-test").toFile();
         try {
@@ -558,7 +582,12 @@ public final class SingChecks {
             check(mgr.checkIntegrity(badSizeVer) == SingModelIntegrity.SIZE_MISMATCH, "size mismatch detected");
             check(mgr.checkIntegrity(badHashVer) == SingModelIntegrity.CORRUPTED, "corrupted SHA-256 detected");
             check(mgr.checkIntegrity(goodVer) == SingModelIntegrity.READY, "valid SHA-256 ready");
+            SingModelVersion noHash = new SingModelVersion("fp16", "test.onnx", "onnx", payload.length, "", "test", "http://invalid");
+            check(mgr.checkIntegrity(noHash) == SingModelIntegrity.CORRUPTED, "missing digest never ready");
+            check(!SingModelCatalog.validFileName("../test.onnx") && !SingModelCatalog.validFileName("/test.onnx"), "path traversal and absolute names rejected");
+            check(SingModelCatalog.parseCatalogJson(sampleCat, java.util.Collections.emptyMap()).getModels().isEmpty(), "catalog without independent digest rejected");
             check(mgr.deleteModel(goodVer) && !target.exists(), "model deletion works");
+            check(mgr.deleteModel(goodVer) && mgr.getModelsDir().list().length == 0, "repeat deletion creates no garbage");
         } finally {
             deleteRecursively(tmpDir);
         }
@@ -850,6 +879,48 @@ public final class SingChecks {
         public void runTimeDomain(float[] input, float[] output, int frames) {
             if (fail) throw new IllegalStateException("synthetic inference failure");
             Arrays.fill(output, 0.125f);
+        }
+    }
+
+    private static void testFatalPcmAllocatorFailure() throws Exception {
+        var start = new CountDownLatch(1);
+        var core = new SingAudioProcessor();
+        int[] notices = {0};
+        core.setOnFallback(() -> { notices[0]++; return kotlin.Unit.INSTANCE; });
+        core.attachBackend(new TestBackend(false) {
+            @Override public void runTimeDomain(float[] in, float[] out, int frames) {
+                try { start.await(10, TimeUnit.SECONDS); } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                Arrays.fill(out, 0.125f);
+            }
+        });
+        try {
+            core.setEnabled(true);
+            Object owner = new Object();
+            var input = ByteBuffer.allocateDirect(20480 * 4);
+            while (input.hasRemaining()) {
+                core.processDirect(input, 44100, 2, PcmOutput.ENCODING_PCM_16BIT, ByteBuffer::allocateDirect, owner);
+            }
+            var engine = core.getBurstEngine();
+            start.countDown();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            while (engine.getAvailableVocalFrames() == 0 && System.nanoTime() < deadline) Thread.sleep(1);
+            check(engine.getAvailableVocalFrames() > 0, "fatal allocator test has primed PCM");
+            boolean failed = false;
+            try {
+                core.pullPending(owner, false, 44100, 2, PcmOutput.ENCODING_PCM_16BIT,
+                    count -> { throw new IllegalArgumentException("synthetic allocator failure"); });
+            } catch (IllegalStateException e) { failed = true; }
+            long generation = core.getFallbackGeneration();
+            check(failed && notices[0] == 1 && !core.isEnabled(), "unrecoverable PCM failure is explicit, not silent passthrough");
+            core.reset();
+            check(core.stillBypassing(generation) && core.isFatalFallback(generation), "host flush preserves pending failure notification");
+            core.setEnabled(true);
+            check(!core.stillBypassing(generation), "user reactivation retires old failure generation");
+        } finally {
+            start.countDown();
+            core.release();
         }
     }
 
@@ -1311,8 +1382,12 @@ public final class SingChecks {
         group.add(() -> order.add(3));
         try { group.close(); throw new AssertionError("lost unregister failure"); }
         catch (IllegalStateException expected) { /* all callbacks still released */ }
-        group.close();
+        // Repeating close used to silently appear clean after a failed callback.
+        // Preserve reverse-order cleanup and assert the authoritative failed receipt instead.
+        try { group.close(); throw new AssertionError("uncertain cleanup was falsely confirmed"); }
+        catch (IllegalStateException expected) { /* restart required, no duplicate closure */ }
         check(order.equals(List.of(3, 2, 1)), "cleanup proceeds past failed registration in reverse order");
+        check(group.closeUnconfirmed(), "failed cleanup remains quarantined across a second close");
     }
 
     private static void testRuntimeCache() throws Exception {
@@ -1320,7 +1395,7 @@ public final class SingChecks {
         var profile = SingDeviceProfile.classify("", "", "", "", "", "", List.of("x86_64"), 4);
         var manager = new SingRuntimeManager(dir, profile);
         var artifact = SingRuntimeManager.Companion.getUPSTREAM_APK_BY_ABI().get("x86_64");
-        File cache = manager.getRuntimeDir();
+        File cache = manager.artifactDir(artifact);
         cache.mkdirs();
         File dsp = new File(cache, "libsing_dsp.so"), mnn = new File(cache, "libMNN.so");
         File marker = new File(cache, artifact.getId()+".sha256");
@@ -1332,6 +1407,10 @@ public final class SingChecks {
                     + "\nlibsing_dsp.so " + SingRuntimeManager.computeDigest(dsp, "SHA-256")
                     + "\nlibMNN.so " + SingRuntimeManager.computeDigest(mnn, "SHA-256"));
             check(manager.isDspInstalled(), "verified cache avoids a second download");
+            File unknown = new File(cache, "libunexpected.so");
+            Files.writeString(unknown.toPath(), "unlisted");
+            check(!manager.isDspInstalled(), "unlisted native library makes runtime unverified");
+            unknown.delete();
             Files.writeString(dsp.toPath(), "bad");
             check(!manager.isDspInstalled(), "same-size corruption requires reinstall");
             check(!manager.isOnnxInstalled() && !manager.isQnnInstalled(), "optional runtimes are independent");
@@ -1339,11 +1418,16 @@ public final class SingChecks {
             check("x86".equals(SingRuntimeManager.resolveSupportedAbi(x86)), "unsupported ABI never falls back to arm64");
         } finally {
             manager.close();
-            dsp.delete(); mnn.delete(); marker.delete(); cache.delete(); cache.getParentFile().delete(); dir.delete();
+            deleteRecursively(dir);
         }
     }
 
     private static void testRuntimeArtifactDigests() {
+        String qnnKey = SingBackendFactory.qnnCacheIdentity("a", "r", "v75", "strict", "fp16", false, 2, true);
+        check(!qnnKey.equals(SingBackendFactory.qnnCacheIdentity("b", "r", "v75", "strict", "fp16", false, 2, true)),
+            "QNN cache misses on changed model bytes");
+        check(!qnnKey.equals(SingBackendFactory.qnnCacheIdentity("a", "r2", "v75", "strict", "fp16", false, 2, true)),
+            "QNN cache misses on changed runtime bundle");
         List<SingRuntimeManager.RemoteArtifact> artifacts = new ArrayList<>();
         artifacts.addAll(SingRuntimeManager.Companion.getUPSTREAM_APK_BY_ABI().values());
         artifacts.add(SingRuntimeManager.Companion.getORT_QNN_AAR());

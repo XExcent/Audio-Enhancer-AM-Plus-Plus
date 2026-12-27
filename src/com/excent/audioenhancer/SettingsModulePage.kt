@@ -451,12 +451,12 @@ internal fun QualityModulePage(
 private fun UsbVolumeSlider(plugin: QualityPlugin, volume: UsbVolume.View?, enabled: Boolean) {
     val max = volume?.max ?: 100
     val note = when {
-        volume == null -> "USB 独占播放时可调节"
-        !volume.following -> if (volume.muted) "未与系统联动 · 已静音，拖动仅调节 USB"
-            else "未与系统联动 · 仅调节当前 USB 设备"
+        volume == null -> "新连接从最低非零档开始；设备切换期间请留意音量"
+        !volume.following -> if (volume.muted) "系统未联动 · 已静音，可拖动滑条明确解除"
+            else "系统未联动 · 滑条仅调节 USB（独立刻度）"
         else -> {
-            val state = if (volume.verified) "已与系统联动" else "跟随系统媒体音量"
-            "$state（${volume.target}）· 拖动会更改该输出的系统媒体音量"
+            val state = if (volume.verified) "系统音量联动" else "相对联动，系统刻度可不同"
+            "$state（${volume.target}）· 新连接从最低非零档开始；设备切换期间请留意音量"
         }
     }
     key(volume?.token) {

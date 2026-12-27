@@ -564,7 +564,7 @@ internal fun MenuAnchoredOverlayContent(
                                             .background(palette.dividerColor),
                                     )
                                 }
-                                val rowEnabled = candidate.available && state.snapshot.canSwitchTrack
+                                val rowEnabled = state.visible && candidate.available && state.snapshot.canSwitchTrack
                                 val isHighlighted = if (isQuickCompact) {
                                     QuickMenuHighlightPolicy.isRowHighlighted(
                                         rowId = candidate.id,

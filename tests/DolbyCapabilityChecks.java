@@ -640,6 +640,7 @@ public final class DolbyCapabilityChecks {
                     || name.equals("com.excent.audioenhancer.NativeQualityPage")
                     || name.startsWith("com.excent.audioenhancer.NativeQualityPage$")
                     || name.equals("com.excent.audioenhancer.HookGroup")
+                    || name.startsWith("com.excent.audioenhancer.HookGroup$")
                     || name.startsWith("dev.amenhancer.plugin.api.")) {
                 String path = name.replace('.', '/') + ".class";
                 try (java.io.InputStream in = getParent().getResourceAsStream(path)) {

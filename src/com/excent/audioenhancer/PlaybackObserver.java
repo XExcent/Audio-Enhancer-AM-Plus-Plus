@@ -44,19 +44,21 @@ final class PlaybackObserver implements AutoCloseable {
     private final PluginContext runtime;
     private final String logPrefix;
     private final Listener listener;
-    private final HookGroup hooks = new HookGroup();
+    private final HookGroup hooks;
     private final Map<Object, PlayerState> states = Collections.synchronizedMap(new WeakHashMap<>());
     final AudioFormatUtil.AudioCodecs codecs;
     private volatile boolean closed;
 
     PlaybackObserver(PluginContext runtime, String logPrefix, Listener listener) {
         this.runtime = runtime;
+        hooks = new HookGroup(runtime);
         this.logPrefix = logPrefix;
         this.listener = listener;
         this.codecs = AudioFormatUtil.AudioCodecs.load(runtime.getHostClassLoader());
     }
 
     void install() throws Exception {
+        hooks.requireInstallAllowed();
         ClassLoader loader = runtime.getHostClassLoader();
         Class<?> player = Class.forName("com.apple.android.music.playback.player.ExoMediaPlayer", false, loader);
         Class<?> format = Class.forName("com.google.android.exoplayer2.Format", false, loader);

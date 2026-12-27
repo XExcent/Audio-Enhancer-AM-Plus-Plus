@@ -25,6 +25,7 @@ using neri::usb::control::FeatureUnitVolume;
 // 部分 DAC 不支持某些请求会直接 STALL，超时放短避免拖慢打开
 constexpr unsigned int kFeatureUnitTimeoutMs = 300;
 constexpr uint8_t kAudioControlSubclass = 0x01;
+constexpr uint8_t kAudioStreamingSubclass = 0x02;
 constexpr uint8_t kSetCur = 0x01;
 constexpr uint8_t kUac1GetCur = 0x81;
 constexpr uint8_t kUac1GetMin = 0x82;
@@ -62,6 +63,35 @@ std::vector<uint8_t> audioControlDescriptors(libusb_device_handle* devh, int int
     }
     libusb_free_config_descriptor(config);
     return descriptors;
+}
+
+int streamingTerminalLink(UsbExclusiveHandle* handle) {
+    libusb_config_descriptor* config = nullptr;
+    if (libusb_get_active_config_descriptor(libusb_get_device(handle->device.devh), &config) != LIBUSB_SUCCESS || !config)
+        return 0;
+    int terminal = 0;
+    for (int i=0; i<config->bNumInterfaces; ++i) {
+        const auto& iface = config->interface[i];
+        for (int j=0; j<iface.num_altsetting; ++j) {
+            const auto& alt = iface.altsetting[j];
+            if (alt.bInterfaceNumber != handle->device.audioStreamingInterface ||
+                alt.bAlternateSetting != handle->device.alternateSetting ||
+                alt.bInterfaceClass != LIBUSB_CLASS_AUDIO || alt.bInterfaceSubClass != kAudioStreamingSubclass) continue;
+            for (int off=0; alt.extra && off+3<=alt.extra_length;) {
+                const auto* d = alt.extra+off;
+                const int n = d[0];
+                if (n<3 || n>alt.extra_length-off) { terminal=0; break; }
+                // AS_GENERAL bTerminalLink, UAC1/UAC2.
+                if (d[1]==0x24 && d[2]==1) {
+                    if (n<4 || terminal!=0) { terminal=0; break; }
+                    terminal=d[3];
+                }
+                off+=n;
+            }
+        }
+    }
+    libusb_free_config_descriptor(config);
+    return terminal;
 }
 
 int controlRequest(
@@ -178,8 +208,9 @@ void applyBitPerfectFeatureUnits(UsbExclusiveHandle* handle) {
         return;
     }
     const std::vector<uint8_t> descriptors = audioControlDescriptors(handle->device.devh, state.interfaceNumber);
-    const auto controls = neri::usb::control::findPlaybackFeatureUnitControls(
-        descriptors.data(), descriptors.size(), handle->device.uacVersion
+    const auto controls = neri::usb::control::provenPlaybackVolumeControls(
+        descriptors.data(), descriptors.size(), handle->device.uacVersion,
+        streamingTerminalLink(handle), handle->device.channelCount
     );
     std::vector<FeatureUnitVolume> volumes;
     for (const auto& control : controls) {
@@ -196,6 +227,7 @@ void applyBitPerfectFeatureUnits(UsbExclusiveHandle* handle) {
         });
         if (static_cast<size_t>(declared) != state.hardwareVolume.size()) state.hardwareVolume.clear();
     }
+    if (state.hardwareVolume.size() != controls.size()) state.hardwareVolume.clear();
     for (const auto& volume : state.hardwareVolume) {
         int16_t original = 0;
         if (!readVolume(handle, volume.control, &original)) {
@@ -262,7 +294,8 @@ bool setHardwareVolumeFraction(UsbExclusiveHandle* handle, float fraction) {
 bool restoreHardwareVolume(UsbExclusiveHandle* handle) {
     UsbFeatureUnitState& state = handle->featureUnits;
     std::lock_guard<std::mutex> guard(state.lock);
-    if (handle->transfer.running.load() || handle->transfer.inFlightTransfers.load() != 0) return false;
+    if (handle->transfer.running.load() || handle->transfer.inFlightTransfers.load() != 0 ||
+        streamResourcesPending(handle) || streamTransfersOutstanding(handle)) return false;
     return restoreVolumeLocked(handle);
 }
 
@@ -289,12 +322,13 @@ bool hasHardwareVolume(UsbExclusiveHandle* handle) {
     return state.active && !state.hardwareVolume.empty();
 }
 
-void releaseFeatureUnits(UsbExclusiveHandle* handle, bool restoreDevice) {
-    if (handle == nullptr) return;
+bool releaseFeatureUnits(UsbExclusiveHandle* handle, bool restoreDevice) {
+    if (handle == nullptr) return false;
     UsbFeatureUnitState& state = handle->featureUnits;
     std::lock_guard<std::mutex> guard(state.lock);
-    if (restoreDevice) restoreVolumeLocked(handle);
+    const bool restored = !restoreDevice || restoreVolumeLocked(handle);
     resetFeatureUnitStateLocked(&state);
+    return restored;
 }
 
 } // namespace neri::usb::exclusive
@@ -311,7 +345,9 @@ Java_moe_ouom_neriplayer_core_player_usb_transport_UsbExclusiveNativeBridge_nati
 ) {
     static_cast<void>(env);
     const auto holder = acquireHandle(handleValue);
-    if (holder == nullptr || holder->recovery.closing.load() || !holder->recovery.deviceOnline.load()) {
+    if (holder == nullptr) return JNI_FALSE;
+    std::lock_guard<std::mutex> apiGuard(holder->apiLock);
+    if (holder->recovery.closing.load() || !holder->recovery.deviceOnline.load()) {
         return JNI_FALSE;
     }
     return neri::usb::exclusive::setHardwareVolumeFraction(holder.get(), static_cast<float>(fraction)) ? JNI_TRUE : JNI_FALSE;
@@ -337,7 +373,9 @@ Java_moe_ouom_neriplayer_core_player_usb_transport_UsbExclusiveNativeBridge_nati
     JNIEnv*, jclass, jlong handleValue
 ) {
     const auto holder = acquireHandle(handleValue);
-    if (holder == nullptr || holder->recovery.closing.load() || !holder->recovery.deviceOnline.load()) {
+    if (holder == nullptr) return JNI_FALSE;
+    std::lock_guard<std::mutex> apiGuard(holder->apiLock);
+    if (holder->recovery.closing.load() || !holder->recovery.deviceOnline.load()) {
         return JNI_FALSE;
     }
     return neri::usb::exclusive::restoreHardwareVolume(holder.get()) ? JNI_TRUE : JNI_FALSE;

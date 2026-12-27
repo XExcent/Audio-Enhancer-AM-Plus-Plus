@@ -180,6 +180,9 @@ struct UsbFeatureUnitState {
 };
 
 struct UsbExclusiveHandle {
+    int64_t closeToken = 0;
+    std::atomic<int> closeResult {0};
+    bool releaseError = false;
     std::mutex apiLock;
     UsbDeviceState device;
     UsbFeatureUnitState featureUnits;

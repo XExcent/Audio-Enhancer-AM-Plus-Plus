@@ -68,16 +68,14 @@ final class QualityTakeover implements AutoCloseable {
 
     @Override public void close() {
         active = false;
-        if (nativePage != null) {
-            nativePage.close();
-            nativePage = null;
-        }
-        if (downloads != null) {
-            downloads.close();
-            downloads = null;
-        }
-        if (ownsDolbyCapability && dolbyCapability != null) {
-            dolbyCapability.close();
-        }
+        NativeQualityPage page = nativePage;
+        DownloadPolicy dl = downloads;
+        nativePage = null;
+        downloads = null;
+        Throwable failure = QualityPlugin.closeSteps(
+                () -> { if (page != null) page.close(); },
+                () -> { if (dl != null) dl.close(); },
+                () -> { if (ownsDolbyCapability) dolbyCapability.close(); });
+        if (failure != null) runtime.log("音质接管关闭时部分清理失败", failure);
     }
 }

@@ -262,20 +262,17 @@ final class PlaybackSession {
         final boolean excludeAtmos;
         final Mode singPreferredStereo;
 
-        SelectionPlan(boolean activeSession, long sessionId, long reloadToken,
-                      ControlMode decision, Mode manualTarget) {
-            this(activeSession, sessionId, reloadToken, decision, manualTarget, false, null);
-        }
+        final long configurationEpoch;
+        final long queueId, windowSeq, windowAtPlan;
 
         SelectionPlan(boolean activeSession, long sessionId, long reloadToken,
                       ControlMode decision, Mode manualTarget,
-                      boolean excludeAtmos, Mode singPreferredStereo) {
-            this(activeSession, sessionId, reloadToken, decision, manualTarget, excludeAtmos, singPreferredStereo, 0);
-        }
-
-        SelectionPlan(boolean activeSession, long sessionId, long reloadToken,
-                      ControlMode decision, Mode manualTarget,
-                      boolean excludeAtmos, Mode singPreferredStereo, int manualRateHz) {
+                      boolean excludeAtmos, Mode singPreferredStereo, int manualRateHz,
+                      long configurationEpoch, long queueId, long windowSeq, long windowAtPlan) {
+            this.configurationEpoch = configurationEpoch;
+            this.queueId = queueId;
+            this.windowSeq = windowSeq;
+            this.windowAtPlan = windowAtPlan;
             this.manualRateHz = manualRateHz;
             this.activeSession = activeSession;
             this.sessionId = sessionId;
@@ -368,11 +365,13 @@ final class PlaybackSession {
         final boolean automaticApplied;
         final Mode automaticMode;
         final FormatInfo selectedFormat;
+        final long configurationEpoch;
 
         PreparedPeriod(PeriodKey key, Item item, List<Mode> availableModes,
                        Map<Mode, FormatInfo> candidateFormats, Map<Mode, List<FormatInfo>> rateFormats,
                        ControlMode controlMode,
-                       boolean automaticApplied, Mode automaticMode, FormatInfo selectedFormat) {
+                       boolean automaticApplied, Mode automaticMode, FormatInfo selectedFormat, long configurationEpoch) {
+            this.configurationEpoch = configurationEpoch;
             this.key = key;
             this.item = item;
             this.availableModes = availableModes;
@@ -409,6 +408,7 @@ final class PlaybackSession {
     private void changeSingLocked(boolean enable) {
         if (singStereoOnly == enable) return;
         singStereoOnly = enable;
+        decisionGeneration++;
         commands.incrementAndGet();
         spatialPending = manualSpatial && !enable;
     }
@@ -499,6 +499,11 @@ final class PlaybackSession {
 
     private long sessionSequence = 0L;
     private long revision = 0L;
+    private long configurationEpoch;
+    // A definitions/renderer mutation is not undone merely by discarding its UI snapshot.
+    private final LinkedHashSet<PeriodKey> staleHostPeriods = new LinkedHashSet<>();
+    private long correctionSession = NO_SESSION, correctionEpoch = -1L;
+    private long decisionGeneration;
     private long reloadTokenSequence = 0L;
 
     private long sessionId = NO_SESSION;
@@ -539,6 +544,7 @@ final class PlaybackSession {
             boolean changed = this.active != active
                     || this.automaticEnabled != automatic
                     || this.interactiveEnabled != interactive;
+            if (changed) invalidateSelectionPolicyLocked();
             this.active = active;
             this.automaticEnabled = automatic;
             this.interactiveEnabled = interactive;
@@ -553,6 +559,7 @@ final class PlaybackSession {
                 singTargetStereoMode = null;
                 preSingOverride = null;
                 preparedPeriods.clear();
+                staleHostPeriods.clear();
                 recentFormats.clear();
                 hostSwitchAvailable = false;
                 hostSwitchUnavailableReason = "音质切换未开启";
@@ -566,7 +573,7 @@ final class PlaybackSession {
                 manualRateHz = 0;
                 switching = false;
                 awaitingReloadSelection = false;
-                activeReloadToken++;
+                activeReloadToken = ++reloadTokenSequence;
                 changed = true;
             }
             if (!automatic && controlMode == ControlMode.AUTOMATIC) {
@@ -582,6 +589,118 @@ final class PlaybackSession {
         if (notify != null) dispatch(notify);
     }
 
+    boolean isSelectionPolicyCurrent(SelectionPlan plan) {
+        synchronized (lock) { return isSelectionPolicyCurrentLocked(plan); }
+    }
+
+    private boolean isSelectionPolicyCurrentLocked(SelectionPlan plan) {
+        if (!active || plan == null || plan.configurationEpoch != configurationEpoch
+                || plan.excludeAtmos != singStereoOnly) return false;
+        if (!plan.activeSession) {
+            // A preloaded period may become current while its definition is still being built.
+            return plan.queueId != activeQueueId || plan.windowSeq != activeWindowSeq;
+        }
+        return plan.sessionId == sessionId && plan.reloadToken == activeReloadToken
+                && plan.queueId == activeQueueId
+                && (plan.windowAtPlan == activeWindowSeq || plan.windowSeq == activeWindowSeq);
+    }
+
+    @FunctionalInterface interface CommitMutation { void apply() throws Exception; }
+
+    // Serialize just the publication of a Hook return value/field, not host selection or prepare.
+    boolean commitSelectionMutation(SelectionPlan plan, CommitMutation mutation) throws Exception {
+        synchronized (lock) {
+            if (!isSelectionPolicyCurrentLocked(plan)) return false;
+            mutation.apply();
+            return true;
+        }
+    }
+
+    void noteStaleHostMutation(SelectionPlan plan, long queueId, long windowSeq) {
+        synchronized (lock) {
+            if (!active || plan == null || queueId < 0 || isSelectionPolicyCurrentLocked(plan)) return;
+            if (plan.activeSession && (plan.sessionId != sessionId || queueId != activeQueueId
+                    || (windowSeq != activeWindowSeq && plan.windowAtPlan != activeWindowSeq))) return;
+            // A canceled explicit reload may have created a new window not yet published
+            // to the session. Correct only the same active period it was created to replace.
+            markStalePeriodLocked(new PeriodKey(queueId, plan.activeSession ? activeWindowSeq : windowSeq));
+        }
+    }
+
+    private void markStalePeriodLocked(PeriodKey key) {
+        staleHostPeriods.add(key);
+        while (staleHostPeriods.size() > MAX_PREPARED_PERIODS)
+            staleHostPeriods.remove(staleHostPeriods.iterator().next());
+    }
+
+    boolean hasStaleActivePolicy() {
+        synchronized (lock) {
+            return active && staleHostPeriods.contains(new PeriodKey(activeQueueId, activeWindowSeq))
+                    && (correctionSession != sessionId || correctionEpoch != decisionGeneration)
+                    && !awaitingReloadSelection && !switching && hostSwitchAvailable
+                    && !singStereoOnly && !manualSpatial && !spatialPending;
+        }
+    }
+
+    /** Claim at most one correction per active session/config epoch; legitimate user reloads win. */
+    ReloadRequest requestPolicyCorrection(long expectedSession, long queueId) {
+        Snapshot next;
+        ReloadRequest req;
+        synchronized (lock) {
+            PeriodKey key = new PeriodKey(activeQueueId, activeWindowSeq);
+            if (!active || sessionId != expectedSession || activeQueueId != queueId || !hostSwitchAvailable
+                    || currentItem == null || !currentItem.isStreamingAutoEligible() || singStereoOnly
+                    || manualSpatial || spatialPending || awaitingReloadSelection || switching
+                    || !staleHostPeriods.contains(key)
+                    || (correctionSession == sessionId && correctionEpoch == decisionGeneration)) return null;
+            staleHostPeriods.remove(key);
+            correctionSession = sessionId;
+            correctionEpoch = decisionGeneration;
+            OverrideSnapshot rollback = currentOverrideLocked();
+            pendingRollback = rollback;
+            activeReloadToken = ++reloadTokenSequence;
+            switching = awaitingReloadSelection = true;
+            revision++;
+            next = buildSnapshotLocked();
+            req = new ReloadRequest(sessionId, activeReloadToken, activeQueueId, true,
+                    new SwitchResult(SwitchResult.Status.APPLIED, sessionId, next, "正在重新应用音质策略"), rollback);
+        }
+        dispatch(next);
+        return req;
+    }
+
+    void invalidateSelectionPolicy() {
+        Snapshot notify;
+        synchronized (lock) {
+            invalidateSelectionPolicyLocked();
+            revision++;
+            notify = buildSnapshotLocked();
+        }
+        dispatch(notify);
+    }
+
+    private void invalidateSelectionPolicyLocked() {
+        configurationEpoch++;
+        decisionGeneration++;
+        if (!awaitingReloadSelection) return;
+        // An old posted reload must not leave the UI permanently switching when
+        // its selection pass is discarded. Revert the unconfirmed host override,
+        // but retain independent Sing/companion guard state and actual-format evidence.
+        if (pendingRollback != null) {
+            overrideState = pendingRollback.override;
+            manualMode = pendingRollback.manualMode;
+            manualRateHz = pendingRollback.manualRateHz;
+            controlMode = pendingRollback.controlMode;
+            automaticApplied = pendingRollback.automaticApplied;
+            automaticMode = pendingRollback.automaticMode;
+        }
+        switching = false;
+        awaitingReloadSelection = false;
+        pendingRollback = null;
+        activeReloadToken = ++reloadTokenSequence;
+        singReloadToken = -1L;
+    }
+
     void setHostSwitchAvailability(boolean available, String reason) {
         Snapshot notify = null;
         synchronized (lock) {
@@ -594,6 +713,22 @@ final class PlaybackSession {
             }
         }
         if (notify != null) dispatch(notify);
+    }
+
+    boolean isReloadIdentityCurrent(ReloadRequest req) {
+        synchronized (lock) {
+            return active && req != null && req.sessionId == sessionId && req.reloadToken == activeReloadToken
+                    && req.queueId == activeQueueId;
+        }
+    }
+
+    void noteStaleReloadMutation(ReloadRequest req) {
+        synchronized (lock) {
+            if (!active || req == null || req.sessionId != sessionId || req.queueId != activeQueueId
+                    || req.reloadToken == activeReloadToken) return;
+            PeriodKey key = new PeriodKey(activeQueueId, activeWindowSeq);
+            markStalePeriodLocked(key);
+        }
     }
 
     void setSelectionRecord(String record) {
@@ -682,21 +817,21 @@ final class PlaybackSession {
             if (isActive) {
                 if (overrideState == ControlMode.MANUAL && manualMode != null) {
                     return new SelectionPlan(true, sessionId, activeReloadToken,
-                            ControlMode.MANUAL, manualMode, excludeAtmos, singStereo, manualRateHz);
+                            ControlMode.MANUAL, manualMode, excludeAtmos, singStereo, manualRateHz, configurationEpoch, queueId, windowSeq, activeWindowSeq);
                 }
                 if (overrideState == ControlMode.NATIVE_BYPASS) {
                     return new SelectionPlan(true, sessionId, activeReloadToken,
-                            ControlMode.NATIVE_BYPASS, null, excludeAtmos, singStereo);
+                            ControlMode.NATIVE_BYPASS, null, excludeAtmos, singStereo, 0, configurationEpoch, queueId, windowSeq, activeWindowSeq);
                 }
             }
             if (automaticEnabled && item != null && item.isStreamingAutoEligible()) {
                 return new SelectionPlan(isActive, isActive ? sessionId : NO_SESSION,
                         isActive ? activeReloadToken : 0L, ControlMode.AUTOMATIC, null,
-                        excludeAtmos, singStereo);
+                        excludeAtmos, singStereo, 0, configurationEpoch, queueId, windowSeq, activeWindowSeq);
             }
             return new SelectionPlan(isActive, isActive ? sessionId : NO_SESSION,
                     isActive ? activeReloadToken : 0L, ControlMode.NATIVE, null,
-                    excludeAtmos, singStereo);
+                    excludeAtmos, singStereo, 0, configurationEpoch, queueId, windowSeq, activeWindowSeq);
         }
     }
 
@@ -722,6 +857,8 @@ final class PlaybackSession {
         Snapshot notify = null;
         boolean matchesActive;
         synchronized (lock) {
+            // A stale policy pass must not overwrite either active or preloaded decisions.
+            if (!isSelectionPolicyCurrentLocked(plan)) return false;
             // Do not let late reloads replace the active choices or the cached period for a repeat.
             matchesActive = plan != null && plan.activeSession && plan.sessionId == this.sessionId
                     && queueId == this.activeQueueId && plan.reloadToken == this.activeReloadToken;
@@ -736,8 +873,9 @@ final class PlaybackSession {
             }
             Map<Mode, List<FormatInfo>> cleanRates = Collections.unmodifiableMap(rates);
             PeriodKey key = new PeriodKey(queueId, windowSeq);
+            staleHostPeriods.remove(key);
             PreparedPeriod prepared = new PreparedPeriod(key, item, cleanModes, cleanFormats, cleanRates,
-                    effectiveControl, effectiveAutomatic, effectiveAutomaticMode, chosenFormat);
+                    effectiveControl, effectiveAutomatic, effectiveAutomaticMode, chosenFormat, configurationEpoch);
             putPreparedLocked(prepared);
 
             if (matchesActive) {
@@ -915,6 +1053,7 @@ final class PlaybackSession {
             // Bump sessionId and clear override & active binding so re-tapping the same song starts fresh.
             resetSessionLocked(true);
             preparedPeriods.clear();
+            staleHostPeriods.clear();
             recentFormats.clear();
             revision++;
             notify = buildSnapshotLocked();
@@ -932,6 +1071,7 @@ final class PlaybackSession {
                 resetSessionLocked(true);
                 if (released) {
                     preparedPeriods.clear();
+                staleHostPeriods.clear();
                     recentFormats.clear();
                     hostSwitchAvailable = false;
                     hostSwitchUnavailableReason = "播放器已释放";
@@ -968,6 +1108,7 @@ final class PlaybackSession {
             if (!active || sessionId != expectedSessionId || !hostSwitchAvailable || activeQueueId < 0
                     || currentItem == null || !currentItem.isStreamingAutoEligible() || singStereoOnly
                     || awaitingReloadSelection || switching || spatialPending) return null;
+            decisionGeneration++;
             OverrideSnapshot rollback = currentOverrideLocked();
             if (!nativePath && manualMode == Mode.ATMOS) {
                 overrideState = controlMode = ControlMode.NATIVE;
@@ -1030,6 +1171,7 @@ final class PlaybackSession {
                         new SwitchResult(SwitchResult.Status.NO_OP, sessionId, snap, "当前已使用此音质"), null);
             }
 
+            decisionGeneration++;
             OverrideSnapshot rollback = captureOverrideLocked();
             clearSpatialLocked();
             if (mode != Mode.ATMOS) spatialExitCommand = commands.incrementAndGet();
@@ -1040,6 +1182,8 @@ final class PlaybackSession {
             // Make the first explicit rate request a fixed selection, even when the badge matches.
             boolean firstPin = !leavingSpatial && rateHz > 0 && manualRateHz != rateHz;
             if (alreadyPlaying && !resetToDefault && !firstPin) {
+                // Even a no-reload pin supersedes in-flight auto decisions.
+                activeReloadToken = ++reloadTokenSequence;
                 // Already playing the exact candidate: pin manual override atomically without audio glitch.
                 overrideState = ControlMode.MANUAL;
                 manualMode = mode;
@@ -1109,6 +1253,7 @@ final class PlaybackSession {
                         new SwitchResult(SwitchResult.Status.NO_OP, sessionId, snap, "当前已使用默认音质"), null);
             }
 
+            decisionGeneration++;
             OverrideSnapshot rollback = captureOverrideLocked();
             clearSpatialLocked();
             spatialExitCommand = commands.incrementAndGet();
@@ -1308,6 +1453,29 @@ final class PlaybackSession {
     /**
      * Rolls back an accepted reload request if dispatching or executing on the host player failed.
      */
+    boolean expireHostReload(ReloadRequest req) {
+        Snapshot notify;
+        synchronized (lock) {
+            if (req == null || !isReloadCurrent(req.sessionId, req.reloadToken, req.queueId)) return false;
+            awaitingReloadSelection = false;
+            switching = false;
+            pendingRollback = null;
+            activeReloadToken = ++reloadTokenSequence;
+            singReloadToken = -1L;
+            controlMode = ControlMode.NATIVE;
+            overrideState = ControlMode.NATIVE;
+            manualMode = null;
+            manualRateHz = 0;
+            automaticApplied = false;
+            automaticMode = null;
+            lastSelectionRecord = "宿主未确认音轨切换，保留实际播放状态";
+            revision++;
+            notify = buildSnapshotLocked();
+        }
+        dispatch(notify);
+        return true;
+    }
+
     SwitchResult failReload(ReloadRequest req, String reason) {
         return failReload(req, reason, true);
     }
@@ -1439,9 +1607,13 @@ final class PlaybackSession {
         this.availableModes = prepared.availableModes;
         this.candidateFormats = prepared.candidateFormats;
         this.rateFormats = prepared.rateFormats;
-        this.controlMode = prepared.controlMode;
-        this.automaticApplied = prepared.automaticApplied;
-        this.automaticMode = prepared.automaticApplied ? prepared.automaticMode : null;
+        boolean currentPolicy = prepared.configurationEpoch == configurationEpoch;
+        if (!currentPolicy && prepared.automaticApplied) {
+            markStalePeriodLocked(prepared.key);
+        }
+        this.controlMode = currentPolicy ? prepared.controlMode : ControlMode.NATIVE;
+        this.automaticApplied = currentPolicy && prepared.automaticApplied && automaticEnabled;
+        this.automaticMode = this.automaticApplied ? prepared.automaticMode : null;
         this.selectedFormat = prepared.selectedFormat;
         if (this.singStereoOnly && prepared.availableModes.contains(Mode.ATMOS)
                 && prepared.selectedFormat != null && !prepared.selectedFormat.isDolby()) {

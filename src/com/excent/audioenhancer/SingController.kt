@@ -152,7 +152,9 @@ internal class SingController(
             val generation = audioProcessor.fallbackGeneration
             mainHandler.post {
                 if (!closed && separationActive && audioProcessor.stillBypassing(generation)) {
-                    lastError = "人声分离推理失败或超时，已关闭麦克风并恢复原声。"
+                    lastError = if (audioProcessor.isFatalFallback(generation))
+                        "人声分离音频处理失败，已停止该播放流并关闭麦克风，请重试。"
+                    else "人声分离推理失败或超时，已关闭麦克风并恢复原声。"
                     deactivateSeparationInternal(lastError, restoreSelection = true)
                     pipelineHooks?.notifyHostSeparationState(false)
                     showToast(lastError)
@@ -250,6 +252,7 @@ internal class SingController(
                 reason = "当前曲目仅提供杜比全景声且无立体声备用轨，已自动停止人声分离",
                 restoreSelection = true
             )
+            pipelineHooks?.notifyHostSeparationState(false)
             return
         }
         if (wasDolby != nowDolby) {
@@ -565,6 +568,7 @@ internal class SingController(
         setStemVolumes(mapped.vocalGain, mapped.accompanimentGain)
     }
 
+    @Synchronized
     fun selectModel(modelId: String, versionFile: String = ""): String {
         val cat = modelManager.catalog()
         val entry = cat.findModel(modelId) ?: return "未找到模型：$modelId"
@@ -630,7 +634,8 @@ internal class SingController(
                         warmUpIfConfigured()
                     } else {
                         lastMessage = "${model.name} (${version.precision.uppercase()}) 下载并校验完成"
-                        if (autoSelect) {
+                        if (autoSelect && config.selectedModelId == cfg.selectedModelId &&
+                            config.selectedVersionFile == cfg.selectedVersionFile) {
                             val next = config.copy(selectedModelId = model.id, selectedVersionFile = version.fileName).sanitized()
                             config = next
                             persistQuietly(next)
@@ -690,6 +695,7 @@ internal class SingController(
         return lastMessage
     }
 
+    @Synchronized
     fun checkCatalogUpdatesAsync() {
         if (closed || isCheckingCatalog) return
         isCheckingCatalog = true
@@ -697,6 +703,7 @@ internal class SingController(
         publishState()
         downloadExecutor.execute {
             try {
+                val previousCatalog = modelManager.catalog()
                 val res = modelManager.refreshCatalog(shutdown)
                 if (closed) return@execute
                 isCheckingCatalog = false
@@ -708,6 +715,11 @@ internal class SingController(
                         config = next
                         persistQuietly(next)
                     }
+                    val oldSelected = resolveConfiguredVersion(config, previousCatalog)
+                    val newSelected = resolveConfiguredVersion(config)
+                    fun identity(pair: Pair<SingModelEntry, SingModelVersion>?) =
+                        pair?.let { it.first.toModelSpec(it.second) to it.second }
+                    if (identity(oldSelected) != identity(newSelected) && runtimeReady) scheduleBackendInit()
                 }
                 publishState()
             } catch (t: Throwable) {
@@ -803,12 +815,10 @@ internal class SingController(
                 try {
                     synchronized(this) {
                         if (closed || gen != initGeneration.get()) return@execute
-                        val previous = currentBackend
                         audioProcessor.attachBackend(backend)
                         currentBackend = backend
                         loadedModel = SingLoadedModel(entry, version)
                         attached = true
-                        if (previous !== backend) runCatching { previous?.close() }
                         engineLoading = false
                         lastError = ""
                         lastMessage = "已加载 ${entry.name}（${version.shortDisplayTitle}）"
@@ -835,8 +845,7 @@ internal class SingController(
         }
     }
 
-    private fun resolveConfiguredVersion(cfg: SingConfig): Pair<SingModelEntry, SingModelVersion>? {
-        val cat = modelManager.catalog()
+    private fun resolveConfiguredVersion(cfg: SingConfig, cat: SingCatalogSnapshot = modelManager.catalog()): Pair<SingModelEntry, SingModelVersion>? {
         if (cfg.selectedModelId.isBlank()) return null
         val entry = cat.findModel(cfg.selectedModelId) ?: return null
         val ver = if (cfg.selectedVersionFile.isNotBlank()) {
@@ -844,7 +853,7 @@ internal class SingController(
         } else {
             null
         } ?: SingModelCatalog.selectRecommendedVersion(entry, deviceProfile, cfg.hardwareTarget)
-        return entry to ver
+        return if (SingModelCatalog.validResolvedModel(entry, ver)) entry to ver else null
     }
 
     private fun applyConfigToProcessor(cfg: SingConfig) {
@@ -894,22 +903,30 @@ internal class SingController(
         initGeneration.incrementAndGet()
         selectionListener?.let { try { it.close() } catch (_: Throwable) {} }
         selectionListener = null
-        deactivateSeparationInternal(
-            reason = "Sing 模块已停用",
-            restoreSelection = true,
-            waitReloadMs = 600L,
-            immediateBadgeRestore = true
+        // Every owned resource gets a retirement attempt even if one host
+        // callback or runtime fails. The HookGroup receipt remains authoritative.
+        val failure = QualityPlugin.closeSteps(
+            {
+                deactivateSeparationInternal(
+                    reason = "Sing 模块已停用",
+                    restoreSelection = true,
+                    waitReloadMs = 600L,
+                    immediateBadgeRestore = true
+                )
+            },
+            { try { pipelineHooks?.close() } finally { pipelineHooks = null } },
+            { audioProcessor.release() },
+            { configStore.close() },
+            {
+                currentBackend = null
+                loadedModel = null
+                backendDeferred = false
+            },
+            { initExecutor.shutdownNow() },
+            { downloadExecutor.shutdownNow() },
+            { runtimeManager.close() },
+            { observers.clear() }
         )
-        pipelineHooks?.let { try { it.close() } catch (_: Throwable) {} }
-        pipelineHooks = null
-        runCatching { audioProcessor.release() }
-        runCatching { configStore.close() }.onFailure { runtime.log("保存 Sing 音量失败", it) }
-        currentBackend = null
-        loadedModel = null
-        backendDeferred = false
-        initExecutor.shutdownNow()
-        downloadExecutor.shutdownNow()
-        runtimeManager.close()
-        observers.clear()
+        if (failure != null) runtime.log("Sing 关闭时部分清理未确认", failure)
     }
 }

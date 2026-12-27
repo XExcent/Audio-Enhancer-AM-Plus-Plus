@@ -28,7 +28,7 @@ final class NativeQualityPage implements AutoCloseable {
     private final boolean categoryCtorFull;
     private final Field categoryTitle, categoryItems, categoryFooter;
     private final Map<Class<?>, RowAdapter> rowAdapters = new ConcurrentHashMap<>();
-    private final HookGroup registrations = new HookGroup();
+    private final HookGroup registrations;
 
     NativeQualityPage(PluginContext context, BooleanSupplier active) throws ReflectiveOperationException {
         this(context, active, () -> true);
@@ -39,6 +39,7 @@ final class NativeQualityPage implements AutoCloseable {
             BooleanSupplier active,
             BooleanSupplier nativeDolbySupported) throws ReflectiveOperationException {
         this.context = context;
+        registrations = new HookGroup(context);
         this.active = active;
         this.nativeDolbySupported = nativeDolbySupported != null ? nativeDolbySupported : () -> false;
         this.resources = context.getApplication().getResources();
@@ -98,6 +99,7 @@ final class NativeQualityPage implements AutoCloseable {
     }
 
     void install() {
+        registrations.requireInstallAllowed();
         registrations.add(hookTopLevelCategory(audioCategoryMethod, false, "接管一级音频设置分类失败"));
         registrations.add(hookTopLevelCategory(downloadsCategoryMethod, true, "接管一级下载设置分类失败"));
         registrations.add(context.getHooks().hook(qualityItemsMethod, false, new PluginHook() {

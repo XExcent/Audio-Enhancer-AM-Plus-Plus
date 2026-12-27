@@ -112,7 +112,7 @@ public final class HostCompatibilityChecks {
             check("com.apple.android.music.player.fragment.q".equals(t.click), "1631 translation popup");
             check((HostResolver.VOCAL_CONTROL + "$g").equals(t.touch), "1631 Sing gesture");
             Properties props = new Properties();
-            try (FileInputStream in = new FileInputStream(new File(dir, "host-targets-v1.properties"))) { props.load(in); }
+            try (FileInputStream in = new FileInputStream(new File(dir, "host-targets-v2.properties"))) { props.load(in); }
             check("n99".equals(props.getProperty("selectorClass")) && "g".equals(props.getProperty("selectorChooseMethod"))
                     && "f".equals(props.getProperty("selectorQualityMethod")), "1631 download selector");
             check("cxf".equals(props.getProperty("badgeBaseClass")) && "dxf".equals(props.getProperty("badgeImplClasses"))
@@ -153,8 +153,8 @@ public final class HostCompatibilityChecks {
             check("com.apple.android.music.common.views.VocalAttenuationControl$e".equals(lyrics.touch),
                     "1626 lyrics slider touch listener");
 
-            File cacheFile = new File(cacheDir, "host-targets-v1.properties");
-            check(cacheFile.isFile(), "1626 host-targets-v1.properties written");
+            File cacheFile = new File(cacheDir, "host-targets-v2.properties");
+            check(cacheFile.isFile(), "1626 host-targets-v2.properties written");
 
             Properties props = new Properties();
             try (FileInputStream in = new FileInputStream(cacheFile)) {
@@ -213,6 +213,13 @@ public final class HostCompatibilityChecks {
             check(target != null && "F8.k".equals(target.owner.getName())
                     && chooseName.equals(target.chooseMethod.getName()), "1626 cache-hit live F8.k resolve");
             check(cacheFile.lastModified() == stampTime, "cache hit did not rescan APK");
+            // A malformed Properties escape must not disable all host target resolution.
+            Files.writeString(cacheFile.toPath(), "stamp=" + props.getProperty("stamp") + "\ninvalid=" + "\\" + "uXXXX\n");
+            HostResolver corrupt = new HostResolver(f8Loader, List.of(apkPath), cacheDir, 1626L);
+            check(corrupt.resolveDownloadSelector() != null, "malformed cache rescanned");
+            Properties repaired = new Properties();
+            try (FileInputStream in = new FileInputStream(cacheFile)) { repaired.load(in); }
+            check(repaired.getProperty("selectorClass") != null, "malformed cache replaced");
         } finally {
             deleteTree(cacheDir);
         }

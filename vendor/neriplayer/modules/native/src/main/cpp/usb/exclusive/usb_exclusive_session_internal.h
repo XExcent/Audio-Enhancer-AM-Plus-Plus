@@ -46,6 +46,7 @@ inline constexpr auto kLibusbEndpointIn =
 extern std::mutex g_usbInterfaceTransitionLock;
 
 std::shared_ptr<UsbExclusiveHandle> acquireHandle(jlong token);
+std::shared_ptr<UsbExclusiveHandle> acquireHandleForDetach(jlong token);
 jlong registerHandle(const std::shared_ptr<UsbExclusiveHandle>& handle);
 std::shared_ptr<UsbExclusiveHandle> takeHandle(jlong token);
 bool closeHandleInternal(const std::shared_ptr<UsbExclusiveHandle>& handle);
@@ -129,9 +130,11 @@ bool reconfigureOpenedPlayerPcmOutput(
     int subslotBytes,
     std::string* error
 );
-void finishClosedUsbResources(UsbExclusiveHandle* handle);
+enum CloseResult : int { CLOSE_UNKNOWN=0, CLOSE_PENDING=1, CLOSE_CONFIRMED=2, CLOSE_DETACHED=3, CLOSE_FAILED=4, CLOSE_UNSAFE=5 };
+int closeBarrier();
+CloseResult finishClosedUsbResources(UsbExclusiveHandle* handle);
 void applyBitPerfectFeatureUnits(UsbExclusiveHandle* handle);
-void releaseFeatureUnits(UsbExclusiveHandle* handle, bool restoreDevice);
+bool releaseFeatureUnits(UsbExclusiveHandle* handle, bool restoreDevice);
 bool setHardwareVolumeFraction(UsbExclusiveHandle* handle, float fraction);
 bool verifyAppliedHardwareVolume(UsbExclusiveHandle* handle);
 bool hasHardwareVolume(UsbExclusiveHandle* handle);

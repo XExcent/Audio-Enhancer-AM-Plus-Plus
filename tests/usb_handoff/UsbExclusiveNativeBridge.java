@@ -26,7 +26,9 @@ public final class UsbExclusiveNativeBridge {
     public volatile int opens, closes, flushes, pauses, rate, writes, maxRequest;
     public volatile int limitFrames = Integer.MAX_VALUE;
     public volatile boolean stall, rejectFormat, loaded = true;
-    public volatile float level;
+    public volatile float level, firstGain, gainAtPrepare, gainAtReport;
+    public volatile boolean invalidReport;
+    public volatile Runnable duringReport = () -> {};
     public volatile long underrunBytes;
     public volatile int bufferMs, plays;
     public volatile boolean dropOnPause;
@@ -41,7 +43,7 @@ public final class UsbExclusiveNativeBridge {
         bits = depth;
         slot = subslot;
         frameBytes = hz == 44100 ? 4 : 8;
-        level = -1;
+        level = firstGain = gainAtPrepare = gainAtReport = -1;
         clear();
         return handle = ++opens;
     }
@@ -55,6 +57,9 @@ public final class UsbExclusiveNativeBridge {
     }
     public String runtimeReport(long h) {
         check(h);
+        gainAtReport = level;
+        duringReport.run();
+        if (invalidReport) return "synthetic invalid report";
         return "reportVersion=2 feedbackMode=Disabled feedbackState=Disabled "
                 + "recommendedAction=None actionOwner=None nativeStreamGeneration=2 candidateId=2 recoveryEpoch=0 actionGeneration=2 actionId=0 "
                 + "transportRunning=true feedbackReady=true realPcmReleased=true canAcceptPcm=true "
@@ -63,12 +68,19 @@ public final class UsbExclusiveNativeBridge {
                 + "uacVersion=2.0 rateControl=active_alt_get_cur_verified pcmLevel=" + queued * 2 * slot + "/" + rate * 2L * slot * bufferMs / 1000
                 + " sampleRate=" + rate + " negotiatedRate=" + rate + " channels=2 bits=" + bits + " subslotBytes=" + slot;
     }
-    public boolean hasHardwareVolume(long h) { check(h); return false; }
+    public volatile boolean hardwareSupported;
+    public volatile int hardwareSets;
+    public volatile float hardwareRatio;
+    public boolean hasHardwareVolume(long h) { check(h); return hardwareSupported; }
+    public float hardwareFloorGain(long h) { check(h); return hardwareSupported ? .01f : 0f; }
+    public boolean setHardwareVolume(long h,float fraction) { check(h); hardwareSets++; hardwareRatio=fraction; return hardwareSupported; }
+    public boolean restoreHardwareVolume(long h) { check(h); hardwareRatio=0f; return hardwareSupported; }
     public boolean setPlayerFocusMuted(long h, boolean muted) { check(h); return true; }
     public boolean setPlayerBitPerfect(long h, boolean exact) { check(h); return true; }
     public boolean setPlayerVolume(long h, float value) {
         check(h);
         if (holdDrain && value > level) amplifiedDrain = true;
+        if (firstGain < 0) firstGain = value;
         level = value;
         return true;
     }
@@ -78,7 +90,7 @@ public final class UsbExclusiveNativeBridge {
         return (rate * (long) bufferMs / 1000 - queued) * 2 * slot;
     }
     public boolean configurePlayerTransferWindow(long h, int ms) { check(h); return true; }
-    public boolean preparePlayerPcm(long h, int hz, int channels, int encoding) { check(h); return true; }
+    public boolean preparePlayerPcm(long h, int hz, int channels, int encoding) { check(h); gainAtPrepare=level; return true; }
     public boolean playPlayerPcm(long h) { check(h); plays++; return true; }
     public boolean pausePlayerPcm(long h) { check(h); pauses++; if (dropOnPause) queued = 0; return true; }
     public boolean flushPlayerPcm(long h) { check(h); flushes++; clear(); return true; }
@@ -97,5 +109,25 @@ public final class UsbExclusiveNativeBridge {
         return bytes;
     }
     public void markDeviceDetached(long h) { check(h); }
+    public volatile int forcedCloseStatus = 2;
+    public volatile long closingHandle;
+    private final java.util.Set<Long> receipts = new java.util.HashSet<>();
+    public synchronized int closeVerified(long h) {
+        check(h);
+        closingHandle = h;
+        return closeStatus(h);
+    }
+    public synchronized int closeStatus(long h) {
+        if (receipts.contains(h)) return 2;
+        if (h != closingHandle) return 0;
+        if (forcedCloseStatus == 2 || forcedCloseStatus == 3 || forcedCloseStatus == 5) {
+            close(h);
+            receipts.add(h);
+            closingHandle = 0;
+        }
+        return forcedCloseStatus;
+    }
+    public synchronized void forgetClose(long h) { receipts.remove(h); }
+    public synchronized int closeBarrier() { return closingHandle != 0 ? 1 : 2; }
     public void close(long h) { check(h); closes++; handle = 0; }
 }

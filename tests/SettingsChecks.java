@@ -12,6 +12,12 @@ public final class SettingsChecks {
     }
 
     public static void main(String[] args) throws IOException {
+        int[] cleanup = {0};
+        RuntimeException one = new IllegalStateException("first"), two = new IllegalStateException("second");
+        Throwable failures = QualityPlugin.closeSteps(() -> { throw one; }, () -> cleanup[0]++,
+                () -> { throw two; }, () -> cleanup[0]++);
+        check(cleanup[0] == 2 && failures == one && failures.getSuppressed().length == 1
+                && failures.getSuppressed()[0] == two, "all teardown stages attempted and failures aggregated");
         Settings defaults = Settings.defaults();
         Settings controls = Settings.decode(defaults.withSwitch(Settings.Feature.KEEP_LYRICS_CONTROLS, true).encode());
         check(controls.enabled(Settings.Feature.KEEP_LYRICS_CONTROLS) && !controls.enabled(Settings.Feature.SING),

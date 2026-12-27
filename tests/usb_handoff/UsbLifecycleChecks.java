@@ -70,6 +70,8 @@ public final class UsbLifecycleChecks implements AutoCloseable {
         lane = (ScheduledThreadPoolExecutor) field(devices, "lane").get(devices);
         field(out, "enabled").setBoolean(out, true);
         ((AtomicBoolean) field(devices, "disabled").get(devices)).set(false);
+        field(devices, "registered").setBoolean(devices, true);
+        devices.acceptStreams(true);
         tracks = (Map<AudioTrack, SystemTrack>) field(out, "systemTracks").get(out);
         track.deferPlay = () -> out.deferSystemPlay(track);
     }
@@ -97,7 +99,15 @@ public final class UsbLifecycleChecks implements AutoCloseable {
     @Override public void close() throws Exception {
         INSTANCE.rejectFormat = false;
         INSTANCE.holdDrain = false;
+        INSTANCE.forcedCloseStatus = 2;
+        // Simulate terminal host release for all fixture AudioTracks; the
+        // production close path must retain live track tombstones.
+        tracks.clear();
+        @SuppressWarnings("unchecked") Map<AudioTrack, VirtualSession> virtuals =
+                (Map<AudioTrack, VirtualSession>) field(out, "sessions").get(out);
+        virtuals.clear();
         out.close();
+        devices.close();
         if (!lane.awaitTermination(4, TimeUnit.SECONDS)) throw new AssertionError("USB shutdown timeout");
     }
 
@@ -194,7 +204,19 @@ public final class UsbLifecycleChecks implements AutoCloseable {
     }
 
     private void duplicateRetry(int mode) throws Exception {
-        if (mode == 7 || mode == 8) Build.VERSION.SDK_INT = 26;
+        if (mode == 7 || mode == 8) {
+            Build.VERSION.SDK_INT = 26;
+            system();
+            track.play();
+            check(send(pcm(512),512,512)==0, "API26 has no public AudioPort address, no automatic fallback");
+            ByteBuffer first = pcm(512);
+            state.account(first,0,512,128);
+            ByteBuffer unrelated = pcm(512).position(128);
+            if (mode == 8) unrelated.put(200,(byte)7);
+            state.account(unrelated,128,384,384);
+            check(!state.clean(), "API26 direct content never certifies owner");
+            return;
+        }
         system();
         track.play();
         ByteBuffer first = mode == 1 ? ByteBuffer.allocate(512) : pcm(512);
@@ -208,7 +230,7 @@ public final class UsbLifecycleChecks implements AutoCloseable {
         check(send(retry, 128, 128) == 128 && first.position() == 128, "independent retry cursor");
         check(send(retry.duplicate(), 256, 256) == 256, "final view");
         if (mode == 6) check(tracks.containsKey(track), "direct views require explicit resume");
-        resumeOnSpeaker(mode == 0 || mode == 1 || mode == 6 || mode == 7);
+        resumeOnSpeaker(mode == 1);
     }
 
     private void randomizedWrite(Random rng) throws Exception {
@@ -280,20 +302,21 @@ public final class UsbLifecycleChecks implements AutoCloseable {
         audio.outputs = new AudioDeviceInfo[]{speaker};
         track.routed = speaker;
         if (early) track.play();
+        int explicitPlays = track.plays;
         detach();
-        check(track.plays == 0 && track.flushes == 0, "detach is never a play request");
+        check(track.plays == explicitPlays && track.flushes == 0, "detach is never a play request");
     }
 
     private void freshPlay(boolean early) throws Exception {
         unplug(early);
-        track.play();
+        if (track.plays == 0) track.play();
         check(track.plays == 1 && track.playbackHead == 48000 && track.flushes == 0
                 && !tracks.containsKey(track), "explicit play on either side of detach preserves head");
     }
 
     private void hostClock() throws Exception {
-        unplug(true);
         track.playbackHead = 12;
+        unplug(true);
         track.play();
         check(track.plays == 0 && tracks.containsKey(track), "undrained Android queue remains pinned");
         class Sink {
@@ -351,6 +374,31 @@ public final class UsbLifecycleChecks implements AutoCloseable {
         check(send(data, 128, 128) == 0 && data.position() == 0, "periodic permission check rejects silent loss");
     }
 
+    private void actualRouteIdentity(int api) throws Exception {
+        Build.VERSION.SDK_INT=api;
+        system();
+        track.play();
+        check(send(pcm(16),16,16)==16,"verified initial route");
+        var replacement = new AudioDeviceInfo(dac.getType(),dac.getId(),"same id, different attachment",
+                "/dev/bus/usb/001/008");
+        // Actual route changes before enumeration, USB broadcast or permission
+        // cache expiry. The old ID is unchanged; the original buffer stays owned.
+        track.routed = replacement;
+        field(state,"nextPermissionCheck").setLong(state,System.nanoTime()+300_000_000L);
+        var data=pcm(16);
+        check(send(data,16,16)==0 && data.position()==0,
+                "F02 same actual port id with different public address cannot consume PCM API"+api);
+        track.routed=dac;
+        state.resetWait();
+        check(send(data,16,16)==16,"verified original route can consume same buffer");
+        if (api>=36) {
+            track.secondary=new AudioDeviceInfo(dac.getType(),dac.getId(),"other path mirror","/dev/bus/usb/001/008");
+            var mirrored=pcm(16);
+            check(send(mirrored,16,16)==0 && mirrored.position()==0,"full actual route list rejects mismatching mirror");
+            track.secondary=null;
+        }
+    }
+
     private void ambiguous(boolean beforePin) throws Exception {
         system();
         if (beforePin) {
@@ -403,7 +451,7 @@ public final class UsbLifecycleChecks implements AutoCloseable {
             case 4 -> "USB Audio";
             case 5 -> "Fixture New DAC";
             default -> "New DAC";
-        });
+        }, (mode == 0 || mode == 1 || mode == 5 || mode == 6) ? "/dev/bus/usb/001/008" : "card=1;device=0");
         audio.outputs = mode == 6 ? null : new AudioDeviceInfo[]{next};
         if (mode == 7) audio.outputs = new AudioDeviceInfo[]{dac};
         var m = devices.getClass().getDeclaredMethod("handleDetached", int.class, UsbDevice.class);
@@ -413,7 +461,9 @@ public final class UsbLifecycleChecks implements AutoCloseable {
         audio.outputs = new AudioDeviceInfo[]{next};
         track.routed = next;
         track.play();
-        boolean exact = mode == 0 || mode == 1 || mode == 5 || mode == 6;
+        // Mode 1 had a previously pinned PCM owner; a physically new DAC
+        // requires a new track, even if the replacement exact port is known.
+        boolean exact = mode == 0 || mode == 5 || mode == 6;
         var data = pcm(512);
         check(send(data, 512, 512) == (exact ? 512 : 0) && data.position() == (exact ? 512 : 0),
                 "late detach and port reassignment " + mode);
@@ -467,6 +517,12 @@ public final class UsbLifecycleChecks implements AutoCloseable {
         out.submit(a, pcm(8192), 8192, 1);
         await(() -> a.stream.started);
         var owner = a.stream;
+        if (mode == 1) {
+            // Test.4 starts at first nonzero; establish a genuinely louder
+            // current DAC level through the explicit verified slider first.
+            out.setVolume(owner.volume, 6);
+            await(() -> owner.volume.value == 6 && audio.level == 6);
+        }
         var view = owner.volume;
         float before = INSTANCE.level;
         int drains = INSTANCE.drains;
@@ -540,7 +596,295 @@ public final class UsbLifecycleChecks implements AutoCloseable {
         }
     }
 
+    private void closeReceiptSafety() throws Exception {
+        var session = new VirtualSession(44100, 2, 2, 8192);
+        out.playSession(session);
+        sync();
+        var stream = session.stream;
+        var connection = stream.connection;
+        check(connection != null && stream.handle != 0, "real lease before mock close");
+        INSTANCE.forcedCloseStatus = 1;
+        out.releaseSession(session, true);
+        sync();
+        check(devices.outputPending() && !connection.closed && !stream.released.get(),
+                "pending close retains FD and output lease");
+        out.setBypassUsbForNativeDolby(true);
+        sync();
+        check(!devices.systemTrackReady(), "pending close cannot certify handback");
+        INSTANCE.forcedCloseStatus = 2;
+        await(() -> stream.released.get());
+        check(connection.closed && !devices.outputPending(), "exact receipt retires FD and lease");
+    }
+
+    private void failedCloseQuarantine() throws Exception {
+        var session = new VirtualSession(44100,2,2,8192);
+        out.playSession(session);
+        sync();
+        var stream = session.stream;
+        var connection = stream.connection;
+        INSTANCE.forcedCloseStatus = 4;
+        out.releaseSession(session,true);
+        sync();
+        out.setBypassUsbForNativeDolby(true);
+        sync();
+        check(devices.outputPending() && devices.routeQuarantined() && !connection.closed
+                && !devices.systemTrackReady(), "failed close retains quarantine forever, no handback");
+        // Fixture cleanup only: simulate process death, not application recovery.
+        INSTANCE.forcedCloseStatus=2;
+        INSTANCE.closeStatus(stream.handle);
+        INSTANCE.forgetClose(stream.handle);
+    }
+
+    private void ordinaryAndDenied() throws Exception {
+        var guard = out.getClass().getDeclaredMethod("guardNewTrack");
+        guard.setAccessible(true);
+        app.usb.enumerated=false;
+        check(!(boolean)guard.invoke(out), "no target or lease: ordinary output not intercepted");
+        app.usb.enumerated=true;
+        app.usb.authorized=false;
+        check((boolean)guard.invoke(out), "target without permission stays guarded");
+        app.usb.authorized=true;
+        var session = new VirtualSession(44100,2,2,8192);
+        out.playSession(session);
+        sync();
+        INSTANCE.forcedCloseStatus=1;
+        out.releaseSession(session,true);
+        sync();
+        disable();
+        check((boolean)guard.invoke(out), "disabled request cannot bypass existing closing lease");
+        INSTANCE.forcedCloseStatus=2;
+        await(() -> !devices.outputPending());
+        await(() -> !out.isDraining());
+        check(!(boolean)guard.invoke(out), "after verified closure ordinary tracks are permitted");
+    }
+
+    private void pendingPlaybackGuard() throws Exception {
+        system();
+        track.play();
+        track.playbackHead = 0;
+        disable();
+        check(send(pcm(512), 512, 512) == 512 && tracks.containsKey(track),
+                "complete write does not release unplayed PCM");
+        track.routed = speaker;
+        check(send(pcm(64), 64, 64) == 0 && tracks.containsKey(track),
+                "old guard remains after route changed");
+        track.playState = 2;
+        flush(track::flush);
+        check(tracks.containsKey(track), "zero-head flush cannot prove discarded unplayed queue");
+        track.release();
+        field(state,"terminalRelease").setBoolean(state,true);
+        var departed=out.getClass().getDeclaredMethod("finishSystemTrack",AudioTrack.class,SystemTrack.class,boolean.class);
+        departed.setAccessible(true);departed.invoke(out,track,state,false);
+        check(!tracks.containsKey(track), "confirmed platform release after ambiguous flush permits exit");
+    }
+
+    private void nativeSystemLeaseBlocksStereo() throws Exception {
+        system();
+        track.play();
+        check(send(pcm(512),512,512)==512, "verified system lease plays");
+        // 128 frames accepted, only 32 presented: actual pause+flush resets
+        // a positive head to zero, unlike a short-circuited zero-head operation.
+        track.playbackHead=32;
+        out.setNativeDolbyRoute(false,false);
+        var stereo = new VirtualSession(44100,2,2,8192);
+        out.playSession(stereo);
+        sync();
+        check(stereo.stream==null && devices.owner()==null, "new stereo cannot claim old system lease");
+        track.playState=2;
+        flush(track::flush);
+        var data=pcm(256);
+        out.submit(stereo,data,256,1);
+        sync();
+        check(stereo.stream!=null && stereo.stream==devices.owner(), "acknowledged system flush releases DAC lease");
+        out.releaseSession(stereo,true);
+        sync();
+    }
+
+    private void staleDetachEpoch() throws Exception {
+        var epoch = devices.getClass().getDeclaredMethod("attachmentEpoch", int.class);
+        epoch.setAccessible(true);
+        long old = (long) epoch.invoke(devices, 7);
+        var m = devices.getClass().getDeclaredMethod("handleDetached", int.class, UsbDevice.class, long.class);
+        m.setAccessible(true);
+        m.invoke(devices,7,new UsbDevice(),old);
+        sync();
+        // Captured old event is deliberately delivered again after current attach.
+        @SuppressWarnings("unchecked") var ids = (java.util.Set<Integer>) field(devices,"detachedIds").get(devices);
+        ids.remove(7);
+        var session = new VirtualSession(44100,2,2,8192);
+        out.playSession(session);
+        sync();
+        var owner = devices.owner();
+        check(owner != null && owner.attachmentEpoch != old, "new attachment lease");
+        m.invoke(devices,7,new UsbDevice(),old);
+        sync();
+        check(devices.owner() == owner && !owner.failed, "stale captured DETACH cannot retire replacement");
+    }
+
+    // Android Handler.post is an enqueue, not a call into the UI thread from
+    // the USB worker. Fence the real controller worker and dispatch queued main
+    // callbacks at named causal boundaries, with no sleeps or guessed delay.
+    private static void settleDelayedMode(ScheduledThreadPoolExecutor lane) throws Exception {
+        for (int pass = 0; pass < 16; pass++) {
+            if (!lane.isShutdown()) {
+                try { lane.submit(() -> {}).get(4, TimeUnit.SECONDS); }
+                catch (java.util.concurrent.RejectedExecutionException stopped) {
+                    if (!lane.isShutdown()) throw stopped;
+                }
+            }
+            if (!android.os.Handler.hasPosted()) return;
+            android.os.Handler.drainPosted();
+        }
+        throw new AssertionError("delayed mode fixture did not reach queued main/worker boundary");
+    }
+
+    /** Real controller callback/release path, with only pre-existing host observation seeded. */
+    @SuppressWarnings("unchecked")
+    private static void delayedModeFailure() throws Exception { delayedModeFailure(false); }
+
+    @SuppressWarnings("unchecked")
+    private static void delayedModeFailure(boolean queuedMain) throws Exception {
+        int previousApi = Build.VERSION.SDK_INT;
+        Build.VERSION.SDK_INT = 34;
+        Application app = new Application();
+        app.routeManager = new AudioManager();
+        app.routeManager.outputs = new AudioDeviceInfo[]{new AudioDeviceInfo(11,101)};
+        var failureLogs = new java.util.ArrayList<Throwable>();
+        var hookCount = new java.util.concurrent.atomic.AtomicInteger();
+        var failHooks = new AtomicBoolean();
+        var attempts = new java.util.concurrent.atomic.AtomicInteger();
+        var hooks = (dev.amenhancer.plugin.api.PluginHooks) Proxy.newProxyInstance(
+                dev.amenhancer.plugin.api.PluginHooks.class.getClassLoader(),
+                new Class<?>[]{dev.amenhancer.plugin.api.PluginHooks.class}, (p,m,a) -> {
+                    if (failHooks.get() && m.getName().equals("hook")) {
+                        attempts.incrementAndGet();
+                        throw new IllegalStateException("synthetic hook registration failure");
+                    }
+                    hookCount.incrementAndGet();
+                    return (dev.amenhancer.plugin.api.PluginRegistration) hookCount::decrementAndGet;
+                });
+        PluginContext runtime = (PluginContext) Proxy.newProxyInstance(PluginContext.class.getClassLoader(),
+                new Class<?>[]{PluginContext.class}, (p,m,a) -> switch(m.getName()) {
+                    case "getApplication" -> app;
+                    case "getHooks" -> hooks;
+                    case "log" -> {
+                        if (a.length > 1 && a[1] instanceof Throwable t
+                                && String.valueOf(a[0]).contains("delayed output transition failed")) failureLogs.add(t);
+                        yield null;
+                    }
+                    default -> null;
+                });
+        // Use the same queued-main semantics as the real production Handler.
+        // The old inline fake allowed the control worker to impersonate main.
+        boolean previousDeferredPosts = android.os.Handler.deferPosts;
+        if (queuedMain) android.os.Handler.deferPosts = true;
+        AudioOutputController controller = new AudioOutputController(runtime,
+                new UsbExclusiveConfig.Store(new File("unused-delayed-fixture")));
+        UsbExclusiveOutput exclusive = (UsbExclusiveOutput)field(controller,"exclusive").get(controller);
+        UsbOutput34 system = (UsbOutput34)field(controller,"bitPerfect").get(controller);
+        UsbAudioDeviceController devices = (UsbAudioDeviceController)field(exclusive,"devices").get(exclusive);
+        ScheduledThreadPoolExecutor lane = (ScheduledThreadPoolExecutor)field(devices,"lane").get(devices);
+        // The lightweight fixture omits Android's receiver/lifecycle registration.
+        // Model its already-registered state so failure is injected at actual hook setup.
+        boolean closed = false;
+        try {
+            controller.apply(Settings.defaults().withSwitch(Settings.Feature.USB,true)
+                    .withSwitch(Settings.Feature.BIT_PERFECT,true));
+            if (queuedMain) settleDelayedMode(lane);
+            AudioRouteAuthority authority = (AudioRouteAuthority) field(controller, "authority").get(controller);
+            check(authority.mode() == AudioRouteAuthority.Mode.SYSTEM_MIXER, "initial system mixer grant");
+            var writeHooks = system.getClass().getDeclaredMethod("ensureWriteHooks");
+            var releaseHook = system.getClass().getDeclaredMethod("ensureReleaseHook");
+            writeHooks.setAccessible(true); releaseHook.setAccessible(true);
+            check((boolean)writeHooks.invoke(system) && (boolean)releaseHook.invoke(system), "old system guards installed");
+            authority.beginCreation();
+            AudioTrack old = new AudioTrack();
+            authority.finishCreation(old, null);
+            field(system,"enabled").setBoolean(system,true);
+            field(system,"converting").setInt(system,1);
+            Class<?> pending = Class.forName(UsbOutput34.class.getName()+"$PendingCreation");
+            var ctor = pending.getDeclaredConstructor(UsbPcmConverter.Mode.class,int.class);
+            ctor.setAccessible(true);
+            var finish = system.getClass().getDeclaredMethod("finishCreatedTrack",pending,Object.class,Throwable.class);
+            finish.setAccessible(true);
+            finish.invoke(system,ctor.newInstance(UsbPcmConverter.Mode.FLOAT_TO_PCM_32,2),old,null);
+            var retiring = (java.util.Set<AudioTrack>)field(system,"retiringTracks").get(system);
+            var converters = (Map<AudioTrack,UsbWriteInterceptor>)field(system,"conversions").get(system);
+            Settings desired = Settings.defaults().withSwitch(Settings.Feature.USB,true)
+                    .withSwitch(Settings.Feature.USB_EXCLUSIVE,true);
+            failHooks.set(true);
+            controller.apply(desired);
+            if (queuedMain) settleDelayedMode(lane);
+            check(retiring.contains(old) && converters.containsKey(old) && hookCount.get() >= 8
+                    && !field(exclusive,"enabled").getBoolean(exclusive) && attempts.get()==0,
+                    "old track guard retained and exclusive setup not attempted before release");
+            var released = system.getClass().getDeclaredMethod("stopped",AudioTrack.class,boolean.class);
+            released.setAccessible(true);
+            old.release();
+            authority.confirmedRelease(old);
+            released.invoke(system,old,true); // actual platform receipt wakes latest route transaction
+            if (queuedMain) settleDelayedMode(lane);
+            check(failureLogs.size()==1 && attempts.get()==1 && retiring.isEmpty() && converters.isEmpty(),
+                    "release acknowledged then delayed failure logged without escaping Handler");
+            check(authority.desired()==AudioRouteAuthority.Mode.EXCLUSIVE
+                    && authority.mode() != AudioRouteAuthority.Mode.EXCLUSIVE
+                    && authority.notice() != null && !controller.exclusiveStatus().active && devices.owner()==null
+                    && !field(devices,"acceptingStreams").getBoolean(devices),
+                    "desired exclusive retained; failed hook setup closes admission and has no effective output");
+            boolean synchronousFailure = false;
+            try { controller.apply(desired); }
+            catch (IllegalStateException expected) { synchronousFailure = true; }
+            if (queuedMain) settleDelayedMode(lane);
+            check(synchronousFailure && attempts.get()==2 && desired.enabled(Settings.Feature.USB_EXCLUSIVE)
+                    && !controller.exclusiveStatus().active,
+                    "explicit reapply retries setup, reports synchronous failure, leaves settings unchanged");
+            // Necessary receiver registration failure is now actually injected,
+            // not an accidental missing method in the lightweight fixture.
+            devices.stopListening();
+            app.failReceiverRegistration = true;
+            boolean startupFailed = false;
+            try { controller.apply(desired); }
+            catch (IllegalStateException expected) { startupFailed=true; }
+            if (queuedMain) settleDelayedMode(lane);
+            check(startupFailed && !devices.listenerReady()
+                    && !field(devices,"acceptingStreams").getBoolean(devices)
+                    && !controller.exclusiveStatus().active, "failed listener latches inactive admission");
+            app.failReceiverRegistration = false;
+            try { controller.apply(desired); }
+            catch (IllegalStateException expected) { /* fake hook registration remains unavailable */ }
+            if (queuedMain) settleDelayedMode(lane);
+            check(attempts.get()>=3, "same desired request retries after listener startup failure");
+            controller.close(); closed=true;
+            if (queuedMain) settleDelayedMode(lane);
+            check(hookCount.get()==0 && app.routeManager.registered==null, "close releases all fixture hooks and device callbacks");
+        } finally {
+            if(!closed) controller.close();
+            devices.close();
+            lane.awaitTermination(4,TimeUnit.SECONDS);
+            if (queuedMain) {
+                android.os.Handler.drainPosted();
+                android.os.Handler.deferPosts = previousDeferredPosts;
+            }
+            Build.VERSION.SDK_INT = previousApi;
+        }
+    }
+
     public static void main(String[] args) throws Exception {
+        delayedModeFailure(); delayedModeFailure(true);
+        // The four former static route-token helper assertions are superseded
+        // by UsbRouteAuthorityChecks' actual joined transition + intent permutations:
+        // the helper no longer exists and cannot approve an owner on its own.
+        java.util.List<Throwable> delayedErrors = new java.util.ArrayList<>();
+        AudioOutputController.guardedTransition(() -> { throw new IllegalStateException("hook setup"); }, delayedErrors::add).run();
+        AudioOutputController.guardedTransition(() -> { throw new UnsatisfiedLinkError("JNI setup"); }, delayedErrors::add).run();
+        java.util.concurrent.atomic.AtomicBoolean delayedRan = new java.util.concurrent.atomic.AtomicBoolean();
+        AudioOutputController.guardedTransition(() -> delayedRan.set(true), delayedErrors::add).run();
+        check(delayedErrors.size() == 2 && delayedRan.get(), "deferred setup errors reported without escaping main Handler");
+        try (var p = new UsbLifecycleChecks()) { p.closeReceiptSafety(); }
+        try (var p = new UsbLifecycleChecks()) { p.ordinaryAndDenied(); }
+        try (var p = new UsbLifecycleChecks()) { p.pendingPlaybackGuard(); }
+        try (var p = new UsbLifecycleChecks()) { p.staleDetachEpoch(); }
+        try (var p = new UsbLifecycleChecks()) { p.nativeSystemLeaseBlocksStereo(); }
         for (boolean b : new boolean[]{true, false}) {
             try (var p = new UsbLifecycleChecks()) { p.permissionFailure(b); }
             try (var p = new UsbLifecycleChecks()) { p.ambiguous(b); }
@@ -556,6 +900,7 @@ public final class UsbLifecycleChecks implements AutoCloseable {
         try (var p = new UsbLifecycleChecks()) { p.hostClock(); }
         try (var p = new UsbLifecycleChecks()) { p.pendingRetry(); }
         try (var p = new UsbLifecycleChecks()) { p.systemPermission(); }
+        for (int api : new int[]{33,36}) try (var p = new UsbLifecycleChecks()) { p.actualRouteIdentity(api); }
         try (var p = new UsbLifecycleChecks()) { p.concurrentExit(); }
         for (int i = 0; i < 3; i++) try (var p = new UsbLifecycleChecks()) { p.tail(i); }
         for (Object a : new Object[]{new byte[80], new short[80], new float[80]})
@@ -564,6 +909,7 @@ public final class UsbLifecycleChecks implements AutoCloseable {
         Random rng = new Random(166);
         for (int i = 0; i < 128; i++) try (var p = new UsbLifecycleChecks()) { p.randomizedWrite(rng); }
         for (int i = 0; i < 64; i++) try (var p = new UsbLifecycleChecks()) { p.freshPlay(rng.nextBoolean()); }
+        try (var p = new UsbLifecycleChecks()) { p.failedCloseQuarantine(); }
         System.out.println("UsbLifecycleChecks: " + checks + " passed");
     }
 }

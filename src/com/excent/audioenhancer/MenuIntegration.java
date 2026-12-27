@@ -268,11 +268,10 @@ public final class MenuIntegration implements AutoCloseable {
         synchronized (lock) {
             if (closed) return;
             closed = true;
-            closeSelectionBindingLocked();
-            closeDolbyObserverLocked();
-            closeFallbackFormatObserversLocked();
-            badgeBinder.close();
-            overlayHost.close();
+            Throwable failure = QualityPlugin.closeSteps(
+                    this::closeSelectionBindingLocked, this::closeDolbyObserverLocked,
+                    this::closeFallbackFormatObserversLocked, badgeBinder::close, overlayHost::close);
+            if (failure != null) throw new IllegalStateException("Menu cleanup unconfirmed", failure);
         }
     }
 
@@ -377,8 +376,14 @@ public final class MenuIntegration implements AutoCloseable {
                     "快捷选轨未开启");
             updateSnapshot(next);
         });
-        observer.install();
-        fallbackObserver = observer;
+        try {
+            observer.install();
+            fallbackObserver = observer;
+        } catch (Throwable failure) {
+            try { observer.close(); }
+            catch (Throwable cleanup) { if (cleanup != failure) failure.addSuppressed(cleanup); }
+            throw failure;
+        }
     }
 
     static MenuPlaybackSnapshot adaptSessionSnapshot(PlaybackSession.Snapshot s) {

@@ -39,13 +39,19 @@ class SingModelManager(
     val modelsDir: File = File(dataDirectory, "sing-models")
     private val catalogCacheFile: File = File(modelsDir, "catalog-cache.json")
     private val lfsCacheFile: File = File(modelsDir, "lfs-cache.json")
+    private val catalogBundleFile = File(modelsDir, "catalog-bundle.zip")
 
     @Volatile
     private var cachedCatalog: SingCatalogSnapshot = loadCachedOrBuiltInCatalog()
 
     fun catalog(): SingCatalogSnapshot = cachedCatalog
 
-    fun modelFile(version: SingModelVersion): File = File(modelsDir, version.fileName)
+    fun modelFile(version: SingModelVersion): File {
+        require(SingModelCatalog.validFileName(version.fileName)) { "非法模型文件名" }
+        val target = File(modelsDir, version.fileName)
+        require(target.canonicalFile.parentFile == modelsDir.canonicalFile) { "非法模型路径" }
+        return target
+    }
 
     fun checkIntegrity(version: SingModelVersion): SingModelIntegrity {
         val file = modelFile(version)
@@ -69,9 +75,9 @@ class SingModelManager(
                 f.name.endsWith(".vinet", true))
         }?.sortedBy { it.name } ?: emptyList()
 
+    @Synchronized
     fun deleteModel(version: SingModelVersion): Boolean {
         val file = modelFile(version)
-        val tmp = File.createTempFile("sing-model-", ".tmp", modelsDir)
         return !file.exists() || file.delete()
     }
 
@@ -80,6 +86,7 @@ class SingModelManager(
      * Never corrupts an existing valid file; cleans up temporary files on failure/cancel.
      */
     @Throws(IOException::class)
+    @Synchronized
     fun downloadModel(
         version: SingModelVersion,
         cancelFlag: AtomicBoolean = AtomicBoolean(false),
@@ -88,6 +95,8 @@ class SingModelManager(
         if (!modelsDir.exists() && !modelsDir.mkdirs() && !modelsDir.isDirectory) {
             throw IOException("无法创建模型目录: ${modelsDir.absolutePath}")
         }
+        require(cachedCatalog.models.any { model -> model.versions.any { it == version } &&
+            SingModelCatalog.validResolvedModel(model, version) }) { "模型缺少已核验的文件身份或 DSP ABI" }
         val target = modelFile(version)
         if (checkIntegrity(version) == SingModelIntegrity.READY) {
             onProgress(
@@ -102,10 +111,9 @@ class SingModelManager(
             return target
         }
 
-        val tmp = File(modelsDir, "${version.fileName}.tmp")
-        tmp.delete()
+        val tmp = File.createTempFile("sing-model-", ".tmp", modelsDir)
         try {
-            downloadWithRedirects(version.url, tmp, version.sizeBytes, cancelFlag) { done, total ->
+            downloadWithRedirects(SingModelCatalog.HF_BASE_URL + version.fileName, tmp, version.sizeBytes, cancelFlag) { done, total ->
                 val frac = if (total > 0L) (done.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
                 onProgress(
                     SingDownloadProgress(
@@ -194,13 +202,25 @@ class SingModelManager(
             return SingCatalogUpdateResult(currentVersion, parsed.version, false, cachedCatalog,
                 "远端目录版本较旧，已保留本地模型目录 v$currentVersion")
         }
-        if (parsed.models.isEmpty()) {
-            throw IOException("远端模型清单为空")
+        if (!SingModelCatalog.validCatalogReplacement(cachedCatalog, parsed)) {
+            throw IOException("远端模型目录缺失或 ABI 不兼容，已保留完整目录")
         }
         modelsDir.mkdirs()
         try {
-            catalogCacheFile.writeText(catalogText, Charsets.UTF_8)
-            if (lfsText != null) lfsCacheFile.writeText(lfsText, Charsets.UTF_8)
+            val tmp = File.createTempFile("catalog-", ".zip", modelsDir)
+            try {
+                java.util.zip.ZipOutputStream(FileOutputStream(tmp)).use { out ->
+                    out.putNextEntry(java.util.zip.ZipEntry("catalog.json"))
+                    out.write(catalogText.toByteArray(Charsets.UTF_8))
+                    out.closeEntry()
+                    if (lfsText != null) {
+                        out.putNextEntry(java.util.zip.ZipEntry("lfs.json"))
+                        out.write(lfsText.toByteArray(Charsets.UTF_8))
+                        out.closeEntry()
+                    }
+                }
+                if (!tmp.renameTo(catalogBundleFile)) throw IOException("无法保存模型目录")
+            } finally { tmp.delete() }
         } catch (t: Throwable) {
             Log.w(TAG, "Failed to persist cached catalog: ${t.message}")
         }
@@ -216,7 +236,18 @@ class SingModelManager(
 
     private fun loadCachedOrBuiltInCatalog(): SingCatalogSnapshot {
         return try {
-            if (catalogCacheFile.isFile) {
+            if (catalogBundleFile.isFile) {
+                java.util.zip.ZipFile(catalogBundleFile).use { zip ->
+                    val catalogEntry = zip.getEntry("catalog.json") ?: throw IOException("目录缓存缺失")
+                    val lfsEntry = zip.getEntry("lfs.json")
+                    val catalogText = zip.getInputStream(catalogEntry).bufferedReader().use { it.readText() }
+                    val lfsMap = lfsEntry?.let {
+                        SingModelCatalog.parseLfsTreeJson(zip.getInputStream(it).bufferedReader().use { reader -> reader.readText() })
+                    } ?: emptyMap()
+                    val parsed = SingModelCatalog.parseCatalogJson(catalogText, lfsMap)
+                    if (SingModelCatalog.validCatalogReplacement(SingModelCatalog.builtInCatalog(), parsed)) return parsed
+                }
+            } else if (catalogCacheFile.isFile) {
                 val lfs = if (lfsCacheFile.isFile) {
                     try {
                         SingModelCatalog.parseLfsTreeJson(lfsCacheFile.readText(Charsets.UTF_8))
@@ -227,7 +258,7 @@ class SingModelManager(
                     emptyMap()
                 }
                 val parsed = SingModelCatalog.parseCatalogJson(catalogCacheFile.readText(Charsets.UTF_8), lfs)
-                if (parsed.models.isNotEmpty() && parsed.version >= SingModelCatalog.CATALOG_VERSION) {
+                if (SingModelCatalog.validCatalogReplacement(SingModelCatalog.builtInCatalog(), parsed)) {
                     return parsed
                 }
             }
@@ -258,7 +289,12 @@ class SingModelManager(
         var redirects = 0
         while (redirects < 6) {
             if (cancelFlag.get()) throw IOException("下载已取消")
-            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+            val url = URL(currentUrl)
+            val host = url.host.lowercase(java.util.Locale.ROOT)
+            require(url.protocol == "https" && url.userInfo == null && (url.port == -1 || url.port == 443) &&
+                (host == "huggingface.co" || host.endsWith(".huggingface.co") ||
+                    host == "hf.co" || host.endsWith(".hf.co"))) { "不受信任的模型下载来源" }
+            val conn = (url.openConnection() as HttpURLConnection).apply {
                 connectTimeout = 15000
                 readTimeout = 30000
                 instanceFollowRedirects = false
@@ -286,6 +322,8 @@ class SingModelManager(
                             if (cancelFlag.get()) throw IOException("下载已取消")
                             val n = input.read(buf)
                             if (n <= 0) break
+                            val maxBytes = if (expectedSize > 0L) expectedSize else 8L * 1024 * 1024
+                            if (downloaded + n > maxBytes) throw IOException("下载超出预期大小")
                             output.write(buf, 0, n)
                             downloaded += n
                             val now = System.currentTimeMillis()

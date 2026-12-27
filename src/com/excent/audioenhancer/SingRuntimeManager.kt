@@ -28,7 +28,7 @@ class SingRuntimeManager(
     data class RemoteArtifact(
         val id: String,
         val url: String,
-        val digestAlgo: String, // "SHA-256" or "SHA-1"
+        val digestAlgo: String, // All pinned runtime artifacts use SHA-256.
         val expectedDigest: String
     )
 
@@ -36,8 +36,12 @@ class SingRuntimeManager(
         private const val TAG = "AM++_Sing_Runtime"
         private const val UPSTREAM_VERSION = "v1.2"
         private const val ORT_QNN_VERSION = "1.29.0"
-        private const val ORT_STD_VERSION = "1.30.0"
+        private const val ORT_STD_VERSION = "1.29.0"
         private const val QNN_RUNTIME_VERSION = "2.51.0"
+        // A native library cannot be unloaded/replaced safely while any controller
+        // or an inference worker may still be using it. Retain leases until process exit.
+        private val runtimeLock = Any()
+        private val loadedArtifactDirs = HashSet<String>()
 
         val UPSTREAM_APK_BY_ABI: Map<String, RemoteArtifact> = mapOf(
             "arm64-v8a" to RemoteArtifact(
@@ -63,22 +67,22 @@ class SingRuntimeManager(
         val ORT_QNN_AAR = RemoteArtifact(
             id = "onnxruntime-android-qnn-$ORT_QNN_VERSION",
             url = "https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime-android-qnn/$ORT_QNN_VERSION/onnxruntime-android-qnn-$ORT_QNN_VERSION.aar",
-            digestAlgo = "SHA-1",
-            expectedDigest = "1a09d294a9df7603aa01a54fb381aaa409323d24"
+            digestAlgo = "SHA-256",
+            expectedDigest = "cc4cfd72a47703aee65d8e6ce7448fa7488e3fff6556f9d6d354ec1687347cfd"
         )
 
         val ORT_STD_AAR = RemoteArtifact(
             id = "onnxruntime-android-$ORT_STD_VERSION",
             url = "https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/$ORT_STD_VERSION/onnxruntime-android-$ORT_STD_VERSION.aar",
-            digestAlgo = "SHA-1",
-            expectedDigest = "656d941369b97c730c4dc963799b159667893a45"
+            digestAlgo = "SHA-256",
+            expectedDigest = "e97540ca78fe36f6fe2013f82843414fb843b6c7681fb04644cba5e1406662dd"
         )
 
         val QNN_RUNTIME_AAR = RemoteArtifact(
             id = "qnn-runtime-$QNN_RUNTIME_VERSION",
             url = "https://repo1.maven.org/maven2/com/qualcomm/qti/qnn-runtime/$QNN_RUNTIME_VERSION/qnn-runtime-$QNN_RUNTIME_VERSION.aar",
-            digestAlgo = "SHA-1",
-            expectedDigest = "f3d9f398a405bd959b1c3afba7e754068a30f3b1"
+            digestAlgo = "SHA-256",
+            expectedDigest = "6388face1d5aa5e8958d745e5a547e92b5bec6fc332dfb1b438b1e17ffa02861"
         )
 
         private val DSP_LIBS = listOf("libdl_android_stub.so", "libMNN.so", "libsing_dsp.so")
@@ -144,16 +148,32 @@ class SingRuntimeManager(
         }
     }
 
-    private fun receipt(artifact: RemoteArtifact) = File(runtimeDir, "${artifact.id}.sha256")
+    fun artifactDir(artifact: RemoteArtifact): File =
+        File(runtimeDir, "${artifact.id}-${artifact.expectedDigest}")
+    private fun receipt(artifact: RemoteArtifact, directory: File = artifactDir(artifact)) =
+        File(directory, "${artifact.id}.sha256")
+    private val dspArtifact get() = UPSTREAM_APK_BY_ABI[abi]
+    private val dspDir get() = dspArtifact?.let(::artifactDir) ?: runtimeDir
+    val qnnDir get() = artifactDir(QNN_RUNTIME_AAR)
+    val qnnCacheRuntimeIdentity get() = "${ortArtifact.id}-${ortArtifact.expectedDigest}-${QNN_RUNTIME_AAR.id}-${QNN_RUNTIME_AAR.expectedDigest}"
+    private val ortDir get() = artifactDir(ortArtifact)
+
+    private fun lease(artifact: RemoteArtifact, required: List<String>): File {
+        check(verified(artifact, required)) { "运行库未通过完整性校验: ${artifact.id}" }
+        return artifactDir(artifact).also { loadedArtifactDirs.add(it.absolutePath) }
+    }
 
     // A cancelled extraction must never look installed. Older caches without a
     // receipt are revalidated by reinstalling once, only after confirmation.
-    private fun verified(artifact: RemoteArtifact, required: List<String>): Boolean = runCatching {
-        val entries = receipt(artifact).readLines().associate { it.substringBefore(' ') to it.substringAfter(' ') }
+    private fun verified(artifact: RemoteArtifact, required: List<String>,
+                         directory: File = artifactDir(artifact)): Boolean = runCatching {
+        val entries = receipt(artifact, directory).readLines().associate { it.substringBefore(' ') to it.substringAfter(' ') }
         entries["archive"] == artifact.expectedDigest && required.all { it in entries } &&
+            directory.listFiles()?.filter { it.name.endsWith(".so") }?.all { it.name in entries } == true &&
             entries.all { (name, hash) ->
                 name == "archive" || (name.endsWith(".so") && name == File(name).name &&
-                    computeDigest(File(runtimeDir, name), "SHA-256") == hash)
+                    File(directory, name).canonicalFile.parentFile == directory.canonicalFile &&
+                    SingModelCatalog.validDigest(hash) && computeDigest(File(directory, name), "SHA-256") == hash)
             }
     }.getOrDefault(false)
 
@@ -167,12 +187,13 @@ class SingRuntimeManager(
         verified(ortArtifact, ORT_LIBS)
 
     fun isQnnInstalled(): Boolean {
-        if (!profile.supportsQnnHtp || !verified(QNN_RUNTIME_AAR, listOf("libQnnHtp.so", "libQnnSystem.so"))) return false
-        val coreOk = File(runtimeDir, "libQnnHtp.so").isFile && File(runtimeDir, "libQnnSystem.so").isFile
-        if (!coreOk) return false
-        val arch = profile.hexagonArch ?: return true
-        return File(runtimeDir, "libQnnHtp${arch}Stub.so").isFile &&
-            File(runtimeDir, "libQnnHtp${arch}Skel.so").isFile
+        return profile.supportsQnnHtp && verified(QNN_RUNTIME_AAR, qnnRequired())
+    }
+
+    private fun qnnRequired(): List<String> {
+        val names = mutableListOf("libQnnHtp.so", "libQnnSystem.so")
+        profile.hexagonArch?.let { names.addAll(listOf("libQnnHtp${it}Stub.so", "libQnnHtp${it}Skel.so")) }
+        return names
     }
 
     fun ensureDspReady(
@@ -232,17 +253,7 @@ class SingRuntimeManager(
                 statusPrefix = "正在下载高通 QNN HTP 运行库 (${arch ?: "Hexagon"})",
                 onProgress = onProgress
             )
-            // Mirror upstream fallback: if libdl_android.so was not in QNN AAR, copy libdl_android_stub.so.
-            val dlAndroid = File(runtimeDir, "libdl_android.so")
-            val dlStub = File(runtimeDir, "libdl_android_stub.so")
-            if (!dlAndroid.isFile && dlStub.isFile) {
-                try {
-                    dlStub.copyTo(dlAndroid, overwrite = true)
-                    dlAndroid.setWritable(false, false)
-                    dlAndroid.setReadable(true, false)
-                    dlAndroid.setExecutable(true, false)
-                } catch (_: Throwable) {}
-            }
+
         }
 
         if (cancelFlag.get()) throw IOException("下载已取消")
@@ -253,37 +264,31 @@ class SingRuntimeManager(
         loadOnnxLibraries()
     }
 
-    @Synchronized
-    fun loadMnnLibrary(): Boolean {
-        if (NativeEnv.isMnnLoaded()) return true
-        val file = File(runtimeDir, "libMNN.so")
-        if (!file.isFile) return false
-        return try {
-            System.load(file.absolutePath)
+    fun loadMnnLibrary(): Boolean = synchronized(runtimeLock) {
+        val artifact = dspArtifact ?: return@synchronized false
+        if (!isDspInstalled()) return@synchronized false
+        if (NativeEnv.isMnnLoaded()) return@synchronized true
+        return@synchronized try {
+            val directory = lease(artifact, listOf("libsing_dsp.so", "libMNN.so"))
+            System.load(File(directory, "libMNN.so").absolutePath)
             NativeEnv.markMnnLoaded()
             true
         } catch (t: Throwable) {
-            Log.w(TAG, "Failed to load ${file.name}: ${t.message}")
+            Log.w(TAG, "Failed to load libMNN.so: ${t.message}")
             false
         }
     }
 
-    @Synchronized
-    fun loadDspLibraries(): Boolean {
-        if (NativeEnv.isDspLoaded()) return true
-        loadMnnLibrary()
-        val stub = File(runtimeDir, "libdl_android_stub.so")
-        if (stub.isFile) {
-            try {
-                System.load(stub.absolutePath)
-            } catch (_: Throwable) {
-                // Optional on Android versions where libdl_android is present.
-            }
-        }
-        val dsp = File(runtimeDir, "libsing_dsp.so")
-        if (!dsp.isFile) return false
-        return try {
-            System.load(dsp.absolutePath)
+    fun loadDspLibraries(): Boolean = synchronized(runtimeLock) {
+        val artifact = dspArtifact ?: return@synchronized false
+        if (!isDspInstalled()) return@synchronized false
+        if (NativeEnv.isDspLoaded()) return@synchronized true
+        if (!loadMnnLibrary()) return@synchronized false
+        return@synchronized try {
+            val directory = lease(artifact, listOf("libsing_dsp.so", "libMNN.so"))
+            val stub = File(directory, "libdl_android_stub.so")
+            if (stub.isFile) runCatching { System.load(stub.absolutePath) }
+            System.load(File(directory, "libsing_dsp.so").absolutePath)
             NativeEnv.markDspLoaded()
             true
         } catch (t: Throwable) {
@@ -292,78 +297,72 @@ class SingRuntimeManager(
         }
     }
 
-    @Synchronized
     fun loadQnnLibraries(): Boolean {
-        if (qnnLoaded) return true
         if (!isQnnInstalled()) return false
         configureFastRpcPaths()
-        // Load QNN core dependencies in bottom-up order BEFORE the arch-specific HTP stub!
-        for (name in QNN_CORE_LIBS) {
-            val candidates = if (name == "libdl_android.so") {
-                listOf("libdl_android.so", "libdl_android_stub.so")
-            } else {
-                listOf(name)
-            }
-            var loaded = false
-            for (cand in candidates) {
-                val f = File(runtimeDir, cand)
-                if (!f.isFile) continue
-                try {
-                    System.load(f.absolutePath)
-                    loaded = true
-                    break
-                } catch (t: Throwable) {
-                    Log.w(TAG, "Preload $cand warning: ${t.message}")
+        return synchronized(runtimeLock) {
+            if (!isQnnInstalled()) return@synchronized false
+            if (qnnLoaded) return@synchronized true
+            val directory = lease(QNN_RUNTIME_AAR, qnnRequired())
+            val loadedNames = HashSet<String>()
+            for (name in QNN_CORE_LIBS) {
+                val candidates = if (name == "libdl_android.so") listOf(
+                    File(directory, name), File(dspDir, "libdl_android_stub.so"))
+                else listOf(File(directory, name))
+                for (f in candidates) {
+                    if (!f.isFile) continue
+                    if (f.parentFile == dspDir && !isDspInstalled()) continue
+                    try {
+                        System.load(f.absolutePath)
+                        loadedNames.add(name)
+                        break
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "Preload ${f.name} warning: ${t.message}")
+                    }
+                }
+                if (name !in loadedNames && (name == "libcdsprpc.so" || name == "vendor.qti.hardware.dsp@1.0.so")) {
+                    runCatching { System.loadLibrary(name.removePrefix("lib").removeSuffix(".so")) }
                 }
             }
-            if (!loaded && (name == "libcdsprpc.so" || name == "vendor.qti.hardware.dsp@1.0.so")) {
-                try {
-                    System.loadLibrary(name.removePrefix("lib").removeSuffix(".so"))
-                } catch (_: Throwable) {}
+            profile.hexagonArch?.let { arch ->
+                val name = "libQnnHtp${arch}Stub.so"
+                runCatching { System.load(File(directory, name).absolutePath) }
+                    .onSuccess { loadedNames.add(name) }
             }
+            // Dependency preloading can be best-effort (the platform may resolve
+            // dependencies itself). Do not publish success for absent required core.
+            qnnLoaded = "libQnnHtp.so" in loadedNames && "libQnnSystem.so" in loadedNames &&
+                (profile.hexagonArch?.let { "libQnnHtp${it}Stub.so" in loadedNames } ?: true)
+            qnnLoaded
         }
-        val arch = profile.hexagonArch
-        if (arch != null) {
-            val stub = File(runtimeDir, "libQnnHtp${arch}Stub.so")
-            if (stub.isFile) {
-                try {
-                    System.load(stub.absolutePath)
-                } catch (t: Throwable) {
-                    Log.w(TAG, "Preload ${stub.name} warning: ${t.message}")
-                }
-            }
-        }
-        qnnLoaded = true
-        return true
     }
 
-    @Synchronized
     fun loadOnnxLibraries() {
-        if (ortLoaded) return
-        val ort = File(runtimeDir, "libonnxruntime.so")
-        val jni = File(runtimeDir, "libonnxruntime4j_jni.so")
-        if (!ort.isFile || !jni.isFile) {
-            throw UnsatisfiedLinkError("ONNX Runtime native libraries missing in ${runtimeDir.absolutePath}")
-        }
         configureFastRpcPaths()
-        System.setProperty("onnxruntime.native.path", runtimeDir.absolutePath)
-
-        System.load(ort.absolutePath)
-        System.load(jni.absolutePath)
-        preInitializeOnnxRuntimeApi()
-        ortLoaded = true
+        synchronized(runtimeLock) {
+            check(isOnnxInstalled()) { "ONNX Runtime 未通过完整性校验" }
+            if (ortLoaded) return
+            val directory = lease(ortArtifact, ORT_LIBS)
+            System.setProperty("onnxruntime.native.path", directory.absolutePath)
+            System.load(File(directory, "libonnxruntime.so").absolutePath)
+            System.load(File(directory, "libonnxruntime4j_jni.so").absolutePath)
+            initializeOnnxRuntimeApi()
+            ortLoaded = true
+        }
     }
 
     fun configureFastRpcPaths() {
         runtimeDir.mkdirs()
         qnnCacheDir.mkdirs()
         val existingLd = System.getenv("LD_LIBRARY_PATH") ?: ""
-        if (!existingLd.split(':').contains(runtimeDir.absolutePath)) {
-            val newLd = if (existingLd.isEmpty()) runtimeDir.absolutePath else "${runtimeDir.absolutePath}:$existingLd"
-            NativeEnv.safeSetenv("LD_LIBRARY_PATH", newLd)
-        }
+        val verifiedPaths = listOfNotNull(
+            dspDir.takeIf { isDspInstalled() }, ortDir.takeIf { isOnnxInstalled() },
+            qnnDir.takeIf { isQnnInstalled() }).map { it.absolutePath }
+        val newLd = (verifiedPaths + existingLd.split(':').filter { it.isNotEmpty() }).distinct().joinToString(":")
+        if (newLd != existingLd) NativeEnv.safeSetenv("LD_LIBRARY_PATH", newLd)
         val paths = linkedSetOf(
-            runtimeDir.absolutePath,
+            qnnDir.absolutePath,
+            dspDir.absolutePath,
             "/vendor/lib/rfsa/adsp",
             "/vendor/dsp/cdsp",
             "/system/lib/rfsa/adsp",
@@ -375,34 +374,54 @@ class SingRuntimeManager(
         NativeEnv.safeSetenv("DSP_LIBRARY_PATH", joined)
     }
 
-    private fun preInitializeOnnxRuntimeApi() {
-        try {
-            val cl = SingRuntimeManager::class.java.classLoader
-            val cls = Class.forName("ai.onnxruntime.OnnxRuntime", false, cl)
-            val initMethod = cls.getDeclaredMethod("initialiseAPIBase", Int::class.javaPrimitiveType)
-            initMethod.isAccessible = true
-            val handle = initMethod.invoke(null, 23) as Long
-            val handleField = cls.getDeclaredField("ortApiHandle")
-            handleField.isAccessible = true
-            handleField.setLong(null, handle)
-
-            try {
-                val initProviders = cls.getDeclaredMethod("initialiseProviders", Long::class.javaPrimitiveType)
-                initProviders.isAccessible = true
-                val providers = initProviders.invoke(null, handle)
-                val providersField = cls.getDeclaredField("providers")
-                providersField.isAccessible = true
-                providersField.set(null, providers)
-            } catch (_: Throwable) {
-                // Non-fatal if provider enumeration differs across ORT versions.
+    private fun initializeOnnxRuntimeApi() {
+        val cls = Class.forName("ai.onnxruntime.OnnxRuntime", false, SingRuntimeManager::class.java.classLoader)
+        synchronized(cls) {
+            fun field(name: String) = cls.getDeclaredField(name).apply { isAccessible = true }
+            fun method(name: String, vararg args: Class<*>) =
+                cls.getDeclaredMethod(name, *args).apply { isAccessible = true }
+            val loaded = field("loaded")
+            val handleField = field("ortApiHandle")
+            val providersField = field("providers")
+            val versionField = field("version")
+            fun validate(handle: Long, version: String?, providers: Collection<*>?) {
+                check(handle != 0L && version == ORT_STD_VERSION && !providers.isNullOrEmpty() &&
+                    providers.any { (it as? Enum<*>)?.name == "CPU" }) {
+                    "ORT Java/JNI 初始化失败或版本不匹配：$version / $providers"
+                }
             }
-
-            val loadedField = cls.getDeclaredField("loaded")
-            loadedField.isAccessible = true
-            loadedField.setBoolean(null, true)
-            Log.i(TAG, "Pre-initialized ai.onnxruntime.OnnxRuntime handle=$handle")
-        } catch (t: Throwable) {
-            Log.w(TAG, "Pre-init OnnxRuntime reflection warning: ${t.message}")
+            try {
+                method("init").invoke(null)
+            } catch (e: java.lang.reflect.InvocationTargetException) {
+                // Upstream's Android load() calls System.loadLibrary before
+                // consulting native.path. AM++ may not expose the downloaded
+                // cache directory in its ClassLoader's native search path.
+                // The two verified absolute-path loads already succeeded above.
+                // Only recover a library-search failure; do not hide ABI/provider errors.
+                val cause = e.cause
+                if (cause !is UnsatisfiedLinkError || cause.message?.contains("onnxruntime4j_jni") != true) throw e
+                check(!loaded.getBoolean(null))
+                val intType = Int::class.javaPrimitiveType!!
+                val longType = Long::class.javaPrimitiveType!!
+                val handle = method("initialiseAPIBase", intType).invoke(null, 23) as Long
+                check(handle != 0L) { "ORT API 23 不可用" }
+                val training = method("initialiseTrainingAPIBase", longType, intType).invoke(null, handle, 23) as Long
+                val compile = method("initialiseCompileAPIBase", longType).invoke(null, handle) as Long
+                val providers = method("initialiseProviders", longType).invoke(null, handle) as? Collection<*>
+                val version = method("initialiseVersion").invoke(null) as? String
+                validate(handle, version, providers)
+                // Same complete state as pinned upstream init(), publish loaded last.
+                handleField.setLong(null, handle)
+                field("ortTrainingApiHandle").setLong(null, training)
+                field("ortCompileApiHandle").setLong(null, compile)
+                field("trainingEnabled").setBoolean(null, training != 0L)
+                providersField.set(null, providers)
+                versionField.set(null, version)
+                loaded.setBoolean(null, true)
+            }
+            check(loaded.getBoolean(null))
+            validate(handleField.getLong(null), versionField.get(null) as? String,
+                providersField.get(null) as? Collection<*>)
         }
     }
 
@@ -417,7 +436,7 @@ class SingRuntimeManager(
     ) {
         runtimeDir.mkdirs()
         val archiveFile = File.createTempFile(artifact.id, ".tmp", runtimeDir)
-        val staging = mutableListOf<File>()
+        val staging = java.nio.file.Files.createTempDirectory(runtimeDir.toPath(), ".runtime-").toFile()
         try {
             downloadFile(artifact.url, archiveFile, cancelFlag) { frac ->
                 onProgress(statusPrefix, frac * 0.85f)
@@ -425,12 +444,10 @@ class SingRuntimeManager(
             onProgress("正在校验运行库…", 0.90f)
             val actualDigest = computeDigest(archiveFile, artifact.digestAlgo)
             if (!actualDigest.equals(artifact.expectedDigest, ignoreCase = true)) {
-                throw IOException("运行库校验失败 (${artifact.id}): 期望 ${artifact.expectedDigest.take(12)}，实际 ${actualDigest.take(12)}")
+                throw IOException("运行库校验失败 (${artifact.id})")
             }
             onProgress("正在安装运行库…", 0.95f)
             val extracted = linkedMapOf("archive" to artifact.expectedDigest)
-            val marker = receipt(artifact)
-            marker.delete()
             ZipFile(archiveFile).use { zip ->
                 val entries = zip.entries()
                 while (entries.hasMoreElements()) {
@@ -438,44 +455,57 @@ class SingRuntimeManager(
                     val entry = entries.nextElement()
                     if (entry.isDirectory) continue
                     val name = entry.name
-                    val matchesMain = name.startsWith(entryPrefix)
-                    val matchesExtra = extraPrefix != null && name.startsWith(extraPrefix)
-                    if (!matchesMain && !matchesExtra) continue
+                    if (!name.startsWith(entryPrefix) && (extraPrefix == null || !name.startsWith(extraPrefix))) continue
                     val baseName = name.substringAfterLast('/')
                     if (baseName !in wantedNames) continue
-
-                    val target = File(runtimeDir, baseName)
-                    val tmp = File.createTempFile(baseName, ".tmp", runtimeDir).also { staging.add(it) }
+                    if (baseName in extracted) throw IOException("运行库中存在重复文件: $baseName")
+                    val target = File(staging, baseName)
                     zip.getInputStream(entry).use { input ->
-                        FileOutputStream(tmp).use { output ->
-                            input.copyTo(output, 65536)
-                        }
+                        FileOutputStream(target).use { output -> input.copyTo(output, 65536) }
                     }
-                    if (cancelFlag.get()) throw IOException("下载已取消")
-                    if (!tmp.renameTo(target)) {
-                        throw IOException("无法落盘运行库文件: ${target.name}")
-                    }
-                    // Android 14+ W^X requirement: native libraries loaded from writable cache must be read-only.
-                    target.setWritable(false, false)
+                    if (!target.setWritable(false, false)) throw IOException("无法保护运行库: $baseName")
                     target.setReadable(true, false)
                     target.setExecutable(true, false)
                     extracted[baseName] = computeDigest(target, "SHA-256")
                 }
             }
             if (cancelFlag.get()) throw IOException("下载已取消")
+            // Keep upstream's optional libdl_android alias, but include the derived
+            // file in the same atomic receipt, never mutate a published runtime.
+            if (artifact == QNN_RUNTIME_AAR && "libdl_android.so" !in extracted &&
+                isDspInstalled()) {
+                val stub = File(dspDir, "libdl_android_stub.so")
+                if (stub.isFile) {
+                    val alias = File(staging, "libdl_android.so")
+                    stub.copyTo(alias)
+                    check(alias.setWritable(false, false)) { "无法保护运行库别名" }
+                    alias.setReadable(true, false)
+                    alias.setExecutable(true, false)
+                    extracted[alias.name] = computeDigest(alias, "SHA-256")
+                }
+            }
             val required = when (artifact) {
-                QNN_RUNTIME_AAR -> listOf("libQnnSystem.so", "libQnnHtp.so") + wantedNames.filter { it.endsWith("Stub.so") || it.endsWith("Skel.so") }
+                QNN_RUNTIME_AAR -> qnnRequired()
                 ORT_QNN_AAR, ORT_STD_AAR -> ORT_LIBS
                 else -> listOf("libsing_dsp.so", "libMNN.so")
             }
-            if (!extracted.keys.containsAll(required)) {
-                throw IOException("归档 ${artifact.id} 中未找到目标架构 ($abi) 的运行库")
+            receipt(artifact, staging).writeText(extracted.entries.joinToString("\n") { "${it.key} ${it.value}" })
+            check(verified(artifact, required, staging)) { "归档 ${artifact.id} 缺少目标架构的完整运行库" }
+            synchronized(runtimeLock) {
+                if (cancelFlag.get()) throw IOException("下载已取消")
+                val destination = artifactDir(artifact)
+                if (!verified(artifact, required)) {
+                    check(destination.absolutePath !in loadedArtifactDirs) {
+                        "运行库正在使用，须重启宿主进程后重装"
+                    }
+                    if (destination.exists() && !destination.deleteRecursively()) throw IOException("无法清理无效运行库")
+                    if (!staging.renameTo(destination)) throw IOException("无法原子安装运行库")
+                }
             }
-            marker.writeText(extracted.entries.joinToString("\n") { "${it.key} ${it.value}" })
             onProgress("运行库已安装", 1.0f)
         } finally {
             archiveFile.delete()
-            staging.forEach { it.delete() }
+            staging.deleteRecursively()
         }
     }
 
@@ -489,7 +519,11 @@ class SingRuntimeManager(
         var redirects = 0
         while (redirects < 6) {
             if (cancelFlag.get()) throw IOException("下载已取消")
-            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+            val url = URL(currentUrl)
+            require(url.protocol == "https" && url.userInfo == null && (url.port == -1 || url.port == 443)) {
+                "非法运行库下载地址"
+            }
+            val conn = (url.openConnection() as HttpURLConnection).apply {
                 connectTimeout = 15000
                 readTimeout = 30000
                 instanceFollowRedirects = false

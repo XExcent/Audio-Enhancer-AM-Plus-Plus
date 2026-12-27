@@ -1,0 +1,906 @@
+package com.excent.audioenhancer;
+
+import android.app.Application;
+import android.hardware.usb.UsbDevice;
+import android.hardware.usb.UsbDeviceConnection;
+import android.media.AudioDeviceInfo;
+import android.media.AudioManager;
+import android.os.Build;
+import dev.amenhancer.plugin.api.PluginContext;
+import java.lang.reflect.Proxy;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
+import static moe.ouom.neriplayer.core.player.usb.transport.UsbExclusiveNativeBridge.INSTANCE;
+
+public final class UsbAttachmentReceiptChecks {
+    private static int checks;
+    private static void check(boolean value,String text) {
+        if (!value) throw new AssertionError(text);
+        ++checks;
+    }
+    private static Object field(Object o,String name) throws Exception {
+        var f=o.getClass().getDeclaredField(name);f.setAccessible(true);return f.get(o);
+    }
+    private static void invoke(UsbAudioDeviceController c,String method,Class<?>[] params,Object... args) throws Exception {
+        var m=c.getClass().getDeclaredMethod(method,params);m.setAccessible(true);m.invoke(c,args);
+    }
+    private static void await(BooleanSupplier test) throws Exception {
+        long end=System.nanoTime()+TimeUnit.SECONDS.toNanos(6);
+        while(!test.getAsBoolean()&&System.nanoTime()<end) Thread.sleep(5);
+        check(test.getAsBoolean(),"receipt deadline");
+    }
+    private static UsbAudioDeviceController controller(Application app){
+        PluginContext runtime=(PluginContext)Proxy.newProxyInstance(PluginContext.class.getClassLoader(),
+            new Class<?>[]{PluginContext.class},(o,m,a)->m.getName().equals("getApplication")?app:null);
+        return new UsbAudioDeviceController(runtime,()->{});
+    }
+    private static void concurrentClose(boolean receiptRaces) throws Exception {
+        Application app=new Application();app.routeManager=new AudioManager();
+        var c=controller(app);
+        var lane=(ScheduledThreadPoolExecutor)field(c,"lane");
+        check(c.startListening(),"concurrent close fixture listener");
+        c.acceptStreams(true);
+        var stream=c.openStream(44100,2,2,UsbExclusiveConfig.defaults());
+        check(stream!=null,"concurrent close fixture owner");
+        var fd=new UsbDeviceConnection();stream.connection=fd;
+        stream.handle=INSTANCE.open(fd,44100,2,16,2);
+        INSTANCE.forcedCloseStatus=1;
+        c.releaseStream(stream,false);
+        lane.submit(()->{}).get(2,TimeUnit.SECONDS);
+        var gate=new java.util.concurrent.CountDownLatch(1);
+        var failure=new java.util.concurrent.atomic.AtomicReference<Throwable>();
+        Runnable close=()->{try{gate.await();c.close();}catch(Throwable e){failure.compareAndSet(null,e);}};
+        Thread first=new Thread(close),second=new Thread(close);
+        first.start();second.start();
+        gate.countDown();
+        if(receiptRaces){INSTANCE.forcedCloseStatus=2;c.requestCloseReconcile();}
+        first.join(2000);second.join(2000);
+        check(!first.isAlive()&&!second.isAlive()&&failure.get()==null,"double close returns safely: "+failure.get());
+        check(app.unregisterReceiverCalls==1,"exact one listener shutdown");
+        if(!receiptRaces) {
+            check(!fd.closed&&!lane.isShutdown()&&c.closeInProgress(),"double close keeps late receipt worker and FD");
+            INSTANCE.forcedCloseStatus=2;c.requestCloseReconcile();
+        }
+        await(()->stream.released.get());
+        check(fd.closed&&lane.awaitTermination(6,TimeUnit.SECONDS),"receipt closes FD then executor");
+        c.close();
+        check(app.unregisterReceiverCalls==1,"post-termination close is idempotent");
+    }
+
+    private static void parkedOwnership(boolean incompatibleNext, boolean inherit) throws Exception {
+        Application app=new Application();app.routeManager=new AudioManager();
+        var c=controller(app);
+        var lane=(ScheduledThreadPoolExecutor)field(c,"lane");
+        check(c.startListening(),"park fixture listener");
+        c.acceptStreams(true);
+        var stream=c.openStream(44100,2,2,UsbExclusiveConfig.defaults());
+        check(stream!=null,"park fixture owner");
+        var fd=new UsbDeviceConnection();
+        long handle=INSTANCE.open(fd,44100,2,16,2);
+        // Set up the fake native connection exactly as successful prepare does;
+        // run actual release/park/discard/inherit/close methods thereafter.
+        synchronized(field(c,"stateLock")) {
+            stream.connection=fd;stream.handle=handle;stream.ready=true;
+            var f=c.getClass().getDeclaredField("connectedOwner");f.setAccessible(true);f.set(c,stream);
+            f=c.getClass().getDeclaredField("connectedDevice");f.setAccessible(true);f.set(c,stream.device);
+        }
+        c.releaseStream(stream,false);
+        lane.submit(()->{}).get(2,TimeUnit.SECONDS);
+        check(field(c,"parked")==stream&&c.outputPending()&&!fd.closed,"parked exact owner retained");
+        var running=new java.util.concurrent.atomic.AtomicBoolean(true);
+        var falseIdle=new java.util.concurrent.atomic.AtomicBoolean(false);
+        Thread observer=new Thread(()->{
+            while(running.get()) { if(!c.outputPending()) falseIdle.set(true); Thread.onSpinWait(); }
+        });
+        observer.start();
+        UsbAudioDeviceController.ActiveStream next=null;
+        try {
+            if(inherit) {
+                next=c.openStream(44100,2,2,UsbExclusiveConfig.defaults());
+                check(next!=null,"compatible new reservation");
+                var nextOwner=next;
+                var m=c.getClass().getDeclaredMethod("inheritInterface",UsbAudioDeviceController.ActiveStream.class);
+                m.setAccessible(true);
+                check((boolean)lane.submit(()->m.invoke(c,nextOwner)).get(2,TimeUnit.SECONDS),"exact same FD inherited");
+                check(next.handle==handle&&next.connection==fd&&stream.released.get()
+                        &&field(c,"parked")==null&&field(c,"connectedOwner")==next,"atomic ownership transfer");
+                INSTANCE.forcedCloseStatus=1;c.releaseStream(next,false);
+            } else if(incompatibleNext) {
+                next=c.openStream(48000,2,2,UsbExclusiveConfig.defaults());
+                check(next!=null,"incompatible new reservation");
+                var nextOwner=next;
+                int opens=INSTANCE.opens;
+                INSTANCE.forcedCloseStatus=1;
+                var m=c.getClass().getDeclaredMethod("prepare",UsbAudioDeviceController.ActiveStream.class);
+                m.setAccessible(true);
+                check(!(boolean)lane.submit(()->m.invoke(c,nextOwner)).get(2,TimeUnit.SECONDS),
+                        "incompatible parked close pending blocks prepare");
+                check(INSTANCE.opens==opens&&next.handle==0&&next.connection==null,"no second native owner opened");
+                c.releaseStream(next,false);
+            } else {
+                INSTANCE.forcedCloseStatus=1;c.acceptStreams(false);
+            }
+            lane.submit(()->{}).get(2,TimeUnit.SECONDS);
+            check(!fd.closed&&c.outputPending()&&c.closeInProgress()&&!falseIdle.get(),
+                    "park retirement never publishes idle while FD and receipt pending");
+        } finally {
+            running.set(false);observer.join(2000);
+        }
+        INSTANCE.forcedCloseStatus=2;c.requestCloseReconcile();
+        var closedOwner=inherit?next:stream;
+        await(()->closedOwner.released.get());
+        check(fd.closed&&!c.outputPending()&&!falseIdle.get(),"confirmed exact close finally permits idle");
+        c.close();check(lane.awaitTermination(6,TimeUnit.SECONDS),"park fixture shutdown");
+    }
+
+    private static boolean prepareOnLane(UsbAudioDeviceController c, UsbAudioDeviceController.ActiveStream s) throws Exception {
+        var lane=(ScheduledThreadPoolExecutor)field(c,"lane");
+        var method=c.getClass().getDeclaredMethod("prepare",UsbAudioDeviceController.ActiveStream.class);
+        method.setAccessible(true);
+        return (boolean)lane.submit(()->method.invoke(c,s)).get(3,TimeUnit.SECONDS);
+    }
+
+    private static void volumeFingerprint() throws Exception {
+        Build.VERSION.SDK_INT=33;
+        Application app=new Application(); var manager=new AudioManager(); app.routeManager=manager;
+        var original=new AudioDeviceInfo(2,101,"Speaker","speaker-A");
+        manager.outputs=new AudioDeviceInfo[]{original};manager.level=15;
+        var c=controller(app); check(c.startListening(),"volume fingerprint fixture listener");
+        c.acceptStreams(true);
+        var stream=c.openStream(44100,2,2,UsbExclusiveConfig.defaults());
+        check(stream!=null,"volume fixture exact direct reservation");
+        var volume=(UsbVolume.SystemVolume)field(c,"system");
+        check(!volume.read().usable(),"mere reservation cannot authorize media volume");
+        check(prepareOnLane(c,stream),"real controller prepare with fake native report");
+        check(INSTANCE.firstGain==0f&&INSTANCE.gainAtPrepare==0f&&INSTANCE.gainAtReport==0f,"new open muted before native format verification");
+        check(manager.streamWrites==0,"speaker route never written during init");
+        manager.level=3;
+        var initial=volume.read();
+        check(initial.usable()&&!initial.writable,"actual local route fingerprint readable, not writable");
+        boolean refused=false;
+        try {volume.write(15,initial,()->true);}catch(IllegalStateException expected){refused=true;}
+        check(refused&&manager.level==3&&manager.streamWrites==0,"unrelated speaker write refused even explicit");
+        var changed=new AudioDeviceInfo(2,101,"Speaker","speaker-B");
+        manager.outputs=new AudioDeviceInfo[]{changed};manager.level=14;
+        var later=volume.read();
+        check(!later.sameRoute(initial),"same media type/id different address invalidates fingerprint");
+        manager.outputs=new AudioDeviceInfo[]{original};manager.level=3;
+        var returned=volume.read();
+        var epoch=(java.util.concurrent.atomic.AtomicLong)field(c,"mediaVolumeEpoch");
+        epoch.incrementAndGet();manager.level=14;
+        var reappeared=volume.read();
+        check(!reappeared.sameRoute(returned),"A→B→A observed route epoch invalidates same address");
+        manager.outputs=new AudioDeviceInfo[]{original,changed};
+        check(!volume.read().usable(),"compound route cannot authorize volume write");
+        // Exact separate USB with same display name is not the held native attachment.
+        app.usb.extra=new UsbDevice(){@Override public int getDeviceId(){return 8;}};
+        var otherPort=new AudioDeviceInfo(11,102,"Mock DAC","/dev/bus/usb/001/008");
+        manager.outputs=new AudioDeviceInfo[]{otherPort};
+        check(!volume.read().usable()&&!volume.read().writable,"other USB DAC route neither readable control authority nor writable");
+        app.usb.extra=null;
+        var exactPort=new AudioDeviceInfo(11,103);
+        manager.outputs=new AudioDeviceInfo[]{exactPort};
+        var exact=volume.read();
+        check(exact.usable()&&exact.writable,"exact sole USB route writable after verified native prepare");
+        volume.write(2,exact,()->true);
+        check(manager.level==2&&manager.streamWrites==1,"exact current DAC explicit write");
+        app.usb.authorized=false;
+        check(!volume.read().usable(),"permission loss invalidates direct volume route");
+        try {volume.write(15,exact,()->true);throw new AssertionError("revoked write accepted");}catch(IllegalStateException expected){}
+        check(manager.streamWrites==1,"revoked route does not write");
+        app.usb.authorized=true;
+        c.close();var lane=(ScheduledThreadPoolExecutor)field(c,"lane");check(lane.awaitTermination(5,TimeUnit.SECONDS),"volume fixture closes");
+    }
+
+    private static void firstGainAndTrackLease() throws Exception {
+        Build.VERSION.SDK_INT=33;
+        Application app=new Application();var manager=new AudioManager();app.routeManager=manager;
+        manager.outputs=new AudioDeviceInfo[]{new AudioDeviceInfo(11,101)};manager.level=15;
+        var c=controller(app);check(c.startListening(),"track lease fixture listener");c.acceptStreams(true);
+        var lane=(ScheduledThreadPoolExecutor)field(c,"lane");
+        var first=c.openStream(44100,2,2,UsbExclusiveConfig.defaults());
+        check(first!=null&&prepareOnLane(c,first),"initial native handle verified");
+        check(INSTANCE.firstGain==0f&&INSTANCE.gainAtPrepare==0f&&INSTANCE.gainAtReport==0f,"first gain muted through prepare and report");
+        check(first.volume.value==1&&!first.volume.muted&&manager.level==1&&manager.streamWrites==1,"writable route verified first nonzero level");
+        first.playing=true;
+        c.setVolume(first.volume,4);
+        await(()->first.volume.value==4);
+        int writes=manager.streamWrites;
+        long lease=first.volumeLease;
+        var oldView=first.volume;
+        c.releaseStream(first,false);
+        lane.submit(()->{}).get(2,TimeUnit.SECONDS);
+        var second=c.openStream(44100,2,2,UsbExclusiveConfig.defaults());
+        check(second!=null&&prepareOnLane(c,second),"same attachment next track prepare");
+        check(second.volumeLease==lease&&second.volumeState==first.volumeState&&second.volume.value==4
+                &&second.volume.token!=oldView.token&&manager.streamWrites==writes,"same lease track preserves level, rotates gesture, no reset write");
+        second.playing=true;
+        // Old queued token cannot affect new stream.
+        c.setVolume(oldView,15);
+        lane.submit(()->{}).get(2,TimeUnit.SECONDS);
+        check(second.volume.value==4&&manager.streamWrites==writes,"retired track gesture has no effect");
+        c.releaseStream(second,false);
+        lane.submit(()->{}).get(2,TimeUnit.SECONDS);
+        c.acceptStreams(false);
+        lane.submit(()->{}).get(2,TimeUnit.SECONDS);
+        c.acceptStreams(true);manager.level=15;
+        var third=c.openStream(44100,2,2,UsbExclusiveConfig.defaults());
+        check(third!=null&&prepareOnLane(c,third),"new direct lease prepares");
+        check(third.volumeLease!=lease&&third.volume.value==1&&manager.level==1,"new direct lease resets first nonzero");
+        third.playing=true;c.setVolume(third.volume,0);await(()->third.volume.muted);
+        var muteToken=third.volume.token;
+        c.releaseStream(third,false);lane.submit(()->{}).get(2,TimeUnit.SECONDS);
+        var fourth=c.openStream(44100,2,2,UsbExclusiveConfig.defaults());
+        check(fourth!=null&&prepareOnLane(c,fourth)&&fourth.volume.muted&&fourth.volume.token!=muteToken,
+                "explicit mute persists across same attachment track");
+        c.releaseStream(fourth,false);lane.submit(()->{}).get(2,TimeUnit.SECONDS);
+        c.acceptStreams(false);lane.submit(()->{}).get(2,TimeUnit.SECONDS);c.acceptStreams(true);
+        manager.level=15; // old explicit mute persists on the same physical attachment
+        var mutedLease=c.openStream(44100,2,2,UsbExclusiveConfig.defaults());
+        check(mutedLease!=null&&prepareOnLane(c,mutedLease)&&mutedLease.volume.muted&&manager.level==15,
+                "new lease on same attachment respects explicit mute and avoids setting unrelated saved gain");
+        mutedLease.playing=true;c.setVolume(mutedLease.volume,4);await(()->mutedLease.volume.value==4);
+        app.usb.authorized=false;
+        c.snapshot();
+        await(()->mutedLease.released.get());
+        app.usb.authorized=true;manager.level=15;
+        var afterPermission=c.openStream(44100,2,2,UsbExclusiveConfig.defaults());
+        check(afterPermission!=null&&prepareOnLane(c,afterPermission)&&afterPermission.volume.value==1
+                        &&afterPermission.volumeState==mutedLease.volumeState&&afterPermission.volumeLease!=mutedLease.volumeLease,
+                "actual revoked permission retires prior volume lease, regrant resets same attachment first level");
+        // Independent mute on an unrelated readable route must survive a same-attachment
+        // permission regrant even when Android's speaker saved level is nonzero.
+        manager.outputs=new AudioDeviceInfo[]{new AudioDeviceInfo(2,201,"Speaker","media-speaker")};
+        manager.level=12;
+        afterPermission.playing=true;
+        deliverVolumeBroadcast(app,new android.content.Intent("android.media.STREAM_DEVICES_CHANGED_ACTION"));
+        Thread.sleep(50);lane.submit(()->{}).get(2,TimeUnit.SECONDS);
+        c.setVolume(afterPermission.volume,0);await(()->afterPermission.volume.muted);
+        check(manager.level==12,"independent local mute never changes unrelated speaker");
+        app.usb.authorized=false;c.snapshot();await(()->afterPermission.released.get());
+        app.usb.authorized=true;
+        var regrantMuted=c.openStream(44100,2,2,UsbExclusiveConfig.defaults());
+        check(regrantMuted!=null&&prepareOnLane(c,regrantMuted)&&regrantMuted.volume.muted
+                        &&regrantMuted.volumeState==afterPermission.volumeState&&manager.level==12,
+                "same-attachment regrant keeps explicit independent mute intent");
+        c.releaseStream(regrantMuted,false);lane.submit(()->{}).get(2,TimeUnit.SECONDS);
+        c.acceptStreams(false);lane.submit(()->{}).get(2,TimeUnit.SECONDS);c.acceptStreams(true);
+        // Confirmed physical detach, old port disappearance and same usbfs replug.
+        var oldDevice=app.usb.getDeviceList().values().iterator().next();
+        app.usb.enumerated=false;manager.outputs=new AudioDeviceInfo[0];
+        invoke(c,"handleRawDetach",new Class<?>[]{UsbDevice.class},oldDevice);
+        check(c.reconcilePorts(c.routeGeneration(),manager.outputs),"observed actual old AudioPort disappears before replug");
+        app.usb.replacement=new UsbDevice();app.usb.enumerated=true;
+        invoke(c,"handleRawAttach",new Class<?>[]{UsbDevice.class},app.usb.replacement);
+        manager.outputs=new AudioDeviceInfo[]{new AudioDeviceInfo(11,104)};manager.level=15;
+        var replug=c.openStream(44100,2,2,UsbExclusiveConfig.defaults());
+        check(replug!=null&&prepareOnLane(c,replug)&&replug.volume.muted&&replug.volumeState!=afterPermission.volumeState
+                        &&manager.level==15&&(boolean)field(c,"explicitUsbMuteIntent"),
+                "new attachment same reused ID/path preserves actual explicit mute but no old gain");
+        replug.playing=true;c.setVolume(replug.volume,4);await(()->replug.volume.value==4);
+        check(!(boolean)field(c,"explicitUsbMuteIntent"),"current exact explicit positive gain clears cross-attach mute preference");
+        c.releaseStream(replug,false);lane.submit(()->{}).get(2,TimeUnit.SECONDS);
+        c.acceptStreams(false);lane.submit(()->{}).get(2,TimeUnit.SECONDS);c.acceptStreams(true);
+        manager.level=15;
+        var fresh=c.openStream(44100,2,2,UsbExclusiveConfig.defaults());
+        check(fresh!=null&&prepareOnLane(c,fresh),"fresh lease prepares");
+        check(fresh.volume.value==1&&manager.level==1,
+                "new lease after explicit unmute starts first nonzero not old gain: actual="
+                        +fresh.volume.value+"/"+fresh.volume.max+" media="+manager.level+" following="+fresh.volume.following
+                        +" verified="+fresh.volume.verified+" preference="+field(c,"explicitUsbMuteIntent"));
+        c.releaseStream(fresh,false);lane.submit(()->{}).get(2,TimeUnit.SECONDS);
+        c.acceptStreams(false);lane.submit(()->{}).get(2,TimeUnit.SECONDS);c.acceptStreams(true);
+        manager.level=15;
+        var bad=c.openStream(44100,2,2,UsbExclusiveConfig.defaults());
+        INSTANCE.invalidReport=true;
+        int before=manager.streamWrites;
+        try {check(bad!=null&&!prepareOnLane(c,bad),"invalid native format report rejects");}
+        finally {INSTANCE.invalidReport=false;}
+        check(INSTANCE.gainAtReport==0f&&manager.streamWrites==before&&bad.volume==null&&!bad.volumeVerified,
+                "unverified native report leaves gain zero, no write, no verified authority");
+        c.releaseStream(bad,false);lane.submit(()->{}).get(2,TimeUnit.SECONDS);
+        c.close();check(lane.awaitTermination(5,TimeUnit.SECONDS),"track lease fixture closes");
+    }
+
+    private static android.content.Intent volumeChanged(int previous,int next) {
+        return new android.content.Intent("android.media.VOLUME_CHANGED_ACTION")
+                .putExtra("android.media.EXTRA_VOLUME_STREAM_TYPE",3)
+                .putExtra("android.media.EXTRA_PREV_VOLUME_STREAM_VALUE",previous)
+                .putExtra("android.media.EXTRA_VOLUME_STREAM_VALUE",next);
+    }
+
+    private static void deliverVolumeBroadcast(Application app, android.content.Intent intent) throws Exception {
+        var receive=app.usbReceiver.getClass().getDeclaredMethod("onReceive",android.content.Context.class,android.content.Intent.class);
+        receive.setAccessible(true);
+        receive.invoke(app.usbReceiver,app,intent);
+    }
+
+    private static void delayedNumericVolumeBroadcast() throws Exception {
+        Build.VERSION.SDK_INT=33;
+        Application app=new Application();var manager=new AudioManager();app.routeManager=manager;
+        var A=new AudioDeviceInfo(11,101);
+        var B=new AudioDeviceInfo(11,102);
+        manager.outputs=new AudioDeviceInfo[]{A}; manager.level=3;
+        var c=controller(app);
+        check(c.startListening(),"delayed broadcast listener");c.acceptStreams(true);
+        var stream=c.openStream(44100,2,2,UsbExclusiveConfig.defaults());
+        check(stream!=null&&prepareOnLane(c,stream),"delayed broadcast actual verified direct owner");
+        var lane=(ScheduledThreadPoolExecutor)field(c,"lane");
+        try {
+            stream.playing=true;
+            check(stream.volume.value==1&&manager.level==1,"startup first nonzero");
+            manager.level=2;deliverVolumeBroadcast(app,volumeChanged(1,2));
+            Thread.sleep(50);lane.submit(()->{}).get(2,TimeUnit.SECONDS);
+            check(stream.volume.value==1,"raw step cannot raise while first PCM is not yet transferred");
+            // Use actual NeriSession path with deterministic zero PCM, fake native
+            // completion and controller start; transferred means a confirmed head.
+            stream.allowWrites();
+            var zero=java.nio.ByteBuffer.allocateDirect(16384);
+            check(stream.write(zero,zero.remaining(),false)>0,"synthetic zero PCM queued through actual writer");
+            await(()->stream.started);
+            INSTANCE.confirmTail();
+            check(stream.head()>0 && stream.transferred,"actual transferred flag from synthetic native receipt");
+            c.setVolume(stream.volume,3);
+            await(()->stream.volume.value==3);
+            var oldEvent=volumeChanged(3,15);
+            manager.outputs=new AudioDeviceInfo[]{B};manager.level=3;
+            deliverVolumeBroadcast(app,new android.content.Intent("android.media.STREAM_DEVICES_CHANGED_ACTION"));
+            Thread.sleep(50);lane.submit(()->{}).get(2,TimeUnit.SECONDS);
+            var before=stream.volume;
+            manager.level=15;
+            deliverVolumeBroadcast(app,oldEvent);
+            Thread.sleep(50);lane.submit(()->{}).get(2,TimeUnit.SECONDS);
+            check(stream.volume.ratio()<=before.ratio(),"old A 3→15 numeric event cannot amplify B");
+            deliverVolumeBroadcast(app,volumeChanged(3,15));
+            Thread.sleep(50);lane.submit(()->{}).get(2,TimeUnit.SECONDS);
+            check(stream.volume.ratio()<=before.ratio(),"repeat large numeric increase blocked");
+            // Re-establish safe known route/baseline with explicit current slider.
+            c.setVolume(stream.volume,1);await(()->stream.volume.value==1&&manager.level==1);
+            Thread.sleep(120);
+            manager.level=2;
+            deliverVolumeBroadcast(app,volumeChanged(1,2));
+            await(()->stream.volume.value==2);
+            check(manager.level==2,"legitimate same-epoch one-step input accepted");
+            int writes=manager.streamWrites;
+            deliverVolumeBroadcast(app,volumeChanged(1,2)); // repeat cannot grow
+            Thread.sleep(150);lane.submit(()->{}).get(2,TimeUnit.SECONDS);
+            check(stream.volume.value==2&&manager.streamWrites==writes,"repeated step never accumulates or echoes");
+            var speaker=new AudioDeviceInfo(2,301,"Speaker","media-speaker");
+            manager.outputs=new AudioDeviceInfo[]{speaker};manager.level=13;
+            deliverVolumeBroadcast(app,new android.content.Intent("android.media.STREAM_DEVICES_CHANGED_ACTION"));
+            Thread.sleep(50);lane.submit(()->{}).get(2,TimeUnit.SECONDS);
+            check(stream.volume.value<=1,"unrelated high saved baseline does not elevate DAC");
+            Thread.sleep(120);manager.level=14;
+            deliverVolumeBroadcast(app,volumeChanged(13,14));
+            await(()->stream.volume.value==2);
+            check(manager.level==14&&manager.streamWrites==writes,
+                    "high-baseline relative +1 increases only one DAC step, never writes speaker");
+            manager.outputs=new AudioDeviceInfo[]{B};manager.level=2;
+            deliverVolumeBroadcast(app,new android.content.Intent("android.media.STREAM_DEVICES_CHANGED_ACTION"));
+            Thread.sleep(50);lane.submit(()->{}).get(2,TimeUnit.SECONDS);
+            c.setVolume(stream.volume,2);await(()->stream.volume.value==2);
+            c.acceptStreams(false);Thread.sleep(120);
+            manager.level=3;deliverVolumeBroadcast(app,volumeChanged(2,3));
+            Thread.sleep(50);lane.submit(()->{}).get(2,TimeUnit.SECONDS);
+            check(stream.volume.value==2,"closed admission old owner raw up-step attenuates only");
+            c.setVolume(stream.volume,4);await(()->stream.volume.value==4);
+            check(manager.level==4,"closed admission old exact owner still accepts explicit slider");
+            manager.level=0;
+            deliverVolumeBroadcast(app,volumeChanged(2,0));
+            await(()->stream.volume.muted);
+            check(stream.volume.ratio()==0f,"ordinary mute retained");
+        } finally {stream.playing=false;c.close();lane.awaitTermination(5,TimeUnit.SECONDS);}
+    }
+
+    private static void hardwareStepPause() throws Exception {
+        Build.VERSION.SDK_INT=33;
+        Application app=new Application();var manager=new AudioManager();app.routeManager=manager;
+        manager.outputs=new AudioDeviceInfo[]{new AudioDeviceInfo(11,101)};manager.level=4;
+        var c=controller(app);check(c.startListening(),"hardware step fixture listener");
+        c.acceptStreams(true);
+        var lane=(ScheduledThreadPoolExecutor)field(c,"lane");
+        INSTANCE.hardwareSupported=true;
+        try {
+            var s=c.openStream(44100,2,2,new UsbExclusiveConfig(true,UsbExclusiveConfig.DEFAULT_BUFFER_MS));
+            check(s!=null&&prepareOnLane(c,s)&&s.hardwareVolumeActive,"fake hardware-capable owner initial verified level");
+            s.playing=true;s.allowWrites();
+            var zero=java.nio.ByteBuffer.allocateDirect(16384);
+            check(s.write(zero,zero.remaining(),false)>0,"actual writer before hardware step");
+            await(()->s.started);
+            INSTANCE.confirmTail();check(s.head()>0&&s.transferred,"synthetic confirmed transfer");
+            c.setVolume(s.volume,0);await(()->s.volume.muted);
+            check(!s.hardwareVolumeActive&&s.hardwareDirty&&s.started&&(boolean)field(c,"explicitUsbMuteIntent"),
+                    "mute retains dirty control and active native transport, records user intent");
+            int pauses=INSTANCE.pauses;
+            manager.level=1;
+            deliverVolumeBroadcast(app,volumeChanged(0,1));
+            await(()->s.volume!=null&&s.volume.value==1&&s.hardwareVolumeActive&&s.started);
+            check(INSTANCE.pauses>pauses&&!s.failed&&c.owner()==s&&!(boolean)field(c,"explicitUsbMuteIntent"),
+                    "validated raw zero-to-one step survives intentional native pause and clears mute");
+        } finally {c.close();lane.awaitTermination(5,TimeUnit.SECONDS);INSTANCE.hardwareSupported=false;}
+    }
+
+    private static void unknownAndCoarseVolume() throws Exception {
+        Build.VERSION.SDK_INT=33;
+        for(int mode=0;mode<3;mode++) {
+            Application app=new Application();var manager=new AudioManager();app.routeManager=manager;
+            manager.outputs=mode==0?new AudioDeviceInfo[0]:new AudioDeviceInfo[]{new AudioDeviceInfo(11,101)};
+            manager.level=mode==2?1:15;manager.maxVolume=mode==2?1:15;manager.readVolumeError=mode==1;
+            var c=controller(app);check(c.startListening(),"unknown/coarse fixture listener");
+            c.acceptStreams(true);var lane=(ScheduledThreadPoolExecutor)field(c,"lane");
+            try {
+                var s=c.openStream(44100,2,2,UsbExclusiveConfig.defaults());
+                check(s!=null&&prepareOnLane(c,s),"verified physical owner with uncertain or coarse platform scale");
+                check(manager.streamWrites==0,"no system write for unknown or coarse scale");
+                if(mode==2) {
+                    check(s.volume.value==1&&s.volume.max==100&&INSTANCE.level<=.0001f,
+                            "confirmed 0/1 route starts independent first of 100 not unity");
+                } else {
+                    check(s.volume.muted&&INSTANCE.level==0f&&!(boolean)field(c,"explicitUsbMuteIntent"),
+                            "unknown/unreadable route starts zero without inventing explicit mute intent");
+                    s.playing=true;
+                    if(mode==0) {
+                        var before=s.volume;
+                        var entered=new java.util.concurrent.CountDownLatch(1);
+                        var resume=new java.util.concurrent.CountDownLatch(1);
+                        lane.execute(()->{entered.countDown();try{resume.await(2,TimeUnit.SECONDS);}catch(InterruptedException e){Thread.currentThread().interrupt();}});
+                        check(entered.await(2,TimeUnit.SECONDS),"hold lane for stale unknown-route gesture");
+                        c.setVolume(before,30);
+                        deliverVolumeBroadcast(app,new android.content.Intent("android.media.STREAM_DEVICES_CHANGED_ACTION"));
+                        resume.countDown();
+                        Thread.sleep(60);lane.submit(()->{}).get(2,TimeUnit.SECONDS);
+                        check(s.volume.muted&&s.volume.token!=before.token&&INSTANCE.level==0f,
+                                "unknown→unknown observed route transition rejects old positive gesture");
+                    }
+                    c.setVolume(s.volume,0);
+                    await(()-> {try{return (boolean)field(c,"explicitUsbMuteIntent");}catch(Exception e){return false;}});
+                    check(s.volume.muted,"no-op explicit current mute is persistent");
+                    c.setVolume(s.volume,10);await(()->s.volume.value==10);
+                    check(!(boolean)field(c,"explicitUsbMuteIntent")&&manager.streamWrites==0,
+                            "explicit local unlock clears preference without system write");
+                }
+            } finally {c.close();lane.awaitTermination(5,TimeUnit.SECONDS);}
+        }
+    }
+
+    private static void pollVolume(UsbAudioDeviceController c, ScheduledThreadPoolExecutor lane) throws Exception {
+        var hint=c.getClass().getDeclaredMethod("volumeHint");hint.setAccessible(true);
+        hint.invoke(c);
+        // Existing mailbox runs at 12 ms; a later lane marker observes its completion.
+        lane.schedule(()->{},40,TimeUnit.MILLISECONDS).get(2,TimeUnit.SECONDS);
+    }
+
+    private static void deferredFirstProof() throws Exception {
+        Build.VERSION.SDK_INT=33;
+        // 0 unknown→exact; 1 read failure→exact; 2 unknown→relative speaker;
+        // 3 actual mute seen while unknown; 4 explicit zero while unknown;
+        // 5 explicit positive while unknown.
+        for(int mode=0;mode<6;mode++) {
+            Application app=new Application();var manager=new AudioManager();app.routeManager=manager;
+            var usb=new AudioDeviceInfo(11,101);
+            var speaker=new AudioDeviceInfo(2,201,"Speaker","media-speaker");
+            manager.outputs=mode==1?new AudioDeviceInfo[]{usb}:new AudioDeviceInfo[0];
+            manager.readVolumeError=mode==1;manager.level=mode==3?0:13;
+            var c=controller(app);check(c.startListening(),"deferred first-proof fixture listener");
+            c.acceptStreams(true);var lane=(ScheduledThreadPoolExecutor)field(c,"lane");
+            try {
+                var s=c.openStream(44100,2,2,UsbExclusiveConfig.defaults());
+                check(s!=null&&prepareOnLane(c,s)&&s.volume.muted&&INSTANCE.level==0f
+                        &&manager.streamWrites==0&&!(boolean)field(c,"explicitUsbMuteIntent"),
+                        "initial unknown/read failure or actual mute zero without persisted user inference");
+                s.playing=true;
+                if(mode==4) {
+                    c.setVolume(s.volume,0);
+                    await(()-> {try{return (boolean)field(c,"explicitUsbMuteIntent");}catch(Exception e){return false;}});
+                } else if(mode==5) {
+                    c.setVolume(s.volume,10);await(()->s.volume.value==10);
+                    check(manager.streamWrites==0,"explicit unknown-route slider remains independent");
+                }
+                manager.readVolumeError=false;manager.outputs=new AudioDeviceInfo[]{mode==2?speaker:usb};manager.level=13;
+                if(mode!=1) deliverVolumeBroadcast(app,new android.content.Intent("android.media.STREAM_DEVICES_CHANGED_ACTION"));
+                pollVolume(c,lane);
+                if(mode<3) {
+                    check(s.volume.value==1&&s.volume.max==15&&!s.volume.muted
+                                    &&INSTANCE.level>0f&&INSTANCE.level<=1f/225+1e-6f,
+                            "first trustworthy unmuted route spends only one first step");
+                    check(manager.level==(mode==2?13:1)&&manager.streamWrites==(mode==2?0:1),
+                            "exact first proof syncs system index1; relative first proof never writes speaker");
+                    int writes=manager.streamWrites;
+                    // Higher subsequent system value seen by ordinary poll is not a new startup budget.
+                    manager.level=15;pollVolume(c,lane);pollVolume(c,lane);
+                    check(s.volume.value==1&&manager.level==15&&manager.streamWrites==writes,
+                            "repeated/high baseline polls never raise or echo");
+                    manager.outputs=new AudioDeviceInfo[0];
+                    deliverVolumeBroadcast(app,new android.content.Intent("android.media.STREAM_DEVICES_CHANGED_ACTION"));
+                    pollVolume(c,lane);
+                    check(s.volume.muted&&INSTANCE.level==0f,"subsequent route loss safely mutes");
+                    manager.outputs=new AudioDeviceInfo[]{mode==2?speaker:usb};manager.level=13;
+                    deliverVolumeBroadcast(app,new android.content.Intent("android.media.STREAM_DEVICES_CHANGED_ACTION"));
+                    pollVolume(c,lane);pollVolume(c,lane);
+                    check(s.volume.muted&&INSTANCE.level==0f&&manager.level==13&&manager.streamWrites==writes,
+                            "same-lease recovery cannot spend second first-step budget");
+                } else if(mode<5) {
+                    check(s.volume.muted&&INSTANCE.level==0f&&manager.level==13&&manager.streamWrites==0,
+                            "actual mute or current explicit zero ends pending proof and prevents auto-unlock");
+                } else {
+                    check(s.volume.ratio()<=.10f&&manager.level==13&&manager.streamWrites==0,
+                            "explicit positive interaction ends pending proof, later route never auto-syncs high value");
+                }
+            } finally {c.close();lane.awaitTermination(5,TimeUnit.SECONDS);}
+        }
+    }
+
+    private static void pendingFirstProofExplicitMuteRace() throws Exception {
+        Build.VERSION.SDK_INT=33;
+        Application app=new Application();var manager=new AudioManager();app.routeManager=manager;
+        manager.outputs=new AudioDeviceInfo[0];manager.level=13;
+        var c=controller(app);check(c.startListening(),"pending explicit mute race listener");
+        c.acceptStreams(true);var lane=(ScheduledThreadPoolExecutor)field(c,"lane");
+        var resume=new java.util.concurrent.CountDownLatch(1);
+        try {
+            var s=c.openStream(44100,2,2,UsbExclusiveConfig.defaults());
+            check(s!=null&&prepareOnLane(c,s)&&s.volume.muted&&INSTANCE.level==0f,
+                    "initial unknown route provisional zero");
+            s.playing=true;
+            var entered=new java.util.concurrent.CountDownLatch(1);
+            lane.execute(()->{entered.countDown();try{resume.await(3,TimeUnit.SECONDS);}catch(InterruptedException e){Thread.currentThread().interrupt();}});
+            check(entered.await(2,TimeUnit.SECONDS),"hold actual control lane for queued explicit zero");
+            long epoch=c.mediaVolumeEpoch();
+            c.setVolume(s.volume,0); // still-current unknown-route explicit mute
+            manager.outputs=new AudioDeviceInfo[]{new AudioDeviceInfo(11,101)};manager.level=13;
+            // No observed route-change event; the queued user token is still current
+            // when the actual lane first sees a trustworthy unmuted route.
+            check(c.mediaVolumeEpoch()==epoch,"no observed epoch change");
+            resume.countDown();
+            lane.submit(()->{}).get(2,TimeUnit.SECONDS);
+            await(()-> {try{return (boolean)field(c,"explicitUsbMuteIntent");}catch(Exception e){return false;}});
+            check(s.volume.muted&&INSTANCE.level==0f&&manager.level==13&&manager.streamWrites==0,
+                    "current explicit zero wins over first proof and commits real preference without write");
+            pollVolume(c,lane);pollVolume(c,lane);
+            check(s.volume.muted&&INSTANCE.level==0f&&manager.level==13&&manager.streamWrites==0,
+                    "later proof poll cannot auto-unlock explicit zero");
+        } finally {resume.countDown();c.close();lane.awaitTermination(5,TimeUnit.SECONDS);}
+    }
+
+    private static void pendingTailActualMute() throws Exception {
+        Build.VERSION.SDK_INT=33;
+        Application app=new Application();var manager=new AudioManager();app.routeManager=manager;
+        manager.outputs=new AudioDeviceInfo[0];manager.level=13;
+        var c=controller(app);check(c.startListening(),"pending startup tail fixture listener");
+        c.acceptStreams(true);var lane=(ScheduledThreadPoolExecutor)field(c,"lane");
+        try {
+            var tail=c.openStream(44100,2,2,UsbExclusiveConfig.defaults());
+            check(tail!=null&&prepareOnLane(c,tail)&&tail.volume.muted&&INSTANCE.level==0f,
+                    "actual unknown initial route starts provisionally zero");
+            tail.playing=true;tail.allowWrites();
+            var zeros=java.nio.ByteBuffer.allocateDirect(16384);
+            check(tail.write(zeros,zeros.remaining(),false)>0,"actual zero PCM queued");
+            await(()->tail.started);
+            long lease=tail.volumeLease;
+            int drains=INSTANCE.drains;
+            INSTANCE.holdDrain=true;
+            try {
+                c.releaseStream(tail,true);
+                await(()->INSTANCE.drains>drains);
+                check(c.owner()==null&&field(c,"connectedOwner")==tail,"real pending tail owner");
+                int reads=manager.reads;
+                manager.level=0;
+                deliverVolumeBroadcast(app,volumeChanged(13,0));
+                await(()-> {try{return manager.reads>reads && !(boolean)field(tail.volumeState,"pendingFirstProof");}
+                            catch(Exception e){return false;}});
+                check(tail.volume.muted&&INSTANCE.level==0f&&!(boolean)field(c,"explicitUsbMuteIntent"),
+                        "tail actual system mute observed while gain already zero, no explicit persistence");
+                INSTANCE.confirmTail();
+            } finally {INSTANCE.holdDrain=false;}
+            lane.submit(()->{}).get(2,TimeUnit.SECONDS);
+            manager.outputs=new AudioDeviceInfo[]{new AudioDeviceInfo(11,101)};manager.level=13;
+            var next=c.openStream(44100,2,2,UsbExclusiveConfig.defaults());
+            check(next!=null&&next.volumeLease==lease&&prepareOnLane(c,next)&&next.volume.muted
+                            &&INSTANCE.level==0f&&manager.level==13&&manager.streamWrites==0,
+                    "actual tail system mute ended first-proof budget; same lease successor cannot auto-unlock");
+            c.releaseStream(next,false);
+        } finally {INSTANCE.holdDrain=false;c.close();lane.awaitTermination(5,TimeUnit.SECONDS);}
+    }
+
+    private static void tailAttenuationNextSameLease(int mode) throws Exception {
+        Build.VERSION.SDK_INT=33;
+        Application app=new Application();var manager=new AudioManager();app.routeManager=manager;
+        manager.outputs=new AudioDeviceInfo[]{new AudioDeviceInfo(11,101)};manager.level=6;
+        var c=controller(app);check(c.startListening(),"tail mute persistence listener");
+        c.acceptStreams(true);var lane=(ScheduledThreadPoolExecutor)field(c,"lane");
+        try {
+            var tail=c.openStream(44100,2,2,UsbExclusiveConfig.defaults());
+            check(tail!=null&&prepareOnLane(c,tail),"actual prior direct owner");
+            tail.playing=true;tail.allowWrites();
+            c.setVolume(tail.volume,6);await(()->tail.volume.value==6&&manager.level==6);
+            var zeros=java.nio.ByteBuffer.allocateDirect(16384);
+            check(tail.write(zeros,zeros.remaining(),false)>0,"actual synthetic PCM enters tail");
+            await(()->tail.started);
+            var oldView=tail.volume;
+            int drains=INSTANCE.drains;int writes=manager.streamWrites;
+            long generation=tail.volumeLease;
+            INSTANCE.holdDrain=true;
+            try {
+                c.releaseStream(tail,true);
+                await(()->INSTANCE.drains>drains);
+                check(c.owner()==null&&field(c,"connectedOwner")==tail&&field(c,"drainingStream")==tail,
+                        "actual connected draining owner and no active successor");
+                int desired=mode==0?0:mode==1?3:2;
+                if(mode==2) {
+                    manager.level=2;
+                    deliverVolumeBroadcast(app,volumeChanged(6,2));
+                } else c.setVolume(oldView,desired);
+                await(()->tail.volume!=null&&tail.volume.value==desired);
+                check(mode==0 ? tail.volume.muted&&INSTANCE.level==0f
+                        : !tail.volume.muted&&INSTANCE.level>0f&&INSTANCE.level<=((float)desired/15)*((float)desired/15)+1e-6f,
+                        "actual tail gain applied");
+                check((boolean)field(c,"explicitUsbMuteIntent")== (mode==0)
+                                &&manager.level==(mode==2?2:6)&&manager.streamWrites==writes,
+                        "successful exact tail reduction does not write system stream or infer explicit mute");
+                INSTANCE.confirmTail();
+            } finally {INSTANCE.holdDrain=false;}
+            lane.submit(()->{}).get(2,TimeUnit.SECONDS);
+            var next=c.openStream(44100,2,2,UsbExclusiveConfig.defaults());
+            check(next!=null&&next.volumeLease==generation&&next.volumeState==tail.volumeState,
+                    "next actual track on same attachment and direct lease");
+            int desired=mode==0?0:mode==1?3:2;
+            check(prepareOnLane(c,next)&&next.volumeVerified&&next.volume.value==desired
+                            &&next.volume.muted==(mode==0)&&next.volume.token!=oldView.token
+                            &&INSTANCE.level<=((float)desired/15)*((float)desired/15)+1e-6f,
+                    "same lease fresh track retains actual prior tail attenuation, no double reduction or positive jump");
+            check(manager.level==(mode==2?2:6)&&manager.streamWrites==writes,
+                    "next track does not restore old positive system gain");
+            c.releaseStream(next,false);
+        } finally {INSTANCE.holdDrain=false;c.close();lane.awaitTermination(5,TimeUnit.SECONDS);}
+    }
+
+    private static void physicalMutualExclusion() throws Exception {
+        Build.VERSION.SDK_INT=34;
+        Application app=new Application();app.routeManager=new AudioManager();
+        var port=new AudioDeviceInfo(11,101);app.routeManager.outputs=new AudioDeviceInfo[]{port};
+        var c=controller(app); check(c.startListening(),"physical mode compatibility fixture listener");
+        try {
+            var physical=c.captureSystemAttachment(port);
+            var proof=c.captureIntendedRouteProof(port,physical);
+            check(physical!=null&&proof!=null,"exact mode target");
+            var raw=new Object();var raw2=new Object(); var bound=new Object();var bound2=new Object();
+            check(c.reserveRawPlatform(raw)&&c.reserveRawPlatform(raw2),"same-mode multiple raw owners allowed");
+            check(c.reserveMixerLease(physical,port)==null,"raw excludes mixer");
+            check(!c.bindPort(c.routeGeneration(),proof,true,bound),"raw excludes system bound");
+            c.releaseRawPlatform(raw);
+            check(c.reserveMixerLease(physical,port)==null,"one raw owner still alive excludes mixer");
+            c.releaseRawPlatform(raw2);
+            var mixer=c.reserveMixerLease(physical,port);
+            check(mixer!=null,"mixer after both prior raw owners retired");
+            check(!c.reserveRawPlatform(raw),"mixer excludes raw");
+            check(!c.bindPort(c.routeGeneration(),proof,true,bound),"mixer excludes bound");
+            c.releaseMixerLease(mixer);
+            check(c.bindPort(c.routeGeneration(),proof,true,bound)
+                    &&c.bindPort(c.routeGeneration(),proof,true,bound2),"same-mode multiple bound owners allowed");
+            check(c.reserveMixerLease(physical,port)==null,"system binding excludes mixer");
+            check(!c.reserveRawPlatform(raw),"system binding excludes raw");
+            c.releaseSystemLease(bound);
+            check(c.reserveMixerLease(physical,port)==null,"one bound owner still alive excludes mixer");
+            c.releaseSystemLease(bound2);
+            mixer=c.reserveMixerLease(physical,port);
+            check(mixer!=null,"mixer permitted only after both bound owners retired");
+            c.releaseMixerLease(mixer);
+        } finally {c.close();}
+    }
+
+    private static void mixerTransactions() throws Exception {
+        Build.VERSION.SDK_INT=34;
+        for (int scenario=0; scenario<6; scenario++) {
+            Application app=new Application(); var manager=new AudioManager();app.routeManager=manager;
+            var port=new AudioDeviceInfo(11,101); manager.outputs=new AudioDeviceInfo[]{port};
+            var c=controller(app); check(c.startListening(),"mixer fixture listener");
+            var runtime=(PluginContext)Proxy.newProxyInstance(PluginContext.class.getClassLoader(),
+                    new Class<?>[]{PluginContext.class},(o,m,a)->m.getName().equals("getApplication")?app:null);
+            var mixer=new UsbOutput34(runtime,c);
+            var attr=new android.media.AudioAttributes(); var wanted=new android.media.AudioMixerAttributes();
+            var req=UsbOutput34.class.getDeclaredMethod("requestMixerAttributes",android.media.AudioAttributes.class,
+                    AudioDeviceInfo.class,android.media.AudioMixerAttributes.class);req.setAccessible(true);
+            var restore=UsbOutput34.class.getDeclaredMethod("restore");restore.setAccessible(true);
+            UsbDevice current=app.usb.getDeviceList().values().iterator().next();
+            try {
+                if(scenario==1) manager.duringMixerGet=()-> {
+                    try {invoke(c,"handleRawDetach",new Class<?>[]{UsbDevice.class},current);}
+                    catch(Exception e){throw new AssertionError(e);}
+                };
+                if(scenario==2) manager.duringMixerSet=()-> {
+                    try {invoke(c,"handleRawDetach",new Class<?>[]{UsbDevice.class},current);}
+                    catch(Exception e){throw new AssertionError(e);}
+                    check(c.hasMixerLease(),"in-flight old invocation retains physical authority");
+                    check(c.reserveMixerLease(c.captureAttachment(current),port)==null,"reentrant replacement admission rejected");
+                };
+                if(scenario==3) manager.refuseMixer=true;
+                if(scenario==4) manager.throwMixer=true;
+                boolean accepted=false;
+                try {accepted=(boolean)req.invoke(mixer,attr,port,wanted);}
+                catch(java.lang.reflect.InvocationTargetException ex) {
+                    if(scenario!=3 && scenario!=4) throw ex;
+                }
+                if(scenario==1) {
+                    check(!accepted&&manager.sets==0&&!c.hasMixerLease(),"old get retirement prevents actual set");
+                    continue;
+                }
+                if(scenario<=0 || scenario==5) {
+                    check(accepted&&manager.preference==wanted&&c.hasMixerLease(),"actual accepted request owned");
+                    if(scenario==0) {
+                        invoke(c,"handleRawDetach",new Class<?>[]{UsbDevice.class},current);
+                    } else {
+                        app.usb.enumerated=false;
+                        invoke(c,"handleRawDetach",new Class<?>[]{UsbDevice.class},current);
+                        manager.outputs=new AudioDeviceInfo[0]; // observed old port disappearance
+                    }
+                }
+                manager.duringMixerSet=()->{};manager.refuseMixer=false;manager.throwMixer=false;
+                boolean restored=true;
+                try {restore.invoke(mixer);}
+                catch(java.lang.reflect.InvocationTargetException expected){restored=false;}
+                if(scenario==0 || scenario==2) {
+                    check(!restored&&manager.clears==0&&manager.preference==wanted&&c.hasMixerLease(),
+                            "ambiguous retirement never clears or acknowledges old preferred mixer");
+                    check(mixer.whenOutputReleased(()->{}),"ambiguous mixer keeps release pending");
+                } else if(scenario==5) {
+                    check(restored&&!c.hasMixerLease()&&manager.clears==0,"confirmed physical+port absence permits old cleanup");
+                } else {
+                    check(!accepted&&restored&&manager.preference==null&&!c.hasMixerLease(),
+                            "false/throw after applied effect reconciles old preference before release");
+                }
+            } finally {c.close();}
+        }
+        Build.VERSION.SDK_INT=33;
+    }
+
+    public static void main(String[] args) throws Exception {
+        Build.VERSION.SDK_INT=33;
+        Application app=new Application();app.routeManager=new AudioManager();
+        var oldPort=new AudioDeviceInfo(11,101);
+        app.routeManager.outputs=new AudioDeviceInfo[]{oldPort};
+        var c=controller(app);
+        var lane=(ScheduledThreadPoolExecutor)field(c,"lane");
+        try {
+            // Actual receiver-registration method with injected partial failure.
+            app.failReceiverRegistration=true;
+            check(!c.startListening()&&!c.listenerReady(),"registration failure must not admit");
+            check(app.usbReceiver==null&&app.unregisterReceiverCalls>0,"rollback partial registration");
+            c.acceptStreams(true);
+            check(c.openStream(44100,2,2,UsbExclusiveConfig.defaults())==null,"no open without authoritative listener");
+            app.failReceiverRegistration=false;
+            check(c.startListening()&&c.listenerReady(),"explicit successful retry");
+            check(c.openStream(44100,2,2,UsbExclusiveConfig.defaults())==null,"observer-only start");
+            c.acceptStreams(true);
+            var dev=app.usb.getDeviceList().values().iterator().next();
+            var old=c.captureAttachment(dev);
+            check(old!=null&&c.validAttachment(old),"initial immutable permission-bound attachment");
+            app.usb.authorized=false;
+            check(!c.validAttachment(old)&&c.validSystemAttachment(old),"permission loss preserves physical epoch");
+            check(!c.retiredAttachment(old),"temporary permission loss does not retire");
+            app.usb.enumerated=false;
+            check(!c.validSystemAttachment(old)&&!c.retiredAttachment(old),"temporarily absent enumeration is not detach");
+            app.usb.enumerated=true;
+            check(old.equals(c.captureSystemAttachment(oldPort)),"system mixer identity without host permission");
+            var proof = c.captureIntendedRouteProof(oldPort, old);
+            check(proof != null && c.validRouteProof(proof, java.util.List.of(oldPort)), "exact intended and actual singleton route");
+            var swappedAddress = new AudioDeviceInfo(11,101,"Mock DAC","/dev/bus/usb/001/008");
+            check(!c.validRouteProof(proof, java.util.List.of(swappedAddress)), "same id different address not route proof");
+            check(!c.validRouteProof(proof, java.util.List.of(oldPort, swappedAddress)), "compound actual routes not proof");
+            check(!c.validRouteProof(proof, java.util.List.of()), "missing actual route not proof");
+            // Two DACs have identical display names. Only the exact port path
+            // selects an attachment, never the label or the enumeration count.
+            app.usb.extra=new UsbDevice(){@Override public int getDeviceId(){return 8;}};
+            var otherPort=new AudioDeviceInfo(11,102,"Mock DAC","/dev/bus/usb/001/008");
+            var aliasPort=new AudioDeviceInfo(11,104,"Mock DAC","card=1;device=0");
+            app.routeManager.outputs=new AudioDeviceInfo[]{oldPort,otherPort,aliasPort};
+            var other=c.captureSystemAttachment(otherPort);
+            check(other!=null&&other.deviceId==8&&!other.equals(old),"same name distinct exact DAC");
+            check(c.captureSystemAttachment(aliasPort)==null,"same name ALSA alias cannot prove physical identity");
+            check(old.equals(c.captureSystemAttachment(oldPort)),"two DACs don't change old exact authority");
+            app.usb.extra=null;
+            app.routeManager.outputs=new AudioDeviceInfo[]{oldPort};
+            app.usb.authorized=true;
+            check(c.validAttachment(old)&&old.equals(c.captureAttachment(dev)),"same attachment permission regrant");
+            // Raw physical detach and true reattach at the same usbfs ID/path.
+            app.usb.enumerated=false;
+            invoke(c,"handleRawDetach",new Class<?>[]{UsbDevice.class},dev);
+            check(!c.validAttachment(old)&&!c.validSystemAttachment(old),"detach invalidates old immutable token");
+            app.usb.replacement=new UsbDevice();app.usb.enumerated=true;
+            invoke(c,"handleRawAttach",new Class<?>[]{UsbDevice.class},app.usb.replacement);
+            var fresh=c.captureAttachment(app.usb.replacement);
+            check(fresh!=null&&!fresh.equals(old)&&!c.validAttachment(old),"same ID/path new epoch cannot revive old owner");
+            check(c.captureSystemAttachment(oldPort)==null,"still-visible old port is retired");
+            check(c.retiredAttachment(old) && !c.retiredAttachment(fresh),"old epoch only retired");
+            app.routeManager.outputs=new AudioDeviceInfo[0];
+            check(c.reconcilePorts(c.routeGeneration(),app.routeManager.outputs),"observed old port disappearance");
+            var newPort=new AudioDeviceInfo(11,103);
+            app.routeManager.outputs=new AudioDeviceInfo[]{newPort};
+            check(c.reconcilePorts(c.routeGeneration(),app.routeManager.outputs),"new port snapshot verified");
+            check(fresh.equals(c.captureSystemAttachment(newPort)),"new physical port binds only fresh token");
+            invoke(c,"handleDetached",new Class<?>[]{int.class,UsbDevice.class,long.class},7,dev,old.epoch);
+            check(c.validAttachment(fresh),"stale captured internal detach cannot invalidate replacement");
+            invoke(c,"revokeOutput",new Class<?>[]{UsbAudioDeviceController.Attachment.class},old);
+            check(c.validAttachment(fresh),"old permission-query result cannot revoke new attachment");
+            check(!c.validRouteProof(proof, java.util.List.of(oldPort)), "old route proof cannot outlive its epoch");
+            // Raw delayed detach is ambiguous if exact device still enumerated: invalidate old authority,
+            // but do not assert that current replacement physically detached.
+            invoke(c,"handleRawDetach",new Class<?>[]{UsbDevice.class},dev);
+            check(!c.validAttachment(fresh),"ambiguous raw detach retires old authority");
+            var current=c.captureAttachment(app.usb.replacement);
+            check(current!=null&&!current.equals(fresh),"explicit new admission requires fresh generation");
+            // Native receipt stays pending beyond old 2-second cap. Use actual controller close path.
+            var stream=c.openStream(44100,2,2,UsbExclusiveConfig.defaults());
+            check(stream!=null,"new direct reservation");
+            invoke(c,"revokeOutput",new Class<?>[]{UsbAudioDeviceController.Attachment.class},fresh);
+            check(c.owner()==stream&&!stream.failed,"stale denial of retired attachment cannot revoke live replacement");
+            invoke(c,"revokeOutput",new Class<?>[]{UsbAudioDeviceController.Attachment.class},current);
+            check(c.owner()==stream&&!stream.failed,"stale denial on regrant cannot revoke live permission");
+            var queryA=c.beginPermissionQuery(current);
+            var queryB=c.beginPermissionQuery(current);
+            app.usb.authorized=false;
+            c.finishPermissionQuery(queryA,false); // newer query is still outstanding
+            check(c.owner()==stream&&!stream.failed,"superseded permission query cannot revoke even with current denial");
+            app.usb.authorized=true;
+            c.finishPermissionQuery(queryB,true);
+            check(c.owner()==stream&&!stream.failed,"newest grant supersedes stale denial");
+            var fd=new UsbDeviceConnection();
+            stream.connection=fd;
+            stream.handle=INSTANCE.open(fd,44100,2,16,2);
+            INSTANCE.forcedCloseStatus=1;
+            c.releaseStream(stream,false);
+            lane.submit(()->{}).get(2,TimeUnit.SECONDS);
+            Thread.sleep(2250);
+            check(c.closeInProgress()&&!fd.closed&&!stream.released.get(),"late pending receipt remains guarded");
+            check(c.closeWaitStatus()!=null&&c.closeWaitStatus().contains("自动重查"),"visible long pending close reason");
+            INSTANCE.forcedCloseStatus=2; // late exact native confirmation; no direct retryClose invocation
+            await(()->stream.released.get());
+            check(fd.closed&&!c.closeInProgress()&&!c.routeQuarantined(),"automatic late receipt consumed");
+            // UNKNOWN must be retried through idempotent native close, not auto-admitted.
+            var next=c.openStream(44100,2,2,UsbExclusiveConfig.defaults());
+            check(next!=null,"new admission only after receipt");
+            var fd2=new UsbDeviceConnection();
+            next.connection=fd2;next.handle=INSTANCE.open(fd2,44100,2,16,2);
+            INSTANCE.forcedCloseStatus=0;
+            c.releaseStream(next,false);
+            lane.submit(()->{}).get(2,TimeUnit.SECONDS);
+            check(c.closeInProgress()&&!fd2.closed,"unknown retained");
+            INSTANCE.forcedCloseStatus=2;c.requestCloseReconcile();
+            await(()->next.released.get());
+            check(fd2.closed&&!c.closeInProgress(),"explicit reconcile consumes safe receipt");
+            // The old ID has been reused. Even if enumeration now disappears
+            // during rebind, a raw late event cannot certify the current FD unplug.
+            var rebind=c.openStream(44100,2,2,UsbExclusiveConfig.defaults());
+            check(rebind!=null,"current direct reservation before ambiguous detach");
+            var fd3=new UsbDeviceConnection();
+            rebind.connection=fd3;rebind.handle=INSTANCE.open(fd3,44100,2,16,2);
+            app.usb.enumerated=false;
+            invoke(c,"handleRawDetach",new Class<?>[]{UsbDevice.class},dev);
+            await(()->rebind.released.get());
+            check(!rebind.detached&&fd3.closed,"ambiguous reused ID did not falsely certify native detach");
+            app.usb.enumerated=true;
+            c.stopListening();
+            check(!c.listenerReady()&&!c.validAttachment(current),"observer shutdown invalidates token");
+        } finally {
+            INSTANCE.forcedCloseStatus=2;c.close();
+            check(lane.awaitTermination(6,TimeUnit.SECONDS),"cleanup termination");
+        }
+        mixerTransactions();
+        volumeFingerprint();
+        firstGainAndTrackLease();
+        delayedNumericVolumeBroadcast();
+        hardwareStepPause();
+        unknownAndCoarseVolume();
+        deferredFirstProof();
+        pendingTailActualMute();
+        pendingFirstProofExplicitMuteRace();
+        for(int mode=0;mode<3;mode++) tailAttenuationNextSameLease(mode);
+        physicalMutualExclusion();
+        concurrentClose(false);
+        for(int i=0;i<8;i++) concurrentClose(true);
+        for(int i=0;i<4;i++) parkedOwnership(false,false);
+        parkedOwnership(true,false);
+        parkedOwnership(false,true);
+        System.out.println("USB attachment/receipt checks: "+checks);
+    }
+}

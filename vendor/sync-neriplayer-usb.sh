@@ -15,5 +15,8 @@ git -C "$1" archive "$pin" LICENSE THIRD_PARTY_LICENSES.md \
 if [[ -f "$repo/vendor/neriplayer-ampp-safety.patch" ]]; then
     patch -d "$tmp" -p1 < "$repo/vendor/neriplayer-ampp-safety.patch"
 fi
+if [[ -f "$repo/vendor/neriplayer-ampp-close-contract.patch" ]]; then
+    patch -d "$tmp" -p1 < "$repo/vendor/neriplayer-ampp-close-contract.patch"
+fi
 mkdir -p "$repo/vendor/neriplayer"
 cp -a "$tmp/." "$repo/vendor/neriplayer/"

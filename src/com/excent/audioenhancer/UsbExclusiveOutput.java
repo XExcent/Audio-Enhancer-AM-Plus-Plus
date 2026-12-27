@@ -146,26 +146,31 @@ final class UsbExclusiveOutput implements UsbOutput {
     private final PluginContext runtime;
     private final UsbAudioDeviceController devices;
     private final UsbExclusiveConfig.Store configStore;
+    private final boolean controllerOwnsListener;
     private final UsbOutput.Observers observers;
-    private final HookGroup hooks = new HookGroup();
+    private final HookGroup hooks;
     private final Object lock = new Object();
     private final Map<AudioTrack.Builder, BuilderState> builders = new WeakHashMap<>();
-    private final Map<AudioTrack, VirtualSession> sessions = Collections.synchronizedMap(new WeakHashMap<>());
+    // These are ownership records, not a cache; GC must never certify release.
+    private final Map<AudioTrack, VirtualSession> sessions = Collections.synchronizedMap(new java.util.IdentityHashMap<>());
     private final ThreadLocal<Integer> builderBuildDepth = ThreadLocal.withInitial(() -> 0);
     private final ThreadLocal<VirtualSession> pendingInitSession = new ThreadLocal<>();
 
     private volatile UsbExclusiveConfig config;
     private volatile boolean enabled, closed, draining;
-    private boolean guarding;
+    private volatile boolean guarding;
+    private int constructing;
+    private final ThreadLocal<Boolean> trackedInit = new ThreadLocal<>();
     private final android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
-    private Runnable afterDrain;
+    private final java.util.List<Runnable> afterDrain = new java.util.ArrayList<>();
+    private boolean closeRequested;
     private boolean hookFailed;
     private volatile boolean spatialRendering;
     private volatile boolean bypassUsbForNativeDolby, nativeDolbyAllowed;
     private volatile boolean finishingSystem;
     private final ThreadLocal<Boolean> rendererDolby = new ThreadLocal<>();
     private final ThreadLocal<Boolean> pendingSystem = new ThreadLocal<>();
-    private final Map<AudioTrack, SystemTrack> systemTracks = Collections.synchronizedMap(new WeakHashMap<>());
+    private final Map<AudioTrack, SystemTrack> systemTracks = Collections.synchronizedMap(new java.util.IdentityHashMap<>());
 
     // The owner of the DAC follows the current item. A different renderer may
     // already be constructing the next track, including a binaural PCM sink.
@@ -212,57 +217,44 @@ final class UsbExclusiveOutput implements UsbOutput {
 
     static final class SystemTrack {
         final UsbDevice formatDevice;
+        final UsbAudioDeviceController.Attachment formatAttachment;
         private final boolean streaming;
-        SystemTrack() { this(null); }
-        SystemTrack(UsbDevice formatDevice) { this(formatDevice, true); }
-        SystemTrack(UsbDevice formatDevice, boolean streaming) {
-            this.formatDevice = formatDevice;
+        private volatile UsbAudioDeviceController.Attachment ownerAttachment;
+        SystemTrack() { this(null, true); }
+        SystemTrack(UsbAudioDeviceController.Attachment attachment) { this(attachment, true); }
+        SystemTrack(UsbAudioDeviceController.Attachment attachment, boolean streaming) {
+            this.formatAttachment = attachment;
+            this.formatDevice = attachment == null ? null : attachment.device;
+            this.ownerAttachment = attachment;
             this.streaming = streaming;
         }
         volatile boolean pendingPlay;
         private Object pendingSource;
         private int pendingStart, pendingEnd;
         private boolean requireBoundary, verifyDrain;
+        private boolean terminalRelease, stopping;
+        private boolean admissionDenied;
         private long activity;
         private volatile boolean rebuilding;
         private long acceptedBytes;
         private Thread writer;
-        private int lastDeviceId = -1;
-        private volatile UsbDevice pinned;
-        private volatile boolean alias;
         private volatile long nextPermissionCheck;
-        private volatile int preferredId = -1;
+        // One shared immutable proof pins the attachment and the intended port.
+        // It is not itself a receipt that Android routed the track there.
+        private volatile UsbAudioDeviceController.RouteProof routeProof;
         private volatile long generation = -1;
         private long waitingSince, lastPin;
 
-        // A duplicate advances its own cursor. Do not modify either buffer to
-        // test aliasing. Direct buffers need a drain/rebuild even if they match.
+        // The PCM payload is never identity. Exact object identity or the same
+        // array backing/range is sufficient; unrelated direct views require a
+        // real host boundary unless a future sink adapter supplies a stable token.
         private boolean continuesRange(Object source, int start) {
             if (start != pendingStart) return false;
             if (source == pendingSource) return true;
             if (!(pendingSource instanceof ByteBuffer a) || !(source instanceof ByteBuffer b)
-                    || a.capacity() != b.capacity() || a.limit() != b.limit() || pendingEnd > a.limit()
-                    || a.isDirect() != b.isDirect()) return false;
-            if (a.hasArray() && b.hasArray()) {
-                if (a.array() != b.array() || a.arrayOffset() != b.arrayOffset()) return false;
-                if (a.isDirect()) verifyDrain = true;
-                return true;
-            }
-            if (!a.isDirect()) return false;
-            try {
-                // Alignment can disprove aliasing, never prove it. Compare
-                // the actual retry range too, then require an explicit resume.
-                if (Build.VERSION.SDK_INT >= 33 &&
-                        a.alignmentOffset(0, 1 << 30) != b.alignmentOffset(0, 1 << 30)) return false;
-                ByteBuffer first = a.duplicate(), retry = b.duplicate();
-                first.position(start).limit(pendingEnd);
-                retry.position(start).limit(pendingEnd);
-                if (!first.equals(retry)) return false;
-                verifyDrain = true;
-                return true;
-            } catch (RuntimeException | LinkageError unavailable) {
-                return false;
-            }
+                    || !a.hasArray() || !b.hasArray()) return false;
+            return a.array() == b.array() && a.arrayOffset() == b.arrayOffset()
+                    && a.capacity() == b.capacity() && a.limit() == b.limit();
         }
 
         // ByteBuffer positions are bytes. Array offsets and results are elements.
@@ -285,26 +277,41 @@ final class UsbExclusiveOutput implements UsbOutput {
             if (pendingSource == null) pendingEnd = 0;
         }
 
-        boolean clean() { return writer == null && !requireBoundary && pendingSource == null; }
+        boolean clean() { return writer == null && !requireBoundary && pendingSource == null && !stopping; }
+
+        // A successful write is only an enqueue. For ordinary PCM, the
+        // playback head may prove queue completion. Encoded/offloaded audio
+        // needs a confirmed host flush/rebuild/release instead.
+        boolean playedQueue(AudioTrack track) {
+            if (acceptedBytes == 0) return true;
+            int encoding = track.getAudioFormat();
+            if (encoding != AudioFormat.ENCODING_PCM_16BIT && encoding != AudioFormat.ENCODING_PCM_FLOAT
+                    && encoding != AudioFormat.ENCODING_PCM_24BIT_PACKED
+                    && encoding != AudioFormat.ENCODING_PCM_32BIT) return false;
+            int frame = VirtualSession.bytesPerFrame(track.getChannelCount(), encoding);
+            return frame > 0 && acceptedBytes % frame == 0
+                    && Integer.toUnsignedLong(track.getPlaybackHeadPosition()) >= acceptedBytes / frame;
+        }
 
         synchronized long beforeFlush() {
             return !streaming || writer != null ? -1 : activity;
         }
 
-        synchronized void flushed(long before) {
-            if (before < 0 || activity != before || writer != null) return;
-            requireBoundary = verifyDrain = false;
+        synchronized boolean flushed(long before) {
+            if (before < 0 || activity != before || writer != null) return false;
+            requireBoundary = verifyDrain = stopping = false;
             pendingSource = null;
             pendingStart = pendingEnd = 0;
             acceptedBytes = 0;
             resetWait();
+            return true;
         }
 
         synchronized void syncTarget(UsbAudioDeviceController devices) {
             long current = devices.routeGeneration();
             if (generation == current) return;
-            preferredId = -1;
-            pinned = null;
+            routeProof = null;
+            nextPermissionCheck = 0;
             resetWait();
             generation = current;
         }
@@ -340,33 +347,37 @@ final class UsbExclusiveOutput implements UsbOutput {
             long expected = generation;
             AudioDeviceInfo[] ports = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
             if (!devices.reconcilePorts(expected, ports)) return false;
+            UsbAudioDeviceController.Attachment attachment;
+            synchronized (this) { attachment = ownerAttachment; }
+            // Re-establish the device controller's handback target after a
+            // permission-loss/regrant on the *same* attachment. Never let
+            // that target update overwrite the ticket's immutable token.
             UsbDevice target = formatDevice == null ? devices.systemTarget() : formatDevice;
             if (target == null) return false;
-            int deviceId = target.getDeviceId();
-            AudioDeviceInfo match = null, only = null;
-            int outputs = 0;
+            if (attachment == null) attachment = devices.captureAttachment(target);
+            if (attachment == null || !devices.validAttachment(attachment)
+                    || attachment.deviceId != target.getDeviceId()
+                    || !attachment.path.equals(target.getDeviceName())) return false;
+            int deviceId = attachment.deviceId;
+            AudioDeviceInfo match = null;
             for (AudioDeviceInfo device : ports) {
                 if (!usb(device)) continue;
                 boolean exact = UsbAudioDeviceController.matchesPort(target, device);
                 if (devices.stalePort(device.getId(), deviceId, !exact)) continue;
-                outputs++;
-                only = device;
                 if (!exact) continue;
                 if (match != null) return false;
                 match = device;
             }
-            boolean useAlias = match == null;
-            if (useAlias && outputs == 1) match = only;
-            if (match == null || !devices.validSystemDevice(target, useAlias)
-                    || !track.setPreferredDevice(match)) return false;
+            if (match == null) return false;
+            UsbAudioDeviceController.RouteProof candidate = devices.captureIntendedRouteProof(match, attachment);
+            if (candidate == null || !track.setPreferredDevice(match)) return false;
             synchronized (this) {
-                if (generation != expected || !devices.bindPort(expected, match.getId(), deviceId,
-                        formatDevice != null, useAlias)) return false;
-                lastDeviceId = deviceId;
-                alias = useAlias;
-                pinned = target;
+                if (ownerAttachment != null && !ownerAttachment.equals(candidate.attachment)
+                        || generation != expected || !devices.bindPort(expected, candidate,
+                        formatDevice != null, this)) return false;
+                ownerAttachment = candidate.attachment;
+                routeProof = candidate;
                 nextPermissionCheck = System.nanoTime() + 350_000_000L;
-                preferredId = match.getId();
                 return true;
             }
         }
@@ -376,36 +387,55 @@ final class UsbExclusiveOutput implements UsbOutput {
                     : devices.systemTrackReady();
         }
 
-        boolean authorized(UsbAudioDeviceController devices, long now) {
-            UsbDevice target = pinned;
-            if (target == null) return false;
-            if (now >= nextPermissionCheck) {
-                if (!devices.validSystemDevice(target, alias)) {
-                    preferredId = -1;
-                    return false;
-                }
-                nextPermissionCheck = now + 350_000_000L;
+        // Do not let a permission response extend the lifetime of a different
+        // proof or epoch. Permission is polled as before, not per PCM write.
+        boolean confirmedForWrite(AudioTrack track, UsbAudioDeviceController devices, long now) {
+            final UsbAudioDeviceController.RouteProof proof;
+            final long expected, permissionDeadline;
+            synchronized (this) {
+                proof = routeProof;
+                expected = generation;
+                permissionDeadline = nextPermissionCheck;
             }
-            return generation == devices.routeGeneration();
-        }
-
-        boolean routed(AudioTrack track) {
-            if (preferredId < 0) return false;
-            if (Build.VERSION.SDK_INT >= 36) return Api36.onlyTarget(track, preferredId);
-            AudioDeviceInfo actual = track.getRoutedDevice();
-            return usb(actual) && actual.getId() == preferredId;
-        }
-
-        private static final class Api36 {
-            static boolean onlyTarget(AudioTrack track, int preferredId) {
-                java.util.List<AudioDeviceInfo> routes = track.getRoutedDevices();
-                if (routes == null || routes.isEmpty()) return false;
-                for (AudioDeviceInfo route : routes) {
-                    if (!usb(route) || route.getId() != preferredId) return false;
+            if (proof == null || expected != devices.routeGeneration()) return false;
+            // Read actual route once on the hot path, including the full list
+            // where Android exposes it. The shared proof compares address,
+            // type, ID and attachment generation, not reusable port ID alone.
+            java.util.List<AudioDeviceInfo> actual = actualRoutes(track);
+            boolean refreshPermission = now >= permissionDeadline;
+            if (refreshPermission && (!devices.validRouteProof(expected, proof, actual)
+                    || !devices.validAttachment(proof.attachment))) {
+                synchronized (this) {
+                    if (routeProof == proof && generation == expected) routeProof = null;
                 }
+                return false;
+            }
+            if (refreshPermission) actual = actualRoutes(track);
+            synchronized (this) {
+                if (routeProof != proof || generation != expected
+                        || !devices.validRouteProof(expected, proof, actual)) return false;
+                if (refreshPermission) nextPermissionCheck = System.nanoTime() + 350_000_000L;
                 return true;
             }
         }
+
+        boolean routed(AudioTrack track, UsbAudioDeviceController devices) {
+            UsbAudioDeviceController.RouteProof proof;
+            long expected;
+            synchronized (this) { proof = routeProof; expected = generation; }
+            return proof != null && devices.validRouteProof(expected, proof, actualRoutes(track));
+        }
+
+        private static java.util.List<AudioDeviceInfo> actualRoutes(AudioTrack track) {
+            if (Build.VERSION.SDK_INT >= 36) return Api36.routes(track);
+            AudioDeviceInfo actual = track.getRoutedDevice();
+            return actual == null ? java.util.List.of() : java.util.List.of(actual);
+        }
+
+        private static final class Api36 {
+            static java.util.List<AudioDeviceInfo> routes(AudioTrack track) { return track.getRoutedDevices(); }
+        }
+
     }
 
     private boolean prepareSystem(AudioTrack track, SystemTrack state) {
@@ -423,7 +453,15 @@ final class UsbExclusiveOutput implements UsbOutput {
         SystemTrack state = systemTracks.get(track);
         if (state == null) return false;
         synchronized (state) { state.activity++; }
-        if (state.rebuilding) return true;
+        if (state.rebuilding || state.terminalRelease || state.stopping) return true;
+        if (state.admissionDenied) {
+            if (!enabled && finishingSystem && !devices.outputPending() && !hasSystemLease()
+                    && sessions.isEmpty() && state.clean() && state.acceptedBytes == 0) {
+                finishSystemTrack(track, state, true);
+                return systemTracks.get(track) == state;
+            }
+            return true;
+        }
         // systemWrite retries play on its own writer thread. A pending request
         // alone must not hide a subsequent external play after a late detach.
         if (finishingSystem && resumeAfterUnplug(track, state)) {
@@ -436,8 +474,7 @@ final class UsbExclusiveOutput implements UsbOutput {
 
     private boolean canResumeWithoutUsb(AudioTrack track, SystemTrack state) {
         return !enabled && finishingSystem && !state.rebuilding && state.clean()
-                && systemTracks.get(track) == state && track.getPlayState() == AudioTrack.PLAYSTATE_PAUSED
-                && devices.confirmedUnplug(state.lastDeviceId);
+                && systemTracks.get(track) == state && track.getPlayState() == AudioTrack.PLAYSTATE_PAUSED;
     }
 
     // Standalone PCM tracks have no host clock reset API. Never flush behind the
@@ -447,22 +484,14 @@ final class UsbExclusiveOutput implements UsbOutput {
         synchronized (state) {
             try {
                 if (!canResumeWithoutUsb(track, state)) return false;
-                if (state.acceptedBytes > 0) {
-                    int encoding = track.getAudioFormat();
-                    if (encoding != AudioFormat.ENCODING_PCM_16BIT && encoding != AudioFormat.ENCODING_PCM_FLOAT
-                            && encoding != AudioFormat.ENCODING_PCM_24BIT_PACKED
-                            && encoding != AudioFormat.ENCODING_PCM_32BIT) return false;
-                    int frame = VirtualSession.bytesPerFrame(track.getChannelCount(), encoding);
-                    if (frame <= 0 || state.acceptedBytes % frame != 0
-                            || Integer.toUnsignedLong(track.getPlaybackHeadPosition()) < state.acceptedBytes / frame)
-                        return false;
-                }
+                if (!state.playedQueue(track)) return false;
                 if (!track.setPreferredDevice(null)) return false;
             } catch (RuntimeException | LinkageError unavailable) {
                 return false;
             }
             systemTracks.remove(track, state);
         }
+        devices.releaseSystemLease(state);
         finishDrainIfIdle();
         return true;
     }
@@ -523,10 +552,38 @@ final class UsbExclusiveOutput implements UsbOutput {
         AudioTrack track = (AudioTrack) chain.getThisObject();
         SystemTrack state = systemTracks.get(track);
         if (state == null) return chain.proceed();
-        long before = state.beforeFlush();
-        int mode = before < 0 ? -1 : flushState(track);
+        long before;
+        int mode, oldHead = 0;
+        boolean empty = false;
+        synchronized (state) {
+            before = state.beforeFlush();
+            mode = before < 0 ? -1 : flushState(track);
+            if (mode >= 0) {
+                try {
+                    oldHead = track.getPlaybackHeadPosition();
+                    empty = state.clean() && state.playedQueue(track);
+                } catch (RuntimeException | LinkageError unavailable) { mode = -1; }
+            }
+        }
         Object result = chain.proceed();
-        if (mode >= 0 && flushState(track) == mode) state.flushed(before);
+        boolean acknowledged = false;
+        synchronized (state) {
+            try {
+                acknowledged = mode >= 0 && AudioRouteAuthority.flushReceipt(oldHead,
+                        track.getPlaybackHeadPosition(), empty, mode, flushState(track),
+                        track.getState() == AudioTrack.STATE_INITIALIZED) && state.flushed(before);
+            } catch (RuntimeException | LinkageError unavailable) { /* retain lease */ }
+        }
+        if (acknowledged) {
+            if (finishingSystem) finishSystemTrack(track, state, true);
+            else if (!bypassUsbForNativeDolby && state.clean() && state.acceptedBytes == 0) {
+                synchronized (state) {
+                    if (state.clean() && state.acceptedBytes == 0) {
+                        devices.releaseSystemLease(state);
+                    }
+                }
+            }
+        }
         return result;
     }
 
@@ -543,7 +600,8 @@ final class UsbExclusiveOutput implements UsbOutput {
         boolean outer;
         synchronized (state) {
             if (systemTracks.get(track) != state) return 0;
-            if (state.rebuilding) return AudioTrack.ERROR_DEAD_OBJECT;
+            if (state.rebuilding || state.terminalRelease || state.stopping || state.admissionDenied)
+                return AudioTrack.ERROR_DEAD_OBJECT;
             outer = state.writer == null;
             state.activity++;
             if (!outer && state.writer != Thread.currentThread()) {
@@ -564,7 +622,7 @@ final class UsbExclusiveOutput implements UsbOutput {
                     state.writer = null;
                     complete = state.clean();
                 }
-                if (complete && finishingSystem) finishSystemTrack(track, state, true);
+                if (state.terminalRelease || complete && finishingSystem) finishSystemTrack(track, state, true);
             }
         }
     }
@@ -590,9 +648,9 @@ final class UsbExclusiveOutput implements UsbOutput {
                 if (state.pendingPlay) return state.waitForRoute(now);
             }
             if (track.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) return 0;
-            if (!state.routed(track) && (!state.retryPin(now) || !prepareSystem(track, state)
-                    || !state.routed(track))) return state.waitForRoute(now);
-            if (!state.authorized(devices, now)) return state.waitForRoute(now);
+            if (!state.confirmedForWrite(track, devices, now)
+                    && (!state.retryPin(now) || !prepareSystem(track, state)
+                        || !state.confirmedForWrite(track, devices, now))) return state.waitForRoute(now);
             state.resetWait();
         } catch (RuntimeException e) {
             return AudioTrack.ERROR_DEAD_OBJECT;
@@ -604,8 +662,15 @@ final class UsbExclusiveOutput implements UsbOutput {
 
     private synchronized void finishSystemTrack(AudioTrack track, SystemTrack state, boolean afterWrite) {
         synchronized (state) {
-            if (enabled || (afterWrite && (!state.clean() || state.verifyDrain))
-                    || !systemTracks.remove(track, state)) return;
+            if (state.writer != null) return;
+            if (!state.terminalRelease) {
+                if (enabled || !finishingSystem || !state.clean() || state.verifyDrain) return;
+                try {
+                    if (!state.playedQueue(track) || !track.setPreferredDevice(null)) return;
+                } catch (RuntimeException | LinkageError unavailable) { return; }
+            }
+            if (!systemTracks.remove(track, state)) return;
+            devices.releaseSystemLease(state);
         }
         finishDrainIfIdle();
     }
@@ -647,7 +712,13 @@ final class UsbExclusiveOutput implements UsbOutput {
     }
 
     UsbExclusiveOutput(PluginContext runtime, UsbExclusiveConfig.Store configStore) {
+        this(runtime, configStore, false);
+    }
+
+    UsbExclusiveOutput(PluginContext runtime, UsbExclusiveConfig.Store configStore, boolean controllerOwnsListener) {
+        this.controllerOwnsListener = controllerOwnsListener;
         this.runtime = runtime;
+        hooks = new HookGroup(runtime);
         this.configStore = configStore;
         this.config = configStore.read();
         this.observers = new UsbOutput.Observers(runtime, new UsbOutput.Status(false, "正在检测 USB DAC"));
@@ -696,19 +767,42 @@ final class UsbExclusiveOutput implements UsbOutput {
     }
 
     @Override public synchronized void setEnabled(boolean value) {
-        if (closed) return;
+        if (closed || closeRequested && value) return;
         if (enabled == value && !(value && hookFailed)) return;
         if (value) {
-            if (finishingSystem) setFinishingSystem(false);
-            devices.acceptStreams(true);
-            enabled = true;
-            afterDrain = null;
-            // Re-enabling during a deferred shutdown must not rebuild an active DAC.
-            if (!draining) {
-                devices.startListening();
-                if (!guarding) attachHooks();
+            try {
+                if (finishingSystem) setFinishingSystem(false);
+                if ((!controllerOwnsListener && !devices.startListening()) || !devices.listenerReady())
+                    throw new IllegalStateException("USB 设备生命周期监听未能启用");
+                devices.acceptStreams(true);
+                enabled = true;
+                afterDrain.clear();
+                // Re-enabling during a deferred shutdown must not rebuild an active DAC.
+                if (!draining) {
+                    if (!guarding) attachHooks();
+                }
+                guarding = draining = false;
+                refresh();
+                if (hookFailed) throw new IllegalStateException("USB 独占输出监听未能启用");
+            } catch (RuntimeException | LinkageError error) {
+                // Desired remains enabled, but no new native admission is legal
+                // until a subsequent apply successfully retries startup. Existing
+                // AudioTrack tombstones/physical leases are not detached on error.
+                hookFailed = true;
+                try { devices.acceptStreams(false); }
+                catch (RuntimeException | LinkageError cleanup) {
+                    if (cleanup != error) error.addSuppressed(cleanup);
+                }
+                try {
+                    observers.publish(new UsbOutput.Status(true,
+                            "USB 独占监听未能启用，详情见插件日志",
+                            null, devices.outputPending()));
+                } catch (RuntimeException | LinkageError reporting) {
+                    if (reporting != error) error.addSuppressed(reporting);
+                }
+                throw error;
             }
-            guarding = draining = false;
+            return;
         } else {
             // Close admission before inspecting sessions. An open already committed
             // under stateLock completes its assignment under the session lock.
@@ -730,19 +824,44 @@ final class UsbExclusiveOutput implements UsbOutput {
             finishDrainIfIdle();
         }
         refresh();
-        if (value && hookFailed) throw new IllegalStateException("USB 独占输出监听未能启用");
     }
 
-    boolean isDraining() { return draining; }
+    boolean isDraining() { return draining || guarding; }
+
+    UsbAudioDeviceController deviceAuthority() { return devices; }
+
+    boolean managesTrack(AudioTrack track) {
+        return sessions.containsKey(track) || systemTracks.containsKey(track);
+    }
+
+    // Reconcile a platform release whose observer did not run (e.g. an outer
+    // hook executed the original directly). Native disposal still requires the
+    // exact device receipt, and a system-track in-flight writer retains its guard.
+    @Override public void reconcilePlatformReleased() {
+        AudioTrack[] virtuals, systems;
+        synchronized (sessions) { virtuals = sessions.keySet().toArray(new AudioTrack[0]); }
+        synchronized (systemTracks) { systems = systemTracks.keySet().toArray(new AudioTrack[0]); }
+        for (AudioTrack t : virtuals) if (AudioRouteAuthority.platformReleased(t)) {
+            VirtualSession session = sessions.get(t);
+            if (session != null) endTrack(t, session, true);
+        }
+        for (AudioTrack t : systems) if (AudioRouteAuthority.platformReleased(t)) {
+            SystemTrack state = systemTracks.get(t);
+            if (state != null) {
+                synchronized (state) { state.terminalRelease = true; }
+                finishSystemTrack(t, state, false);
+            }
+        }
+    }
 
     synchronized boolean whenDrained(Runnable callback) {
         if (!draining && !guarding) return false;
-        afterDrain = callback;
+        if (!afterDrain.contains(callback)) afterDrain.add(callback);
         return true;
     }
 
     private synchronized void finishDrainIfIdle() {
-        if (enabled || closed || (!draining && !guarding)) return;
+        if (enabled || closed || (!draining && !guarding) || constructing != 0) return;
         if (draining) {
             if (devices.outputPending()) return;
             draining = false;
@@ -752,35 +871,49 @@ final class UsbExclusiveOutput implements UsbOutput {
                 return;
             }
             devices.resetAllStreams();
-            devices.stopListening();
+            if (!controllerOwnsListener) devices.stopListening();
         }
         if (finishingSystem) {
             if (!systemTracks.isEmpty()) return;
             setFinishingSystem(false);
-            devices.stopListening();
+            if (!controllerOwnsListener) devices.stopListening();
         }
         // Dead tracks keep only the write guard until stop/release. No USB
         // resources or route announcement depend on a preloaded deck exiting.
         guarding = !sessions.isEmpty();
         if (guarding) return;
         detachHooks();
-        Runnable done = afterDrain;
-        afterDrain = null;
-        if (done != null) {
-            // Queue the final route/slider update before master cleanup cancels observers.
+        java.util.List<Runnable> done = new java.util.ArrayList<>(afterDrain);
+        afterDrain.clear();
+        if (closeRequested) {
+            closed = true;
+            devices.close();
+            observers.close();
+        }
+        if (!done.isEmpty()) {
             refresh();
-            main.post(done);
+            for (Runnable callback : done) main.post(callback);
         }
     }
 
+    private synchronized boolean beginCreation() {
+        if (closed || !enabled && !draining && !guarding) return false;
+        constructing++;
+        return true;
+    }
+    private synchronized void endCreation(boolean tracked) {
+        if (tracked && --constructing == 0) finishDrainIfIdle();
+    }
     private synchronized void registerSession(AudioTrack track, VirtualSession session) {
-        if (enabled && !closed) sessions.put(track, session);
+        if (closed || !AudioRouteAuthority.platformInitialized(track)) return;
+        if (!enabled) session.retired = true;
+        sessions.put(track, session);
     }
 
     void endTrack(Object track, VirtualSession s, boolean release) {
         synchronized (this) {
             boolean retire = release || !enabled || s.retired;
-            if (retire) sessions.remove(track);
+            if (release) sessions.remove(track);
             // stop() is also the host's normal end-of-stream signal.
             releaseSession(s, retire, !release);
             finishDrainIfIdle();
@@ -790,12 +923,17 @@ final class UsbExclusiveOutput implements UsbOutput {
 
     private void attachHooks() {
         detachHooks();
+        if (hooks.closeUnconfirmed()) {
+            hookFailed = true;
+            throw new IllegalStateException("旧 USB 独占监听卸载未确认，请重启 Apple Music");
+        }
         hookFailed = false;
         if (!devices.isUsbHostAvailable()) {
             refresh();
             return;
         }
         try {
+            hooks.requireInstallAllowed();
             deoptimizeHotTargets();
             installCreationHooks();
             installMethodInterceptors();
@@ -812,6 +950,14 @@ final class UsbExclusiveOutput implements UsbOutput {
             hooks.close();
         } catch (RuntimeException error) {
             runtime.log("USB exclusive hook cleanup failed", error);
+        }
+        if (hooks.closeUnconfirmed()) {
+            // Remaining hooks can still call into the old maps. A failed
+            // deregistration isn't a release receipt, and we must never build
+            // a second direct-hook set over them.
+            hookFailed = true;
+            devices.acceptStreams(false);
+            return;
         }
         synchronized (lock) {
             builders.clear();
@@ -900,6 +1046,7 @@ final class UsbExclusiveOutput implements UsbOutput {
                 new PluginHook() {
                     @Override public void before(PluginCall call) {
                         if (builderBuildDepth.get() > 0) return;
+                        trackedInit.set(beginCreation());
                         Object[] args = call.getArguments();
                         if (args == null || args.length < 5) return;
                         AudioAttributes attrs = args[0] instanceof AudioAttributes ? (AudioAttributes) args[0] : null;
@@ -917,6 +1064,9 @@ final class UsbExclusiveOutput implements UsbOutput {
 
                     @Override public void after(PluginCall call) {
                         if (builderBuildDepth.get() > 0) return;
+                        boolean tracked = Boolean.TRUE.equals(trackedInit.get());
+                        trackedInit.remove();
+                        try {
                         if (pendingSystem.get() != null) {
                             pendingSystem.remove();
                             if (call.getThrowable() == null && call.getReceiver() instanceof AudioTrack)
@@ -928,7 +1078,12 @@ final class UsbExclusiveOutput implements UsbOutput {
                         if (session != null && call.getThrowable() == null
                                 && call.getReceiver() instanceof AudioTrack) {
                             registerSession((AudioTrack) call.getReceiver(), session);
+                        } else if (call.getThrowable() == null && call.getReceiver() instanceof AudioTrack t
+                                && guardNewTrack()
+                                && t.getAudioAttributes().getUsage() == AudioAttributes.USAGE_MEDIA) {
+                            registerBlockedTrack(t);
                         }
+                        } finally { endCreation(tracked); }
                     }
                 }));
 
@@ -948,6 +1103,8 @@ final class UsbExclusiveOutput implements UsbOutput {
         hooks.add(runtime.getHooks().intercept(
                 AudioTrack.Builder.class.getDeclaredMethod("build"),
                 PluginHooks.PRIORITY_HIGH, false, chain -> {
+                    boolean tracked = beginCreation();
+                    try {
                     BuilderState state;
                     synchronized (lock) {
                         state = builders.get(chain.getThisObject());
@@ -979,14 +1136,38 @@ final class UsbExclusiveOutput implements UsbOutput {
                                 state.attributes, state.format, state.transferMode, state.offloaded, bytes);
                         if (session != null) {
                             registerSession((AudioTrack) created, session);
+                        } else if (guardNewTrack()
+                                && ((AudioTrack) created).getAudioAttributes().getUsage() == AudioAttributes.USAGE_MEDIA) {
+                            registerBlockedTrack((AudioTrack) created);
                         }
+                    } else if (created instanceof AudioTrack t && guardNewTrack()
+                            && t.getAudioAttributes().getUsage() == AudioAttributes.USAGE_MEDIA) {
+                        registerBlockedTrack(t);
                     }
                     return created;
+                    } finally { endCreation(tracked); }
                 }));
     }
 
+    private boolean hasSystemLease() {
+        return devices.hasSystemLease();
+    }
+
+    private boolean guardNewTrack() {
+        return enabled && devices.hasTargetOrLease() || !enabled && (draining || guarding);
+    }
+
+    private synchronized void registerBlockedTrack(AudioTrack track) {
+        if (closed || !guardNewTrack() || !AudioRouteAuthority.platformInitialized(track)) return;
+        SystemTrack state = new SystemTrack(null, true);
+        state.admissionDenied = true;
+        systemTracks.put(track, state);
+    }
+
     private synchronized void registerSystemTrack(AudioTrack track, boolean streaming) {
-        if (enabled && !closed) systemTracks.put(track, new SystemTrack(null, streaming));
+        if (closed || !AudioRouteAuthority.platformInitialized(track)) return;
+        if (enabled) systemTracks.put(track, new SystemTrack(null, streaming));
+        else registerBlockedTrack(track);
     }
 
     // ExoPlayer normally smooths AudioTrack samples against elapsed time. That
@@ -1079,8 +1260,14 @@ final class UsbExclusiveOutput implements UsbOutput {
                         if (state != null) {
                             state.pendingPlay = false;
                             state.resetWait();
-                            if (!enabled) finishSystemTrack((AudioTrack) chain.getThisObject(), state, false);
+                            synchronized (state) {
+                                state.stopping = true;
+                                state.activity++;
+                            }
                         }
+                        // stop() may drain queued AudioTrack audio. It never
+                        // certifies a discarded queue; retain guard on success
+                        // or exception until explicit flush/release.
                         return chain.proceed();
                     }
                     endTrack(chain.getThisObject(), s, false);
@@ -1091,10 +1278,19 @@ final class UsbExclusiveOutput implements UsbOutput {
                 AudioTrack.class.getDeclaredMethod("release"),
                 prio, false, chain -> {
                     Object recv = chain.getThisObject();
-                    if (systemTracks.remove(recv) != null && !enabled) finishDrainIfIdle();
+                    SystemTrack state = systemTracks.get(recv);
+                    if (state != null) synchronized (state) { state.rebuilding = true; state.activity++; }
                     VirtualSession s = recv instanceof AudioTrack ? sessions.get(recv) : null;
-                    if (s != null) endTrack(recv, s, true);
-                    return chain.proceed();
+                    if (s != null) releaseSession(s, true);
+                    Object result = chain.proceed(); // no certificate on exception
+                    if (recv instanceof AudioTrack track && AudioRouteAuthority.platformReleased(track)) {
+                        if (state != null) {
+                            synchronized (state) { state.terminalRelease = true; }
+                            finishSystemTrack(track, state, false);
+                        }
+                        if (s != null) endTrack(recv, s, true);
+                    }
+                    return result;
                 }));
 
         hooks.add(ph.intercept(
@@ -1263,7 +1459,9 @@ final class UsbExclusiveOutput implements UsbOutput {
             synchronized (s) {
                 if (closed || !enabled || s.retired || s.stream == null || sessions.get(track) != s
                         || !s.stream.fallback || bypassUsbForNativeDolby) return AudioTrack.ERROR_DEAD_OBJECT;
-                state = new SystemTrack(s.stream.device);
+                if (s.stream.attachment == null || !devices.validAttachment(s.stream.attachment))
+                    return AudioTrack.ERROR_DEAD_OBJECT;
+                state = new SystemTrack(s.stream.attachment);
                 state.rebuilding = true;
                 state.pendingPlay = s.playState == AudioTrack.PLAYSTATE_PLAYING;
                 // Install the route guard before switching the hooks away from
@@ -1361,7 +1559,7 @@ final class UsbExclusiveOutput implements UsbOutput {
             if (s.playState != AudioTrack.PLAYSTATE_PLAYING) return null;
             // A competing deck can retry every few milliseconds. No Binder
             // queries or exception allocation until the owner actually pauses.
-            if (devices.busy()) {
+            if (devices.busy() || hasSystemLease()) {
                 s.handoff = true;
                 return null;
             }
@@ -1400,6 +1598,12 @@ final class UsbExclusiveOutput implements UsbOutput {
             observers.publish(new UsbOutput.Status(false, "系统不支持 USB Host 模式"));
             return;
         }
+        String closeNotice = devices.closeWaitStatus();
+        if (devices.routeQuarantined()) {
+            observers.publish(new UsbOutput.Status(false, closeNotice == null
+                    ? "USB 关闭未确认，已隔离输出；请彻底退出并重新启动 Apple Music" : closeNotice, null, true));
+            return;
+        }
         UsbAudioDeviceController.DeviceSnapshot snap = devices.snapshot();
         UsbAudioDeviceController.ActiveStream stream = snap.stream;
         boolean tail = snap.tail;
@@ -1425,8 +1629,15 @@ final class UsbExclusiveOutput implements UsbOutput {
             return;
         }
 
+        if (devices.closeInProgress()) {
+            observers.publish(new UsbOutput.Status(true, closeNotice == null
+                    ? "等待旧 USB 会话确认关闭，音频交接暂未完成" : closeNotice, null, true));
+            return;
+        }
         if (!snap.hasDevice) {
-            observers.publish(new UsbOutput.Status(false, "未检测到 USB 音频设备，请插入小尾巴或 DAC"));
+            observers.publish(new UsbOutput.Status(false, devices.hasTargetOrLease()
+                    ? "USB 设备身份或授权不明确；请检查权限并仅连接目标 DAC"
+                    : "未检测到 USB 音频设备，请插入小尾巴或 DAC"));
             return;
         }
         if (!enabled) {
@@ -1435,7 +1646,8 @@ final class UsbExclusiveOutput implements UsbOutput {
             return;
         }
         if (hookFailed) {
-            observers.publish(new UsbOutput.Status(true, "USB 独占监听未能启用，详情见插件日志"));
+            observers.publish(new UsbOutput.Status(true, "USB 独占监听未能启用，详情见插件日志",
+                    null, devices.outputPending()));
             return;
         }
         if (!NeriSession.USB.ensureLoaded()) {
@@ -1449,7 +1661,9 @@ final class UsbExclusiveOutput implements UsbOutput {
         }
 
         if (bypassUsbForNativeDolby) {
-            observers.publish(new UsbOutput.Status(true, "原生杜比全景声由 Android 系统输出，立体声音轨将恢复 USB 独占", null, true));
+            observers.publish(new UsbOutput.Status(true, "原生杜比仅在可确认 DAC 关联时由 Android 输出；无法确认时请关闭独占并重新播放普通轨"
+                    + (Build.VERSION.SDK_INT < 28 ? "（系统版本无法确认音频端口）"
+                        : Build.VERSION.SDK_INT < 36 ? "（系统只能检查当前路由，无法确认镜像输出）" : ""), null, true));
             return;
         }
         String failure = devices.lastOpenError(snap);
@@ -1463,14 +1677,17 @@ final class UsbExclusiveOutput implements UsbOutput {
 
     @Override public void close() {
         synchronized (this) {
+            if (closed || closeRequested) return;
+            closeRequested = true;
+            setEnabled(false);
             if (closed) return;
-            closed = true;
-            draining = false;
-            afterDrain = null;
-            main.removeCallbacksAndMessages(null);
-            detachHooks();
-            devices.close();
+            devices.acceptStreams(false);
+            devices.resetAllStreams();
+            draining = true;
+            // Do not remove guarded AudioTracks on forced unload. Their host
+            // release/rebuild is the boundary; native close receipt arrives
+            // independently. Real process teardown is a separate lifetime.
+            finishDrainIfIdle();
         }
-        observers.close();
     }
 }

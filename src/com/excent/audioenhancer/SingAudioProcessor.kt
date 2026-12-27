@@ -47,6 +47,10 @@ class SingAudioProcessor(
         set(value) {
             val was = field
             field = value
+            if (value && !was) {
+                fatalFallback = false
+                reportedFallback = false
+            }
             if (!value && was) {
                 // Keep ownership until all frames already accepted by ExoPlayer are heard.
                 aiEngine?.bypassRemaining()
@@ -118,13 +122,18 @@ class SingAudioProcessor(
 
     @Volatile var onFallback: (() -> Unit)? = null
     private var reportedFallback = false
+    private var fatalFallback = false
+    private var fatalStreamPending: Throwable? = null
     @Volatile var fallbackGeneration = 0L
         private set
 
     @Synchronized
     fun stillBypassing(generation: Long): Boolean =
-        isEnabled && reportedFallback && !resumeAfterDrain && fallbackGeneration == generation &&
-            aiEngine?.bypass == true
+        reportedFallback && fallbackGeneration == generation &&
+            (fatalFallback || (isEnabled && !resumeAfterDrain && aiEngine?.bypass == true))
+
+    @Synchronized
+    fun isFatalFallback(generation: Long): Boolean = fatalFallback && fallbackGeneration == generation
 
     private fun reportFallback() {
         if (!reportedFallback && !resumeAfterDrain && isEnabled && aiEngine?.shortTailBypass != true) {
@@ -149,7 +158,7 @@ class SingAudioProcessor(
     fun attachBackend(backend: InferenceBackend) {
         if (released) return
         val existing = aiEngine
-        if (existing != null && existing.usesBackend(backend)) {
+        if (existing != null && existing.isRunning && existing.usesBackend(backend)) {
             existing.preserveSide = preserveSide
             existing.ecoMode = ecoMode
             isEngineReady = true
@@ -157,8 +166,9 @@ class SingAudioProcessor(
         }
         check(existing == null || (!isEnabled && !backendBusy)) { "Defer backend replacement until separation has stopped" }
         isEngineReady = false
-        if (existing == null) {
+        if (existing == null || !existing.isRunning) {
             val created = SingSeparationEngine(backend, clockMs)
+            created.onFatal = { error -> reportWorkerFatal(created, error) }
             created.preserveSide = preserveSide
             created.ecoMode = ecoMode
             aiEngine = created
@@ -272,7 +282,7 @@ class SingAudioProcessor(
         outputFramesWritten = 0L
         sourceEnded = false
         resumeAfterDrain = false
-        reportedFallback = false
+        if (!fatalFallback) reportedFallback = false
         outputResamplerDrained = false
     }
 
@@ -325,8 +335,8 @@ class SingAudioProcessor(
         allocator: OutputBufferAllocator,
         owner: Any? = null
     ) {
+        fatalStreamPending?.let { throw IllegalStateException("Sing stream failed; host flush required", it) }
         if (!inputBuffer.hasRemaining()) return
-        val initialPosition = inputBuffer.position()
         try {
             val singActive = isEnabled
             val engine = aiEngine
@@ -422,18 +432,37 @@ class SingAudioProcessor(
             engine.checkProgress()
             writeAvailableOutput(allocator, engine, sampleRate, encoding, framesModel)
         } catch (t: Throwable) {
-            aiEngine?.deactivate()
-            resetResampling()
-            inputBuffer.position(initialPosition)
-            Log.e(TAG, "Error in processDirect, falling back to passthrough: ${t.message}", t)
-            val outBytes = inputBuffer.remaining()
-            val out = allocator.allocate(outBytes)
-            out.clear()
-            PcmOutput.copy(inputBuffer, out)
-            inputBuffer.position(inputBuffer.limit())
-            out.position(outBytes)
-            out.flip()
+            // A DSP/allocator failure can occur after input or output cursors advanced.
+            // An arbitrary rewind+passthrough would lose queued PCM or repeat audio.
+            // Retire this generation and let the host's normal playback-error/flush path
+            // discard it explicitly; synchronize the microphone/selection policy as well.
+            failPcmStream(t)
         }
+    }
+
+    @Synchronized
+    private fun reportWorkerFatal(engine: SingSeparationEngine, error: Throwable) {
+        if (released || aiEngine !== engine) return
+        isEngineReady = false
+        recordFatal(error)
+    }
+
+    private fun recordFatal(t: Throwable) {
+        if (fatalStreamPending != null) return
+        aiEngine?.deactivate()
+        fatalStreamPending = t
+        fatalFallback = true
+        reportedFallback = true
+        fallbackGeneration++
+        isEnabled = false
+        runCatching { resetResampling() }
+        runCatching { onFallback?.invoke() }
+        runCatching { Log.e(TAG, "Sing PCM processing failed; stopping the stream: ${t.message}", t) }
+    }
+
+    private fun failPcmStream(t: Throwable): Nothing {
+        recordFatal(t)
+        throw IllegalStateException("Sing PCM processing failed", t)
     }
 
     // A burst may stop just after submitting the first runnable block. In
@@ -441,6 +470,16 @@ class SingAudioProcessor(
     @Synchronized
     fun pullPending(owner: Any, inputEnded: Boolean, sampleRate: Int, channelCount: Int,
                     encoding: Int, allocator: OutputBufferAllocator) {
+        fatalStreamPending?.let { throw IllegalStateException("Sing stream failed; host flush required", it) }
+        try {
+            pullPendingInternal(owner, inputEnded, sampleRate, channelCount, encoding, allocator)
+        } catch (t: Throwable) {
+            failPcmStream(t)
+        }
+    }
+
+    private fun pullPendingInternal(owner: Any, inputEnded: Boolean, sampleRate: Int, channelCount: Int,
+                                    encoding: Int, allocator: OutputBufferAllocator) {
         val engine = aiEngine ?: return
         if (activeOwnerRef?.get() !== owner || !engine.active) return
         if (!inputEnded && !engine.isEndOfStream) {
@@ -455,7 +494,7 @@ class SingAudioProcessor(
             }
             // A later inference can fail between two reads of the primed block.
             // Drain only the unheard frames, even when no more input arrives.
-            onEndOfStream()
+            endOfStreamInternal()
         }
         drainPendingDirect(sampleRate, channelCount, encoding, allocator)
     }
@@ -485,6 +524,7 @@ class SingAudioProcessor(
 
     @Synchronized
     fun reset() {
+        fatalStreamPending = null
         activeOwnerRef = null
         activeOwnerLastFeedMs = 0L
         aiEngine?.reset()
@@ -499,6 +539,11 @@ class SingAudioProcessor(
 
     @Synchronized
     fun onEndOfStream() {
+        fatalStreamPending?.let { throw IllegalStateException("Sing stream failed; host flush required", it) }
+        try { endOfStreamInternal() } catch (t: Throwable) { failPcmStream(t) }
+    }
+
+    private fun endOfStreamInternal() {
         if (sourceEnded) return
         sourceEnded = true
         val engine = aiEngine

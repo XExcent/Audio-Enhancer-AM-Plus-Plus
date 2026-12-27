@@ -31,6 +31,11 @@ std::vector<FeatureUnitControl> findPlaybackFeatureUnitControls(
  * 硬件音量取 0 dB（单位 1/256 dB）：比特完美要求 DAC 既不额外衰减也不放大，
  * 设备范围不含 0 dB 时取最接近的端点
  */
+// AE conservative proof: exactly one physical output, direct Feature Unit chain
+// from the active AS USB streaming Input Terminal; unknown entities fail closed.
+std::vector<FeatureUnitControl> provenPlaybackVolumeControls(const uint8_t* descriptors, size_t length,
+    int uacVersion, int terminalLink, int channelCount);
+
 int16_t unityVolumeWithinRange(int16_t minimum, int16_t maximum);
 
 /**

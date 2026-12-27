@@ -32,8 +32,9 @@ final class StreamSelection implements AutoCloseable {
     private final PlaybackSession session;
 
     private final Object lifecycleLock = new Object();
-    private final HookGroup sharedRegistrations = new HookGroup();
-    private PluginRegistration stopHandlerRegistration;
+    private final HookGroup sharedRegistrations;
+    private final HookGroup stopRegistrations;
+    private boolean stopHandlerInstalled;
     private HostTargets targets;
 
     private boolean configured;
@@ -72,8 +73,10 @@ final class StreamSelection implements AutoCloseable {
     StreamSelection(PluginContext runtime, Supplier<Settings> settings, DolbyCapabilityManager dolbyCapability,
                     AtomicLong commands) {
         session = new PlaybackSession(commands);
-        session.addListener(ignored -> syncSpatialTimeout());
+        session.addListener(ignored -> { syncSpatialTimeout(); cancelResolvedHostReloadWatchdog(); });
         this.runtime = Objects.requireNonNull(runtime, "runtime");
+        sharedRegistrations = new HookGroup(runtime);
+        stopRegistrations = new HookGroup(runtime);
         this.settingsSupplier = Objects.requireNonNull(settings, "settings");
         if (dolbyCapability != null) {
             this.dolbyCapability = dolbyCapability;
@@ -268,6 +271,8 @@ final class StreamSelection implements AutoCloseable {
         }
     }
 
+    void invalidateSelectionPolicy() { session.invalidateSelectionPolicy(); }
+
     String selectionRecord() {
         return session.selectionRecord();
     }
@@ -382,6 +387,7 @@ final class StreamSelection implements AutoCloseable {
             closeAllLocked();
             return;
         }
+        if (!installed) sharedRegistrations.requireInstallAllowed();
         if (targets == null) {
             targets = HostTargets.resolve(runtime.getHostClassLoader());
         }
@@ -397,25 +403,22 @@ final class StreamSelection implements AutoCloseable {
             }
         }
 
-        PluginRegistration stagedStop = null;
-        if (automaticEnabled && stopHandlerRegistration == null) {
+        if (automaticEnabled && !stopHandlerInstalled) {
             try {
-                stagedStop = PlaybackNotifications.installStopHandler(runtime);
+                // Check before invoking the host registration API, not only when adding its result.
+                stopRegistrations.requireInstallAllowed();
+                stopRegistrations.add(PlaybackNotifications.installStopHandler(runtime));
+                stopHandlerInstalled = true;
             } catch (Throwable error) {
                 if (installedNow) closeGroupQuietly(sharedRegistrations);
                 throw error instanceof Exception ? (Exception) error : new RuntimeException(error);
             }
+        } else if (!automaticEnabled && stopHandlerInstalled) {
+            try { stopRegistrations.close(); }
+            finally { stopHandlerInstalled = false; }
         }
 
-        if (installedNow) {
-            installed = true;
-        }
-        if (stagedStop != null) {
-            stopHandlerRegistration = stagedStop;
-        } else if (!automaticEnabled && stopHandlerRegistration != null) {
-            closeQuietly(stopHandlerRegistration);
-            stopHandlerRegistration = null;
-        }
+        if (installedNow) installed = true;
 
         session.setConfiguration(true, automaticEnabled, interactiveEnabled);
         refreshHostSwitchAvailability(activePlayer());
@@ -423,12 +426,18 @@ final class StreamSelection implements AutoCloseable {
 
     private void closeAllLocked() {
         installed = false;
-        if (stopHandlerRegistration != null) {
-            closeQuietly(stopHandlerRegistration);
-            stopHandlerRegistration = null;
-        }
+        closeGroupQuietly(stopRegistrations);
+        stopHandlerInstalled = false;
         closeGroupQuietly(sharedRegistrations);
-        activePlayerRef.set(null);
+        synchronized (playerAuthority) {
+            activePlayerRef.set(null);
+            pendingActivation = null;
+            latestPrepare = null;
+            retiredPlayers.clear();
+            authoritativeActivation = false;
+            ambiguousBootstrap = false;
+        }
+        cancelHostReloadWatchdog();
         passes.remove();
         synchronized (capturedSourceCtors) {
             capturedSourceCtors.clear();
@@ -451,15 +460,6 @@ final class StreamSelection implements AutoCloseable {
         }
     }
 
-    private static void closeQuietly(PluginRegistration registration) {
-        if (registration == null) return;
-        try {
-            registration.close();
-        } catch (Throwable ignored) {
-            // Continue rolling back remaining registrations.
-        }
-    }
-
     private Settings safeSettings() {
         Settings current = settingsSupplier.get();
         return current != null ? current : Settings.defaults();
@@ -476,13 +476,109 @@ final class StreamSelection implements AutoCloseable {
         return ref == null ? null : ref.get();
     }
 
-    private void rememberPlayer(Object player) {
-        if (player == null || targets == null || !targets.exoMediaPlayer.isInstance(player)) return;
-        Object current = activePlayer();
-        if (current != player) {
-            activePlayerRef.set(new WeakReference<>(player));
+    // Only explicit queue activation may replace an established player. Decoder,
+    // state, selection and terminal events are observations, not ownership grants.
+    private final Object playerAuthority = new Object();
+    private final List<WeakReference<Object>> retiredPlayers = new ArrayList<>();
+    // Method observers are paired on the invoking thread; a stack pairs nested
+    // invocations without confusing a returning older prepare for a newer intent.
+    // The global token is assigned on entry, never on completion.
+    private static final class PrepareInvocation {
+        final WeakReference<Object> player;
+        final long sequence;
+        final boolean eligible, priorUsable;
+        final long priorQueue;
+        final WeakReference<Object> priorItem, priorSource;
+        PrepareInvocation(Object player, long sequence, boolean eligible, boolean priorUsable,
+                          long priorQueue, Object priorItem, Object priorSource) {
+            this.player = new WeakReference<>(player);
+            this.sequence = sequence;
+            this.eligible = eligible;
+            this.priorUsable = priorUsable;
+            this.priorQueue = priorQueue;
+            this.priorItem = new WeakReference<>(priorItem);
+            this.priorSource = new WeakReference<>(priorSource);
         }
-        refreshHostSwitchAvailability(player);
+    }
+    private final ThreadLocal<ArrayDeque<PrepareInvocation>> prepareCalls =
+            ThreadLocal.withInitial(ArrayDeque::new);
+    private long prepareSequence;
+    private PrepareInvocation latestPrepare, pendingActivation;
+    private boolean authoritativeActivation;
+    private volatile boolean ambiguousBootstrap;
+
+    private boolean usablePlayerSnapshot(Object player) {
+        try {
+            int state = targets.exoPlaybackState.getInt(player);
+            return (state == 2 || state == 3) && targets.exoPlaybackQueueId.getLong(player) >= 0
+                    && targets.exoCurrentQueueItem.get(player) != null
+                    && targets.exoPlaybackWindowCount.getInt(player) > 0
+                    && targets.exoTrackSelector.get(player) != null;
+        } catch (ReflectiveOperationException | RuntimeException unavailable) { return false; }
+    }
+
+    private PrepareInvocation capturePrepare(Object player, boolean eligible) {
+        long sequence = eligible ? ++prepareSequence : -1L;
+        if (!eligible) return new PrepareInvocation(player, sequence, false, false, -1L, null, null);
+        try {
+            return new PrepareInvocation(player, sequence, true, usablePlayerSnapshot(player),
+                    targets.exoPlaybackQueueId.getLong(player), targets.exoCurrentQueueItem.get(player),
+                    targets.exoMediaSource.get(player));
+        } catch (ReflectiveOperationException | RuntimeException unavailable) {
+            // Without a trustworthy baseline, a successful void return is not activation evidence.
+            return new PrepareInvocation(player, sequence, false, false, -1L, null, null);
+        }
+    }
+
+    private boolean confirmsPreparedActivation(Object player, PrepareInvocation invocation) {
+        if (!usablePlayerSnapshot(player)) return false;
+        if (!invocation.priorUsable) return true;
+        try {
+            // Do not treat the old, still-usable predecessor snapshot as evidence
+            // that a new prepare actually committed. A new queue/item/source is required.
+            return targets.exoPlaybackQueueId.getLong(player) != invocation.priorQueue
+                    || targets.exoCurrentQueueItem.get(player) != invocation.priorItem.get()
+                    || targets.exoMediaSource.get(player) != invocation.priorSource.get();
+        } catch (ReflectiveOperationException | RuntimeException unavailable) { return false; }
+    }
+
+    private boolean acceptPlayer(Object player, boolean explicitActivation) {
+        if (!installed || player == null || targets == null || !targets.exoMediaPlayer.isInstance(player)) return false;
+        synchronized (playerAuthority) {
+            Object current = activePlayer();
+            boolean prepared = pendingActivation != null && pendingActivation == latestPrepare
+                    && pendingActivation.player.get() == player;
+            boolean verifiedActivation = prepared && confirmsPreparedActivation(player, pendingActivation);
+            if (current == player && !ambiguousBootstrap) {
+                if (verifiedActivation) { authoritativeActivation = true; pendingActivation = null; }
+                return true;
+            }
+            retiredPlayers.removeIf(ref -> ref.get() == null);
+            if (!verifiedActivation) {
+                if (ambiguousBootstrap || retiredPlayers.stream().anyMatch(ref -> ref.get() == player)
+                        || !usablePlayerSnapshot(player)) return false;
+                if (current != null) {
+                    // Two coherent players without explicit activation evidence: neither
+                    // callback arrival order nor playWhenReady identifies the primary.
+                    if (!authoritativeActivation) {
+                        retiredPlayers.add(new WeakReference<>(current));
+                        activePlayerRef.set(null);
+                        ambiguousBootstrap = true;
+                        session.onExternalQueueReset();
+                    }
+                    return false;
+                }
+            }
+            if (current != null) retiredPlayers.add(new WeakReference<>(current));
+            retiredPlayers.removeIf(ref -> ref.get() == player);
+            activePlayerRef.set(new WeakReference<>(player));
+            authoritativeActivation = verifiedActivation;
+            ambiguousBootstrap = false;
+            if (verifiedActivation) pendingActivation = null;
+            session.onExternalQueueReset();
+            refreshHostSwitchAvailability(player);
+            return true;
+        }
     }
 
     private void refreshHostSwitchAvailability(Object player) {
@@ -528,6 +624,31 @@ final class StreamSelection implements AutoCloseable {
         return session.failReload(req, reason, restore);
     }
 
+    private static final long HOST_RELOAD_TIMEOUT_MS = 15000L;
+    private android.os.Handler hostReloadWatchdog;
+    private Runnable reloadTimeout;
+    private PlaybackSession.ReloadRequest watchedReload;
+    private synchronized void cancelHostReloadWatchdog() {
+        if (reloadTimeout != null && hostReloadWatchdog != null) hostReloadWatchdog.removeCallbacks(reloadTimeout);
+        reloadTimeout = null;
+        watchedReload = null;
+    }
+    private synchronized void cancelResolvedHostReloadWatchdog() {
+        PlaybackSession.ReloadRequest req = watchedReload;
+        if (req != null && !session.isReloadCurrent(req.sessionId, req.reloadToken, req.queueId))
+            cancelHostReloadWatchdog();
+    }
+    private synchronized void armHostReloadWatchdog(PlaybackSession.ReloadRequest req) {
+        cancelHostReloadWatchdog();
+        if (!session.isReloadCurrent(req.sessionId, req.reloadToken, req.queueId)) return;
+        watchedReload = req;
+        if (hostReloadWatchdog == null) hostReloadWatchdog = new android.os.Handler(android.os.Looper.getMainLooper());
+        reloadTimeout = () -> {
+            if (session.expireHostReload(req)) runtime.log("音质重载未收到宿主确认，已解除等待", null);
+        };
+        hostReloadWatchdog.postDelayed(reloadTimeout, HOST_RELOAD_TIMEOUT_MS);
+    }
+
     private PlaybackSession.SwitchResult executeHostReload(PlaybackSession.ReloadRequest req) {
         return executeHostReload(req, 0L);
     }
@@ -554,6 +675,7 @@ final class StreamSelection implements AutoCloseable {
                     if (done != null) done.countDown();
                 }
             };
+            armHostReloadWatchdog(req);
             boolean posted = (boolean) t.reload.handlerPost.invoke(eventHandler, reloadAction);
             if (!posted) {
                 return failReload(req, "播放已结束，请重新播放后再试");
@@ -573,16 +695,20 @@ final class StreamSelection implements AutoCloseable {
     }
 
     private void performHostReloadOnPlayerThread(HostTargets t, Object exoPlayer, PlaybackSession.ReloadRequest req) {
-        if (!session.isReloadCurrent(req.sessionId, req.reloadToken, req.queueId)) {
-            return;
-        }
+        if (!session.isReloadCurrent(req.sessionId, req.reloadToken, req.queueId)) return;
+        boolean hostMutationStarted = false;
         try {
+            if (!started || !installed || activePlayer() != exoPlayer) {
+                failReload(req, "播放器已更改，请重新选择音质");
+                return;
+            }
             long liveQueueId = t.exoPlaybackQueueId.getLong(exoPlayer);
             int state = t.exoPlaybackState.getInt(exoPlayer);
             int windowCount = t.exoPlaybackWindowCount.getInt(exoPlayer);
             boolean dynamic = t.exoCurrentWindowDynamic.getBoolean(exoPlayer);
             Object innerPlayer = t.exoInnerPlayer.get(exoPlayer);
             if (liveQueueId != req.queueId) {
+                failReload(req, "播放队列已更改，请重新选择音质");
                 return;
             }
             if (innerPlayer == null || dynamic || state == 1 || state == 4 || windowCount <= 0) {
@@ -594,6 +720,13 @@ final class StreamSelection implements AutoCloseable {
             Object currentSource = t.exoMediaSource.get(exoPlayer);
             CapturedSourceCtor captured = lookupCapturedSourceCtor(currentSource);
             Object replacement = t.reload.createReplacementMediaSource(t, exoPlayer, currentSource, captured);
+            if (activePlayer() != exoPlayer || !session.isReloadCurrent(req.sessionId, req.reloadToken, req.queueId)
+                    || t.exoPlaybackQueueId.getLong(exoPlayer) != req.queueId
+                    || t.exoMediaSource.get(exoPlayer) != currentSource) {
+                failReload(req, "播放源已更改，请重新选择音质");
+                return;
+            }
+            hostMutationStarted = true;
             t.exoMediaSource.set(exoPlayer, replacement);
             // Verified 1626 ExoPlayerImpl.prepare(source, resetPosition, resetState=false):
             // cleanly tears down renderers & MediaPeriods (avoiding ProtectedSampleStream NPE) while
@@ -617,11 +750,17 @@ final class StreamSelection implements AutoCloseable {
                     ? error.getCause() : error;
             runtime.log("执行音质切换重载失败", root);
             failReload(req, "无法切换音质，请重试");
+        } finally {
+            if (hostMutationStarted && !session.isReloadIdentityCurrent(req) && activePlayer() == exoPlayer) {
+                session.noteStaleReloadMutation(req);
+                schedulePolicyCorrection(t, exoPlayer);
+            }
         }
     }
 
     private SelectionFrame currentFrame() {
-        return passes.get();
+        SelectionFrame frame = passes.get();
+        return frame != null && session.isSelectionPolicyCurrent(frame.plan) ? frame : null;
     }
 
     private void installSharedHooks(HostTargets t, HookGroup out) {
@@ -726,16 +865,30 @@ final class StreamSelection implements AutoCloseable {
                 if (t.playerTrackSelector.isInstance(selector)) {
                     try {
                         Object[] args = chain.getArgs();
-                        rememberPlayer(t.selectorPlayer.get(selector));
-                        passes.set(beginSelectionFrame(t, selector, (Object[]) args[0], args[1], args[2]));
+                        synchronized (playerAuthority) {
+                            if (acceptPlayer(t.selectorPlayer.get(selector), false))
+                                passes.set(beginSelectionFrame(t, selector, (Object[]) args[0], args[1], args[2]));
+                        }
                     } catch (Throwable error) {
                         runtime.log("准备选轨上下文失败", error);
                     }
                 }
                 return chain.proceed();
             } finally {
+                SelectionFrame completed = passes.get();
                 if (previous != null && installed) passes.set(previous);
                 else passes.remove();
+                if (completed != null && completed.hostMutated
+                        && !session.isSelectionPolicyCurrent(completed.plan)) {
+                    // Don't prepare while this renderer-thread selection is still returning.
+                    // Wait for the active format/timeline/READY observer to prove a usable host.
+                    try {
+                        if (t.selectorPlayer.get(completed.selector) == activePlayer())
+                            session.noteStaleHostMutation(completed.plan, completed.queueId, completed.windowSeq);
+                    } catch (Throwable failure) {
+                        runtime.log("无法确认过期选轨所属播放器", failure);
+                    }
+                }
             }
         }));
 
@@ -754,7 +907,7 @@ final class StreamSelection implements AutoCloseable {
                     if (args.length < 2) return;
                     Object trackGroup = args[1];
                     if (trackGroup == frame.plannedCandidate.group) {
-                        call.returnResult(frame.plannedCandidate.renderer);
+                        commitSelectionMutation(frame, () -> call.returnResult(frame.plannedCandidate.renderer));
                     }
                 } catch (Throwable error) {
                     runtime.log("路由音频渲染器失败", error);
@@ -799,9 +952,9 @@ final class StreamSelection implements AutoCloseable {
         // 6. ExoMediaPlayer read-only lifecycle & format observers (zero modification, safe coexistence).
         out.add(hooks.observe(t.exoOnAudioInputFormatChanged, new PluginObserver() {
             @Override public void after(PluginObservation call) {
-                try {
+                try { synchronized (playerAuthority) {
                     Object player = call.getReceiver();
-                    rememberPlayer(player);
+                    if (!acceptPlayer(player, false)) return;
                     Object[] args = call.getArguments();
                     Object fmt = t.exoFormatHasPeriodArg
                             ? (args.length >= 2 ? args[1] : null)
@@ -822,20 +975,21 @@ final class StreamSelection implements AutoCloseable {
                     PlaybackSession.FormatInfo info = toFormatInfo(t, selector, fmt);
                     PlaybackSession.Snapshot mismatch = session.onAudioInputFormatChanged(queueId, info);
                     if (mismatch != null) warnRateChange(mismatch.sessionId, mismatch.lastSelectionRecord);
-                } catch (Throwable error) {
+                    if (session.hasStaleActivePolicy()) schedulePolicyCorrection(t, player);
+                }} catch (Throwable error) {
                     runtime.log("监听解码格式变化失败", error);
                 }
             }
         }));
         out.add(hooks.observe(t.exoOnPositionDiscontinuity, new PluginObserver() {
             @Override public void after(PluginObservation call) {
-                try {
+                try { synchronized (playerAuthority) {
                     Object player = call.getReceiver();
-                    rememberPlayer(player);
+                    if (!acceptPlayer(player, false)) return;
                     Object[] args = call.getArguments();
                     if (args.length < 1 || !(args[0] instanceof Integer) || player == null) return;
                     syncPlayerPositionEvent(t, player, (Integer) args[0], false);
-                } catch (Throwable error) {
+                }} catch (Throwable error) {
                     runtime.log("监听播放位置跳变失败", error);
                 }
             }
@@ -843,11 +997,11 @@ final class StreamSelection implements AutoCloseable {
         if (t.exoOnTimelineChanged != null) {
             out.add(hooks.observe(t.exoOnTimelineChanged, new PluginObserver() {
                 @Override public void after(PluginObservation call) {
-                    try {
+                    try { synchronized (playerAuthority) {
                         Object player = call.getReceiver();
-                        rememberPlayer(player);
+                        if (!acceptPlayer(player, false)) return;
                         if (player != null) syncPlayerPositionEvent(t, player, -1, true);
-                    } catch (Throwable error) {
+                    }} catch (Throwable error) {
                         runtime.log("监听时间线更新失败", error);
                     }
                 }
@@ -855,13 +1009,14 @@ final class StreamSelection implements AutoCloseable {
         }
         out.add(hooks.observe(t.exoOnPlayerStateChanged, new PluginObserver() {
             @Override public void after(PluginObservation call) {
-                try {
+                try { synchronized (playerAuthority) {
                     Object player = call.getReceiver();
-                    rememberPlayer(player);
+                    if (!acceptPlayer(player, false)) return;
                     Object[] args = call.getArguments();
                     if (args.length < 2 || !(args[0] instanceof Boolean) || !(args[1] instanceof Integer)) return;
                     session.onPlayerStateChanged((Boolean) args[0], (Integer) args[1]);
-                } catch (Throwable error) {
+                    if (session.hasStaleActivePolicy()) schedulePolicyCorrection(t, player);
+                }} catch (Throwable error) {
                     runtime.log("监听播放状态变化失败", error);
                 }
             }
@@ -869,16 +1024,46 @@ final class StreamSelection implements AutoCloseable {
         if (t.exoPrepareQueue != null) {
             out.add(hooks.observe(t.exoPrepareQueue, new PluginObserver() {
                 @Override public void before(PluginObservation call) {
-                    try {
-                        rememberPlayer(call.getReceiver());
+                    synchronized (playerAuthority) {
                         Object[] args = call.getArguments();
-                        if (args.length < 2 || !(args[1] instanceof Integer)) return;
-                        int insertionType = (Integer) args[1];
-                        if (insertionType != 7 && insertionType != 8 && insertionType != 9) {
-                            session.onExternalQueueReset();
+                        Object player = call.getReceiver();
+                        boolean eligible = installed && player != null
+                                && args.length >= 2 && args[1] instanceof Integer
+                                && ((Integer) args[1]) != 7 && ((Integer) args[1]) != 8 && ((Integer) args[1]) != 9;
+                        PrepareInvocation invocation = capturePrepare(player, eligible);
+                        prepareCalls.get().push(invocation);
+                        if (!eligible) return;
+                        latestPrepare = invocation.eligible ? invocation : null;
+                        // A newer invocation supersedes an unconsumed older grant even
+                        // when the newer call eventually fails; no after may resurrect it.
+                        pendingActivation = null;
+                    }
+                }
+                @Override public void after(PluginObservation call) {
+                    ArrayDeque<PrepareInvocation> calls = prepareCalls.get();
+                    PrepareInvocation invocation = calls.poll();
+                    if (calls.isEmpty()) prepareCalls.remove();
+                    if (invocation == null || !invocation.eligible || invocation.player.get() != call.getReceiver()) return;
+                    synchronized (playerAuthority) {
+                        if (!installed || latestPrepare != invocation || invocation.sequence != prepareSequence) return;
+                        if (call.getThrowable() != null) {
+                            latestPrepare = null;
+                            pendingActivation = null;
+                            return;
                         }
-                    } catch (Throwable error) {
-                        runtime.log("监听队列准备失败", error);
+                        Object player = invocation.player.get();
+                        if (player == null) return;
+                        if (player == activePlayer()) {
+                            // Reset only for this successful latest same-player prepare.
+                            // A stale/nested failure cannot discard the newer session.
+                            authoritativeActivation = true;
+                            pendingActivation = null;
+                            session.onExternalQueueReset();
+                        } else {
+                            // For a new player a successful return is necessary but not
+                            // sufficient: a coherent subsequent snapshot consumes the grant.
+                            pendingActivation = invocation;
+                        }
                     }
                 }
             }));
@@ -886,10 +1071,9 @@ final class StreamSelection implements AutoCloseable {
         if (t.exoOnPlaybackQueueChanged != null) {
             out.add(hooks.observe(t.exoOnPlaybackQueueChanged, new PluginObserver() {
                 @Override public void before(PluginObservation call) {
-                    try {
-                        rememberPlayer(call.getReceiver());
-                        session.onExternalQueueReset();
-                    } catch (Throwable error) {
+                    try { synchronized (playerAuthority) {
+                        if (acceptPlayer(call.getReceiver(), false)) session.onExternalQueueReset();
+                    }} catch (Throwable error) {
                         runtime.log("监听队列变更失败", error);
                     }
                 }
@@ -898,8 +1082,13 @@ final class StreamSelection implements AutoCloseable {
         out.add(hooks.observe(t.exoStop, new PluginObserver() {
             @Override public void after(PluginObservation call) {
                 try {
-                    rememberPlayer(call.getReceiver());
-                    session.onPlayerStopped(false);
+                    synchronized (playerAuthority) {
+                        if (latestPrepare != null && latestPrepare.player.get() == call.getReceiver()) {
+                            latestPrepare = null;
+                            pendingActivation = null;
+                        }
+                        if (activePlayer() == call.getReceiver()) session.onPlayerStopped(false);
+                    }
                 } catch (Throwable error) {
                     runtime.log("监听播放停止失败", error);
                 }
@@ -908,11 +1097,18 @@ final class StreamSelection implements AutoCloseable {
         out.add(hooks.observe(t.exoRelease, new PluginObserver() {
             @Override public void after(PluginObservation call) {
                 try {
-                    Object current = activePlayer();
-                    if (current == call.getReceiver()) {
-                        activePlayerRef.set(null);
+                    synchronized (playerAuthority) {
+                        Object current = activePlayer();
+                        if (latestPrepare != null && latestPrepare.player.get() == call.getReceiver()) {
+                            latestPrepare = null;
+                            pendingActivation = null;
+                        }
+                        if (current == call.getReceiver()) {
+                            retiredPlayers.add(new WeakReference<>(current));
+                            activePlayerRef.set(null);
+                            session.onPlayerStopped(true);
+                        }
                     }
-                    session.onPlayerStopped(true);
                 } catch (Throwable error) {
                     runtime.log("监听播放器释放失败", error);
                 }
@@ -953,8 +1149,18 @@ final class StreamSelection implements AutoCloseable {
         static EffectivePolicy auto(Settings.Route route) { return new EffectivePolicy(null, route); }
     }
 
+    private boolean permitsContext(HostTargets t, Object playerContext) {
+        if (playerContext == null || ambiguousBootstrap) return false;
+        Object owner = activePlayer();
+        if (owner == null) return true;
+        try {
+            Object selector = t.exoTrackSelector.get(owner);
+            return selector != null && t.selectorPlayerContext.get(selector) == playerContext;
+        } catch (ReflectiveOperationException | RuntimeException unavailable) { return false; }
+    }
+
     private EffectivePolicy effectivePolicy(HostTargets t, Object playerContext) throws Exception {
-        if (playerContext == null) return EffectivePolicy.NATIVE;
+        if (!permitsContext(t, playerContext)) return EffectivePolicy.NATIVE;
         SelectionFrame frame = currentFrame();
         if (frame == null || frame.plan.activeSession) lastPlayerContextRef.set(new WeakReference<>(playerContext));
         if (frame != null) {
@@ -994,6 +1200,7 @@ final class StreamSelection implements AutoCloseable {
     }
 
     private boolean needsHlsDiscovery(HostTargets t, Object playerContext) {
+        if (!permitsContext(t, playerContext)) return false;
         // Menu and Sing discovery are independent of the saved automatic route.
         if (interactiveEnabled || singGuardEnabled) return true;
         if (!automaticEnabled) return false;
@@ -1013,6 +1220,7 @@ final class StreamSelection implements AutoCloseable {
     }
 
     private Object policyAtmosState(HostTargets t, Object playerContext) throws Exception {
+        if (!permitsContext(t, playerContext)) return null;
         SelectionFrame frame = currentFrame();
         if ((frame != null && frame.excludeAtmos) || session.isSingStereoOnly()) {
             return t.dolbyOff;
@@ -1042,6 +1250,7 @@ final class StreamSelection implements AutoCloseable {
     }
 
     private Integer policyVariant(HostTargets t, Object playerContext, boolean flag, boolean hls) throws Exception {
+        if (!permitsContext(t, playerContext)) return null;
         SelectionFrame frame = currentFrame();
         boolean excludeAtmos = (frame != null && frame.excludeAtmos) || session.isSingStereoOnly();
         boolean nativeDolby = dolbyCapability.nativeStreaming();
@@ -1396,7 +1605,7 @@ final class StreamSelection implements AutoCloseable {
             boolean onlyHiddenAtmos = !spatial && frame.autoRoute != null && frame.autoRoute.hasOnlyAtmosEnabled();
             if (frame.effectiveDecision == PlaybackSession.ControlMode.AUTOMATIC
                     && !frame.stereoEnforced && !onlyHiddenAtmos && !frame.stereoFallback) {
-                rejectNoTrack(t, call);
+                rejectNoTrack(t, call, frame);
             } else {
                 frame.effectiveDecision = PlaybackSession.ControlMode.NATIVE;
             }
@@ -1405,11 +1614,58 @@ final class StreamSelection implements AutoCloseable {
 
         definitions[winner.renderer] = t.definitionCtor.newInstance(winner.group, new int[]{winner.index});
         frame.selectedTier = winningTier;
-        call.returnResult(definitions);
+        commitSelectionMutation(frame, () -> call.returnResult(definitions));
+    }
+
+    private void commitSelectionMutation(SelectionFrame frame, PlaybackSession.CommitMutation mutation) throws Exception {
+        session.commitSelectionMutation(frame.plan, () -> {
+            // Mark before applying: even a throwing downstream callback may already have mutated host state.
+            frame.hostMutated = true;
+            mutation.apply();
+        });
+    }
+
+    @SuppressWarnings("unchecked")
+    private void commitTargetedFormat(HostTargets t, SelectionFrame frame, Object owner, Object format) throws Exception {
+        if (frame.songObj == null || format == null) return;
+        Map<Long, Object> targets = (Map<Long, Object>) t.selectorTargetedFormats.get(owner);
+        if (targets == null) return;
+        String storeId = (String) t.itemGetSubscriptionStoreId.invoke(frame.songObj);
+        long id = (long) t.selectorParseLong.invoke(owner, storeId);
+        commitSelectionMutation(frame, () -> targets.put(id, format));
+    }
+
+    private void schedulePolicyCorrection(HostTargets t, Object player) {
+        if (!started || !installed || t.reload == null || player == null || activePlayer() != player
+                || !session.hasStaleActivePolicy()) return;
+        try {
+            long queue = t.exoPlaybackQueueId.getLong(player);
+            long expected = session.snapshot().sessionId;
+            // Claim on the verified player handler, not the renderer thread or settings UI.
+            Object handler = t.exoEventHandler.get(player);
+            if (handler == null) return;
+            t.reload.handlerPost.invoke(handler, (Runnable) () -> {
+                try {
+                    if (!started || !installed || activePlayer() != player
+                            || t.exoPlaybackQueueId.getLong(player) != queue) return;
+                    refreshHostSwitchAvailability(player);
+                    PlaybackSession.ReloadRequest req = session.requestPolicyCorrection(expected, queue);
+                    if (req != null) {
+                        armHostReloadWatchdog(req);
+                        performHostReloadOnPlayerThread(t, player, req);
+                    }
+                } catch (Throwable failure) {
+                    runtime.log("重新应用音质策略失败", failure);
+                }
+            });
+        } catch (Throwable failure) {
+            runtime.log("重新应用音质策略无法调度", failure);
+        }
     }
 
     @SuppressWarnings("unchecked")
     private void finalizeTrackSelection(HostTargets t, PluginCall call, SelectionFrame frame) throws Exception {
+        if (!session.isSelectionPolicyCurrent(frame.plan)) return;
         Object[] args = call.getArguments();
         Object mapped = args[0];
         Object owner = call.getReceiver();
@@ -1438,7 +1694,7 @@ final class StreamSelection implements AutoCloseable {
             if (multipleOrAdaptive || effective == null || frame.selectedTier == null
                     || !matchesMode(t, frame.selectedTier, owner, effective)) {
                 if (!frame.stereoFallback) {
-                    rejectNoTrack(t, call);
+                    rejectNoTrack(t, call, frame);
                     return;
                 }
                 session.onSelectionCompleted(frame.plan, frame.item, frame.queueId, frame.windowSeq,
@@ -1447,7 +1703,7 @@ final class StreamSelection implements AutoCloseable {
                         effective == null ? null : toFormatInfo(t, owner, effective), null);
                 return;
             }
-            updateTargetedFormat(t, owner, frame.songObj, effective);
+            commitTargetedFormat(t, frame, owner, effective);
             PlaybackSession.FormatInfo fmtInfo = toFormatInfo(t, owner, effective);
             String record = "最近一次选轨：" + formatDetail(frame.selectedTier, fmtInfo);
             session.onSelectionCompleted(frame.plan, frame.item, frame.queueId, frame.windowSeq,
@@ -1460,7 +1716,7 @@ final class StreamSelection implements AutoCloseable {
             if (!multipleOrAdaptive && effective != null && frame.selectedTier != null
                     && matchesMode(t, frame.selectedTier, owner, effective)
                     && (!frame.requiresExactRate() || t.formatSampleRate.getInt(effective) == frame.plan.manualRateHz)) {
-                updateTargetedFormat(t, owner, frame.songObj, effective);
+                commitTargetedFormat(t, frame, owner, effective);
                 PlaybackSession.FormatInfo fmtInfo = toFormatInfo(t, owner, effective);
                 String record = "手动选轨：" + formatDetail(frame.selectedTier, fmtInfo);
                 session.onSelectionCompleted(frame.plan, frame.item, frame.queueId, frame.windowSeq,
@@ -1474,7 +1730,7 @@ final class StreamSelection implements AutoCloseable {
 
         // NATIVE, NATIVE_BYPASS, or Sing temporary stereo enforcement on top of native playback.
         if (frame.stereoEnforced && effective != null) {
-            updateTargetedFormat(t, owner, frame.songObj, effective);
+            commitTargetedFormat(t, frame, owner, effective);
         }
         PlaybackSession.FormatInfo observed = effective == null ? null : toFormatInfo(t, owner, effective);
         String record = frame.stereoEnforced && observed != null
@@ -1499,21 +1755,12 @@ final class StreamSelection implements AutoCloseable {
         });
     }
 
-    private void rejectNoTrack(HostTargets t, PluginCall call) throws Exception {
-        session.setSelectionRecord(NO_TRACK_MESSAGE);
-        call.throwException(t.sourceErrorTakesCode
+    private void rejectNoTrack(HostTargets t, PluginCall call, SelectionFrame frame) throws Exception {
+        Throwable error = t.sourceErrorTakesCode
                 ? (Throwable) t.makeSourceError.invoke(null, new NoTrackException(NO_TRACK_MESSAGE), 2000)
-                : (Throwable) t.makeSourceError.invoke(null, new NoTrackException(NO_TRACK_MESSAGE)));
-    }
-
-    @SuppressWarnings("unchecked")
-    private void updateTargetedFormat(HostTargets t, Object selector, Object songObj, Object formatObj) throws Exception {
-        if (songObj == null || formatObj == null) return;
-        Map<Long, Object> targetFormats = (Map<Long, Object>) t.selectorTargetedFormats.get(selector);
-        if (targetFormats == null) return;
-        String storeId = (String) t.itemGetSubscriptionStoreId.invoke(songObj);
-        long parsedId = (long) t.selectorParseLong.invoke(selector, storeId);
-        targetFormats.put(parsedId, formatObj);
+                : (Throwable) t.makeSourceError.invoke(null, new NoTrackException(NO_TRACK_MESSAGE));
+        commitSelectionMutation(frame, () -> call.throwException(error));
+        if (session.isSelectionPolicyCurrent(frame.plan)) session.setSelectionRecord(NO_TRACK_MESSAGE);
     }
 
     private void syncPlayerPositionEvent(HostTargets t, Object player, int discontinuityReason,
@@ -1526,6 +1773,7 @@ final class StreamSelection implements AutoCloseable {
         }
         PlaybackSession.Item item = buildItem(t, queueId, mediaItem);
         session.onPlaybackPositionEvent(queueId, item, discontinuityReason, isTimelineRefresh);
+        if (session.hasStaleActivePolicy()) schedulePolicyCorrection(t, player);
     }
 
     private long extractPeriodUid(HostTargets t, Object periodId) throws Exception {
@@ -1662,6 +1910,7 @@ final class StreamSelection implements AutoCloseable {
         final boolean stereoEnforced;
         final boolean deviceAtmos, stereoFallback;
         Mode selectedTier;
+        boolean hostMutated;
 
         boolean requiresExactRate() {
             return effectiveDecision == PlaybackSession.ControlMode.MANUAL

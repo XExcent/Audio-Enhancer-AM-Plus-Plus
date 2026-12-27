@@ -74,7 +74,7 @@ Java_moe_ouom_neriplayer_core_player_usb_transport_UsbExclusiveNativeBridge_nati
     jlong handleValue
 ) {
     static_cast<void>(env);
-    const auto holder = acquireHandle(handleValue);
+    const auto holder = acquireHandleForDetach(handleValue);
     if (holder == nullptr) {
         return;
     }

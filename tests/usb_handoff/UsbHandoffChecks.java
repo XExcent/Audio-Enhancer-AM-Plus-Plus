@@ -319,6 +319,7 @@ public final class UsbHandoffChecks {
     }
 
     private static void nativeDolbyHandoff() throws Exception {
+        android.os.Build.VERSION.SDK_INT = 33; // public AudioDeviceInfo address available
         var attrs = new android.media.AudioAttributes();
         var format = new android.media.AudioFormat();
         var a = output.createEligibleSession(attrs, format, 1, false, 48000);
@@ -395,7 +396,7 @@ public final class UsbHandoffChecks {
         app.routeManager = manager;
         check(!state.pin(track, manager, devices), "speaker cannot substitute for a reattaching DAC");
         manager.outputs = new android.media.AudioDeviceInfo[]{speaker, usb};
-        check(state.pin(track, manager, devices) && !state.routed(track), "pin is not route confirmation");
+        check(state.pin(track, manager, devices) && !state.routed(track, devices), "pin is not route confirmation");
         for (int stopped : new int[]{1, 2}) {
             track.playState = stopped;
             check(writeThroughHook(track, state, systemPcm) == 0 && systemPcm.position() == 0,
@@ -403,7 +404,7 @@ public final class UsbHandoffChecks {
         }
         track.playState = 3;
         track.routed = speaker;
-        check(!state.routed(track), "route change to speaker rejected");
+        check(!state.routed(track, devices), "route change to speaker rejected");
         check(writeThroughHook(track, state, systemPcm) == 0 && systemPcm.position() == 0,
                 "system write refuses a speaker route");
         track.routed = usb;
@@ -425,7 +426,7 @@ public final class UsbHandoffChecks {
             track.routed = usb;
             check(writeThroughHook(track, state, systemPcm) == 512, "single target resumes API 36");
         } finally {
-            android.os.Build.VERSION.SDK_INT = 26;
+            android.os.Build.VERSION.SDK_INT = 33;
         }
         var other = new android.media.AudioDeviceInfo(11, 23, "Unrelated DAC");
         var rebound = new android.media.AudioDeviceInfo(11, 88);
@@ -444,8 +445,12 @@ public final class UsbHandoffChecks {
         app.usb.enumerated = false;
         check(!state.pin(track, manager, devices), "cannot assume alias identity during enumeration");
         app.usb.enumerated = true;
-        check(state.pin(track, manager, devices) && track.preferred == alias && !state.routed(track),
-                "single DAC and single output permit a ROM alias, still require route confirmation");
+        check(!state.pin(track, manager, devices),
+                "single output with ALSA address cannot prove physical DAC");
+        // Recover with the fixture's verified USB path, not label or port count.
+        alias = new android.media.AudioDeviceInfo(11, 99, "USB Audio", "/dev/bus/usb/001/007");
+        manager.outputs = new android.media.AudioDeviceInfo[]{alias};
+        check(state.pin(track, manager, devices), "explicit USB path proves binding");
         track.routed = alias;
         check(state.waitForRoute(1) == 0 && state.waitForRoute(3_500_000_000L) == 0
                 && state.waitForRoute(3_500_000_001L) == -6, "route wait bounded, never fail open");
@@ -508,6 +513,7 @@ public final class UsbHandoffChecks {
         output.endTrack(key, deck, true);
         field(output, "enabled").setBoolean(output, true);
         ((AtomicBoolean) field(devices, "disabled").get(devices)).set(false);
+        field(devices, "registered").setBoolean(devices, true);
         devices.acceptStreams(true);
         check(!devices.systemTrackReady(), "previous handback cannot authorize a new epoch");
 
@@ -522,6 +528,16 @@ public final class UsbHandoffChecks {
                 "reverse transition and renderer without output argument");
     }
 
+    private static void acknowledgeSystemRelease(android.media.AudioTrack track, UsbExclusiveOutput.SystemTrack state) throws Exception {
+        track.release();
+        check(AudioRouteAuthority.platformReleased(track), "confirmed real mock platform release");
+        field(state, "terminalRelease").setBoolean(state, true);
+        var method = UsbExclusiveOutput.class.getDeclaredMethod("finishSystemTrack",
+                android.media.AudioTrack.class, UsbExclusiveOutput.SystemTrack.class, boolean.class);
+        method.setAccessible(true);
+        method.invoke(output, track, state, false);
+    }
+
     private static void replaceDac() throws Exception {
         output.setBypassUsbForNativeDolby(true);
         sync();
@@ -529,10 +545,10 @@ public final class UsbHandoffChecks {
         app.routeManager = manager;
         var port = new android.media.AudioDeviceInfo(11, 101);
         manager.outputs = new android.media.AudioDeviceInfo[]{port};
-        var track = new android.media.AudioTrack();
-        var state = new UsbExclusiveOutput.SystemTrack();
-        track.routed = port;
-        check(state.pin(track, manager, devices) && devices.systemTarget().getDeviceId() == 7, "original DAC bound");
+        var oldTrack = new android.media.AudioTrack();
+        var oldState = new UsbExclusiveOutput.SystemTrack();
+        oldTrack.routed = port;
+        check(oldState.pin(oldTrack, manager, devices) && devices.systemTarget().getDeviceId() == 7, "original DAC bound");
         app.usb.replacement = new android.hardware.usb.UsbDevice() {
             public int getDeviceId() { return 8; }
             public String getProductName() { return "New DAC"; }
@@ -546,15 +562,21 @@ public final class UsbHandoffChecks {
         check(output.status().active && devices.systemTrackReady() && devices.systemTarget().getDeviceId() == 8,
                 "physical replacement without toggling exclusive or native policy");
         var pcm = ByteBuffer.allocateDirect(512);
-        state.waitForRoute(1);
-        check(writeThroughHook(track, state, pcm) == 0 && pcm.position() == 0,
+        oldState.waitForRoute(1);
+        check(writeThroughHook(oldTrack, oldState, pcm) == 0 && pcm.position() == 0,
                 "stale sole port cannot act as replacement alias and expired deadline resets");
-        var replacement = new android.media.AudioDeviceInfo(11, 102, "New DAC");
+        var replacement = new android.media.AudioDeviceInfo(11, 102, "New DAC", "/dev/bus/usb/001/008");
         manager.outputs = new android.media.AudioDeviceInfo[]{port, replacement};
-        track.routed = replacement;
-        field(state, "lastPin").setLong(state, System.nanoTime() - 100_000_000L);
-        check(writeThroughHook(track, state, pcm) == 512 && track.preferred == replacement,
-                "newly authorized port handles the original buffer without rebuilding the track");
+        oldTrack.routed = replacement;
+        field(oldState, "lastPin").setLong(oldState, System.nanoTime() - 100_000_000L);
+        check(writeThroughHook(oldTrack, oldState, pcm) <= 0 && pcm.position() == 0,
+                "old PCM owner cannot cross physical DAC attach");
+        acknowledgeSystemRelease(oldTrack, oldState);
+        var secondTrack = new android.media.AudioTrack();
+        var secondState = new UsbExclusiveOutput.SystemTrack();
+        secondTrack.routed = replacement;
+        check(writeThroughHook(secondTrack, secondState, pcm) == 512 && secondTrack.preferred == replacement,
+                "newly constructed track after verified release may use the new DAC");
         detach.invoke(devices, 8);
         app.usb.enumerated = app.usb.authorized = false;
         refresh();
@@ -571,7 +593,7 @@ public final class UsbHandoffChecks {
         sync();
         manager.outputs = new android.media.AudioDeviceInfo[]{replacement};
         pcm.clear();
-        check(writeThroughHook(track, null, pcm) == 0 && pcm.position() == 0
+        check(writeThroughHook(secondTrack, null, pcm) == 0 && pcm.position() == 0
                 && devices.systemTarget().getDeviceId() == 9, "policy cycle cannot recycle a stale sole output");
         detach.invoke(devices, 9);
         app.usb.replacement = new android.hardware.usb.UsbDevice() {
@@ -580,16 +602,19 @@ public final class UsbHandoffChecks {
         };
         refresh();
         sync();
-        check(writeThroughHook(track, null, pcm) == 0 && pcm.position() == 0,
+        check(writeThroughHook(secondTrack, null, pcm) == 0 && pcm.position() == 0,
                 "unbound intermediate DAC cannot erase quarantine even for an identical name");
         manager.outputs = new android.media.AudioDeviceInfo[0];
-        check(!state.pin(track, manager, devices), "observe old port leaving the system");
-        var reused = new android.media.AudioDeviceInfo(11, 102, "New DAC");
+        check(!secondState.pin(secondTrack, manager, devices), "observe old port leaving the system");
+        acknowledgeSystemRelease(secondTrack, secondState);
+        var reused = new android.media.AudioDeviceInfo(11, 102, "New DAC", "/dev/bus/usb/001/010");
         manager.outputs = new android.media.AudioDeviceInfo[]{reused};
+        var track = new android.media.AudioTrack();
+        var state = new UsbExclusiveOutput.SystemTrack();
         track.routed = reused;
         state.resetWait();
-        check(writeThroughHook(track, null, pcm) == 512 && track.preferred == reused,
-                "port ID may be reused after confirmed disappearance");
+        check(writeThroughHook(track, state, pcm) == 512 && track.preferred == reused,
+                "port ID may be reused by a new track after old port disappearance and release");
 
         var partial = new android.media.AudioTrack();
         var partialState = new UsbExclusiveOutput.SystemTrack();
@@ -627,6 +652,9 @@ public final class UsbHandoffChecks {
         var finish = UsbExclusiveOutput.class.getDeclaredMethod("finishSystemTrack",
                 android.media.AudioTrack.class, UsbExclusiveOutput.SystemTrack.class, boolean.class);
         finish.setAccessible(true);
+        partial.release();
+        check(AudioRouteAuthority.platformReleased(partial), "platform release receipt");
+        field(partialState, "terminalRelease").setBoolean(partialState, true);
         finish.invoke(output, partial, partialState, false);
         check(!drained.get(), "still waiting for clean paused track");
         track.play();
@@ -638,6 +666,7 @@ public final class UsbHandoffChecks {
         app.usb.enumerated = app.usb.authorized = true;
         field(output, "enabled").setBoolean(output, true);
         ((AtomicBoolean) field(devices, "disabled").get(devices)).set(false);
+        field(devices, "registered").setBoolean(devices, true);
         devices.acceptStreams(true);
         app.routeManager = null;
         app.usb.replacement = null;
@@ -649,7 +678,9 @@ public final class UsbHandoffChecks {
         play(s);
         app.usb.authorized = false;
         refresh();
-        check(!output.status().active, "permission lost");
+        sync();
+        refresh();
+        check(!output.status().active, "permission lost after exact close receipt");
         app.usb.authorized = true;
         INSTANCE.loaded = false;
         refresh();
@@ -693,19 +724,22 @@ public final class UsbHandoffChecks {
         check(audio.registered != null, "mixer device callback registered");
         var attach = UsbOutput34.class.getDeclaredMethod("ensureWriteHooks");
         attach.setAccessible(true);
-        check(Boolean.TRUE.equals(attach.invoke(mixer)), "write and release hooks installed");
+        check(Boolean.TRUE.equals(attach.invoke(mixer)), "write hooks installed");
+        var releaseHook = UsbOutput34.class.getDeclaredMethod("ensureReleaseHook");
+        releaseHook.setAccessible(true);
+        check(Boolean.TRUE.equals(releaseHook.invoke(mixer)), "release hook installed");
         field(mixer, "converting").setInt(mixer, 1);
         mixer.close();
         mixer.close();
-        check(audio.registered == null && audio.removals == 1 && registered.get() == 3,
+        check(audio.registered == null && audio.removals == 1 && registered.get() == 8,
                 "master close unregisters devices exactly once but preserves in-flight converter");
         Class<?> pending = Class.forName(UsbOutput34.class.getName() + "$PendingCreation");
-        var ctor = pending.getDeclaredConstructor(UsbPcmConverter.Mode.class);
+        var ctor = pending.getDeclaredConstructor(UsbPcmConverter.Mode.class, int.class);
         ctor.setAccessible(true);
         var finish = UsbOutput34.class.getDeclaredMethod("finishCreatedTrack", pending, Object.class, Throwable.class);
         finish.setAccessible(true);
         var track = new android.media.AudioTrack();
-        finish.invoke(mixer, ctor.newInstance(UsbPcmConverter.Mode.FLOAT_TO_PCM_32), track, null);
+        finish.invoke(mixer, ctor.newInstance(UsbPcmConverter.Mode.FLOAT_TO_PCM_32, 1), track, null);
         var data = ByteBuffer.allocateDirect(4).order(java.nio.ByteOrder.nativeOrder());
         data.putFloat(0, 0.001f);
         Object wrote = write[0].intercept(new PluginChain() {
@@ -724,7 +758,11 @@ public final class UsbHandoffChecks {
         var release = UsbOutput34.class.getDeclaredMethod("releaseConversion", android.media.AudioTrack.class);
         release.setAccessible(true);
         release.invoke(mixer, track);
-        check(registered.get() == 0, "last converted track released all remaining hooks");
+        check(registered.get() == 1, "conversion retirement alone is not a system output release");
+        var stopped = UsbOutput34.class.getDeclaredMethod("stopped", android.media.AudioTrack.class, boolean.class);
+        stopped.setAccessible(true);
+        stopped.invoke(mixer, track, true);
+        check(registered.get() == 0, "successful host release retires all remaining hooks");
     }
 
     public static void main(String[] args) throws Throwable {
@@ -743,6 +781,8 @@ public final class UsbHandoffChecks {
             lane = (ScheduledThreadPoolExecutor) field(devices, "lane").get(devices);
             field(output, "enabled").setBoolean(output, true);
             ((AtomicBoolean) field(devices, "disabled").get(devices)).set(false);
+        field(devices, "registered").setBoolean(devices, true);
+        devices.acceptStreams(true);
             refresh();
             check(output.status().active, "authorized idle DAC");
             mixerLifecycle();
@@ -814,19 +854,23 @@ public final class UsbHandoffChecks {
             INSTANCE.holdDrain = false;
             sync();
             check(!INSTANCE.amplifiedDrain, "pending tail cannot be amplified");
-            check(INSTANCE.confirmedTail == confirmed + tail && INSTANCE.handle == 0 && !output.isDraining()
-                    && !output.status().active, "all tail frames confirmed before disconnect despite preloaded decks");
+            check(INSTANCE.confirmedTail == confirmed + tail && INSTANCE.handle == 0 && output.isDraining()
+                    && !output.status().active, "all tail frames confirmed but preloaded tombstones retain hook guards");
             output.playSession(standby);
             check(send(standby, retry) == -6 && retry.position() == 0 && INSTANCE.opens == opens,
                     "precreated track cannot reopen DAC after previous owner stops");
             output.endTrack(firstKey, standby, true);
             output.endTrack(secondKey, staged, true);
-            check(!output.isDraining() && finished.get() && live.retired, "stop completes deferred exit");
+            check(output.isDraining() && !finished.get() && live.retired, "old stopped track remains tombstoned");
+            output.endTrack(null, live, true);
+            check(!output.isDraining() && finished.get(), "host release completes deferred exit");
             ByteBuffer leftover = ByteBuffer.allocateDirect(512);
             check(send(live, leftover) == -6 && leftover.position() == 0, "no retired PCM leaks to Android");
             check(!output.status().active, "disabled exclusive output");
             field(output, "enabled").setBoolean(output, true);
             ((AtomicBoolean) field(devices, "disabled").get(devices)).set(false);
+        field(devices, "registered").setBoolean(devices, true);
+        devices.acceptStreams(true);
             devices.acceptStreams(true);
             var solo = new VirtualSession(48000, 2, 4, 48000);
             play(solo);
@@ -837,9 +881,13 @@ public final class UsbHandoffChecks {
                     "wait for single owner");
             output.endTrack(null, solo, false);
             sync();
+            check(!inactiveAtCleanup.get(), "physical close alone does not release host track");
+            output.endTrack(null, solo, true);
             check(inactiveAtCleanup.get() && INSTANCE.drains == drains + 2, "inactive before master disconnect");
             field(output, "enabled").setBoolean(output, true);
             ((AtomicBoolean) field(devices, "disabled").get(devices)).set(false);
+        field(devices, "registered").setBoolean(devices, true);
+        devices.acceptStreams(true);
             devices.acceptStreams(true);
             nativeDolbyHandoff();
             recoverTransport(false);
