@@ -94,6 +94,8 @@ public final class SingChecks {
         testSingProxyAudioProcessor();
         testPcmTimeline();
         testPrimingDeadlines();
+        testPrimedOutputWithoutInput();
+        testLateInferenceFailureWithoutInput();
         testLosslessFloatConfigurationExtraction();
         testRuntimeArtifactDigests();
         testRuntimeCache();
@@ -848,6 +850,109 @@ public final class SingChecks {
         public void runTimeDomain(float[] input, float[] output, int frames) {
             if (fail) throw new IllegalStateException("synthetic inference failure");
             Arrays.fill(output, 0.125f);
+        }
+    }
+
+    private static void testPrimedOutputWithoutInput() throws Exception {
+        var release = new CountDownLatch(1);
+        var core = new SingAudioProcessor();
+        core.attachBackend(new TestBackend(false) {
+            @Override public void runTimeDomain(float[] input, float[] output, int count) {
+                try { release.await(10, TimeUnit.SECONDS); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                Arrays.fill(output, 0.125f);
+            }
+        });
+        try {
+            core.setEnabled(true);
+            var holder = new SingProxyAudioProcessor(core, FakeExoAudioProcessor.class, FakeAudioFormat.class, () -> false);
+            var proxy = (FakeExoAudioProcessor) holder.getProxyInstance();
+            proxy.configure(new FakeAudioFormat(44100, 2, PcmOutput.ENCODING_PCM_16BIT));
+            var input = ByteBuffer.allocateDirect(20480 * 4);
+            while (input.hasRemaining()) {
+                proxy.queueInput(input);
+                check(!proxy.getOutput().hasRemaining(), "no dry audio during burst priming");
+            }
+            var engine = core.getBurstEngine();
+            release.countDown();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            while (engine.getAvailableVocalFrames() == 0 && System.nanoTime() < deadline) Thread.sleep(1);
+            check(engine.getAvailableVocalFrames() == 4096, "one complete healthy inference block");
+            int first = proxy.getOutput().remaining() / 4;
+            int next = proxy.getOutput().remaining() / 4;
+            check(first == 2048 && next == 2048 && engine.getAvailableVocalFrames() == 0,
+                    "output-only polls drain the complete primed range");
+            check(!proxy.getOutput().hasRemaining() && !proxy.isEnded(), "no replay or premature EOS");
+            proxy.queueEndOfStream();
+            int heard = first + next;
+            while (!proxy.isEnded() && System.nanoTime() < deadline) {
+                heard += proxy.getOutput().remaining() / 4;
+                Thread.sleep(1);
+            }
+            check(heard == 20480 && proxy.isEnded() && !engine.getBypass(),
+                    "healthy EOS has no duplicate, lost or fallback frames");
+        } finally {
+            release.countDown();
+            core.release();
+        }
+    }
+
+    private static void testLateInferenceFailureWithoutInput() throws Exception {
+        var start = new CountDownLatch(1);
+        var failNext = new CountDownLatch(1);
+        var core = new SingAudioProcessor();
+        int[] notices = {0};
+        core.setOnFallback(() -> { notices[0]++; return kotlin.Unit.INSTANCE; });
+        core.attachBackend(new TestBackend(false) {
+            private int block;
+            @Override public void runTimeDomain(float[] in, float[] out, int frames) {
+                try {
+                    start.await(10, TimeUnit.SECONDS);
+                    if (++block == 6) failNext.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                if (block == 6) throw new IllegalStateException("late test inference failure");
+                Arrays.fill(out, 0.125f);
+            }
+        });
+        try {
+            core.setEnabled(true);
+            var holder = new SingProxyAudioProcessor(core, FakeExoAudioProcessor.class, FakeAudioFormat.class, () -> false);
+            var proxy = (FakeExoAudioProcessor) holder.getProxyInstance();
+            proxy.configure(new FakeAudioFormat(44100, 2, PcmOutput.ENCODING_PCM_16BIT));
+            var input = ByteBuffer.allocateDirect(24576 * 4).order(ByteOrder.LITTLE_ENDIAN);
+            for (int i = 1; i <= 24576; i++) input.putShort((short) i).putShort((short) -i);
+            input.flip();
+            while (input.hasRemaining()) {
+                proxy.queueInput(input);
+                check(!proxy.getOutput().hasRemaining(), "no dry PCM before first inference");
+            }
+            var engine = core.getBurstEngine();
+            start.countDown();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            while (engine.getAvailableVocalFrames() == 0 && System.nanoTime() < deadline) Thread.sleep(1);
+            int heard = proxy.getOutput().remaining() / 4;
+            check(heard == 2048 && engine.getPendingPrimedFrames() == 2048, "failure starts mid-block");
+            failNext.countDown();
+            while (!engine.getBypass() && System.nanoTime() < deadline) Thread.sleep(1);
+            check(engine.getBypass(), "worker signaled late failure");
+            while (heard < 24576) {
+                var out = proxy.getOutput().order(ByteOrder.LITTLE_ENDIAN);
+                check(out.hasRemaining(), "output-only polls must drain late fallback");
+                while (out.hasRemaining()) {
+                    int i = ++heard;
+                    if (out.getShort() != i || out.getShort() != -i)
+                        throw new AssertionError("fallback reordered or replayed frame " + i);
+                }
+            }
+            check(heard == 24576 && notices[0] == 1 && !proxy.getOutput().hasRemaining(),
+                    "no input or EOS needed for complete fallback and one notification");
+            proxy.queueEndOfStream();
+            check(proxy.isEnded() && !proxy.getOutput().hasRemaining() && notices[0] == 1,
+                    "late EOS cannot replay PCM or repeat fallback");
+        } finally {
+            start.countDown();
+            failNext.countDown();
+            core.release();
         }
     }
 

@@ -444,13 +444,17 @@ class SingAudioProcessor(
         val engine = aiEngine ?: return
         if (activeOwnerRef?.get() !== owner || !engine.active) return
         if (!inputEnded && !engine.isEndOfStream) {
-            if (!isEnabled || !engine.awaitingFirstOutput) return
-            engine.checkProgress()
+            if (!isEnabled && !engine.bypass) return
+            val priming = engine.awaitingFirstOutput
+            if (priming) engine.checkProgress()
             if (!engine.bypass) {
-                val ready = minOf(2048L, engine.availableVocalFrames).toInt()
+                val available = if (priming) engine.availableVocalFrames else engine.pendingPrimedFrames
+                val ready = minOf(2048L, available).toInt()
                 if (ready > 0) writeAvailableOutput(allocator, engine, sampleRate, encoding, ready)
                 return
             }
+            // A later inference can fail between two reads of the primed block.
+            // Drain only the unheard frames, even when no more input arrives.
             onEndOfStream()
         }
         drainPendingDirect(sampleRate, channelCount, encoding, allocator)

@@ -80,6 +80,14 @@ final class UsbVolume {
         token = new Object(); // Supersede a pending drag even on a same-device resume.
     }
 
+    // During drain the lane must not adopt another route's saved volume or
+    // move a hardware control. Only the original, followed scale can attenuate.
+    int tailCeiling(Reading reading) {
+        if (reading == null) return Integer.MAX_VALUE;
+        if (reading.mute) return 0;
+        return following && reading.usable() && reading.sameRoute(last) ? reading.level() : Integer.MAX_VALUE;
+    }
+
     private static Reading read(SystemVolume system) {
         try {
             return system.read();

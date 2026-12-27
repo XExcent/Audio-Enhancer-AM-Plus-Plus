@@ -292,6 +292,8 @@ public final class UsbHandoffChecks {
         check(b.stream.failed && !b.stream.fallback && send(b, data) == -6 && data.position() == 0
                 && !b.fallbackToAndroid, "failed handoff cannot route unconsumed PCM through Android");
         output.releaseSession(b, true);
+        output.endTrack(null, a, true);
+        sync();
     }
 
     @SuppressWarnings("unchecked")
@@ -299,7 +301,7 @@ public final class UsbHandoffChecks {
                                         ByteBuffer pcm) throws Exception {
         var tracks = (java.util.Map<android.media.AudioTrack, UsbExclusiveOutput.SystemTrack>)
                 field(output, "systemTracks").get(output);
-        tracks.put(track, state);
+        if (state != null) tracks.put(track, state);
         var hook = UsbExclusiveOutput.class.getDeclaredMethod("handleWriteByteBuffer", PluginChain.class);
         hook.setAccessible(true);
         return (int) hook.invoke(output, new PluginChain() {
@@ -308,8 +310,8 @@ public final class UsbHandoffChecks {
             public Object[] getArgs() { return new Object[]{pcm, pcm.remaining(), 1}; }
             public Object getArg(int i) { return getArgs()[i]; }
             public Object proceed() {
-                int count = pcm.remaining();
-                pcm.position(pcm.limit());
+                int count = Math.min(pcm.remaining(), track.writeLimit);
+                pcm.position(pcm.position() + count);
                 return count;
             }
             public Object proceed(Object[] args) { throw new AssertionError("unexpected PCM conversion"); }
@@ -390,9 +392,16 @@ public final class UsbHandoffChecks {
         var speaker = new android.media.AudioDeviceInfo(2, 1);
         var usb = new android.media.AudioDeviceInfo(11, 2);
         manager.outputs = new android.media.AudioDeviceInfo[]{speaker};
-        check(!state.pin(track, manager), "speaker cannot substitute for a reattaching DAC");
+        app.routeManager = manager;
+        check(!state.pin(track, manager, devices), "speaker cannot substitute for a reattaching DAC");
         manager.outputs = new android.media.AudioDeviceInfo[]{speaker, usb};
-        check(state.pin(track, manager) && state.routed(track), "system playback pinned to USB");
+        check(state.pin(track, manager, devices) && !state.routed(track), "pin is not route confirmation");
+        for (int stopped : new int[]{1, 2}) {
+            track.playState = stopped;
+            check(writeThroughHook(track, state, systemPcm) == 0 && systemPcm.position() == 0,
+                    "no unverified system prefill before play or during pause");
+        }
+        track.playState = 3;
         track.routed = speaker;
         check(!state.routed(track), "route change to speaker rejected");
         check(writeThroughHook(track, state, systemPcm) == 0 && systemPcm.position() == 0,
@@ -400,8 +409,239 @@ public final class UsbHandoffChecks {
         track.routed = usb;
         check(writeThroughHook(track, state, systemPcm) == 512 && systemPcm.position() == 512,
                 "USB system write proceeds exactly once after handback");
+        android.os.Build.VERSION.SDK_INT = 36;
+        try {
+            systemPcm.clear();
+            track.secondary = speaker;
+            check(writeThroughHook(track, state, systemPcm) == 0 && systemPcm.position() == 0,
+                    "API 36 speaker mirror blocks the whole write");
+            track.secondary = new android.media.AudioDeviceInfo(11, 33);
+            check(writeThroughHook(track, state, systemPcm) == 0 && systemPcm.position() == 0,
+                    "a second DAC is not the intended output");
+            track.secondary = null;
+            track.routed = null;
+            check(writeThroughHook(track, state, systemPcm) == 0 && systemPcm.position() == 0,
+                    "no routes cannot authorize a write");
+            track.routed = usb;
+            check(writeThroughHook(track, state, systemPcm) == 512, "single target resumes API 36");
+        } finally {
+            android.os.Build.VERSION.SDK_INT = 26;
+        }
+        var other = new android.media.AudioDeviceInfo(11, 23, "Unrelated DAC");
+        var rebound = new android.media.AudioDeviceInfo(11, 88);
+        manager.outputs = new android.media.AudioDeviceInfo[]{other, rebound};
+        track.routed = other;
+        systemPcm.clear();
+        check(writeThroughHook(track, state, systemPcm) == 0 && systemPcm.position() == 0
+                && track.preferred == rebound, "rebind original DAC, never the first unrelated USB output");
+        track.routed = rebound;
+        check(writeThroughHook(track, state, systemPcm) == 512, "new port ID resumes without replay");
+        manager.outputs = new android.media.AudioDeviceInfo[]{usb, rebound};
+        check(!new UsbExclusiveOutput.SystemTrack().pin(track, manager, devices),
+                "ambiguous identical names do not authorize an arbitrary DAC");
+        var alias = new android.media.AudioDeviceInfo(11, 99, "USB Audio");
+        manager.outputs = new android.media.AudioDeviceInfo[]{speaker, alias};
+        app.usb.enumerated = false;
+        check(!state.pin(track, manager, devices), "cannot assume alias identity during enumeration");
+        app.usb.enumerated = true;
+        check(state.pin(track, manager, devices) && track.preferred == alias && !state.routed(track),
+                "single DAC and single output permit a ROM alias, still require route confirmation");
+        track.routed = alias;
+        check(state.waitForRoute(1) == 0 && state.waitForRoute(3_500_000_000L) == 0
+                && state.waitForRoute(3_500_000_001L) == -6, "route wait bounded, never fail open");
+        state.resetWait();
+        check(state.waitForRoute(9_000_000_000L) == 0, "pause/flush resets route deadline");
+        var pending = new android.media.AudioTrack();
+        var paused = new android.media.AudioTrack();
+        var pendingState = new UsbExclusiveOutput.SystemTrack();
+        var pausedState = new UsbExclusiveOutput.SystemTrack();
+        var queued = ByteBuffer.allocateDirect(512);
+        pending.playState = 1;
+        paused.playState = 2;
+        pending.deferPlay = () -> output.deferSystemPlay(pending);
+        paused.deferPlay = () -> output.deferSystemPlay(paused);
+        manager.outputs = new android.media.AudioDeviceInfo[]{speaker};
+        check(writeThroughHook(pending, pendingState, queued) == 0
+                && writeThroughHook(paused, pausedState, queued) == 0, "preload stays with host");
+        pending.play();
+        check(pendingState.pendingPlay && pending.plays == 0, "defer while DAC is unavailable");
+
+        var key = new android.media.AudioTrack();
+        var deck = new VirtualSession(48000, 2, 4, 8192);
+        @SuppressWarnings("unchecked")
+        var virtuals = (java.util.Map<android.media.AudioTrack, VirtualSession>) field(output, "sessions").get(output);
+        virtuals.put(key, deck);
+        output.setEnabled(false);
         output.setBypassUsbForNativeDolby(false);
+        systemPcm.clear();
+        check(field(output, "guarding").getBoolean(output) && writeThroughHook(track, null, systemPcm) == 512,
+                "disabled guard leaves playing Android track alone");
+        check(writeThroughHook(pending, null, queued) == 0 && pending.plays == 0 && queued.position() == 0,
+                "disable does not abandon deferred play on an unsafe route");
+        manager.outputs = new android.media.AudioDeviceInfo[]{alias};
+        pending.routed = speaker;
+        pendingState.resetWait();
+        check(writeThroughHook(pending, null, queued) == 0 && pending.plays == 1 && queued.position() == 0,
+                "deferred play is delivered once but actual USB routing must still be confirmed");
+        pending.routed = alias;
+        pending.writeLimit = 256;
+        check(writeThroughHook(pending, null, queued) == 256 && pending.plays == 1,
+                "deferred audio begins only on the intended DAC");
+        pending.routed = speaker;
+        check(writeThroughHook(pending, null, queued) == 0 && queued.position() == 256,
+                "partial writes stay guarded after disable");
+        pending.routed = alias;
+        check(writeThroughHook(pending, null, queued) == 256 && pending.plays == 1,
+                "remaining PCM committed exactly once");
+        queued.clear();
+        paused.routed = alias;
+        check(writeThroughHook(paused, null, queued) == 0 && paused.plays == 0,
+                "disable never resumes a manually paused system track");
+        paused.play();
+        check(writeThroughHook(paused, null, queued) == 512 && paused.plays == 1,
+                "manual resume after disable succeeds");
+        check(!field(output, "finishingSystem").getBoolean(output), "system guard released when complete");
+        app.routeManager = null;
+        systemPcm.clear();
+        check(writeThroughHook(key, null, systemPcm) == -6 && systemPcm.position() == 0,
+                "virtual deck remains guarded when system track is released");
+        output.endTrack(key, deck, true);
+        field(output, "enabled").setBoolean(output, true);
+        ((AtomicBoolean) field(devices, "disabled").get(devices)).set(false);
+        devices.acceptStreams(true);
         check(!devices.systemTrackReady(), "previous handback cannot authorize a new epoch");
+
+        class Renderer { String inputFormat = "stereo"; }
+        var renderer = new Renderer();
+        var formatField = field(renderer, "inputFormat");
+        check("atmos".equals(UsbExclusiveOutput.outputFormat("atmos", formatField, renderer)),
+                "output format wins over next stereo input");
+        renderer.inputFormat = "atmos";
+        check("stereo".equals(UsbExclusiveOutput.outputFormat("stereo", formatField, renderer))
+                && "atmos".equals(UsbExclusiveOutput.outputFormat(null, formatField, renderer)),
+                "reverse transition and renderer without output argument");
+    }
+
+    private static void replaceDac() throws Exception {
+        output.setBypassUsbForNativeDolby(true);
+        sync();
+        var manager = new android.media.AudioManager();
+        app.routeManager = manager;
+        var port = new android.media.AudioDeviceInfo(11, 101);
+        manager.outputs = new android.media.AudioDeviceInfo[]{port};
+        var track = new android.media.AudioTrack();
+        var state = new UsbExclusiveOutput.SystemTrack();
+        track.routed = port;
+        check(state.pin(track, manager, devices) && devices.systemTarget().getDeviceId() == 7, "original DAC bound");
+        app.usb.replacement = new android.hardware.usb.UsbDevice() {
+            public int getDeviceId() { return 8; }
+            public String getProductName() { return "New DAC"; }
+        };
+        var detach = UsbAudioDeviceController.class.getDeclaredMethod("handleDetached", int.class);
+        detach.setAccessible(true);
+        detach.invoke(devices, 7);
+        sync();
+        refresh();
+        output.setNativeDolbyRoute(true, true);
+        check(output.status().active && devices.systemTrackReady() && devices.systemTarget().getDeviceId() == 8,
+                "physical replacement without toggling exclusive or native policy");
+        var pcm = ByteBuffer.allocateDirect(512);
+        state.waitForRoute(1);
+        check(writeThroughHook(track, state, pcm) == 0 && pcm.position() == 0,
+                "stale sole port cannot act as replacement alias and expired deadline resets");
+        var replacement = new android.media.AudioDeviceInfo(11, 102, "New DAC");
+        manager.outputs = new android.media.AudioDeviceInfo[]{port, replacement};
+        track.routed = replacement;
+        field(state, "lastPin").setLong(state, System.nanoTime() - 100_000_000L);
+        check(writeThroughHook(track, state, pcm) == 512 && track.preferred == replacement,
+                "newly authorized port handles the original buffer without rebuilding the track");
+        detach.invoke(devices, 8);
+        app.usb.enumerated = app.usb.authorized = false;
+        refresh();
+        output.setNativeDolbyRoute(false, false);
+        sync();
+        check(!output.status().active, "unplug gap deactivates native handback");
+        app.usb.replacement = new android.hardware.usb.UsbDevice() {
+            public int getDeviceId() { return 9; }
+            public String getProductName() { return "Third DAC"; }
+        };
+        app.usb.enumerated = app.usb.authorized = true;
+        refresh();
+        output.setNativeDolbyRoute(true, true);
+        sync();
+        manager.outputs = new android.media.AudioDeviceInfo[]{replacement};
+        pcm.clear();
+        check(writeThroughHook(track, null, pcm) == 0 && pcm.position() == 0
+                && devices.systemTarget().getDeviceId() == 9, "policy cycle cannot recycle a stale sole output");
+        detach.invoke(devices, 9);
+        app.usb.replacement = new android.hardware.usb.UsbDevice() {
+            public int getDeviceId() { return 10; }
+            public String getProductName() { return "New DAC"; }
+        };
+        refresh();
+        sync();
+        check(writeThroughHook(track, null, pcm) == 0 && pcm.position() == 0,
+                "unbound intermediate DAC cannot erase quarantine even for an identical name");
+        manager.outputs = new android.media.AudioDeviceInfo[0];
+        check(!state.pin(track, manager, devices), "observe old port leaving the system");
+        var reused = new android.media.AudioDeviceInfo(11, 102, "New DAC");
+        manager.outputs = new android.media.AudioDeviceInfo[]{reused};
+        track.routed = reused;
+        state.resetWait();
+        check(writeThroughHook(track, null, pcm) == 512 && track.preferred == reused,
+                "port ID may be reused after confirmed disappearance");
+
+        var partial = new android.media.AudioTrack();
+        var partialState = new UsbExclusiveOutput.SystemTrack();
+        partial.routed = reused;
+        partial.writeLimit = 128;
+        var tail = ByteBuffer.allocateDirect(512);
+        check(writeThroughHook(partial, partialState, tail) == 128, "partial write before disabling");
+        track.playState = partial.playState = 2;
+        track.deferPlay = () -> output.deferSystemPlay(track);
+        partial.deferPlay = () -> output.deferSystemPlay(partial);
+        output.setEnabled(false);
+        output.setNativeDolbyRoute(false, false);
+        AtomicBoolean drained = new AtomicBoolean();
+        check(output.whenDrained(() -> drained.set(true)), "paused tracks keep drain callback pending");
+        app.usb.enumerated = app.usb.authorized = false;
+        check(!devices.confirmedUnplug(10), "permission loss and transient enumeration cannot authorize speaker");
+        detach.invoke(devices, 10);
+        refresh();
+        sync();
+        app.usb.enumerated = true;
+        app.usb.replacement = new android.hardware.usb.UsbDevice() {
+            public int getDeviceId() { return 11; }
+        };
+        check(!devices.confirmedUnplug(10), "another DAC without permission still blocks unpinning");
+        app.usb.enumerated = false;
+        manager.outputs = new android.media.AudioDeviceInfo[]{new android.media.AudioDeviceInfo(2, 1)};
+        track.routed = partial.routed = manager.outputs[0];
+        check(track.plays == 0 && track.flushes == 0, "disconnect never resumes a paused track");
+        partial.play();
+        check(partial.plays == 0 && partial.flushes == 0 && writeThroughHook(partial, null, tail) == 0
+                && tail.position() == 128, "unconsumed tail cannot follow manual resume to speaker");
+        field(partialState, "waitingSince").setLong(partialState, System.nanoTime() - 4_000_000_000L);
+        check(writeThroughHook(partial, null, tail) == -6 && tail.position() == 128,
+                "timed out partial write never passes to Android");
+        var finish = UsbExclusiveOutput.class.getDeclaredMethod("finishSystemTrack",
+                android.media.AudioTrack.class, UsbExclusiveOutput.SystemTrack.class, boolean.class);
+        finish.setAccessible(true);
+        finish.invoke(output, partial, partialState, false);
+        check(!drained.get(), "still waiting for clean paused track");
+        track.play();
+        check(track.plays == 1 && track.flushes == 0 && track.playbackHead == 48000
+                && track.preferred == null && drained.get()
+                && !field(output, "finishingSystem").getBoolean(output), "fresh play preserves the paused track clock");
+        check(writeThroughHook(track, null, ByteBuffer.allocateDirect(512)) == 512,
+                "fresh audio follows normal system routing without a timeout");
+        app.usb.enumerated = app.usb.authorized = true;
+        field(output, "enabled").setBoolean(output, true);
+        ((AtomicBoolean) field(devices, "disabled").get(devices)).set(false);
+        devices.acceptStreams(true);
+        app.routeManager = null;
+        app.usb.replacement = null;
+        ((java.util.Set<?>) field(devices, "detachedIds").get(devices)).clear();
     }
 
     private static void disconnect() throws Exception {
@@ -562,12 +802,8 @@ public final class UsbHandoffChecks {
             check(tail > 0 && output.isDraining() && output.status().active && !finished.get(),
                     "route still active during native tail");
             app.usb.enumerated = false;
-            app.usb.authorized = false;
             refresh();
-            check(!output.status().active && output.status().volume == null, "tail cannot advertise revoked DAC");
-            app.usb.authorized = true;
-            refresh();
-            check(output.status().active && output.status().volume != null, "tail checks held USB permission");
+            check(output.status().active && output.status().volume != null, "empty enumeration keeps authorized tail");
             app.usb.enumerated = true;
             output.setVolume(output.status().volume, 5);
             await(() -> owner.volume.value == 5 && owner.systemGain <= .00251f, "attenuate pending tail");
@@ -609,6 +845,7 @@ public final class UsbHandoffChecks {
             recoverTransport(false);
             recoverTransport(true);
             rejectUnsafeTransfers();
+            replaceDac();
             disconnect();
             System.out.println("UsbHandoffChecks: " + checks + " passed");
         } finally {

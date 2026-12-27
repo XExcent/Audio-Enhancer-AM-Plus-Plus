@@ -174,6 +174,12 @@ class SingSeparationEngine @JvmOverloads constructor(
     @Volatile private var pendingPipelineReset = false
     @Volatile private var isBufferingInitialChunk = false
     val awaitingFirstOutput: Boolean get() = active && isBufferingInitialChunk
+    // Freeze the first ready range at the first pop. Polls may finish this
+    // range, but subsequent worker output stays paced by normal queueInput.
+    @Volatile private var primedEnd = 0L
+    val pendingPrimedFrames: Long get() =
+        if (!active || isBufferingInitialChunk) 0L
+        else maxOf(0L, minOf(primedEnd, vocalWriteFrames) - vocalReadFrames)
     private var starveSinceMs = Long.MIN_VALUE
     @Volatile var shortTailBypass = false
         private set
@@ -495,6 +501,7 @@ class SingSeparationEngine @JvmOverloads constructor(
         if (!active || vocalWriteFrames == 0L) return@withLock 0
 
         if (isBufferingInitialChunk) {
+            primedEnd = vocalWriteFrames
             isBufferingInitialChunk = false
             SingClockSync.reset()
             Log.i(TAG, "Sing pipeline primed and synchronized")

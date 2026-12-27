@@ -1138,6 +1138,8 @@ def main():
                         *map(str, sorted((repo / "tests/usb_handoff").glob("*.java")))], check=True)
         run_java(["-cp", str(handoff) + os.pathsep + run_cp,
                   "com.excent.audioenhancer.UsbHandoffChecks"], "usb-handoff")
+        run_java(["-cp", str(handoff) + os.pathsep + run_cp,
+                  "com.excent.audioenhancer.UsbLifecycleChecks"], "usb-lifecycle")
 
         d8_jar = args.sdk / "build-tools/37.0.0/lib/d8.jar"
         kotlin_jars = [f for f in refs if "kotlin-stdlib" in f.name]
