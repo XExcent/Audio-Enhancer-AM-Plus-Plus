@@ -119,6 +119,10 @@ class SingSeparationEngine @JvmOverloads constructor(
         private const val SHORT_EOS_MS = 1000L
     }
 
+    private val mdx = SingMdx()
+    @Volatile var mdxPasses = 1
+    @Volatile var cleanVocals = false
+
     private val stft = lazy { StftEngine() }
     private val stftEngine by stft
     private val vr = lazy { VrDspEngine() }
@@ -180,6 +184,35 @@ class SingSeparationEngine @JvmOverloads constructor(
     val pendingPrimedFrames: Long get() =
         if (!active || isBufferingInitialChunk) 0L
         else maxOf(0L, minOf(primedEnd, vocalWriteFrames) - vocalReadFrames)
+    private var performance = SingPerformance()
+    internal fun sampleTrack(track: Any, count: Int) = lock.withLock {
+        if (active && !bypass) performance.sampleTrack(track, count)
+    }
+
+    internal fun performanceSnapshot() = lock.withLock {
+        performance.snapshot(modelSampleRate, cushionFrames, if (bypass) 0L else availableVocalFrames)
+    }
+
+    private val envelope = SingGainEnvelope()
+    private var exitEnd = 0L
+
+    private fun resetMix() {
+        performance = SingPerformance()
+        envelope.reset()
+        exitEnd = 0L
+        primedEnd = 0L
+    }
+
+    fun beginExit(): Boolean = lock.withLock {
+        if (bypass || !active || vocalReadFrames == 0L || availableVocalFrames <= 0L) return false
+        val frames = minOf(availableVocalFrames, modelSampleRate * 3L / 5).toInt()
+        exitEnd = vocalReadFrames + frames
+        envelope.exit(frames)
+        // Freeze the ready range before waking any worker. Remaining input is dry.
+        bypassRemaining()
+        true
+    }
+
     private var starveSinceMs = Long.MIN_VALUE
     @Volatile var shortTailBypass = false
         private set
@@ -273,6 +306,11 @@ class SingSeparationEngine @JvmOverloads constructor(
     }
 
     val burstGeneration: Long get() = seekGeneration.get()
+    // Allow a bounded extra quarter-second of input after the first model window.
+    // Use the input cursor, not queue depth: playback cannot prolong this startup pass.
+    val needsStartupBurst: Boolean
+        get() = !isReady || inWriteFrames < firstOutputFrames() + modelSampleRate / 4
+
     val needsBurst: Boolean
         get() {
             if (!active || bypass || endOfStreamSignaled || inWriteFrames == 0L) return false
@@ -280,7 +318,7 @@ class SingSeparationEngine @JvmOverloads constructor(
             // Once STFT publishes, its steady-state lead can stay below PRE_ROLL
             // indefinitely. Only refill if it drops below a single model window.
             return cushion < targetCushionFrames &&
-                (isTimeDomain || isVr3Band || !isReady || cushion < ECO_TARGET_CUSHION_FRAMES)
+                (isTimeDomain || isVr3Band || needsStartupBurst || cushion < ECO_TARGET_CUSHION_FRAMES)
         }
 
     // Start the deadline once the model has enough context, even if the input
@@ -389,6 +427,7 @@ class SingSeparationEngine @JvmOverloads constructor(
             inProcessedFrames = 0L
             vocalWriteFrames = 0L
             vocalReadFrames = 0L
+            resetMix()
             centerStartFrame = 0L
             centerEndFrame = 0L
             endOfStreamSignaled = false
@@ -422,6 +461,7 @@ class SingSeparationEngine @JvmOverloads constructor(
                 inProcessedFrames = 0L
                 vocalWriteFrames = 0L
                 vocalReadFrames = 0L
+                resetMix()
                 centerStartFrame = 0L
                 centerEndFrame = 0L
                 pendingPipelineReset = true
@@ -461,6 +501,7 @@ class SingSeparationEngine @JvmOverloads constructor(
             inRing[idx] = samples[i]
         }
         inWriteFrames = wp + frameCount
+        if (!bypass) performance.input(clockMs.asLong, inWriteFrames, firstOutputFrames(), false)
         if (bypass) {
             inProcessedFrames = inWriteFrames
             vocalWriteFrames = inWriteFrames
@@ -481,6 +522,7 @@ class SingSeparationEngine @JvmOverloads constructor(
         lock.withLock {
             if (!active || endOfStreamSignaled) return
             endOfStreamSignaled = true
+            if (!bypass) performance.input(clockMs.asLong, inWriteFrames, firstOutputFrames(), true)
             // Start the deadline at EOS even if the sink delays its first pull.
             // An existing inference deadline must not restart on repeated EOS.
             checkStall()
@@ -502,13 +544,20 @@ class SingSeparationEngine @JvmOverloads constructor(
      * Pops and blends separated stems with independent [vocalGain] (0..1) and
      * [accompanimentGain] (0..1) directly into [outSamples].
      */
+    @JvmOverloads
     fun popAndBlend(
         outSamples: FloatArray,
         frameCount: Int,
         vocalGain: Float,
-        accompanimentGain: Float
+        accompanimentGain: Float,
+        smooth: Boolean = false,
+        fadeIn: Boolean = false
     ): Int = lock.withLock {
-        if (!active || vocalWriteFrames == 0L) return@withLock 0
+        if (!active || frameCount <= 0) return@withLock 0
+        val framesToOutput = minOf(frameCount.toLong(), vocalWriteFrames - vocalReadFrames).toInt()
+        if (!bypass && (!endOfStreamSignaled || framesToOutput > 0))
+            performance.output(clockMs.asLong, framesToOutput)
+        if (framesToOutput <= 0) return@withLock 0
 
         if (isBufferingInitialChunk) {
             primedEnd = vocalWriteFrames
@@ -517,25 +566,26 @@ class SingSeparationEngine @JvmOverloads constructor(
             Log.i(TAG, "Sing pipeline primed and synchronized")
         }
 
-        val framesToOutput = minOf(frameCount.toLong(), vocalWriteFrames - vocalReadFrames).toInt()
-        if (framesToOutput <= 0) return@withLock 0
         // A stalled next block must be timed from the last real output.
         starveSinceMs = Long.MIN_VALUE
         var rp = vocalReadFrames
 
         val isInst = isInstrumental
         val useCenter = preserveSide
+        if (!bypass) envelope.prepare(SingConfig.clampGain(vocalGain), SingConfig.clampGain(accompanimentGain),
+            modelSampleRate, smooth, fadeIn)
 
         for (i in 0 until framesToOutput) {
             val idx = ((rp * 2) and (RING_MASK * 2 + 1).toLong()).toInt()
             val inL = inRing[idx]
             val inR = inRing[idx + 1]
-            if (bypass) {
+            if (bypass && rp >= exitEnd) {
                 outSamples[i * 2] = inL
                 outSamples[i * 2 + 1] = inR
                 rp++
                 continue
             }
+            envelope.advance()
             val stemL = vocalRing[idx]
             val stemR = vocalRing[idx + 1]
             val hasCenter = useCenter && rp >= centerStartFrame && rp < centerEndFrame
@@ -543,10 +593,10 @@ class SingSeparationEngine @JvmOverloads constructor(
             val centerR = if (hasCenter) centerRing[idx + 1] else 0.0f
 
             outSamples[i * 2] = SingStemMixer.blendSample(
-                inL, stemL, isInst, hasCenter, centerL, vocalGain, accompanimentGain
+                inL, stemL, isInst, hasCenter, centerL, envelope.vocal, envelope.accompaniment
             )
             outSamples[i * 2 + 1] = SingStemMixer.blendSample(
-                inR, stemR, isInst, hasCenter, centerR, vocalGain, accompanimentGain
+                inR, stemR, isInst, hasCenter, centerR, envelope.vocal, envelope.accompaniment
             )
             rp++
         }
@@ -564,6 +614,7 @@ class SingSeparationEngine @JvmOverloads constructor(
             inProcessedFrames = 0L
             vocalWriteFrames = 0L
             vocalReadFrames = 0L
+            resetMix()
             centerStartFrame = 0L
             centerEndFrame = 0L
             endOfStreamSignaled = false
@@ -665,7 +716,9 @@ class SingSeparationEngine @JvmOverloads constructor(
         processingLock.lock()
         try {
             if (!running || !active || myGen != seekGeneration.get()) return
+            val inferenceStart = System.nanoTime()
             backend.runTimeDomain(timeDomainInPcm, timeDomainOutPcm, blockSize)
+            val inferenceNs = System.nanoTime() - inferenceStart
             val makeCenter = preserveSide
             if (makeCenter) {
                 for (i in 0 until blockSize) {
@@ -730,6 +783,7 @@ class SingSeparationEngine @JvmOverloads constructor(
                     vocalWriteFrames = maxOf(vocalWriteFrames, minOf(inWriteFrames, readyEnd))
                 }
                 if (isFlushingDelay) inProcessedFrames += blockSize
+                performance.result(inferenceNs, blockSize, vocalWriteFrames > 0L, clockMs.asLong)
                 workCond.signalAll()
             }
         } catch (t: Throwable) {
@@ -801,7 +855,9 @@ class SingSeparationEngine @JvmOverloads constructor(
             if (!running || !active || myGen != seekGeneration.get()) return
             vrDspEngine.forward(vrChunkInPcm, vrInputTensor)
             if (myGen != seekGeneration.get()) return
+            val inferenceStart = System.nanoTime()
             backend.run(vrInputTensor, vrOutputTensor)
+            val inferenceNs = System.nanoTime() - inferenceStart
             vrDspEngine.inverse(vrOutputTensor, vrVocalPcm, isInstrumental = false)
             val makeCenter = preserveSide
             if (makeCenter) {
@@ -810,6 +866,7 @@ class SingSeparationEngine @JvmOverloads constructor(
             lock.withLock {
                 if (!running || !active || myGen != seekGeneration.get()) return@withLock
                 writeVrVocalWithOverlapAdd(vrVocalPcm, destFrame, validSamples, VR_CROSSFADE_SAMPLES)
+                performance.result(inferenceNs, hopSamples, vocalWriteFrames > 0L, clockMs.asLong)
                 if (makeCenter && preserveSide) {
                     writeVrCenterWithOverlapAdd(vrCenterPcm, destFrame, validSamples, VR_CROSSFADE_SAMPLES)
                 }
@@ -876,7 +933,13 @@ class SingSeparationEngine @JvmOverloads constructor(
             val bins = backend.numBins.coerceIn(1, StftEngine.MAX_N_BINS)
             stftEngine.forward(chunkInPcm, chunkStftTensor, bins)
             if (myGen != seekGeneration.get()) return
-            backend.run(chunkStftTensor, chunkVocalTensor)
+            val inferenceStart = System.nanoTime()
+            val plane = bins * StftEngine.N_FRAMES
+            if (!mdx.infer(backend, chunkStftTensor, chunkVocalTensor, 4 * plane, mdxPasses) {
+                    !running || myGen != seekGeneration.get()
+                }) return
+            val inferenceNs = System.nanoTime() - inferenceStart
+            if (cleanVocals && !isInstrumental) mdx.clean(chunkStftTensor, chunkVocalTensor, plane)
             val makeCenter = preserveSide
             if (makeCenter && !isInstrumental) {
                 System.arraycopy(chunkVocalTensor, 0, chunkStftTensor, 0, 4 * bins * StftEngine.N_FRAMES)
@@ -893,6 +956,7 @@ class SingSeparationEngine @JvmOverloads constructor(
             lock.withLock {
                 if (!running || !active || myGen != seekGeneration.get()) return@withLock
                 writeStftVocalWithOverlapAdd(chunkVocalPcm, startFrame)
+                performance.result(inferenceNs, HOP_SAMPLES, vocalWriteFrames > 0L, clockMs.asLong)
                 if (makeCenter && preserveSide) {
                     writeStftCenterWithOverlapAdd(chunkCenterPcm, startFrame)
                 }

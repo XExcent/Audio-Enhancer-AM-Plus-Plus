@@ -113,7 +113,7 @@ class SingModelManager(
 
         val tmp = File.createTempFile("sing-model-", ".tmp", modelsDir)
         try {
-            downloadWithRedirects(SingModelCatalog.HF_BASE_URL + version.fileName, tmp, version.sizeBytes, cancelFlag) { done, total ->
+            downloadWithRedirects(version.url, tmp, version.sizeBytes, cancelFlag) { done, total ->
                 val frac = if (total > 0L) (done.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
                 onProgress(
                     SingDownloadProgress(
@@ -192,7 +192,7 @@ class SingModelManager(
             emptyMap()
         }
         val parsed = SingModelCatalog.parseCatalogJson(catalogText, lfsMap)
-        return acceptCatalog(parsed, catalogText, lfsText)
+        return acceptCatalog(SingModelCatalog.withSupplemental(parsed), catalogText, lfsText)
     }
 
     @Synchronized
@@ -244,7 +244,7 @@ class SingModelManager(
                     val lfsMap = lfsEntry?.let {
                         SingModelCatalog.parseLfsTreeJson(zip.getInputStream(it).bufferedReader().use { reader -> reader.readText() })
                     } ?: emptyMap()
-                    val parsed = SingModelCatalog.parseCatalogJson(catalogText, lfsMap)
+                    val parsed = SingModelCatalog.withSupplemental(SingModelCatalog.parseCatalogJson(catalogText, lfsMap))
                     if (SingModelCatalog.validCatalogReplacement(SingModelCatalog.builtInCatalog(), parsed)) return parsed
                 }
             } else if (catalogCacheFile.isFile) {
@@ -257,7 +257,7 @@ class SingModelManager(
                 } else {
                     emptyMap()
                 }
-                val parsed = SingModelCatalog.parseCatalogJson(catalogCacheFile.readText(Charsets.UTF_8), lfs)
+                val parsed = SingModelCatalog.withSupplemental(SingModelCatalog.parseCatalogJson(catalogCacheFile.readText(Charsets.UTF_8), lfs))
                 if (SingModelCatalog.validCatalogReplacement(SingModelCatalog.builtInCatalog(), parsed)) {
                     return parsed
                 }
@@ -285,15 +285,20 @@ class SingModelManager(
         cancelFlag: AtomicBoolean,
         onBytes: (Long, Long) -> Unit
     ) {
+        val release = SingModelCatalog.isUvrRelease(urlStr)
         var currentUrl = urlStr
         var redirects = 0
         while (redirects < 6) {
             if (cancelFlag.get()) throw IOException("下载已取消")
             val url = URL(currentUrl)
             val host = url.host.lowercase(java.util.Locale.ROOT)
-            require(url.protocol == "https" && url.userInfo == null && (url.port == -1 || url.port == 443) &&
-                (host == "huggingface.co" || host.endsWith(".huggingface.co") ||
-                    host == "hf.co" || host.endsWith(".hf.co"))) { "不受信任的模型下载来源" }
+            val trusted = if (release) {
+                currentUrl == urlStr || host == "release-assets.githubusercontent.com"
+            } else {
+                host == "huggingface.co" || host.endsWith(".huggingface.co") ||
+                    host == "hf.co" || host.endsWith(".hf.co")
+            }
+            require(trusted && url.protocol == "https" && url.userInfo == null && (url.port == -1 || url.port == 443)) { "不受信任的模型下载来源" }
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 connectTimeout = 15000
                 readTimeout = 30000

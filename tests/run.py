@@ -210,13 +210,19 @@ def verify_apk_contract(apk_path: Path, aapt2_path: Path, build=1626):
 def sing_renderer_contract():
     renderer = "Lcom/apple/android/music/playback/renderer/SVAudioRendererV2;"
     audio = "Lcom/google/android/exoplayer2/audio/"
-    return ({renderer: {("render", "(JJ)V"), ("consumeDecoderOutputBuffers", "()Z"),
+    fade = "Lcom/apple/android/music/playback/player/PlayerAudioFadeControl;"
+    holder = "Lcom/google/android/exoplayer2/MediaPeriodHolder;"
+    return ({fade: {("canFadeBetweenPeriods", f"({holder}{holder})Z")},
+             renderer: {("render", "(JJ)V"), ("consumeDecoderOutputBuffers", "()Z"),
                         ("consumeFromInputStream", "()V")},
              "Lcom/apple/android/music/playback/controller/LocalMediaPlayerController;": {
                  ("seekToPosition", "(J)V"), ("getCurrentPosition", "()J")}},
-            {renderer: {("handler", "Landroid/os/Handler;"), ("audioSink", audio + "AudioSink;"),
+            {fade: {("fadePhase", "Lcom/google/android/exoplayer2/AudioFadeControl$FadePhase;"),
+                    ("isComputeTransitionJobExecuted", "Z"), ("transitionDataAvailable", "Z")},
+             renderer: {("handler", "Landroid/os/Handler;"), ("audioSink", audio + "AudioSink;"),
                         ("inputStreamReceivedEOS", "Z"), ("reconfigurationInProgress", "Z")},
-             audio + "DefaultAudioSink;": {("playing", "Z"), ("drainingAudioProcessorIndex", "I"),
+             audio + "DefaultAudioSink;": {("audioTrack", "Landroid/media/AudioTrack;"),
+                                           ("playing", "Z"), ("drainingAudioProcessorIndex", "I"),
                                            ("pendingConfiguration", audio + "DefaultAudioSink$Configuration;")}})
 
 

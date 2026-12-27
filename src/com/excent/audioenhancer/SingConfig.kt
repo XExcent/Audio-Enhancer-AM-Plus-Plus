@@ -11,7 +11,7 @@ import java.util.Properties
  * Stored atomically in its own file (`sing-v1.properties`) so existing AM++ `modules-v2`
  * settings are never migrated, mutated, or reset.
  */
-data class SingConfig(
+data class SingConfig @JvmOverloads constructor(
     val selectedModelId: String = "",
     val selectedVersionFile: String = "",
     val hardwareTarget: HardwareTarget = HardwareTarget.AUTO,
@@ -24,7 +24,11 @@ data class SingConfig(
     val smoothVocalRamp: Boolean = true,
     val ecoMode: Boolean = true,
     val mnnLowPrecision: Boolean = true,
-    val catalogVersion: Int = 3
+    val catalogVersion: Int = 3,
+    val micFade: Boolean = false,
+    val preferSing: Boolean = false,
+    val mdxPasses: Int = 1,
+    val cleanVocals: Boolean = false
 ) {
     enum class HardwareTarget(val key: String, val label: String) {
         AUTO("AUTO", "自动"),
@@ -43,6 +47,8 @@ data class SingConfig(
     }
 
     companion object {
+        fun validPasses(n: Int) = if (n == 2 || n == 4) n else 1
+
         const val SCHEMA_VERSION = "1"
         const val MIN_CPU_THREADS = 1
         const val MAX_CPU_THREADS = 8
@@ -92,6 +98,10 @@ data class SingConfig(
                 smoothVocalRamp = bool("smoothVocalRamp", true),
                 ecoMode = bool("ecoMode", true),
                 mnnLowPrecision = bool("mnnLowPrecision", true),
+                micFade = bool("micFade", false),
+                preferSing = bool("preferSing", false),
+                mdxPasses = validPasses(integer("mdxPasses", 1)),
+                cleanVocals = bool("cleanVocals", false),
                 catalogVersion = integer("catalogVersion", 3).coerceAtLeast(1)
             )
         }
@@ -103,6 +113,7 @@ data class SingConfig(
         cpuThreads = clampThreads(cpuThreads),
         vocalVolume = clampGain(vocalVolume),
         accompanimentVolume = clampGain(accompanimentVolume),
+        mdxPasses = validPasses(mdxPasses),
         catalogVersion = catalogVersion.coerceAtLeast(1)
     )
 
@@ -124,6 +135,10 @@ data class SingConfig(
         props.setProperty("ecoMode", clean.ecoMode.toString())
         props.setProperty("mnnLowPrecision", clean.mnnLowPrecision.toString())
         props.setProperty("catalogVersion", clean.catalogVersion.toString())
+        props.setProperty("micFade", clean.micFade.toString())
+        props.setProperty("preferSing", clean.preferSing.toString())
+        props.setProperty("mdxPasses", clean.mdxPasses.toString())
+        props.setProperty("cleanVocals", clean.cleanVocals.toString())
         val out = ByteArrayOutputStream()
         props.store(out, "AM++ AudioEnhancer Sing Settings")
         return out.toByteArray()

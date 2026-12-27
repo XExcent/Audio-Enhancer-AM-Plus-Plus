@@ -333,6 +333,8 @@ private fun SingMainScreen(
                     onPreserveSideChange = { v -> controller?.updateConfig({ it.copy(preserveSide = v) }) },
                     onTwoWaySliderChange = { v -> controller?.updateConfig({ it.copy(twoWaySlider = v) }) },
                     onAllowZeroFloorChange = { v -> controller?.updateConfig({ it.copy(allowZeroFloor = v) }) },
+                    onMicFadeChange = { v -> controller?.updateConfig({ it.copy(micFade = v) }) },
+                    onPreferSingChange = { v -> controller?.updateConfig({ it.copy(preferSing = v) }) },
                     onSmoothVocalRampChange = { v -> controller?.updateConfig({ it.copy(smoothVocalRamp = v) }) },
                 )
 
@@ -343,6 +345,9 @@ private fun SingMainScreen(
                     isOnnxModel = isOnnxModel,
                     isMnnModel = isMnnModel,
                     isViNNetModel = isViNNetModel,
+                    mdx = selectedEntry?.takeUnless { it.isTimeDomain || it.isVrModel },
+                    onPassesChange = { v -> controller?.updateConfig({ it.copy(mdxPasses = v) }) },
+                    onCleanChange = { v -> controller?.updateConfig({ it.copy(cleanVocals = v) }) },
                     onEcoModeChange = { v -> controller?.updateConfig({ it.copy(ecoMode = v) }) },
                     onHardwareTargetChange = { target ->
                         val msg = controller?.updateConfig(
@@ -363,6 +368,7 @@ private fun SingMainScreen(
 
                 // 6. Processing & Pipeline Details Card (Upstream PipelineDetailsCard)
                 SingPipelineDetailsSection(
+                    controller = controller,
                     singState = singState,
                     deviceProfile = deviceProfile,
                 )
@@ -864,6 +870,8 @@ private fun SingSettingsSection(
     onPreserveSideChange: (Boolean) -> Unit,
     onTwoWaySliderChange: (Boolean) -> Unit,
     onAllowZeroFloorChange: (Boolean) -> Unit,
+    onMicFadeChange: (Boolean) -> Unit,
+    onPreferSingChange: (Boolean) -> Unit,
     onSmoothVocalRampChange: (Boolean) -> Unit,
 ) {
     SingGroupedSection(title = "分离设置") {
@@ -901,10 +909,30 @@ private fun SingSettingsSection(
             SingSettingSwitchRow(
                 icon = { SingWaveIcon(tint = it) },
                 title = "平滑调节音量",
-                description = "调节人声音量时逐渐改变音量，减少突变。",
+                description = "调节人声或伴奏时，用短暂渐变减少音量突变。",
                 checked = config.smoothVocalRamp,
                 enabled = singEnabled,
                 onCheckedChange = onSmoothVocalRampChange,
+            )
+        }
+        item(key = "mic_fade") {
+            SingSettingSwitchRow(
+                icon = { SingMicIcon(tint = it, size = 22.dp) },
+                title = "开关麦渐变",
+                description = "开麦后用 0.6 秒从原声过渡到分离。关麦时使用已有缓冲淡出，缓冲不足时会缩短。",
+                checked = config.micFade,
+                enabled = singEnabled,
+                onCheckedChange = onMicFadeChange,
+            )
+        }
+        item(key = "prefer_sing") {
+            SingSettingSwitchRow(
+                icon = { SingWaveIcon(tint = it) },
+                title = "切歌时优先人声分离",
+                description = "分离期间跳过新的智能混音和交叉淡化。已安排的过渡仍由播放器完成，届时会关闭分离。",
+                checked = config.preferSing,
+                enabled = singEnabled,
+                onCheckedChange = onPreferSingChange,
             )
         }
     }
@@ -917,6 +945,9 @@ private fun SingPerformanceSection(
     isOnnxModel: Boolean,
     isMnnModel: Boolean,
     isViNNetModel: Boolean,
+    mdx: SingModelEntry?,
+    onPassesChange: (Int) -> Unit,
+    onCleanChange: (Boolean) -> Unit,
     onEcoModeChange: (Boolean) -> Unit,
     onHardwareTargetChange: (SingConfig.HardwareTarget) -> Unit,
     onMnnLowPrecisionChange: (Boolean) -> Unit,
@@ -931,6 +962,34 @@ private fun SingPerformanceSection(
         title = "性能与硬件加速",
         sectionKey = "$isViNNetModel-$isMnnModel-$isOnnxModel",
     ) {
+        if (mdx != null) {
+            item(key = "mdx_passes") {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 15.dp)) {
+                    SingText(text = "MDX 推理次数", color = colors.onSurface, fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold)
+                    SingText(text = "2× 对反相结果取平均，4× 再交换左右声道。多次推理更耗电，卡顿时请选择 1×。",
+                        color = colors.onSurfaceVariant, fontSize = 12.sp, lineHeight = 16.sp)
+                    Spacer(Modifier.height(12.dp))
+                    val passes = listOf(1, 2, 4)
+                    SingM3eConnectedButtonGroup(
+                        items = passes, selectedIndex = passes.indexOf(config.mdxPasses).coerceAtLeast(0),
+                        labelOf = { "$it×" }, enabled = singEnabled,
+                        onSelect = { _, n -> onPassesChange(n) },
+                    )
+                }
+            }
+            if (!mdx.isInstrumental) {
+                item(key = "clean_vocals") {
+                    SingSettingSwitchRow(
+                        icon = { SingWaveIcon(tint = it) },
+                        title = "人声净化（实验性）",
+                        description = "减弱人声轨里残留的伴奏。较轻的人声也可能被削弱，听伴奏时可能保留更多原唱。",
+                        checked = config.cleanVocals, enabled = singEnabled,
+                        onCheckedChange = onCleanChange,
+                    )
+                }
+            }
+        }
         item(key = "eco_mode") {
             SingSettingSwitchRow(
                 icon = { SingEcoIcon(tint = it) },
@@ -1057,6 +1116,7 @@ private fun SingPerformanceSection(
 
 @Composable
 private fun SingPipelineDetailsSection(
+    controller: SingController?,
     singState: SingUiState,
     deviceProfile: SingDeviceProfile,
 ) {
@@ -1099,6 +1159,9 @@ private fun SingPipelineDetailsSection(
                     SingPipelineSpecRow(label = "模型输入", value = loaded.inputFormat)
                 }
                 SingPipelineSpecRow(label = "当前引擎", value = singState.backendSummary)
+                if (singState.engineReady && controller != null) {
+                    SingLivePerformance(controller, singState.separationActive, loaded)
+                }
                 SingPipelineSpecRow(
                     label = "音轨选择",
                     value = when {
@@ -1110,6 +1173,34 @@ private fun SingPipelineDetailsSection(
             }
         }
     }
+}
+
+@Composable
+private fun SingLivePerformance(controller: SingController, active: Boolean, loaded: SingLoadedModel?) {
+    var stats by remember(controller, active, loaded) { mutableStateOf(controller.performanceSnapshot()) }
+    LaunchedEffect(controller, active, loaded) {
+        while (active) {
+            stats = controller.performanceSnapshot()
+            kotlinx.coroutines.delay(1000L)
+        }
+    }
+    val s = stats
+    if (s == null) {
+        SingPipelineSpecRow(label = "播放实测", value = "开麦播放后显示")
+        return
+    }
+    fun ms(value: Long) = if (value < 0) "—" else "$value ms"
+    fun speed(value: Double?) = value?.let { String.format(java.util.Locale.US, "%.2f×", it) } ?: "—"
+    SingPipelineSpecRow(label = "首块收集 / 送入速度", value = "${ms(s.inputMs)} / ${speed(s.inputSpeed)}")
+    SingPipelineSpecRow(label = "首次推理", value = if (s.firstInferenceNs < 0) "—"
+        else String.format(java.util.Locale.US, "%.1f ms", s.firstInferenceNs / 1e6))
+    SingPipelineSpecRow(label = "首块就绪 / 首次输出", value = "${ms(s.firstReadyMs)} / ${ms(s.firstOutputMs)}")
+    SingPipelineSpecRow(label = "推理速度（${s.blocks} 块）", value = speed(s.backendSpeed))
+    SingPipelineSpecRow(label = "待播放 / 已分离", value = "${ms(s.bufferedMs)} / ${ms(s.readyMs)}")
+    SingPipelineSpecRow(label = "分离缓冲耗尽", value = "${s.gaps} 次")
+    SingPipelineSpecRow(label = "AudioTrack 欠载增量", value = s.underruns?.let { "$it 次" } ?: "—")
+    SingText(text = "从收到音频开始计时。推理速度按模型步长估算，未计入编解码和音频设备延迟。缓冲耗尽时设备可能仍有余量。",
+        color = LocalSingM3eColors.current.onSurfaceVariant, fontSize = 12.sp, lineHeight = 16.sp)
 }
 
 @Composable

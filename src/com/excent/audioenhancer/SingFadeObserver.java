@@ -1,6 +1,9 @@
 package com.excent.audioenhancer;
 
 import dev.amenhancer.plugin.api.PluginHooks;
+import dev.amenhancer.plugin.api.PluginCall;
+import dev.amenhancer.plugin.api.PluginHook;
+import java.util.function.BooleanSupplier;
 import dev.amenhancer.plugin.api.PluginObservation;
 import dev.amenhancer.plugin.api.PluginObserver;
 import java.lang.reflect.Field;
@@ -31,6 +34,34 @@ final class SingFadeObserver implements PluginObserver {
         for (Method method : targets) {
             group.add(hooks.observe(method, PluginHooks.PRIORITY_HIGH, this));
         }
+    }
+
+    // Apple may already have sent volume changes while the phase still says IDLE.
+    // Only decline a new plan. Never cancel a prepared one or set renderer volume.
+    void installPriority(PluginHooks hooks, HookGroup group, Class<?> holder, BooleanSupplier preferSing)
+            throws ReflectiveOperationException {
+        Class<?> control = phase.getDeclaringClass();
+        Method canFade = control.getDeclaredMethod("canFadeBetweenPeriods", holder, holder);
+        Field planned = control.getDeclaredField("transitionDataAvailable");
+        Field started = control.getDeclaredField("isComputeTransitionJobExecuted");
+        if (canFade.getReturnType() != boolean.class || planned.getType() != boolean.class
+                || started.getType() != boolean.class) return;
+        planned.setAccessible(true);
+        started.setAccessible(true);
+        group.add(hooks.hook(canFade, false, new PluginHook() {
+            @Override public void before(PluginCall call) {
+                Object target = call.getReceiver();
+                if (target == null || active() || !preferSing.getAsBoolean()) return;
+                try {
+                    if (phase.get(target) instanceof Enum<?> state && "IDLE".equals(state.name())
+                            && !planned.getBoolean(target) && !started.getBoolean(target)) {
+                        call.returnResult(false);
+                    }
+                } catch (IllegalAccessException | IllegalArgumentException ignored) {
+                    // A changed host keeps full control.
+                }
+            }
+        }));
     }
 
     boolean active() { return owner != null; }

@@ -48,7 +48,34 @@ internal class SingLyricsSlider(
     private val touchGuard = SliderTouchGuard<View>(active) { view, disallow ->
         view.parent?.requestDisallowInterceptTouchEvent(disallow)
     }
-    fun releaseTouch() = touchGuard.release()
+    private var pressed: WeakReference<View>? = null
+    private var pressedAt = 0L
+    private var draggingControl = false
+
+    fun releaseTouch() {
+        pressed = null
+        touchGuard.release()
+    }
+
+    // Only acknowledge a real, accepted tap. A transient view animation never
+    // leaves scaleX/scaleY or the host's alpha and translation in a modified state.
+    fun confirmToggle() {
+        val view = pressed?.get() ?: return
+        pressed = null
+        if (draggingControl || android.os.SystemClock.uptimeMillis() - pressedAt !in 0L..400L) return
+        view.post {
+            if (!view.isShown || !view.isEnabled) return@post
+            view.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY)
+            if (view.animation?.hasEnded() == false || !android.animation.ValueAnimator.areAnimatorsEnabled()) return@post
+            val center = android.view.animation.Animation.RELATIVE_TO_SELF
+            view.startAnimation(android.view.animation.ScaleAnimation(1f, 0.92f, 1f, 0.92f,
+                center, 0.5f, center, 0.5f).apply {
+                duration = 80L
+                repeatCount = 1
+                repeatMode = android.view.animation.Animation.REVERSE
+            })
+        }
+    }
 
     private var floor = 0f
 
@@ -103,6 +130,7 @@ internal class SingLyricsSlider(
         // also used during expand/collapse animations, including when Sing is first enabled.
         group.add(api.intercept(scroll, false) { chain ->
             if (!active() || dragging.get() == true) return@intercept chain.proceed()
+            draggingControl = true
             dragging.set(true)
             try {
                 chain.proceed()
@@ -124,6 +152,18 @@ internal class SingLyricsSlider(
         // GestureDetector sees it. Observe DOWN without replacing the native listener.
         val touch = scroll.declaringClass.getDeclaredMethod("onTouch", View::class.java, MotionEvent::class.java)
         group.add(api.observe(touch, object : PluginObserver {
+            override fun before(call: PluginObservation) {
+                val event = call.arguments[1] as? MotionEvent ?: return
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        pressed = WeakReference(call.arguments[0] as? View ?: return)
+                        pressedAt = event.eventTime
+                        draggingControl = false
+                    }
+                    MotionEvent.ACTION_CANCEL -> pressed = null
+                }
+            }
+
             override fun after(call: PluginObservation) {
                 val view = call.arguments[0] as? View ?: return
                 val event = call.arguments[1] as? MotionEvent ?: return

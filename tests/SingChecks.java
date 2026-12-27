@@ -78,6 +78,10 @@ public final class SingChecks {
     public static void main(String[] args) throws Throwable {
         testSpatialSingCommands();
         testStemMixerMath();
+        testFrameEnvelope();
+        testMdxQuality();
+        testPerformanceAndTail();
+        testSingPriority();
         testLyricsSlider();
         testSliderTouchOwnership();
         testLyricsControls();
@@ -93,6 +97,7 @@ public final class SingChecks {
         testHostVocalsGuard();
         testSingProxyAudioProcessor();
         testPcmTimeline();
+        testFallbackBurstOrdering(16);
         testPrimingDeadlines();
         testPrimedOutputWithoutInput();
         testLateInferenceFailureWithoutInput();
@@ -109,6 +114,167 @@ public final class SingChecks {
         testMnnPrecisionFlagResolution();
         testConfigureAndCreateAudioProcessorsHooks();
         System.out.println(checks + " Sing integration checks passed");
+    }
+
+    private static void testFrameEnvelope() throws Exception {
+        for (int rate : new int[]{44100, 48000, 96000}) {
+            var envelope = new SingGainEnvelope();
+            envelope.prepare(0f, 1f, rate, true, false);
+            check(envelope.getVocal() == 0f && envelope.getAccompaniment() == 1f, "default first frame uses selected mix");
+            for (int block : new int[]{1, 256, 1024, 8192}) {
+                envelope.reset();
+                envelope.prepare(0f, 1f, rate, true, false);
+                int length = rate * 350 / 1000;
+                for (int i = 0; i < length; i++) {
+                    if (i % block == 0) envelope.prepare(1f, 0f, rate, true, false);
+                    envelope.advance();
+                    if (i + 1 == length / 2) {
+                        checkNear(envelope.getVocal(), 0.5f, 0.001f, "time-based vocal ramp");
+                        checkNear(envelope.getAccompaniment(), 0.5f, 0.001f, "paired accompaniment ramp");
+                    }
+                }
+                check(envelope.getVocal() == 1f && envelope.getAccompaniment() == 0f, "exact end, all block sizes");
+            }
+            envelope.reset();
+            envelope.prepare(0f, 1f, rate, false, true);
+            for (int i = 0; i < rate * 3 / 10; i++) envelope.advance();
+            checkNear(envelope.getVocal(), 0.5f, 0.001f, "halfway through optional mic fade");
+            envelope.exit(19);
+            for (int i = 0; i < 19; i++) envelope.advance();
+            check(envelope.getVocal() == 1f, "short exit reaches unity");
+            envelope.prepare(0f, 0.35f, rate, false, false);
+            check(envelope.getVocal() == 0f && envelope.getAccompaniment() == 0.35f, "smoothing off");
+        }
+        SingConfig latest = SingConfig.decode("micFade=true\npreferSing=true\nmdxPasses=4\ncleanVocals=true".getBytes("UTF-8"));
+        check(latest.getMicFade() && latest.getPreferSing() && latest.getMdxPasses() == 4
+            && latest.getCleanVocals() && SingConfig.decode(latest.encode()).equals(latest), "Sing options persist");
+        var legacy = SingConfig.decode("mdxPasses=999".getBytes("UTF-8"));
+        check(!legacy.getMicFade() && !legacy.getPreferSing() && !legacy.getCleanVocals() &&
+            legacy.getMdxPasses() == 1, "compatible defaults and invalid quality");
+    }
+
+    private static void testMdxQuality() {
+        var mdx = new SingMdx();
+        float[] signal = {1, 2, 3, 4, 5, 6, 7, 8};
+        for (int passes : new int[]{1, 2, 4}) {
+            float[] input = signal.clone(), output = new float[8];
+            int[] n = {0};
+            var model = new TestBackend(false) {
+                @Override public void run(float[] x, float[] y) {
+                    int pass = n[0]++;
+                    check(x[0] == new float[]{1,-1,5,-5}[pass], "MDX phase and channel order");
+                    for (int i = 0; i < 8; i++) y[i] = x[i] * (i < 4 ? 2 : 4) + 1;
+                }
+            };
+            check(mdx.infer(model, input, output, 8, passes, () -> false), "MDX inference");
+            check(Arrays.equals(input, signal) && n[0] == passes, "restore input and exact pass count");
+            for (int i = 0; i < 8; i++) {
+                float expected = signal[i] * (passes == 4 ? 3 : i < 4 ? 2 : 4) + (passes == 1 ? 1 : 0);
+                checkNear(output[i], expected, 1e-6f, "unflip and average each channel");
+            }
+            if (passes == 4) {
+                n[0] = 0;
+                check(!mdx.infer(model, input, output, 8, 4, () -> n[0] >= 2)
+                    && n[0] == 2 && Arrays.equals(input, signal), "seek cancels stale multipass inference");
+            }
+        }
+        float[] source = {1,1,1,1,1,1,1,1}, estimate = {1,.01f,1,.01f,1,.01f,1,.01f};
+        mdx.clean(source, estimate, 2);
+        check(estimate[0] == 1 && estimate[1] > 0 && estimate[1] < .01f &&
+            estimate[1] == estimate[7], "soft mask preserves dominant vocals and stereo balance");
+    }
+
+    private static void testPerformanceAndTail() throws Exception {
+        var p = new SingPerformance();
+        p.input(50L, 1L, 44100, false);
+        p.input(150L, 44100L, 44100, false);
+        p.result(250000000L, 44100, true, 400L);
+        p.output(410L, 10);
+        p.output(420L, 0);
+        p.output(430L, 0);
+        p.output(440L, 10);
+        p.output(450L, 0);
+        check(p.snapshot(44100, 0, 0).getUnderruns() == null, "unknown track has no fabricated underruns");
+        Object firstTrack = new Object(), replacement = new Object();
+        p.sampleTrack(firstTrack, 19);
+        p.sampleTrack(firstTrack, 21);
+        p.sampleTrack(firstTrack, 1);
+        p.sampleTrack(replacement, 77);
+        p.sampleTrack(replacement, 78);
+        var stats = p.snapshot(44100, 22050L, 4410L);
+        check(stats.getUnderruns() == 3L, "underrun counter baselines survive resets and track changes");
+        check(stats.getInputMs() == 100 && stats.getFirstReadyMs() == 350 && stats.getFirstOutputMs() == 360,
+            "input, inference availability and consumption timed separately");
+        check(stats.getInputSpeed() == 10.0 && stats.getBackendSpeed() == 4.0 &&
+            stats.getGaps() == 2 && stats.getReadyMs() == 100 && stats.getBufferedMs() == 500,
+            "streaming throughput and distinct gaps");
+        var core = new SingAudioProcessor();
+        core.attachBackend(new TestBackend(false));
+        core.setMicFade(true);
+        core.setStemGains(0, 1);
+        core.setEnabled(true);
+        var holder = new SingProxyAudioProcessor(core, FakeExoAudioProcessor.class, FakeAudioFormat.class, () -> false);
+        var proxy = (FakeExoAudioProcessor) holder.getProxyInstance();
+        proxy.configure(new FakeAudioFormat(44100, 2, PcmOutput.ENCODING_PCM_16BIT));
+        try {
+            // Simulate seeks to several short endings, including an exit during EOS.
+            for (int count : new int[]{1, 135, 4095, 4097, 6144}) {
+                proxy.flush();
+                if (count != 135) core.setEnabled(false);
+                core.setEnabled(true);
+                proxy.queueInput(ByteBuffer.allocateDirect(count * 4));
+                proxy.queueEndOfStream();
+                long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
+                int heard = 0;
+                while (!proxy.isEnded() && System.nanoTime() < end) {
+                    ByteBuffer next = proxy.getOutput().order(ByteOrder.LITTLE_ENDIAN);
+                    if (!next.hasRemaining()) { Thread.sleep(1); continue; }
+                    int n = next.remaining() / 4;
+                    if (count == 135 && heard == 0)
+                        check(next.getShort(0) == -4096, "seek with mic on does not replay intro");
+                    if (heard == 0 && count > 2048) {
+                        check(Math.abs(next.getShort(0)) <= 1 && next.getShort(next.limit() - 2) < -50,
+                            "optional mic fade starts with first separated block");
+                        check(core.fadeOutForUser(), "manual fade freezes only ready vocals");
+                    }
+                    heard += n;
+                    if (heard == count && count > 2048)
+                        check(next.getShort(next.limit() - 2) == 0, "mic exit returns to dry PCM without seeking");
+                }
+                check(proxy.isEnded() && heard == count, "consecutive seek/EOS keeps every frame once");
+            }
+        } finally { core.release(); }
+    }
+
+    private static void testSingPriority() throws Exception {
+        boolean[] enabled = {false};
+        var observer = new SingFadeObserver(Fade.class, active -> {});
+        var control = new Fade();
+        PluginHook[] hook = {null};
+        var target = Fade.class.getDeclaredMethod("canFadeBetweenPeriods", Object.class, Object.class);
+        try (var group = new HookGroup()) {
+            observer.installPriority(new TestPluginHooks() {
+                @Override public PluginRegistration observe(Executable method, PluginObserver callback) {
+                    throw new AssertionError("unexpected observer");
+                }
+                @Override public PluginRegistration hook(Executable method, boolean exclusive, PluginHook callback) {
+                    check(target.equals(method) && !exclusive, "only decline new fade plans");
+                    hook[0] = callback;
+                    return () -> hook[0] = null;
+                }
+            }, group, Object.class, () -> enabled[0]);
+            for (int i = 0; i < 5; i++) {
+                enabled[0] = i != 0;
+                control.fadePhase = i == 2 ? Phase.FADE_IN : Phase.IDLE;
+                control.transitionDataAvailable = i == 3;
+                control.isComputeTransitionJobExecuted = i == 4;
+                var call = new PluginCall(target, control, new Object[]{new Object(), new Object()}, null, null);
+                hook[0].before(call);
+                check(i == 1 ? Boolean.FALSE.equals(call.getResult()) : !call.isOutcomeChanged(),
+                    "priority leaves existing fades, jobs, and default preference untouched");
+            }
+        }
+        check(hook[0] == null, "priority gate unregistered");
     }
 
     private static void testStemMixerMath() {
@@ -519,7 +685,17 @@ public final class SingChecks {
     private static void testModelCatalogAndIntegrity() throws Exception {
         SingCatalogSnapshot cat = SingModelCatalog.builtInCatalog();
         check(cat.getVersion() == 3, "built-in catalog version 3");
-        check(cat.getModels().size() == 6, "built-in catalog has 6 models");
+        for (String id : List.of("uvr_voc_ft", "kim_vocal_2")) {
+            SingModelEntry extra = cat.findModel(id);
+            SingModelVersion version = extra.getVersions().get(0);
+            check(extra.getNumBins() == 3072 && extra.getFftSize() == 7680 && !extra.isInstrumental()
+                && version.getUrl().equals("https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/" + version.getFileName()),
+                "specific release and vocal geometry");
+            var spoofed = new SingModelVersion("fp32", version.getFileName(), "onnx", version.getSizeBytes(),
+                version.getSha256(), "", "https://example.org/other.onnx");
+            check(!SingModelCatalog.validResolvedModel(extra, spoofed), "supplemental model rejects alternate source");
+        }
+        check(cat.getModels().size() == 8, "six upstream models and two UVR releases");
         int totalVersions = 0;
         for (SingModelEntry m : cat.getModels()) {
             for (SingModelVersion v : m.getVersions()) {
@@ -529,7 +705,7 @@ public final class SingChecks {
                 check(SingModelCatalog.validResolvedModel(m, v), "supported full ABI " + v.getFileName());
             }
         }
-        check(totalVersions == 23, "all 23 upstream model variants have SHA-256 and sizes");
+        check(totalVersions == 25, "all 25 model variants have SHA-256 and sizes");
         check(cat.findModel("uvr_mdxnet_kara_2").getFftSize() == 5120 &&
             cat.findModel("uvr_mdxnet_kara_2").getNumBins() == 2048 &&
             cat.findModel("uvr_mdxnet_kara_2").isInstrumental(), "Karaoke2 actual upstream ABI");
@@ -949,6 +1125,7 @@ public final class SingChecks {
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
             while (engine.getAvailableVocalFrames() == 0 && System.nanoTime() < deadline) Thread.sleep(1);
             check(engine.getAvailableVocalFrames() == 4096, "one complete healthy inference block");
+            check(engine.getNeedsStartupBurst(), "short first block allows bounded asynchronous refill");
             int first = proxy.getOutput().remaining() / 4;
             int next = proxy.getOutput().remaining() / 4;
             check(first == 2048 && next == 2048 && engine.getAvailableVocalFrames() == 0,
@@ -1107,6 +1284,56 @@ public final class SingChecks {
                 core.release();
             }
         }
+    }
+
+    private static void testFallbackBurstOrdering(int rounds) throws Exception {
+        // Push again immediately when inference and the next queueInput can race.
+        var core = new SingAudioProcessor();
+        var rendezvous = new java.util.concurrent.CyclicBarrier(2);
+        core.attachBackend(new TestBackend(true) {
+            @Override public void runTimeDomain(float[] input, float[] output, int frames) {
+                try { rendezvous.await(2, TimeUnit.SECONDS); }
+                catch (Exception e) { throw new IllegalStateException(e); }
+                super.runTimeDomain(input, output, frames);
+            }
+        });
+        core.setEnabled(true);
+        var holder = new SingProxyAudioProcessor(core, FakeExoAudioProcessor.class, FakeAudioFormat.class, () -> false);
+        var proxy = (FakeExoAudioProcessor) holder.getProxyInstance();
+        proxy.configure(new FakeAudioFormat(44100, 2, PcmOutput.ENCODING_PCM_16BIT));
+        try {
+            final int frames = 32769;
+            var input = ByteBuffer.allocateDirect(frames * 4).order(ByteOrder.LITTLE_ENDIAN);
+            for (int i = 0; i < frames; i++) input.putShort((short)i).putShort((short)~i);
+            for (int round = 0; round < rounds; round++) {
+                proxy.flush();
+                input.flip();
+                proxy.queueInput(input);
+                check(!proxy.getOutput().hasRemaining(), "still waiting for the first inference");
+                rendezvous.await(2, TimeUnit.SECONDS);
+                int heard = 0;
+                boolean signalled = false;
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+                while (!proxy.isEnded() && System.nanoTime() < deadline) {
+                    if (input.hasRemaining()) {
+                        proxy.queueInput(input);
+                    } else if (!signalled) {
+                        proxy.queueEndOfStream();
+                        signalled = true;
+                    }
+                    ByteBuffer out = proxy.getOutput().order(ByteOrder.LITTLE_ENDIAN);
+                    if (!out.hasRemaining() && signalled) Thread.sleep(1);
+                    while (out.hasRemaining()) {
+                        short l = out.getShort(), r = out.getShort();
+                        if (l != (short)heard || r != (short)~heard) {
+                            throw new AssertionError("fallback burst " + round + " expected " + heard + " got " + l + "/" + r);
+                        }
+                        heard++;
+                    }
+                }
+                check(proxy.isEnded() && heard == frames, "concurrent bypass keeps ordered burst");
+            }
+        } finally { core.release(); }
     }
 
     private static void testPcmTimeline() throws Exception {
@@ -1316,6 +1543,8 @@ public final class SingChecks {
     enum Phase { IDLE, FADE_OUT, FADE_IN, COMPLETED }
     static final class Fade {
         Phase fadePhase = Phase.IDLE;
+        boolean transitionDataAvailable, isComputeTransitionJobExecuted;
+        boolean canFadeBetweenPeriods(Object first, Object second) { return true; }
         boolean maybeStartCrossFading(Object lead, Object follow, long position) { return false; }
         void doCrossFade(Object lead, Object follow, long position) {}
         void maybeDoFadeOut(Object lead, long position) {}

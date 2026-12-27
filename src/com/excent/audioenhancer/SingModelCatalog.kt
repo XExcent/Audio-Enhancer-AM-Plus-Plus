@@ -123,14 +123,39 @@ data class SingCatalogSnapshot(
 }
 
 /**
- * Authoritative Sing model catalog (upstream v3, retaining all 6 models / 23 files including
- * `apple_sing` / `vi_nnet_fp32.vinet`) with exact Git-LFS SHA-256 digests and sizes.
+ * Upstream v3 plus two independently pinned, opt-in UVR release models.
  */
 object SingModelCatalog {
     const val CATALOG_VERSION = 3
     const val HF_BASE_URL = "https://huggingface.co/Francasio/sing-android-weights-db/resolve/main/"
     const val REMOTE_CATALOG_URL = HF_BASE_URL + "models.json"
     const val REMOTE_LFS_TREE_URL = "https://huggingface.co/api/models/Francasio/sing-android-weights-db/tree/main"
+
+    private const val UVR_RELEASE = "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/"
+
+    private fun uvr(id: String, name: String, author: String, compensation: Float, size: Long, hash: String): SingModelEntry {
+        val file = "$name.onnx"
+        return SingModelEntry(
+            id = id, name = name, description = "$author 训练的人声模型。点按下载时从 UVR 的 GitHub 发布页获取。",
+            fftSize = 7680, numBins = 3072, compensation = compensation, isInstrumental = false,
+            isTimeDomain = false, isVrModel = false, keepsBackingVocals = false, blockSize = 0, sampleRate = 44100,
+            versions = listOf(SingModelVersion("fp32", file, "onnx", size, hash, "", UVR_RELEASE + file))
+        )
+    }
+
+    private val supplemental = listOf(
+        uvr("uvr_voc_ft", "UVR-MDX-NET-Voc_FT", "Anjok07 和 aufr33", 1.021f, 66762490L,
+            "534b2070fcc7df514b13ef660dc8cbb328679c2374d04354a5c42bb14ecce111"),
+        uvr("kim_vocal_2", "Kim_Vocal_2", "KimberleyJensen", 1.009f, 66759214L,
+            "ce74ef3b6a6024ce44211a07be9cf8bc6d87728cc852a68ab34eb8e58cde9c8b")
+    )
+    internal fun isUvrRelease(url: String) = supplemental.any { it.versions.single().url == url }
+
+    // The network catalog cannot remove or redefine the local release pins.
+    internal fun withSupplemental(source: SingCatalogSnapshot): SingCatalogSnapshot {
+        val extra = supplemental.filter { source.findModel(it.id) == null }
+        return if (extra.isEmpty()) source else source.copy(models = source.models + extra)
+    }
 
     val KNOWN_SHA256: Map<String, Pair<Long, String>> = linkedMapOf(
         "UVR_MDXNET_1_9703_qdq16.onnx" to (14953687L to "c19f65e7dffc1491649b2db28840c68fc0605bf1c4a0be2ea363b36f2d68c982"),
@@ -185,6 +210,9 @@ object SingModelCatalog {
 
     @JvmStatic
     fun validResolvedModel(entry: SingModelEntry, version: SingModelVersion): Boolean {
+        val pin = supplemental.firstOrNull { it.id == entry.id ||
+            it.versions.single().fileName.equals(version.fileName, true) }
+        if (pin != null) return entry == pin && version == pin.versions.single()
         if (!validFileName(version.fileName) || version.sizeBytes <= 0L ||
             !validDigest(version.sha256) || version.url != HF_BASE_URL + version.fileName ||
             !version.fileName.endsWith("." + version.format, true)) return false
@@ -348,7 +376,7 @@ object SingModelCatalog {
                     ver("fp32", "vi_nnet_fp32.vinet", "vinet")
                 )
             )
-        )
+        ) + supplemental
     )
 
     /**

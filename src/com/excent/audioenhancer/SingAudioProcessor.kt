@@ -27,8 +27,36 @@ class SingAudioProcessor(
         private const val OWNER_HANDOFF_IDLE_MS = 450L
     }
 
-    @Volatile var vocalVolume: Float = SingConfig.DEFAULT_VOCAL_VOLUME
-    @Volatile var accompanimentVolume: Float = SingConfig.DEFAULT_ACCOMPANIMENT_VOLUME
+    private val mix = java.util.concurrent.atomic.AtomicReference(
+        SingStemMixer.DualGains(SingConfig.DEFAULT_VOCAL_VOLUME, SingConfig.DEFAULT_ACCOMPANIMENT_VOLUME)
+    )
+    var vocalVolume: Float
+        get() = mix.get().vocalGain
+        set(value) { mix.updateAndGet { it.copy(vocalGain = SingConfig.clampGain(value)) } }
+    var accompanimentVolume: Float
+        get() = mix.get().accompanimentGain
+        set(value) { mix.updateAndGet { it.copy(accompanimentGain = SingConfig.clampGain(value)) } }
+
+    fun setStemGains(vocal: Float, accompaniment: Float) {
+        mix.set(SingStemMixer.DualGains(SingConfig.clampGain(vocal), SingConfig.clampGain(accompaniment)))
+    }
+
+    @Volatile var micFade = false
+    private var pendingIntro = false
+    @Volatile private var mdxPasses = 1
+    @Volatile private var cleanVocals = false
+
+    fun configureMdx(passes: Int, clean: Boolean) {
+        mdxPasses = SingConfig.validPasses(passes)
+        cleanVocals = clean
+        aiEngine?.let(::applyMdx)
+    }
+
+    private fun applyMdx(engine: SingSeparationEngine) {
+        engine.mdxPasses = mdxPasses
+        engine.cleanVocals = cleanVocals
+    }
+
     @Volatile var smoothRamp: Boolean = true
     @Volatile var preserveSide: Boolean = false
         set(value) {
@@ -48,10 +76,12 @@ class SingAudioProcessor(
             val was = field
             field = value
             if (value && !was) {
+                pendingIntro = micFade
                 fatalFallback = false
                 reportedFallback = false
             }
             if (!value && was) {
+                pendingIntro = false
                 // Keep ownership until all frames already accepted by ExoPlayer are heard.
                 aiEngine?.bypassRemaining()
                 resumeAfterDrain = true
@@ -67,9 +97,6 @@ class SingAudioProcessor(
 
     @Volatile
     private var released = false
-
-    private var smoothedVocal: Float = SingConfig.DEFAULT_VOCAL_VOLUME
-    private var smoothedAccompaniment: Float = SingConfig.DEFAULT_ACCOMPANIMENT_VOLUME
 
     private var inFloats = FloatArray(65536)
     private var outFloats = FloatArray(65536)
@@ -92,6 +119,14 @@ class SingAudioProcessor(
 
     val burstEngine: SingSeparationEngine?
         get() = if (isEnabled && isEngineReady) aiEngine?.takeIf { it.needsBurst } else null
+
+    // An optional exit uses only finished stems. Never seek back over audio we are draining.
+    @Synchronized
+    fun fadeOutForUser(): Boolean {
+        if (!isEnabled || !micFade || aiEngine?.beginExit() != true) return false
+        isEnabled = false
+        return true
+    }
 
     // Manual mic-off follows SFA. A controller seek compensates the discarded
     // lookahead, so do not also drain those same frames as dry PCM.
@@ -143,6 +178,12 @@ class SingAudioProcessor(
         }
     }
 
+    internal fun sampleTrack(owner: Any, track: Any, count: Int) {
+        if (isEnabled && activeOwner() === owner) aiEngine?.sampleTrack(track, count)
+    }
+
+    internal fun performanceSnapshot() = aiEngine?.performanceSnapshot()
+
     val activeProviderName: String
         get() = aiEngine?.providerName ?: "未加载"
 
@@ -177,6 +218,7 @@ class SingAudioProcessor(
             existing.preserveSide = preserveSide
             existing.ecoMode = ecoMode
         }
+        aiEngine?.let(::applyMdx)
         resetResampling()
         isEngineReady = true
     }
@@ -309,15 +351,20 @@ class SingAudioProcessor(
         val targetRate = engine.modelSampleRate
         val outputCapacity = ((framesModel * sampleRate.toLong() + targetRate - 1) / targetRate + 2).toInt()
         ensureCapacity(maxOf(65536, maxOf(framesModel, outputCapacity) * 2))
+        val gains = mix.get()
         val produced = if (sampleRate == targetRate) {
-            engine.popAndBlend(outFloats, framesModel, smoothedVocal, smoothedAccompaniment)
+            engine.popAndBlend(outFloats, framesModel, gains.vocalGain, gains.accompanimentGain, smoothRamp, pendingIntro)
         } else {
             configureResampling(sampleRate, targetRate)
-            val popped = engine.popAndBlend(resampledOutFloats, framesModel, smoothedVocal, smoothedAccompaniment)
+            val popped = engine.popAndBlend(resampledOutFloats, framesModel, gains.vocalGain, gains.accompanimentGain, smoothRamp, pendingIntro)
             if (popped == 0) 0 else upResampler!!.resample(resampledOutFloats, popped, outFloats)
         }
         val written = writePcmOutput(allocator, produced, encoding)
-        if (!engine.bypass && !resumeAfterDrain) separatedFrames += written
+        if (!engine.bypass && !resumeAfterDrain && written > 0) {
+            // A seek resets stream state but must not replay the microphone intro.
+            pendingIntro = false
+            separatedFrames += written
+        }
         return written
     }
 
@@ -346,18 +393,23 @@ class SingAudioProcessor(
             // its bypass flag or buffered PCM leak into a new track.
             if (owner != null && activeOwnerRef != null && activeOwnerRef?.get() == null) reset()
             if (engine?.active == true && sourceEnded && !isCurrentOwner(owner) && isEnded()) reset()
+            // Decide drain vs. enqueue once. If the worker fails after this read,
+            // pushInput appends behind the unread PCM under the engine lock.
+            // Reading bypass again for passthrough could send the new buffer first.
+            var bypassing = engine?.bypass == true
             if (engine != null && !invalidFormat && isCurrentOwner(owner) && engine.active) {
-                if (resumeAfterDrain || engine.bypass) {
-                    if (engine.bypass) reportFallback()
+                if (resumeAfterDrain || bypassing) {
+                    if (bypassing) reportFallback()
                     if (!sourceEnded) onEndOfStream()
                     if (drainPendingDirect(sampleRate, channelCount, encoding, allocator)) return
                     if (resumeAfterDrain) {
                         engine.deactivate()
+                        bypassing = false
                         resetResampling()
                     }
                 }
             }
-            if (!singActive || engine == null || engine.bypass || !isEngineReady || invalidFormat || !tryAcquireStreamOwner(owner)) {
+            if (!singActive || engine == null || bypassing || !isEngineReady || invalidFormat || !tryAcquireStreamOwner(owner)) {
                 if (engine?.active == true && isCurrentOwner(owner) && (!singActive || !isEngineReady || invalidFormat)) {
                     engine.deactivate()
                     resetResampling()
@@ -372,9 +424,6 @@ class SingAudioProcessor(
                 return
             }
             if (!engine.active) {
-                // Start with the selected mix. Smooth only subsequent slider changes.
-                smoothedVocal = SingConfig.clampGain(vocalVolume)
-                smoothedAccompaniment = SingConfig.clampGain(accompanimentVolume)
                 engine.activate()
                 resetResampling()
             }
@@ -403,16 +452,6 @@ class SingAudioProcessor(
 
             val totalSamples = frameCount * channelCount
             ensureCapacity(maxOf(65536, totalSamples * 8))
-
-            val targetVocal = SingConfig.clampGain(vocalVolume)
-            val targetInst = SingConfig.clampGain(accompanimentVolume)
-            if (smoothRamp) {
-                smoothedVocal += 0.12f * (targetVocal - smoothedVocal)
-                smoothedAccompaniment += 0.12f * (targetInst - smoothedAccompaniment)
-            } else {
-                smoothedVocal = targetVocal
-                smoothedAccompaniment = targetInst
-            }
 
             PcmOutput.readToFloat(inputBuffer, inFloats, totalSamples, encoding)
             sourceFrames += frameCount
@@ -533,8 +572,6 @@ class SingAudioProcessor(
         Arrays.fill(outFloats, 0.0f)
         Arrays.fill(resampledInFloats, 0.0f)
         Arrays.fill(resampledOutFloats, 0.0f)
-        smoothedVocal = SingConfig.clampGain(vocalVolume)
-        smoothedAccompaniment = SingConfig.clampGain(accompanimentVolume)
     }
 
     @Synchronized

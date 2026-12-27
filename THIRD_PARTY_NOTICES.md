@@ -90,10 +90,13 @@ from upstream official releases / Maven Central into the app cache directory:
 
 ### Model Weights Downloaded On Demand (Not Bundled in Base Plugin ZIP)
 
-Separation model weights are hosted externally at `https://huggingface.co/Francasio/sing-android-weights-db`
-and are downloaded strictly on demand by the user. The plugin requires an expected SHA-256 and valid size/path before installing a model. This verifies file identity, not permission to redistribute the weights:
+Most separation model weights come from `https://huggingface.co/Francasio/sing-android-weights-db`. The two UVR release files listed below use their original GitHub URLs. All model downloads are initiated by the user. The plugin requires an expected SHA-256 and valid size/path before installing a model. This verifies file identity, not permission to redistribute the weights:
 
 - **UVR-MDX-NET / Kim Instrumental / UVR-VR 3-Band / UVR-MDX-NET Karaoke 1 & 2**:
   Open-source community weights from the Ultimate Vocal Remover (UVR) / MDX-Net ecosystem (MIT License).
+- **UVR-MDX-NET-Voc_FT and Kim_Vocal_2** (optional external weights).
+  Voc_FT is credited to the Ultimate Vocal Remover developers Anjok07 and aufr33, Kim_Vocal_2 to KimberleyJensen, and the MDX-Net architecture to Woosung Choi and kuielab.
+  [Original UVR release](https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models) · [Model parameters](https://github.com/TRvlvr/application_data/blob/main/mdx_model_data/model_data_new.json) · [UVR project and attribution](https://github.com/Anjok07/ultimatevocalremovergui).
+  The plugin downloads unchanged FP32 ONNX files from the release only when selected. The plugin ZIP contains no model weights.
 - **Vi-NNet (`apple_sing` / `vi_nnet_fp32.vinet`)**:
   Third-party research model weights hosted in the upstream model catalog; not included in this repository or distribution archive. End users are responsible for complying with applicable terms in their jurisdiction.

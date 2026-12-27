@@ -260,6 +260,8 @@ internal class SingController(
         }
     }
 
+    fun performanceSnapshot() = audioProcessor.performanceSnapshot()
+
     fun state(): SingUiState = SingUiState(
         moduleEnabled = moduleEnabled,
         separationActive = separationActive,
@@ -362,8 +364,7 @@ internal class SingController(
         if (closed) return
         val v = SingConfig.clampGain(vocal)
         val a = SingConfig.clampGain(accompaniment)
-        audioProcessor.vocalVolume = v
-        audioProcessor.accompanimentVolume = a
+        audioProcessor.setStemGains(v, a)
         val next = config.copy(vocalVolume = v, accompanimentVolume = a)
         config = next
         configStore.writeLater(next) { runtime.log("保存 Sing 音量失败", it) }
@@ -488,8 +489,7 @@ internal class SingController(
         }
 
         lastError = ""
-        audioProcessor.vocalVolume = config.vocalVolume
-        audioProcessor.accompanimentVolume = config.accompanimentVolume
+        audioProcessor.setStemGains(config.vocalVolume, config.accompanimentVolume)
         pipelineHooks?.cancelCorrection()
         separationActive = true
         val inputAtStart = audioProcessor.totalProcessedFrames
@@ -857,9 +857,10 @@ internal class SingController(
     }
 
     private fun applyConfigToProcessor(cfg: SingConfig) {
-        audioProcessor.vocalVolume = cfg.vocalVolume
-        audioProcessor.accompanimentVolume = cfg.accompanimentVolume
+        audioProcessor.setStemGains(cfg.vocalVolume, cfg.accompanimentVolume)
         audioProcessor.smoothRamp = cfg.smoothVocalRamp
+        audioProcessor.micFade = cfg.micFade
+        audioProcessor.configureMdx(cfg.mdxPasses, cfg.cleanVocals)
         audioProcessor.preserveSide = cfg.preserveSide
         audioProcessor.ecoMode = cfg.ecoMode
     }

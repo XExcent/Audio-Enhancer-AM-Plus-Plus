@@ -238,11 +238,28 @@ internal class SingPipelineHooks(
         val configuration: WeakReference<Any>
     )
     private val sinkSingState = Collections.synchronizedMap(WeakHashMap<Any, MountedChain>())
+    private var audioTrackField: Field? = null
+    private var nextTrackSample = 0L
     private var playingField: Field? = null
     private var configurationField: Field? = null
     private var activeProcessorsField: Field? = null
     @Volatile private var inputStatus: String? = null
     @Volatile private var bufferHookInstalled = false
+
+    private fun sampleUnderruns(sink: Any, mounted: MountedChain) {
+        val field = audioTrackField ?: return
+        val now = System.nanoTime()
+        if (now < nextTrackSample) return
+        val owner = mounted.proxy.proxyInstance
+        if (processor.activeOwner() !== owner) return
+        nextTrackSample = now + 250_000_000L
+        try {
+            val track = field.get(sink) as? android.media.AudioTrack ?: return
+            processor.sampleTrack(owner, track, track.underrunCount)
+        } catch (_: Exception) {
+            // The sink can replace or release the track between samples.
+        }
+    }
 
     fun beginInputCheck() {
         inputStatus = null
@@ -385,6 +402,7 @@ internal class SingPipelineHooks(
     // automatic crossfade, inference failure, unload or a different song.
     fun stopFromMic(stillCurrent: () -> Boolean) {
         cancelCorrection()
+        if (processor.fadeOutForUser()) return
         val controller = controllerRef?.get() ?: return
         val handler = mainHandler ?: return
         val position = findMethod(controller.javaClass, "getCurrentPosition") ?: return
@@ -518,8 +536,10 @@ internal class SingPipelineHooks(
             if (mounted != null && mounted.configuration.get() === cfg &&
                 mounted.processors.get() === activeField.get(sink)) {
                 mounted.proxy.playbackStarted = playing
-                if (playing && processor.isEnabled && inputStatus == null)
-                    inputStatus = "已接入处理链，等待分离器接收音频"
+                if (playing && processor.isEnabled) {
+                    if (inputStatus == null) inputStatus = "已接入处理链，等待分离器接收音频"
+                    sampleUnderruns(sink, mounted)
+                }
                 return
             }
             fun diagnostic(message: String) {
@@ -664,7 +684,7 @@ internal class SingPipelineHooks(
                 val pump = Pump(renderer, handler, sink, mounted, engine, generation)
                 pending = pump
                 if (!pump.valid()) pending = null
-                else if (engine.isReady || handler == null || handler.looper !== Looper.myLooper()) {
+                else if (!engine.needsStartupBurst || handler == null || handler.looper !== Looper.myLooper()) {
                     // SFA uses one bounded pass in render() after priming, or if
                     // the decoder has no usable Handler on the current thread.
                     pump.run()
@@ -685,7 +705,7 @@ internal class SingPipelineHooks(
             var async = false
             private var lastProgress = System.nanoTime()
 
-            fun valid(): Boolean = installed && !disabled && pending === this && (!async || !engine.isReady) &&
+            fun valid(): Boolean = installed && !disabled && pending === this && (!async || engine.needsStartupBurst) &&
                 processor.burstEngine === engine && engine.burstGeneration == generation &&
                 processor.activeOwner() === proxy && handlerField.get(renderer) === handler &&
                 sinkField.get(renderer) === sink && playing.getBoolean(sink) &&
@@ -723,6 +743,7 @@ internal class SingPipelineHooks(
 
     private fun installAudioSinkHooks(cl: ClassLoader) {
         val cls = findClass(DEFAULT_AUDIO_SINK, cl) ?: return
+        audioTrackField = findField(cls, "audioTrack")
         playingField = findField(cls, "playing") ?: return
         configurationField = findField(cls, "configuration") ?: return
         activeProcessorsField = findField(cls, "activeAudioProcessors") ?: return
@@ -861,6 +882,13 @@ internal class SingPipelineHooks(
             }
             observer.install(runtime.hooks, hooks, holder)
             fade = observer
+            try {
+                observer.installPriority(runtime.hooks, hooks, holder) {
+                    installed && processor.isEnabled && sliderConfig().preferSing
+                }
+            } catch (e: Exception) {
+                runtime.log("宿主不支持优先人声分离，沿用原生歌曲过渡", e)
+            }
         } catch (e: ReflectiveOperationException) {
             runtime.log("当前宿主缺少过渡状态接口，无法自动暂停人声分离", e)
         }
@@ -957,7 +985,9 @@ internal class SingPipelineHooks(
                     if (wantEnable) {
                         suppressHostInitLevelUntilMs = System.currentTimeMillis() + 800L
                     }
+                    val changed = processor.isEnabled != wantEnable
                     val accepted = onUserToggleSeparation(wantEnable)
+                    if (changed && accepted) lyricsSlider.confirmToggle()
                     if (wantEnable && !accepted) {
                         call.returnResult(null)
                         return
