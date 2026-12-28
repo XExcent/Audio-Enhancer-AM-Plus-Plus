@@ -1,5 +1,7 @@
 package com.excent.audioenhancer;
 
+import android.os.Handler;
+import android.os.Looper;
 import dev.amenhancer.plugin.api.PluginContext;
 import java.util.function.Consumer;
 
@@ -21,6 +23,32 @@ final class AudioOutputController implements AutoCloseable {
     private volatile boolean closed;
     private boolean closing, changing, advancing, dirty;
     private long preparedToken = -1;
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final Runnable retry = this::recheck;
+    private boolean retryPosted;
+    private int retries;
+    private volatile String engineWait;
+
+    private synchronized void recheck() {
+        retryPosted = false;
+        advanceAsync();
+    }
+
+    // An AudioTrack can reach UNINITIALIZED without our release hook
+    // running. Retry the same receipt checks, never grant on a timeout.
+    private void updateRetry() {
+        AudioRouteAuthority.Phase phase = authority.phase();
+        if (closed || closing || (phase != AudioRouteAuthority.Phase.QUIESCING
+                && phase != AudioRouteAuthority.Phase.STARTING && !authority.awaitingLateRelease())) {
+            if (retryPosted) main.removeCallbacks(retry);
+            retryPosted = false;
+            retries = 0;
+            engineWait = null;
+        } else if (!retryPosted) {
+            retryPosted = main.postDelayed(retry, 250L << retries);
+            retries = Math.min(4, retries + 1);
+        }
+    }
 
     AudioOutputController(PluginContext runtime, UsbExclusiveConfig.Store configStore) {
         this(runtime, configStore, new AudioRouteAuthority(runtime));
@@ -34,7 +62,7 @@ final class AudioOutputController implements AutoCloseable {
         this.bitPerfect = UsbOutput.create(runtime, physical);
         exclusiveObservers = new UsbOutput.Observers(runtime, exclusive.status());
         mixerObservers = new UsbOutput.Observers(runtime, bitPerfect.status());
-        authority.setListener(wake, exclusive::managesTrack, physical);
+        authority.setListener(wake, exclusive, physical);
         directStatus = exclusive.observe(ignored -> { publish(); wake.run(); });
         systemStatus = bitPerfect.observe(ignored -> { publish(); wake.run(); });
     }
@@ -115,13 +143,16 @@ final class AudioOutputController implements AutoCloseable {
                 }
                 publish();
             } while (dirty && !closed && ++passes < 8);
-        } finally { advancing = false; }
+        } finally { advancing = false; updateRetry(); }
     }
 
     private void advanceOnce() {
         if (closed) return;
         AudioRouteAuthority.Phase phase = authority.phase();
         if (phase == AudioRouteAuthority.Phase.STABLE) {
+            // A pre-start track can first announce itself after the USB grant.
+            // Reconcile just the ownership records, without cycling the DAC.
+            if (authority.awaitingLateRelease()) authority.reconcileReleased();
             if (authority.mode() == AudioRouteAuthority.Mode.NATIVE) finishNative();
             return;
         }
@@ -136,11 +167,15 @@ final class AudioOutputController implements AutoCloseable {
         if (preparedToken != token) {
             // Both resource paths independently acknowledge retirement; neither
             // can grant output. Never unregister the central observation window.
+            if (exclusive.isDraining()) exclusive.discardDormantTracks(authority.sealDormantTracks(token));
             boolean waitExclusive = exclusive.whenDrained(wake);
             boolean waitSystem = bitPerfect.whenOutputReleased(wake);
-            if (waitExclusive || waitSystem || physical.outputPending() || physical.hasMixerLease()) return;
+            engineWait = waitExclusive ? "正在等待原 USB 独占会话结束"
+                    : waitSystem || physical.hasMixerLease() ? "正在等待系统逐比特输出退出"
+                    : physical.outputPending() ? "正在等待 USB 设备完成交接" : null;
+            if (engineWait != null) return;
             if (!authority.canPrepare(token)) return;
-            if (target != AudioRouteAuthority.Mode.NATIVE && !authority.platformIdle()) return;
+            if (target != AudioRouteAuthority.Mode.NATIVE && !authority.platformReady()) return;
             if (!authority.beginSetup(token)) return;
             if (target != AudioRouteAuthority.Mode.NATIVE && !physical.listenerReady())
                 throw new IllegalStateException("USB 设备身份监听失效，未接管播放");
@@ -178,7 +213,8 @@ final class AudioOutputController implements AutoCloseable {
     }
 
     boolean isDraining() {
-        return authority.phase() != AudioRouteAuthority.Phase.STABLE || exclusive.isDraining();
+        return authority.phase() != AudioRouteAuthority.Phase.STABLE || authority.awaitingLateRelease()
+                || exclusive.isDraining();
     }
 
     private UsbOutput.Status routeStatus(UsbOutput.Status underlying, boolean requested) {
@@ -186,6 +222,8 @@ final class AudioOutputController implements AutoCloseable {
         if (notice == null || !requested && authority.phase() == AudioRouteAuthority.Phase.STABLE
                 && !authority.hasUnconfirmedHooks()) return underlying;
         String receipt = physical.closeWaitStatus();
+        if (receipt == null && engineWait != null && authority.phase() == AudioRouteAuthority.Phase.QUIESCING)
+            receipt = engineWait;
         return new UsbOutput.Status(underlying.supported, receipt == null ? notice : receipt,
                 underlying.volume, underlying.active);
     }
@@ -214,11 +252,17 @@ final class AudioOutputController implements AutoCloseable {
     UsbExclusiveConfig exclusiveConfig() { return exclusive.currentConfig(); }
     boolean updateExclusiveConfig(UsbExclusiveConfig next) { return exclusive.updateConfig(next); }
     void setExclusiveVolume(UsbVolume.View origin, int index) { if (!closed) exclusive.setVolume(origin, index); }
-    boolean requestUsbPermission() { return exclusive.requestPermission(); }
+    boolean requestUsbPermission() {
+        boolean prompted = exclusive.requestPermission();
+        physical.requestCloseReconcile();
+        advanceAsync();
+        return prompted;
+    }
 
     @Override public synchronized void close() {
         if (closed || closing) return;
         closing = true;
+        updateRetry();
         // On plugin shutdown, force the existing direct transport to retire.
         // Keep its track/physical receipts until actually acknowledged.
         changing = true;

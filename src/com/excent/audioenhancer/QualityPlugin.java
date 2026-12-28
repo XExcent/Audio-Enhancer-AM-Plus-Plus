@@ -83,8 +83,7 @@ public final class QualityPlugin extends AmppPlugin {
     @Override public synchronized void onStart() {
         if (closed || routeAuthority != null) return;
         // Observe from the earliest active plugin lifecycle. Pre-start tracks
-        // are unknown and get the platform-idle check and guarded play/write
-        // upon first USB request, never an inferred USB grant.
+        // have no USB grant. Their play/write calls are guarded individually.
         routeAuthority = new AudioRouteAuthority(runtime);
         try { routeAuthority.install(); }
         catch (RuntimeException | LinkageError failure) {
@@ -462,7 +461,7 @@ public final class QualityPlugin extends AmppPlugin {
                     ensureLyricsTimer().setExtrasEnabled(true);
                 } else if (lyricsControls != null) {
                     lyricsControls.setExtrasEnabled(false);
-                    if (menu == null || !interactive(next)) closeLyricsTimer();
+                    if (sing == null && (menu == null || !interactive(next))) closeLyricsTimer();
                 }
                 break;
             case SING:
@@ -509,6 +508,7 @@ public final class QualityPlugin extends AmppPlugin {
                 sing.close();
                 sing = null;
             }
+            if (!interactive(next) && !next.checked(KEEP_LYRICS_CONTROLS)) closeLyricsTimer();
             configureSelection(quality != null, menu != null && interactive(next), false);
             return;
         }
@@ -518,6 +518,11 @@ public final class QualityPlugin extends AmppPlugin {
             try {
                 candidate.start();
                 sing = candidate;
+                try {
+                    candidate.setLyricsTimer(ensureLyricsTimer());
+                } catch (Exception | LinkageError unsupported) {
+                    runtime.log("无法在唱歌标识动画期间暂停播控计时", unsupported);
+                }
             } catch (Exception | LinkageError failure) {
                 candidate.close();
                 throw failure;
@@ -599,7 +604,7 @@ public final class QualityPlugin extends AmppPlugin {
             }
             menu.setLyricsTimer(timer);
         }
-        if (!externalChange && !interactive && !next.checked(KEEP_LYRICS_CONTROLS)) closeLyricsTimer();
+        if (!externalChange && sing == null && !interactive && !next.checked(KEEP_LYRICS_CONTROLS)) closeLyricsTimer();
     }
 
     // Each independent feature gets its cleanup attempt, even when another hook registration fails.

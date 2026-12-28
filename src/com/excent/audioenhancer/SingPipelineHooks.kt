@@ -267,6 +267,9 @@ internal class SingPipelineHooks(
 
     fun inputDiagnostic(): String = if (!bufferHookInstalled) "未找到宿主音频输入接口"
         else inputStatus ?: "等待宿主送入音频"
+    @Volatile var lyricsTimer: LyricsControls? = null
+    // The attach listener keeps a slot alive exactly as long as its host view.
+    private val badgeSlots = WeakHashMap<View, WeakReference<SingBadgeSlot>>()
     private val trackedBadges = Collections.synchronizedMap(WeakHashMap<View, TrackedBadgeViews>())
     private val sinkProxies = Collections.synchronizedMap(WeakHashMap<Any, SingProxyAudioProcessor>())
     private val allProxyHolders = Collections.synchronizedList(ArrayList<WeakReference<SingProxyAudioProcessor>>())
@@ -335,7 +338,11 @@ internal class SingPipelineHooks(
                 val active = SingBadgeState.isSingBadgeAvoidanceActive
                 val transition = SingBadgeState.lastTransition
                 val seq = SingBadgeState.transitionSeq
-                mainHandler?.post { applyBadgeAvoidanceToTrackedViews(active, transition, seq, fromHostBind = false) }
+                mainHandler?.post {
+                    if (!installed || seq != SingBadgeState.transitionSeq) return@post
+                    badgeSlots.values.toList().forEach { it.get()?.refresh() }
+                    applyBadgeAvoidanceToTrackedViews(active, transition, seq, fromHostBind = false)
+                }
             })
             installed = true
             mainHandler?.post { if (installed) controls.keys.toList().forEach(::bindControl) }
@@ -384,6 +391,9 @@ internal class SingPipelineHooks(
                     fromHostBind = false
                 )
                 trackedBadges.clear()
+                badgeSlots.values.toList().forEach { it.get()?.close() }
+                badgeSlots.clear()
+                lyricsTimer = null
             }
             SingClockSync.reset()
             hooks.close()
@@ -1052,6 +1062,22 @@ internal class SingPipelineHooks(
         }
     }
 
+    private fun bindSingSlot(root: View?, resolved: View? = null) {
+        if (!installed || Looper.myLooper() != Looper.getMainLooper()) return
+        val res = (resolved ?: root)?.resources ?: return
+        val pkg = runtime.hostPackageName
+        val badge = resolved ?: root?.findViewById<View>(res.getIdentifier("karaoke_badge", "id", pkg)) ?: return
+        var slot = badgeSlots[badge]?.get()
+        if (slot == null) {
+            val text = badge.findViewById<android.widget.TextView>(res.getIdentifier("karaoke_badge_text", "id", pkg)) ?: return
+            val titleId = res.getIdentifier("karaoke_badge_on", "string", pkg)
+            val title = if (titleId != 0) res.getString(titleId) else "唱歌"
+            slot = SingBadgeSlot(badge, text, title, processor) { lyricsTimer }
+            badgeSlots[badge] = WeakReference(slot)
+        }
+        slot.refresh()
+    }
+
     private fun trackBadgeViewsByIdentity(
         withText: View?,
         noText: View?,
@@ -1104,12 +1130,14 @@ internal class SingPipelineHooks(
                 hooks.add(runtime.hooks.observe(impl.executeBindings, object : PluginObserver {
                     override fun after(call: PluginObservation) {
                         if (call.throwable != null) return
-                        // When AM++'s PlayerBadgeBinder is installed (MENU / EXTENDED_BADGE ON),
-                        // PlayerBadgeBinder solely owns these executeBindings views via SING_AVOIDANCE.
-                        if (SingBadgeState.hasActiveBadgeBinder) return
                         val binding = call.receiver ?: return
                         try {
                             val rootView = badgeTarget.rootViewField?.get(binding) as? View
+                            val karaoke = badgeTarget.karaokeBadgeField?.get(binding) as? View
+                            bindSingSlot(rootView, karaoke)
+                            // The menu binder owns quality views only. The native
+                            // Sing overlay must work with or without that module.
+                            if (SingBadgeState.hasActiveBadgeBinder) return
                             val ctx = rootView?.context
                             val pkg = runtime.hostPackageName
                             val withTextId = if (ctx != null) ctx.resources.getIdentifier("audio_badge_with_text", "id", pkg) else 0
@@ -1118,7 +1146,6 @@ internal class SingPipelineHooks(
                                 ?: badgeTarget.fallbackWithTextBadge?.get(binding) as? View
                             val noText = (if (noTextId != 0) rootView?.findViewById<View>(noTextId) else null)
                                 ?: badgeTarget.fallbackNoTextBadge?.get(binding) as? View
-                            val karaoke = badgeTarget.karaokeBadgeField?.get(binding) as? View
                             val tracked = trackBadgeViewsByIdentity(
                                 withText = withText,
                                 noText = noText,
@@ -1155,6 +1182,7 @@ internal class SingPipelineHooks(
                         val view = call.result as? View ?: return
                         try {
                             val pkg = runtime.hostPackageName
+                            bindSingSlot(view)
                             val withTextId = view.resources.getIdentifier("audio_badge_with_text", "id", pkg)
                             val noTextId = view.resources.getIdentifier("audio_badge_no_text", "id", pkg)
                             val withText = if (withTextId != 0) view.findViewById<View>(withTextId) else null
@@ -1185,15 +1213,21 @@ internal class SingPipelineHooks(
             // never flash the lossless/quality badge back over the "唱歌模式已开启 / Sing" pill.
             val vacDCls = findClass(VOCAL_CONTROL_STATE_ENUM, cl)
             if (vacDCls != null) {
-                val updater = lyricsFragCls.declaredMethods.firstOrNull { m ->
+                val candidates = lyricsFragCls.declaredMethods.filter { m ->
                     m.returnType == Void.TYPE &&
                         m.parameterTypes.size == 1 &&
                         m.parameterTypes[0] == vacDCls
                 }
+                val updater = candidates.firstOrNull { it.name == "C2" } ?: candidates.singleOrNull()
+                val getView = findMethod(lyricsFragCls, "getView")
                 if (updater != null) {
                     updater.isAccessible = true
                     hooks.add(runtime.hooks.observe(updater, object : PluginObserver {
                         override fun after(call: PluginObservation) {
+                            if (!installed || call.throwable != null) return
+                            // Also covers enabling the plugin on an already bound page.
+                            runCatching { bindSingSlot(getView?.invoke(call.receiver) as? View) }
+                                .onFailure { runtime.log("唱歌标识绑定失败", it) }
                             if (SingBadgeState.isSingBadgeAvoidanceActive) {
                                 applyBadgeAvoidanceToTrackedViews(
                                     active = true,

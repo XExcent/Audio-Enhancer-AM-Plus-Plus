@@ -84,6 +84,13 @@ public final class UsbRouteAuthorityChecks {
         AudioTrack t=new AudioTrack();t.playState=1;
         auth.finishCreation(t,null);return t;
     }
+    private static int gateWrite(Hooks hooks,Method write,AudioTrack track)throws Throwable{
+        ByteBuffer pcm=ByteBuffer.allocateDirect(16);
+        int result=(int)call(hooks.interceptor(write,true),write,track,new Object[]{pcm,16,1},
+                ()->{pcm.position(16);return 16;});
+        if(result<0 && pcm.position()!=0)throw new AssertionError("denied write consumed data");
+        return result;
+    }
     private static final Settings NATIVE=Settings.defaults();
     private static final Settings DIRECT=NATIVE.withSwitch(Settings.Feature.USB,true)
             .withSwitch(Settings.Feature.USB_EXCLUSIVE,true);
@@ -97,7 +104,8 @@ public final class UsbRouteAuthorityChecks {
         Method play=AudioTrack.class.getDeclaredMethod("play"),
             release=AudioTrack.class.getDeclaredMethod("release"),
             write=AudioTrack.class.getDeclaredMethod("write",ByteBuffer.class,int.class,int.class);
-        for (boolean stopBeforeStart:new boolean[]{false,true}) {
+        enum Startup { BUSY_DEVICE, INCOMPLETE, EARLY_RELEASE, EARLY_RETRY, EARLY_REFRESH, STOPPED }
+        for (Startup scenario : Startup.values()) {
             var path=java.nio.file.Files.createTempDirectory("ae-host-start");
             java.nio.file.Files.write(path.resolve("modules-v2"),DIRECT.encode());
             Application app=new Application();
@@ -132,7 +140,7 @@ public final class UsbRouteAuthorityChecks {
                         && field(plugin,"usb")==null && field(plugin,"routeAuthority")==null
                         && hooks.hotWrites()==0 && app.registerReceiverCalls==0,
                         "AM++ PREPARING saved USB is not a route grant");
-                if(stopBeforeStart){
+                if(scenario == Startup.STOPPED){
                     hooks.scopeClosed=true;
                     for(Runnable cleanup:cleanups)cleanup.run();
                     plugin.onStop();plugin.onStart();
@@ -140,24 +148,38 @@ public final class UsbRouteAuthorityChecks {
                             "host stop before onStart cannot create USB");
                     continue;
                 }
-                AudioTrack early=new AudioTrack();early.play();
-                app.routeManager.activeConfigs=java.util.Arrays.asList((AudioPlaybackConfiguration)null);
-                // Activation occurs only after the early track began playing.
+                AudioTrack early = new AudioTrack();
+                if (scenario == Startup.INCOMPLETE) {
+                    early.play();
+                    app.routeManager.activeConfigs=Collections.singletonList(null);
+                } else {
+                    if (scenario != Startup.BUSY_DEVICE) early.play();
+                    app.routeManager.activeConfigs=List.of(new AudioPlaybackConfiguration(AudioAttributes.USAGE_MEDIA));
+                }
                 hooks.scopeActive=true;
                 plugin.onStart();
                 AudioRouteAuthority auth=(AudioRouteAuthority)field(plugin,"routeAuthority");
                 AudioOutputController ctl=(AudioOutputController)field(plugin,"usb");
-                check(auth!=null&&ctl!=null&&auth.mode()==AudioRouteAuthority.Mode.NATIVE
-                        &&auth.phase()!=AudioRouteAuthority.Phase.STABLE,
-                        "AM++ onStart rechecks pre-start active output before USB");
-                check((int)call(hooks.interceptor(write,true),write,early,
-                                new Object[]{ByteBuffer.allocateDirect(16),16,1},()->16)
-                                ==AudioTrack.ERROR_DEAD_OBJECT,
-                        "unknown pre-start track future writes denied during handoff");
-                early.release();
-                app.routeManager.activeConfigs=List.of();
-                app.routeManager.playbackCallback.onPlaybackConfigChanged(List.of());
-                await(()->auth.mode()==AudioRouteAuthority.Mode.EXCLUSIVE,"actual active host can grant only after idle observation");
+                if (scenario != Startup.INCOMPLETE) {
+                    check(app.usb.authorized && auth.mode()==AudioRouteAuthority.Mode.EXCLUSIVE
+                            && auth.phase()==AudioRouteAuthority.Phase.STABLE,
+                            "valid anonymous media rows permit startup, subject to exact track checks "+scenario);
+                } else {
+                    check(auth!=null&&ctl!=null&&auth.mode()==AudioRouteAuthority.Mode.NATIVE
+                            &&auth.phase()!=AudioRouteAuthority.Phase.STABLE,
+                            "AM++ onStart rechecks pre-start active output before USB");
+                    check((int)call(hooks.interceptor(write,true),write,early,
+                                    new Object[]{ByteBuffer.allocateDirect(16),16,1},()->16)
+                                    ==AudioTrack.ERROR_DEAD_OBJECT,
+                            "unknown pre-start track future writes denied during handoff");
+                    app.routeManager.activeConfigs=List.of();
+                    android.os.Handler.tickDelayed();
+                    check(auth.mode()==AudioRouteAuthority.Mode.NATIVE,
+                            "a discovered playing pre-start owner outlives an empty device snapshot");
+                    early.release();
+                    app.routeManager.playbackCallback.onPlaybackConfigChanged(List.of());
+                    await(()->auth.mode()==AudioRouteAuthority.Mode.EXCLUSIVE,"actual active host can grant only after idle observation");
+                }
                 // Repeating active callback must never open another observer set.
                 int before=hooks.live.size();plugin.onStart();
                 check(hooks.live.size()==before,"onStart idempotent for active session");
@@ -171,6 +193,30 @@ public final class UsbRouteAuthorityChecks {
                 call(hooks.interceptor(play,true),play,owned,new Object[0],()->call(hooks.interceptor(play,false),play,owned,new Object[0],()->{owned.play();return null;}));
                 lane.submit(()->{}).get(3,TimeUnit.SECONDS);android.os.Handler.drainPosted();
                 var stream=physical.owner();check(stream!=null&&stream.handle!=0,"active host owns actual native stream");
+                if (scenario == Startup.EARLY_RELEASE || scenario == Startup.EARLY_RETRY
+                        || scenario == Startup.EARLY_REFRESH) {
+                    check(gateWrite(hooks,write,owned)==16 && gateWrite(hooks,write,early)==-6
+                            && gateWrite(hooks,write,owned)==-6, "late platform owner excludes direct traffic "+scenario);
+                    android.os.Handler.drainPosted();
+                    check(ctl.isDraining() && ctl.exclusiveStatus().message.contains("旧音轨")
+                            && android.os.Handler.delayedCount()==1, "visible conflict and one retry in stable mode");
+                    app.routeManager.activeConfigs=List.of();
+                    app.routeManager.playbackCallback.onPlaybackConfigChanged(List.of());
+                    for(int i=0;i<8;i++)android.os.Handler.tickDelayed();
+                    check(gateWrite(hooks,write,owned)==-6 && android.os.Handler.delayedCount()==1,
+                            "empty device snapshot and retry timeout cannot erase the exact track");
+                    if(scenario==Startup.EARLY_RELEASE) {
+                        call(hooks.interceptor(release,true),release,early,new Object[0],()->{early.release();return null;});
+                    } else {
+                        early.release(); // release observer did not run
+                        if(scenario==Startup.EARLY_REFRESH)ctl.requestUsbPermission();
+                        else android.os.Handler.tickDelayed();
+                    }
+                    android.os.Handler.drainPosted();
+                    check(!ctl.isDraining() && auth.notice()==null && android.os.Handler.delayedCount()==0
+                            && gateWrite(hooks,write,owned)==16 && physical.owner()==stream,
+                            "actual release restores original USB owner and cancels retry "+scenario);
+                }
                 // Real AM++ marks scope CLOSED *before* callbacks/onStop.
                 INSTANCE.forcedCloseStatus=1;hooks.scopeActive=false;hooks.scopeClosed=true;
                 hooks.live.clear();
@@ -196,6 +242,61 @@ public final class UsbRouteAuthorityChecks {
         android.os.Handler.deferPosts=false;
     }
 
+    private static void pendingDirect(Hooks hooks,AudioRouteAuthority auth,AudioOutputController controller,
+            UsbExclusiveOutput direct,UsbAudioDeviceController physical,Method play,Method write,Method release) throws Throwable {
+        var old=make(auth);
+        call(hooks.interceptor(play,true),play,old,new Object[0],()->{old.play();old.stop();return null;});
+        controller.apply(DIRECT);
+        var obsolete=make(auth);
+        controller.apply(NATIVE);
+        controller.apply(DIRECT);
+        var waiting=make(auth);
+        var cancelled=make(auth);
+        var unsafe=make(auth);unsafe.offloaded=true;
+        for(var t:List.of(waiting,cancelled)) {
+            call(hooks.interceptor(play,true),play,t,new Object[0],()->{t.play();return null;});
+            check(t.plays==0 && gateWrite(hooks,write,t)==-6 && !direct.managesTrack(t),
+                    "no platform play, USB or samples before the stopped owner releases");
+        }
+        Method pause=AudioTrack.class.getDeclaredMethod("pause");
+        Method gain=AudioTrack.class.getDeclaredMethod("setVolume",float.class);
+        Method stereo=AudioTrack.class.getDeclaredMethod("setStereoVolume",float.class,float.class);
+        call(hooks.interceptor(pause,true),pause,cancelled,new Object[0],()->{cancelled.pause();return null;});
+        check(cancelled.getPlayState()==1,"deferred pause never reaches a dormant platform sink");
+        call(hooks.interceptor(gain,true),gain,cancelled,new Object[]{0.25f},()->0);
+        call(hooks.interceptor(stereo,true),stereo,waiting,new Object[]{1f,0f},()->0);
+        call(hooks.interceptor(release,true),release,old,new Object[0],()->{old.release();return null;});
+        await(()->auth.mode()==AudioRouteAuthority.Mode.EXCLUSIVE,"stopped old owner must actually release");
+        check(physical.owner()==null && gateWrite(hooks,write,obsolete)==-6 && gateWrite(hooks,write,unsafe)==-6
+                && !direct.managesTrack(unsafe),"no auto-open, stale intent or offload adoption");
+        @SuppressWarnings("unchecked") var tracks=(Map<AudioTrack,UsbExclusiveOutput.VirtualSession>)field(direct,"sessions");
+        Object[] pcm={ByteBuffer.allocateDirect(16),16,1};
+        int consumed=(int)call(hooks.interceptor(write,true),write,cancelled,pcm,()->
+                call(hooks.interceptor(write,false),write,cancelled,pcm,()->{throw new AssertionError("raw platform write");}));
+        var parked=tracks.get(cancelled);
+        check(consumed==16 && parked!=null && parked.gain==0.25f && parked.playState!=3
+                && parked.stream==null && physical.owner()==null, "same pending track prefills locally, preserving pause and volume");
+        check(gateWrite(hooks,write,waiting)==16 && tracks.get(waiting)!=null
+                && tracks.get(waiting).playState==3 && tracks.get(waiting).gain==0f && waiting.plays==0,
+                "pending play and stereo mute preserved through the exact handoff");
+        call(hooks.interceptor(play,true),play,waiting,new Object[0],()->
+                call(hooks.interceptor(play,false),play,waiting,new Object[0],()->{throw new AssertionError("raw platform play");}));
+        check(physical.owner()!=null && tracks.get(waiting).stream==physical.owner(),"reused sink opens the controlled USB path");
+        INSTANCE.forcedCloseStatus=2; // acknowledge this stream's actual native close
+        for(var t:List.of(unsafe,obsolete,cancelled,waiting))
+            call(hooks.interceptor(release,true),release,t,new Object[0],()->
+                    call(hooks.interceptor(release,false),release,t,new Object[0],()->{t.release();return null;}));
+        var idle=make(auth);
+        tracks.put(idle,new UsbExclusiveOutput.VirtualSession(48000,2,4,8192));
+        controller.apply(NATIVE);
+        await(()->auth.mode()==AudioRouteAuthority.Mode.NATIVE,"unplayed direct preload does not pin the retiring engine");
+        check(!direct.managesTrack(idle)&&gateWrite(hooks,write,idle)==-6,
+                "dormant virtual session removed but platform writes stay revoked");
+        call(hooks.interceptor(release,true),release,idle,new Object[0],()->{idle.release();return null;});
+        await(()->auth.mode()==AudioRouteAuthority.Mode.NATIVE&&hooks.hotWrites()==0,"all deferred guards retired");
+        INSTANCE.forcedCloseStatus=0;
+    }
+
     private static void combined() throws Throwable {
         android.os.Handler.deferPosts=true;
         Build.VERSION.SDK_INT=34;
@@ -217,6 +318,24 @@ public final class UsbRouteAuthorityChecks {
             write=AudioTrack.class.getDeclaredMethod("write",ByteBuffer.class,int.class,int.class);
         try{
             check(auth.mode()==AudioRouteAuthority.Mode.NATIVE&&hooks.hotWrites()==0,"native no hot PCM hooks");
+            var stale=make(auth);
+            call(hooks.interceptor(play,true),play,stale,new Object[0],()->{stale.play();return null;});
+            call(hooks.interceptor(release,true),release,stale,new Object[0],()->{stale.release();return null;});
+            try {
+                call(hooks.interceptor(play,true),play,stale,new Object[0],()->{throw new IllegalStateException("released");});
+                throw new AssertionError("native error swallowed");
+            }catch(IllegalStateException expected){check("released".equals(expected.getMessage()),"native play error preserved");}
+            var preload=make(auth);
+            controller.apply(DIRECT);
+            check(auth.mode()==AudioRouteAuthority.Mode.EXCLUSIVE && auth.notice()==null,
+                    "stale failed play and never-started native preload do not hold USB");
+            call(hooks.interceptor(play,true),play,preload,new Object[0],()->{preload.play();return null;});
+            check(preload.plays==0 && gateWrite(hooks,write,preload)==-6 && gateWrite(hooks,write,stale)==-6,
+                    "old stopped buffer and released object have no new grant");
+            call(hooks.interceptor(release,true),release,preload,new Object[0],()->{preload.release();return null;});
+            controller.apply(NATIVE);
+            check(hooks.hotWrites()==0,"released stale callback leaves no orphan guard");
+            pendingDirect(hooks,auth,controller,direct,physical,play,write,release);
             var normal=make(auth);
             call(hooks.interceptor(play,true),play,normal,new Object[0],()->{normal.play();return null;});
             check(normal.plays==1,"unmodified native play no DAC and no USB");
@@ -308,6 +427,36 @@ public final class UsbRouteAuthorityChecks {
             controller.apply(NATIVE);
             await(()->auth.mode()==AudioRouteAuthority.Mode.NATIVE&&auth.phase()==AudioRouteAuthority.Phase.STABLE,"normal route resumes");
             check(hooks.hotWrites()==0,"normal route removes hot gate after all revoked tracks released");
+
+            app.routeManager.activeConfigs=List.of(new AudioPlaybackConfiguration(AudioAttributes.USAGE_MEDIA),
+                    new AudioPlaybackConfiguration(AudioAttributes.USAGE_NOTIFICATION));
+            controller.apply(DIRECT);
+            check(auth.mode()==AudioRouteAuthority.Mode.EXCLUSIVE && auth.phase()==AudioRouteAuthority.Phase.STABLE,
+                    "unrelated playback on the device does not own the app's direct output");
+            controller.apply(NATIVE);
+            var oldNative=make(auth);
+            call(hooks.interceptor(play,true),play,oldNative,new Object[0],()->{oldNative.play();return null;});
+            oldNative.pause();
+            controller.apply(DIRECT);
+            for(int i=0;i<9;i++)android.os.Handler.tickDelayed();
+            check(auth.mode()==AudioRouteAuthority.Mode.NATIVE && android.os.Handler.delayedCount()==1
+                    && controller.exclusiveStatus().message.contains("Apple Music"),
+                    "retry stays single and cannot promote a paused real owner");
+            oldNative.release(); // no hook, no playback change
+            android.os.Handler.tickDelayed();
+            check(auth.mode()==AudioRouteAuthority.Mode.EXCLUSIVE && android.os.Handler.delayedCount()==0,
+                    "missed release is recovered without an external event");
+            controller.apply(NATIVE);
+            app.routeManager.activeConfigs=List.of(new AudioPlaybackConfiguration(AudioAttributes.USAGE_NOTIFICATION));
+            controller.apply(MIXER);
+            check(auth.mode()==AudioRouteAuthority.Mode.SYSTEM_MIXER,"notification cannot strand mixer grant");
+            controller.apply(NATIVE);
+            app.routeManager.activeConfigs=List.of(new AudioPlaybackConfiguration(AudioAttributes.USAGE_MEDIA));
+            controller.apply(MIXER);
+            check(auth.phase()!=AudioRouteAuthority.Phase.STABLE && controller.bitPerfectStatus().message.contains("系统媒体"),
+                    "shared mixer reports actual media wait");
+            controller.apply(NATIVE);
+            check(android.os.Handler.delayedCount()==0,"reversing a pending request cancels the retry");
 
             // Pre-observer active playback cannot be inferred idle from an empty
             // local track list. Public playback state is additional evidence.

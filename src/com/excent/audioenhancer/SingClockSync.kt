@@ -85,6 +85,33 @@ object SingBadgeState {
         private set
 
     private var pendingCooldownCancel: AutoCloseable? = null
+    private val glowing = HashSet<Any>()
+
+    // The host's VISIBLE interval includes both start delays and the final
+    // fade. Its length also follows Android's animation duration scale.
+    fun nativeGlow(token: Any, visible: Boolean) {
+        synchronized(lock) {
+            if (visible) {
+                // Returning to a still-visible exit animation must reclaim
+                // the quality slot, even after hiding released the last token.
+                if (!glowing.add(token) || isSingBadgeAvoidanceActive) return
+                isSingBadgeAvoidanceActive = true
+                lastTransition = SingBadgeTransition.HOLD_HIDDEN
+                transitionSeq = transitionSeqCounter.incrementAndGet()
+            } else {
+                if (!glowing.remove(token) || glowing.isNotEmpty() || isSingEnabled || !isSingBadgeAvoidanceActive) return
+                cancelPendingCooldownLocked()
+                restoreAfterGlowLocked()
+            }
+        }
+        notifyListeners()
+    }
+
+    private fun restoreAfterGlowLocked() {
+        isSingBadgeAvoidanceActive = false
+        lastTransition = SingBadgeTransition.FADE_IN
+        transitionSeq = transitionSeqCounter.incrementAndGet()
+    }
 
     @Volatile
     private var customScheduler: ((Long, Runnable) -> AutoCloseable)? = null
@@ -129,7 +156,7 @@ object SingBadgeState {
     /**
      * Upstream Sing lifecycle transition:
      * - `enabled = true`: cancels any pending restore timer, suppresses quality badge with 250ms fade-out.
-     * - `enabled = false`: keeps badge suppressed for 3.5s while Apple Music shows "Sing Off",
+     * - `enabled = false`: yields until "Sing Off" disappears (3.5s fallback),
      *   then smoothly fades the badge back in over 300ms.
      */
     @JvmStatic
@@ -167,14 +194,13 @@ object SingBadgeState {
 
     /**
      * Mirrors upstream `SingXposedEntry.onPlaybackSeekOrSkip`:
-     * If Sing is OFF and we are waiting in the 3.5s post-disable cooldown, seeking or skipping
-     * immediately dismisses the hold-off and restores the quality badge right away.
+     * Seeking skips a fallback cooldown, never a visible native exit animation.
      */
     @JvmStatic
     fun onPlaybackSeekOrSkip() {
         val shouldNotify: Boolean
         synchronized(lock) {
-            if (isSingEnabled || !isSingBadgeAvoidanceActive) {
+            if (isSingEnabled || !isSingBadgeAvoidanceActive || glowing.isNotEmpty()) {
                 shouldNotify = false
             } else {
                 cancelPendingCooldownLocked()
@@ -197,6 +223,7 @@ object SingBadgeState {
         val shouldNotify: Boolean
         synchronized(lock) {
             cancelPendingCooldownLocked()
+            glowing.clear()
             val changed = isSingEnabled || isSingBadgeAvoidanceActive
             isSingEnabled = false
             isSingBadgeAvoidanceActive = false
@@ -239,22 +266,16 @@ object SingBadgeState {
     }
 
     private fun scheduleCooldownLocked() {
+        val seq = transitionSeq
         val task = Runnable {
-            val shouldNotify: Boolean
             synchronized(lock) {
-                if (isSingEnabled || !isSingBadgeAvoidanceActive) {
-                    shouldNotify = false
-                } else {
-                    pendingCooldownCancel = null
-                    isSingBadgeAvoidanceActive = false
-                    lastTransition = SingBadgeTransition.FADE_IN
-                    transitionSeq = transitionSeqCounter.incrementAndGet()
-                    shouldNotify = true
-                }
+                if (seq != transitionSeq || isSingEnabled || !isSingBadgeAvoidanceActive) return@Runnable
+                pendingCooldownCancel = null
+                // 3.5s is a fallback for hosts with no visible native badge.
+                if (glowing.isNotEmpty()) return@Runnable
+                restoreAfterGlowLocked()
             }
-            if (shouldNotify) {
-                notifyListeners()
-            }
+            notifyListeners()
         }
         val scheduler = customScheduler
         if (scheduler != null) {

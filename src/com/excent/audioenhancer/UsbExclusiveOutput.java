@@ -834,6 +834,84 @@ final class UsbExclusiveOutput implements UsbOutput {
         return sessions.containsKey(track) || systemTracks.containsKey(track);
     }
 
+    // Commands on a track born behind the central write gate. No samples,
+    // device handles or entitlement to a future generation are stored here.
+    static final class PendingTrack {
+        volatile boolean play;
+        private float gain = 1f;
+        private boolean attached;
+
+        synchronized boolean control(String method, PluginChain chain) {
+            if (attached) return false;
+            if (method.equals("setVolume") || method.equals("setStereoVolume")) {
+                float level = chain.getArg(0) instanceof Float left ? left : 0f;
+                if (method.equals("setStereoVolume"))
+                    level = Math.min(level, chain.getArg(1) instanceof Float right ? right : 0f);
+                gain = NeriSession.clampGain(level);
+                return false;
+            }
+            // The preceding play was held by the common gate. Do not pause
+            // or stop a platform stream that was never started.
+            play = false;
+            return true;
+        }
+    }
+
+    // Called only for an exact, newly created, never-admitted track on its
+    // first operation after commit. Setup itself never opens the DAC.
+    synchronized boolean attachPendingTrack(AudioTrack track, PendingTrack pending) {
+        if (!enabled || closed || hookFailed || draining || guarding || !controllerOwnsListener
+                || systemTracks.containsKey(track) || !devices.isUsbHostAvailable()) return false;
+        try {
+            // A fresh static track without any writes is STATE_NO_STATIC_DATA.
+            if (track.getState() != AudioTrack.STATE_INITIALIZED
+                    || track.getPlayState() != AudioTrack.PLAYSTATE_STOPPED
+                    || (Build.VERSION.SDK_INT >= 29 && track.isOffloadedPlayback())
+                    || systemRoute(rendererDolby.get())) return false;
+            VirtualSession session = sessions.get(track);
+            if (session == null) {
+                AudioFormat format = track.getFormat();
+                int frameBytes = VirtualSession.bytesPerFrame(format.getChannelCount(), format.getEncoding());
+                int size = Math.multiplyExact(track.getBufferSizeInFrames(), frameBytes);
+                if (size <= 0) return false;
+                session = createEligibleSession(track.getAudioAttributes(), format, AudioTrack.MODE_STREAM, false, size);
+            }
+            if (session == null || session.retired || session.stream != null || session.fallbackToAndroid
+                    || !AudioRouteAuthority.platformInitialized(track)) return false;
+            synchronized (pending) {
+                session.gain = pending.gain;
+                if (pending.play) session.playState = AudioTrack.PLAYSTATE_PLAYING;
+                sessions.put(track, session);
+                pending.attached = true;
+            }
+            return true;
+        } catch (RuntimeException | LinkageError unavailable) {
+            runtime.log("USB 交接音轨格式无法确认，等待播放器重建", unavailable);
+            return false;
+        }
+    }
+
+    // Only the central controller can prove the exact object has never had
+    // an admitted play/write and that future operations remain blocked.
+    synchronized void discardDormantTracks(java.util.List<AudioTrack> sealed) {
+        if (!controllerOwnsListener || enabled || closed || constructing != 0) return;
+        for (AudioTrack track : sealed) {
+            VirtualSession session = sessions.get(track);
+            if (session != null) synchronized (session) {
+                if (session.retired && session.stream == null && session.prefill == null)
+                    sessions.remove(track, session);
+            }
+            SystemTrack state = systemTracks.get(track);
+            if (state != null) synchronized (state) {
+                if (state.activity == 0 && state.writer == null && state.acceptedBytes == 0
+                        && !state.pendingPlay && state.generation == -1 && state.routeProof == null
+                        && state.clean() && !state.verifyDrain && !state.rebuilding)
+                    systemTracks.remove(track, state);
+            }
+        }
+        finishDrainIfIdle();
+    }
+
     // Reconcile a platform release whose observer did not run (e.g. an outer
     // hook executed the original directly). Native disposal still requires the
     // exact device receipt, and a system-track in-flight writer retains its guard.

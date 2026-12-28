@@ -443,6 +443,38 @@ public final class SingChecks {
         controls.clear(true);
         controls.release(quick);
         check(watched.isEmpty() && restarts[0] == 8, "plugin unload resumes a live page only once");
+
+        Object badge = new Object(), rebound = new Object();
+        int idle = pauses[0];
+        controls.singGlow(badge, true);
+        controls.singGlow(badge, true);
+        controls.timerStarted();
+        check(pauses[0] == idle + 2 && controls.getHeld(), "glow cancels the fade timer and any host rearm");
+        controls.press(slider);
+        controls.clearExtras();
+        check(watched.equals(Set.of(badge)) && restarts[0] == 8, "glow survives slider release and extras off");
+        controls.singGlow(rebound, true);
+        controls.singGlow(badge, false);
+        check(watched.equals(Set.of(rebound)), "old badge cannot release the next glow");
+        controls.qualityMenu(quick);
+        controls.singGlow(rebound, false);
+        check(watched.equals(Set.of(quick)) && restarts[0] == 8, "glow ends under open menu");
+        controls.release(quick);
+        check(watched.isEmpty() && restarts[0] == 9, "final hold restarts the normal host timer");
+        controls.singGlow(badge, true);
+        controls.clear(false);
+        controls.singGlow(badge, false);
+        check(watched.isEmpty() && restarts[0] == 9, "leaving page during glow never rearms controls");
+
+        check(SingSlotContent.resolve(true, true, true) == SingSlotContent.GLOW &&
+                SingSlotContent.resolve(true, true, false) == SingSlotContent.GLOW, "both host animations have priority");
+        check(SingSlotContent.resolve(true, false, true) == SingSlotContent.DIM, "only enabled Sing keeps a dim indicator");
+        check(SingSlotContent.resolve(true, false, false) == SingSlotContent.EMPTY &&
+                SingSlotContent.resolve(false, true, true) == SingSlotContent.EMPTY, "no indicator on hidden tablet or mic off");
+        var motion = new SingBadgeMotion();
+        check(!motion.active(800, 100, true) && motion.active(1024, 180, true), "icon starts with advancing separation");
+        check(!motion.active(1024, 600, true) && !motion.active(1300, 700, false), "pause and disabled animations stay still");
+        check(motion.active(1500, 710, true) && !motion.active(0, 730, true), "icon resumes and resets on a new counter");
     }
 
     private static void testSliderTouchOwnership() {
@@ -1783,6 +1815,43 @@ public final class SingChecks {
                 "re-enabling cancels pending 3.5s cooldown timer");
             check(SingBadgeState.INSTANCE.getLastTransition() == SingBadgeTransition.FADE_OUT,
                 "re-enabling emits FADE_OUT");
+
+            Object glow = new Object();
+            SingBadgeState.INSTANCE.nativeGlow(glow, true);
+            SingBadgeState.onSingModeChanged(false);
+            Runnable stale = scheduledTask[0];
+            SingBadgeState.onPlaybackSeekOrSkip();
+            check(SingBadgeState.INSTANCE.isSingBadgeAvoidanceActive(), "seeking cannot overlay a visible native exit");
+            stale.run();
+            check(SingBadgeState.INSTANCE.isSingBadgeAvoidanceActive(), "native exit longer than 3.5s keeps the quality slot clear");
+            SingBadgeState.INSTANCE.nativeGlow(glow, false);
+            check(!SingBadgeState.INSTANCE.isSingBadgeAvoidanceActive(), "native exit returns the slot on actual end");
+            // A hidden window drops the slot token. The same view can be
+            // shown again before the native exit animation has completed.
+            SingBadgeState.INSTANCE.nativeGlow(glow, true);
+            long restoredSeq = SingBadgeState.INSTANCE.getTransitionSeq();
+            check(!SingBadgeState.INSTANCE.isSingEnabled() && SingBadgeState.INSTANCE.isSingBadgeAvoidanceActive()
+                    && SingBadgeState.INSTANCE.getLastTransition() == SingBadgeTransition.HOLD_HIDDEN,
+                    "return during exit reclaims the quality slot without enabling Sing");
+            Object otherGlow = new Object();
+            SingBadgeState.INSTANCE.nativeGlow(glow, true);
+            SingBadgeState.INSTANCE.nativeGlow(otherGlow, true);
+            SingBadgeState.INSTANCE.nativeGlow(glow, false);
+            check(SingBadgeState.INSTANCE.isSingBadgeAvoidanceActive()
+                    && SingBadgeState.INSTANCE.getTransitionSeq() == restoredSeq,
+                    "duplicate callbacks and another window keep the returned glow stable");
+            SingBadgeState.INSTANCE.nativeGlow(otherGlow, false);
+            check(!SingBadgeState.INSTANCE.isSingBadgeAvoidanceActive()
+                    && SingBadgeState.INSTANCE.getLastTransition() == SingBadgeTransition.FADE_IN,
+                    "last visible exit releases the slot after return");
+            SingBadgeState.onSingModeChanged(true);
+            SingBadgeState.onSingModeChanged(false);
+            stale.run();
+            check(SingBadgeState.INSTANCE.isSingBadgeAvoidanceActive(), "earlier cooldown cannot end a newer exit");
+            SingBadgeState.INSTANCE.nativeGlow(glow, true);
+            SingBadgeState.INSTANCE.nativeGlow(glow, false);
+            check(!SingBadgeState.INSTANCE.isSingBadgeAvoidanceActive() && scheduledTask[0] == null,
+                    "short or disabled animation ends without a blank 3.5s wait");
         } finally {
             SingBadgeState.setTimerSchedulerForTests(null);
             SingBadgeState.resetImmediate();

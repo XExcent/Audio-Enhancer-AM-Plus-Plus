@@ -53,7 +53,7 @@ def verify_apk_contract(apk_path: Path, aapt2_path: Path, build=1626):
         "layout/dialog_quality_disclosure",
     ]
     if build == 1631:
-        required_resources += ["id/controls", "id/karaoke_badge"]
+        required_resources += ["id/controls", "id/karaoke_badge", "id/karaoke_badge_text", "string/karaoke_badge_on"]
     res_dump = subprocess.check_output([str(aapt2_path), "dump", "resources", str(apk_path)], text=True, encoding="utf8", errors="replace")
     missing_res = [r for r in required_resources if f" {r}\n" not in res_dump and f" {r}\r\n" not in res_dump]
     if missing_res:
@@ -370,7 +370,13 @@ def verify_1635_sing_tablet_badge(apk_path: Path, aapt2_path: Path):
     if not any(e[1:] == ["include", resources["id/seek_bar_controls"], resources["layout/player_progress_seek_bar"]]
                for e in xml("constraint_player_media_controls")):
         raise AssertionError("1635 media controls missing the included progress layout")
-    find(xml("player_progress_seek_bar"), "com.apple.android.music.common.views.FullWidthAlphaGradientFlexboxLayout", "id/karaoke_badge")
+    progress = xml("player_progress_seek_bar")
+    karaoke = find(progress, "com.apple.android.music.common.views.FullWidthAlphaGradientFlexboxLayout", "id/karaoke_badge")
+    if progress[karaoke + 1][2] != resources["id/karaoke_badge_text"] or "string/karaoke_badge_on" not in resources:
+        raise AssertionError("1635 missing Sing badge label or localised on text")
+    for res in ("id/audio_badge_with_text", "id/audio_badge_no_text"):
+        if not any(e[2] == resources[res] and e[0] == progress[karaoke][0] for e in progress):
+            raise AssertionError(f"1635 Sing and {res} no longer occupy the same level")
     print("    1635 Sing renderer, tablet badge DEX and layout contract verified.")
 
 

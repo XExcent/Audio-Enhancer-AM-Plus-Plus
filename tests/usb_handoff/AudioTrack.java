@@ -18,6 +18,8 @@ public class AudioTrack {
     public int getState() { return state; }
     public AudioAttributes getAudioAttributes(){return new AudioAttributes();}
     public AudioFormat getFormat(){return new AudioFormat();}
+    public boolean offloaded;
+    public boolean isOffloadedPlayback(){return offloaded;}
     public int getBufferSizeInFrames(){return 2048;}
     public void pause(){playState=2;}
     public void stop(){playState=1;}

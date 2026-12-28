@@ -21,7 +21,20 @@ internal class LyricsInteractions<T : Any>(
     private var menu: T? = null
     private var slider: T? = null
     private var quality: T? = null
-    val held: Boolean get() = menu != null || slider != null || quality != null
+    private var glow: T? = null
+    val held: Boolean get() = menu != null || slider != null || quality != null || glow != null
+
+    fun singGlow(badge: T, visible: Boolean) {
+        if (!visible) {
+            if (glow === badge) release(badge)
+            return
+        }
+        if (glow === badge) return
+        glow?.let(unwatch)
+        glow = badge
+        watch(badge)
+        pause()
+    }
 
     // One token for the entire overlay, not its transient rows or child panels.
     fun qualityMenu(overlay: T) {
@@ -58,7 +71,8 @@ internal class LyricsInteractions<T : Any>(
     }
 
     fun release(view: T) {
-        if (view !== slider && view !== menu && view !== quality) return
+        if (view !== slider && view !== menu && view !== quality && view !== glow) return
+        if (view === glow) glow = null
         if (view === quality) quality = null
         if (view === slider) slider = null
         if (view === menu) menu = null
@@ -71,6 +85,8 @@ internal class LyricsInteractions<T : Any>(
         menu?.let(unwatch)
         slider?.let(unwatch)
         quality?.let(unwatch)
+        glow?.let(unwatch)
+        glow = null
         quality = null
         menu = null
         slider = null
@@ -211,6 +227,14 @@ internal class LyricsControls private constructor(
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> interactions.release(view)
             }
         }
+    }
+
+    fun singGlow(badge: View, visible: Boolean) {
+        if (closed) return
+        runCatching {
+            if (!visible || (badge.isShown && belongsToLyrics(badge) && current.get()?.let(::active) == true))
+                interactions.singGlow(badge, visible)
+        }.onFailure { runtime.log("唱歌标识无法更新播放控件计时", it) }
     }
 
     fun holdQualityMenu(anchor: View, overlay: View) {

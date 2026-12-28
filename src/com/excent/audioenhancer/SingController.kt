@@ -101,6 +101,11 @@ internal class SingController(
     private val shutdown = AtomicBoolean(false)
 
     private var pipelineHooks: SingPipelineHooks? = null
+
+    fun setLyricsTimer(timer: LyricsControls) {
+        pipelineHooks?.lyricsTimer = timer
+    }
+
     private var selectionListener: PluginRegistration? = null
     private var currentBackend: InferenceBackend? = null
 
