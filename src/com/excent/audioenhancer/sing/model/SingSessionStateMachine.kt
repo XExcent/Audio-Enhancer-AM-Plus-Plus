@@ -1,0 +1,113 @@
+package com.excent.audioenhancer.sing.model
+
+/** Serialized by SingController. Immutable snapshots also serve lock-free UI reads. */
+class SingSessionStateMachine {
+    private data class Session(val enabled: Boolean = false, val closed: Boolean = false,
+                               val active: Boolean = false, val transitioning: Boolean = false)
+    private data class Runtime(val ready: Boolean = false, val checking: Boolean = true)
+    private data class Backend(val loading: Boolean = false, val deferred: Boolean = false,
+                               val checks: Int = 0, val token: Long = 0)
+    private data class Track(val dolby: Boolean = false, val guarded: Boolean = false,
+                             val switching: Boolean = false)
+    @Volatile private var session = Session()
+    @Volatile private var runtime = Runtime()
+    @Volatile private var backend = Backend()
+    @Volatile private var track = Track()
+    @Volatile var lastMessage = ""
+    @Volatile var lastError = ""
+
+    val moduleEnabled get() = session.enabled
+    val closed get() = session.closed
+    val runtimeReady get() = runtime.ready
+    val runtimeChecking get() = runtime.checking
+    val currentTrackIsDolby get() = track.dolby
+    val backendDeferred get() = backend.deferred
+    var separationActive: Boolean
+        get() = session.active
+        set(value) { session = session.copy(active = value) }
+    var transitioning: Boolean
+        get() = session.transitioning
+        set(value) { session = session.copy(transitioning = value) }
+    var switchingForSing: Boolean
+        get() = track.switching
+        set(value) { track = track.copy(switching = value) }
+    var dolbyOverrideActive: Boolean
+        get() = track.guarded
+        set(value) { track = track.copy(guarded = value) }
+    var engineLoading: Boolean
+        get() = backend.loading
+        set(value) { backend = backend.copy(loading = value) }
+
+    fun enable() { if (!closed) session = session.copy(enabled = true) }
+    fun runtimeChecked(ready: Boolean) { runtime = Runtime(ready, false) }
+    fun close() {
+        session = Session(closed = true, active = separationActive, transitioning = transitioning)
+        cancelBackend()
+    }
+
+    fun mayStart(): Boolean {
+        if (!transitioning && runtimeReady) return true
+        lastError = if (transitioning) "歌曲过渡中，暂时无法开启人声分离" else "请在「人声分离」中安装运行库"
+        return false
+    }
+
+    fun backendAvailable(missing: String): Boolean {
+        if (!engineLoading && missing.isBlank()) return true
+        lastError = if (engineLoading) "正在加载模型" else "请先安装 $missing"
+        return false
+    }
+
+    fun acceptStereo(hasSelection: Boolean, accepted: Boolean, applied: Boolean,
+                     guarded: Boolean, reason: String?): Boolean {
+        if (!hasSelection && currentTrackIsDolby) {
+            lastError = "当前正在播放杜比全景声且无法切换至立体声，已中止人声分离"
+            return false
+        }
+        if (hasSelection) {
+            dolbyOverrideActive = accepted && guarded
+            if (!accepted) {
+                lastError = reason ?: "无法从杜比全景声切换至立体声，已中止人声分离"
+                return false
+            }
+        }
+        lastMessage = if (applied) reason ?: "已从杜比全景声切换至立体声音轨" else "已开启人声分离"
+        lastError = ""
+        return true
+    }
+
+    fun restored(guarded: Boolean, applied: Boolean, message: String?, reason: String) {
+        dolbyOverrideActive = guarded
+        lastMessage = if (applied && !message.isNullOrBlank()) message else reason
+    }
+
+    fun reportSuccess(message: String) {
+        lastMessage = message
+        lastError = ""
+    }
+
+    enum class Playback { NONE, PUBLISH, STOP, REQUIRE_STEREO }
+    fun playback(dolby: Boolean, guarded: Boolean, switching: Boolean): Playback {
+        val prior = track
+        track = prior.copy(dolby = dolby, guarded = guarded)
+        if (!transitioning && separationActive && dolby && !switching && !prior.switching)
+            return if (prior.guarded && !guarded) Playback.STOP else Playback.REQUIRE_STEREO
+        return if (prior.dolby != dolby) Playback.PUBLISH else Playback.NONE
+    }
+
+    enum class Load { DEFER, POLL, START }
+    fun requestBackend(busy: Boolean): Load {
+        if (closed || !runtimeReady) return Load.DEFER
+        if (separationActive || busy) {
+            val checks = if (!backendDeferred || separationActive) 0 else backend.checks
+            backend = backend.copy(deferred = true, checks = if (separationActive) 0 else checks + 1)
+            // A paused deck may never drain. Retry on mic-on after 15 seconds.
+            return if (!separationActive && checks < 30) Load.POLL else Load.DEFER
+        }
+        backend = backend.copy(deferred = false, token = generation + 1)
+        return Load.START
+    }
+
+    val generation get() = backend.token
+    fun current(token: Long) = !closed && token == generation
+    fun cancelBackend() { backend = Backend(token = generation + 1) }
+}

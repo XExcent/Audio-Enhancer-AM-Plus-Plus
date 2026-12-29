@@ -31,7 +31,7 @@ public final class UsbRouteAuthorityChecks {
         check(ready.getAsBoolean(),label);
     }
     private record Registration(Executable method,Object hook,int priority){}
-    private static final class Hooks {
+    static final class Hooks {
         final List<Registration> live=new CopyOnWriteArrayList<>();
         boolean scopeActive=true, scopeClosed;
         boolean failOneHotClose;

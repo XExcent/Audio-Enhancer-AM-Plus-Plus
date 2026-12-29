@@ -276,10 +276,10 @@ public final class UsbAttachmentReceiptChecks {
         manager.outputs=new AudioDeviceInfo[]{new AudioDeviceInfo(11,104)};manager.level=15;
         var replug=c.openStream(44100,2,2,UsbExclusiveConfig.defaults());
         check(replug!=null&&prepareOnLane(c,replug)&&replug.volume.muted&&replug.volumeState!=afterPermission.volumeState
-                        &&manager.level==15&&(boolean)field(c,"explicitUsbMuteIntent"),
+                        &&manager.level==15&&c.explicitUsbMuteIntent(),
                 "new attachment same reused ID/path preserves actual explicit mute but no old gain");
         replug.playing=true;c.setVolume(replug.volume,4);await(()->replug.volume.value==4);
-        check(!(boolean)field(c,"explicitUsbMuteIntent"),"current exact explicit positive gain clears cross-attach mute preference");
+        check(!c.explicitUsbMuteIntent(),"current exact explicit positive gain clears cross-attach mute preference");
         c.releaseStream(replug,false);lane.submit(()->{}).get(2,TimeUnit.SECONDS);
         c.acceptStreams(false);lane.submit(()->{}).get(2,TimeUnit.SECONDS);c.acceptStreams(true);
         manager.level=15;
@@ -288,7 +288,7 @@ public final class UsbAttachmentReceiptChecks {
         check(fresh.volume.value==1&&manager.level==1,
                 "new lease after explicit unmute starts first nonzero not old gain: actual="
                         +fresh.volume.value+"/"+fresh.volume.max+" media="+manager.level+" following="+fresh.volume.following
-                        +" verified="+fresh.volume.verified+" preference="+field(c,"explicitUsbMuteIntent"));
+                        +" verified="+fresh.volume.verified+" preference="+c.explicitUsbMuteIntent());
         c.releaseStream(fresh,false);lane.submit(()->{}).get(2,TimeUnit.SECONDS);
         c.acceptStreams(false);lane.submit(()->{}).get(2,TimeUnit.SECONDS);c.acceptStreams(true);
         manager.level=15;
@@ -410,13 +410,13 @@ public final class UsbAttachmentReceiptChecks {
             await(()->s.started);
             INSTANCE.confirmTail();check(s.head()>0&&s.transferred,"synthetic confirmed transfer");
             c.setVolume(s.volume,0);await(()->s.volume.muted);
-            check(!s.hardwareVolumeActive&&s.hardwareDirty&&s.started&&(boolean)field(c,"explicitUsbMuteIntent"),
+            check(!s.hardwareVolumeActive&&s.gain.dirty()&&s.started&&c.explicitUsbMuteIntent(),
                     "mute retains dirty control and active native transport, records user intent");
             int pauses=INSTANCE.pauses;
             manager.level=1;
             deliverVolumeBroadcast(app,volumeChanged(0,1));
             await(()->s.volume!=null&&s.volume.value==1&&s.hardwareVolumeActive&&s.started);
-            check(INSTANCE.pauses>pauses&&!s.failed&&c.owner()==s&&!(boolean)field(c,"explicitUsbMuteIntent"),
+            check(INSTANCE.pauses>pauses&&!s.failed&&c.owner()==s&&!c.explicitUsbMuteIntent(),
                     "validated raw zero-to-one step survives intentional native pause and clears mute");
         } finally {c.close();lane.awaitTermination(5,TimeUnit.SECONDS);INSTANCE.hardwareSupported=false;}
     }
@@ -437,7 +437,7 @@ public final class UsbAttachmentReceiptChecks {
                     check(s.volume.value==1&&s.volume.max==100&&INSTANCE.level<=.0001f,
                             "confirmed 0/1 route starts independent first of 100 not unity");
                 } else {
-                    check(s.volume.muted&&INSTANCE.level==0f&&!(boolean)field(c,"explicitUsbMuteIntent"),
+                    check(s.volume.muted&&INSTANCE.level==0f&&!c.explicitUsbMuteIntent(),
                             "unknown/unreadable route starts zero without inventing explicit mute intent");
                     s.playing=true;
                     if(mode==0) {
@@ -454,10 +454,10 @@ public final class UsbAttachmentReceiptChecks {
                                 "unknown→unknown observed route transition rejects old positive gesture");
                     }
                     c.setVolume(s.volume,0);
-                    await(()-> {try{return (boolean)field(c,"explicitUsbMuteIntent");}catch(Exception e){return false;}});
+                    await(c::explicitUsbMuteIntent);
                     check(s.volume.muted,"no-op explicit current mute is persistent");
                     c.setVolume(s.volume,10);await(()->s.volume.value==10);
-                    check(!(boolean)field(c,"explicitUsbMuteIntent")&&manager.streamWrites==0,
+                    check(!c.explicitUsbMuteIntent()&&manager.streamWrites==0,
                             "explicit local unlock clears preference without system write");
                 }
             } finally {c.close();lane.awaitTermination(5,TimeUnit.SECONDS);}
@@ -469,6 +469,198 @@ public final class UsbAttachmentReceiptChecks {
         hint.invoke(c);
         // Existing mailbox runs at 12 ms; a later lane marker observes its completion.
         lane.schedule(()->{},40,TimeUnit.MILLISECONDS).get(2,TimeUnit.SECONDS);
+    }
+
+    private static void dacVolumeMemory() throws Exception {
+        Build.VERSION.SDK_INT = 33;
+        var dir = java.nio.file.Files.createTempDirectory("ae-hotplug-volume");
+        var store = new com.excent.audioenhancer.usb.UsbDacVolumeStore(dir.toFile());
+        var settings = Settings.defaults().withSwitch(Settings.Feature.USB, true)
+                .withSwitch(Settings.Feature.USB_EXCLUSIVE, true);
+        java.nio.file.Files.write(dir.resolve("modules-v2"), settings.encode());
+        Application app = new Application();
+        var manager = new AudioManager();
+        app.routeManager = manager;
+        var a = new UsbDevice(0x1234, 0x5678, "A001", "Mock DAC");
+        var b = new UsbDevice(0x1234, 0x5678, "B002", "Mock DAC");
+        var denied = new UsbDevice(0x1234, 0x5678, "B002", "Mock DAC") {
+            @Override public String getSerialNumber() { throw new SecurityException(); }
+        };
+        check(com.excent.audioenhancer.usb.UsbDacVolumeCoordinator.identify(denied) == null,
+                "denied serial query must not inherit a serial-less DAC record");
+        app.usb.replacement = a;
+        manager.outputs = new AudioDeviceInfo[]{new AudioDeviceInfo(11, 101)};
+        var hooks = new UsbRouteAuthorityChecks.Hooks();
+        PluginContext runtime = (PluginContext) Proxy.newProxyInstance(PluginContext.class.getClassLoader(),
+                new Class<?>[]{PluginContext.class}, (o, method, args) -> switch (method.getName()) {
+                    case "getApplication" -> app;
+                    case "getHooks" -> hooks.api;
+                    case "getHostPackageName" -> "com.apple.android.music";
+                    case "getHostVersionCode" -> 1631L;
+                    case "getHostVersionName" -> "7.1";
+                    case "getDataDirectory", "getCacheDirectory" -> dir.toFile();
+                    case "getHostClassLoader" -> UsbAttachmentReceiptChecks.class.getClassLoader();
+                    default -> null;
+                });
+        var plugin = new QualityPlugin();
+        android.os.Handler.deferPosts = true;
+        try {
+            plugin.onLoad(runtime);
+            plugin.onStart();
+            var output = (AudioOutputController) field(plugin, "usb");
+            var c = (UsbAudioDeviceController) field(output, "physical");
+            var lane = (ScheduledThreadPoolExecutor) field(c, "lane");
+            var defaults = plugin.usbExclusiveConfig();
+            check(defaults.rememberDacVolume && defaults.capRememberedDacVolume, "safe memory defaults");
+
+            class Hotplug {
+                int port = 101;
+                void unplug() throws Exception {
+                    app.usb.enumerated = false;
+                    manager.outputs = new AudioDeviceInfo[0];
+                    invoke(c, "handleRawDetach", new Class<?>[]{UsbDevice.class}, app.usb.replacement);
+                    check(c.reconcilePorts(c.routeGeneration(), manager.outputs), "old port disappeared");
+                    lane.submit(() -> {}).get(3, TimeUnit.SECONDS);
+                    await(() -> INSTANCE.handle == 0);
+                }
+                UsbAudioDeviceController.ActiveStream connect(UsbDevice dac, boolean delayed) throws Exception {
+                    if (!app.usb.enumerated) {
+                        app.usb.replacement = dac;
+                        app.usb.enumerated = true;
+                        invoke(c, "handleRawAttach", new Class<?>[]{UsbDevice.class}, dac);
+                        manager.outputs = new AudioDeviceInfo[]{new AudioDeviceInfo(11, ++port)};
+                    }
+                    manager.level = 15;
+                    manager.readVolumeError = delayed;
+                    // Simulate an open carrying the config snapshot taken before a live toggle.
+                    var s = c.openStream(44100, 2, 2, defaults);
+                    check(s != null && prepareOnLane(c, s), "verified hotplug " + dac.getSerialNumber());
+                    s.playing = true;
+                    if (delayed) {
+                        check(s.volume.muted && INSTANCE.level == 0f && manager.level == 15, "deferred proof silent");
+                        manager.readVolumeError = false;
+                        pollVolume(c, lane);
+                    }
+                    check(s.volume.verified && s.volume.max == 15 && manager.level == s.volume.value,
+                            "verified Android volume synchronized on " + dac.getSerialNumber());
+                    return s;
+                }
+                void play(UsbAudioDeviceController.ActiveStream s) throws Exception {
+                    s.allowWrites();
+                    var pcm = java.nio.ByteBuffer.allocateDirect(16384);
+                    check(s.write(pcm, pcm.remaining(), false) > 0, "queued synthetic PCM");
+                    await(() -> s.started);
+                }
+                void saved(String serial, int level) {
+                    var saved = store.load().get("sn:1234:5678:" + serial);
+                    check(saved != null && saved.value() == level && saved.max() == 15 && saved.muted() == (level == 0),
+                            "persisted " + serial + " at " + level + "/15");
+                }
+            }
+            var hot = new Hotplug();
+            var first = hot.connect(a, false);
+            check(first.volume.value == 1 && store.count() == 0, "unseen A starts at one without saving");
+            plugin.setUsbExclusiveVolume(first.volume, 12);
+            await(() -> first.volume.value == 12);
+            hot.saved("A001", 12);
+            var stale = first.volume;
+            hot.play(first);
+            INSTANCE.holdDrain = true;
+            int drains = INSTANCE.drains;
+            c.releaseStream(first, true);
+            await(() -> INSTANCE.drains > drains);
+            plugin.setUsbExclusiveVolume(stale, 3);
+            await(() -> first.volume.value == 3);
+            hot.saved("A001", 12);
+            hot.unplug();
+            INSTANCE.holdDrain = false;
+
+            var second = hot.connect(b, false);
+            plugin.setUsbExclusiveVolume(stale, 15);
+            pollVolume(c, lane);
+            check(second.volume.value == 1 && store.count() == 1, "same USB ID, path and PID, distinct serial B");
+            hot.play(second);
+            INSTANCE.confirmTail();
+            check(second.head() > 0 && second.transferred, "B has transferred PCM");
+            manager.level = 0;
+            deliverVolumeBroadcast(app, volumeChanged(1, 0));
+            await(() -> second.volume.muted);
+            hot.saved("B002", 0);
+            manager.level = 1;
+            deliverVolumeBroadcast(app, volumeChanged(0, 1));
+            await(() -> second.volume.value == 1);
+            hot.saved("B002", 1);
+            plugin.setUsbExclusiveVolume(second.volume, 6);
+            await(() -> second.volume.value == 6);
+            manager.level = 4;
+            deliverVolumeBroadcast(app, volumeChanged(5, 4)); // wrong baseline
+            await(() -> second.volume.value == 4);
+            hot.saved("B002", 6);
+            manager.level = 3;
+            deliverVolumeBroadcast(app, volumeChanged(4, 3));
+            await(() -> second.volume.value == 3);
+            hot.saved("B002", 3);
+            app.usb.authorized = false;
+            c.snapshot();
+            lane.submit(() -> {}).get(3, TimeUnit.SECONDS);
+            hot.saved("B002", 3);
+            hot.unplug();
+            app.usb.authorized = true;
+
+            var capped = hot.connect(a, true);
+            check(capped.volume.value == 9, "deferred route restores 60% with a writable system proof");
+            hot.saved("A001", 12);
+            plugin.updateUsbExclusiveConfig(defaults.withRememberDacVolume(false));
+            plugin.setUsbExclusiveVolume(capped.volume, 7);
+            await(() -> capped.volume.value == 7);
+            hot.saved("A001", 12);
+            hot.unplug();
+            check(hot.connect(a, false).volume.value == 1, "live disabled policy skips restore");
+            hot.unplug();
+            plugin.updateUsbExclusiveConfig(defaults.withCapRememberedDacVolume(false));
+            var restored = hot.connect(a, false);
+            check(restored.volume.value == 12 && plugin.rememberedDacVolumeCount() == 2,
+                    "uncapped restore reads original A level");
+            hot.saved("A001", 12);
+            var gate = new java.util.concurrent.CountDownLatch(1);
+            lane.execute(() -> {
+                try { gate.await(3, TimeUnit.SECONDS); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            });
+            try {
+                plugin.setUsbExclusiveVolume(restored.volume, 8);
+                plugin.clearRememberedDacVolumes();
+                check(plugin.rememberedDacVolumeCount() == 0 && !java.nio.file.Files.exists(dir.resolve(
+                        com.excent.audioenhancer.usb.UsbDacVolumeStore.FILENAME)), "clear removes cache and disk");
+            } finally { gate.countDown(); }
+            await(() -> restored.volume.value == 8);
+            check(store.count() == 0 && plugin.rememberedDacVolumeCount() == 0, "queued pre-clear drag cannot repopulate");
+            hot.unplug();
+            var cleared = hot.connect(a, false);
+            check(cleared.volume.value == 1 && store.count() == 0, "cleared A starts as unseen");
+            var unchanged = cleared.volume;
+            plugin.setUsbExclusiveVolume(unchanged, 1);
+            await(() -> cleared.volume != unchanged);
+            hot.saved("A001", 1);
+            plugin.clearRememberedDacVolumes();
+            hot.play(cleared);
+            INSTANCE.holdDrain = true;
+            int before = INSTANCE.drains;
+            c.releaseStream(cleared, true);
+            await(() -> INSTANCE.drains > before);
+            plugin.setUsbExclusiveVolume(cleared.volume, 0);
+            await(() -> plugin.rememberedDacVolumeCount() == 1);
+            hot.saved("A001", 0);
+            hot.unplug();
+        } finally {
+            INSTANCE.holdDrain = false;
+            plugin.onStop();
+            android.os.Handler.drainPosted();
+            android.os.Handler.deferPosts = false;
+            store.clear();
+            java.nio.file.Files.deleteIfExists(dir.resolve(UsbExclusiveConfig.FILENAME));
+            java.nio.file.Files.deleteIfExists(dir.resolve("modules-v2"));
+            java.nio.file.Files.deleteIfExists(dir);
+        }
     }
 
     private static void deferredFirstProof() throws Exception {
@@ -487,12 +679,12 @@ public final class UsbAttachmentReceiptChecks {
             try {
                 var s=c.openStream(44100,2,2,UsbExclusiveConfig.defaults());
                 check(s!=null&&prepareOnLane(c,s)&&s.volume.muted&&INSTANCE.level==0f
-                        &&manager.streamWrites==0&&!(boolean)field(c,"explicitUsbMuteIntent"),
+                        &&manager.streamWrites==0&&!c.explicitUsbMuteIntent(),
                         "initial unknown/read failure or actual mute zero without persisted user inference");
                 s.playing=true;
                 if(mode==4) {
                     c.setVolume(s.volume,0);
-                    await(()-> {try{return (boolean)field(c,"explicitUsbMuteIntent");}catch(Exception e){return false;}});
+                    await(c::explicitUsbMuteIntent);
                 } else if(mode==5) {
                     c.setVolume(s.volume,10);await(()->s.volume.value==10);
                     check(manager.streamWrites==0,"explicit unknown-route slider remains independent");
@@ -554,7 +746,7 @@ public final class UsbAttachmentReceiptChecks {
             check(c.mediaVolumeEpoch()==epoch,"no observed epoch change");
             resume.countDown();
             lane.submit(()->{}).get(2,TimeUnit.SECONDS);
-            await(()-> {try{return (boolean)field(c,"explicitUsbMuteIntent");}catch(Exception e){return false;}});
+            await(c::explicitUsbMuteIntent);
             check(s.volume.muted&&INSTANCE.level==0f&&manager.level==13&&manager.streamWrites==0,
                     "current explicit zero wins over first proof and commits real preference without write");
             pollVolume(c,lane);pollVolume(c,lane);
@@ -589,7 +781,7 @@ public final class UsbAttachmentReceiptChecks {
                 deliverVolumeBroadcast(app,volumeChanged(13,0));
                 await(()-> {try{return manager.reads>reads && !(boolean)field(tail.volumeState,"pendingFirstProof");}
                             catch(Exception e){return false;}});
-                check(tail.volume.muted&&INSTANCE.level==0f&&!(boolean)field(c,"explicitUsbMuteIntent"),
+                check(tail.volume.muted&&INSTANCE.level==0f&&!c.explicitUsbMuteIntent(),
                         "tail actual system mute observed while gain already zero, no explicit persistence");
                 INSTANCE.confirmTail();
             } finally {INSTANCE.holdDrain=false;}
@@ -635,7 +827,7 @@ public final class UsbAttachmentReceiptChecks {
                 check(mode==0 ? tail.volume.muted&&INSTANCE.level==0f
                         : !tail.volume.muted&&INSTANCE.level>0f&&INSTANCE.level<=((float)desired/15)*((float)desired/15)+1e-6f,
                         "actual tail gain applied");
-                check((boolean)field(c,"explicitUsbMuteIntent")== (mode==0)
+                check(c.explicitUsbMuteIntent()== (mode==0)
                                 &&manager.level==(mode==2?2:6)&&manager.streamWrites==writes,
                         "successful exact tail reduction does not write system stream or infer explicit mute");
                 INSTANCE.confirmTail();
@@ -892,6 +1084,7 @@ public final class UsbAttachmentReceiptChecks {
         hardwareStepPause();
         unknownAndCoarseVolume();
         deferredFirstProof();
+        dacVolumeMemory();
         pendingTailActualMute();
         pendingFirstProofExplicitMuteRace();
         for(int mode=0;mode<3;mode++) tailAttenuationNextSameLease(mode);

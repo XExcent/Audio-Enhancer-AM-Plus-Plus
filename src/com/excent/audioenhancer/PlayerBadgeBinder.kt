@@ -15,6 +15,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.excent.audioenhancer.ui.chrome.PlayerChromeArbitrator
 import dev.amenhancer.plugin.api.PluginContext
 import dev.amenhancer.plugin.api.PluginObservation
 import dev.amenhancer.plugin.api.PluginObserver
@@ -52,26 +53,13 @@ internal object PlayerBadgePolicy {
         singActive: Boolean,
         externalDolbyOverride: Boolean,
     ): PlayerBadgeVisualMode {
-        if (singActive) return PlayerBadgeVisualMode.SING_AVOIDANCE
-        if (externalDolbyOverride && format.active && format.tier == MenuQualityTier.ATMOS) {
-            return PlayerBadgeVisualMode.EXTENDED_DOLBY
-        }
-        if (!config.extendedBadgesEnabled) return PlayerBadgeVisualMode.NATIVE_UNMODIFIED
-        if (!format.active) return PlayerBadgeVisualMode.NATIVE_UNMODIFIED
-        return when (format.tier) {
-            MenuQualityTier.LOSSLESS -> PlayerBadgeVisualMode.PRESERVE_LOSSLESS
-            MenuQualityTier.HI_RES -> PlayerBadgeVisualMode.PRESERVE_HI_RES
-            MenuQualityTier.ATMOS -> PlayerBadgeVisualMode.EXTENDED_DOLBY
-            MenuQualityTier.HIGH -> PlayerBadgeVisualMode.EXTENDED_HIGH_QUALITY
-            MenuQualityTier.EFFICIENT -> PlayerBadgeVisualMode.EXTENDED_STANDARD
-            MenuQualityTier.NONE, MenuQualityTier.OTHER -> PlayerBadgeVisualMode.NATIVE_UNMODIFIED
-        }
+        val tier = PlayerChromeArbitrator.QualityTier.valueOf(format.tier.name)
+        val decided = PlayerChromeArbitrator.resolveQualityBadgeMode(
+            config.extendedBadgesEnabled, format.active, tier, singActive, externalDolbyOverride,
+        )
+        return PlayerBadgeVisualMode.valueOf(decided.name)
     }
 
-    /**
-     * Falls back to Apple Music's live Y0 state model when ExoPlayer format callbacks arrive late
-     * (e.g., when a feature toggle changes mid-song or periodUid is omitted).
-     */
     fun resolveEffectiveFormat(
         snapshotFormat: MenuRenderedFormat,
         nativeVariant: Int,
@@ -81,31 +69,14 @@ internal object PlayerBadgePolicy {
         y0HasActiveTrack: Boolean,
     ): MenuRenderedFormat {
         if (snapshotFormat.active) return snapshotFormat
-        val cleanCodec = y0Codec?.takeIf { it.isNotBlank() } ?: ""
-        val tier = when (nativeVariant) {
-            2 -> MenuQualityTier.LOSSLESS
-            3 -> MenuQualityTier.HI_RES
-            4, 5 -> MenuQualityTier.ATMOS
-            1 -> MenuQualityTier.HIGH
-            0 -> if (y0HasActiveTrack) MenuQualityTier.EFFICIENT else MenuQualityTier.NONE
-            else -> MenuQualityTier.NONE
-        }
-        if (tier == MenuQualityTier.NONE) return snapshotFormat
-        val effectiveCodec = if (cleanCodec.isNotEmpty()) {
-            cleanCodec
-        } else {
-            when (nativeVariant) {
-                2, 3 -> "audio/alac"
-                4 -> "audio/eac3-joc"
-                5 -> "audio/eac3"
-                else -> "audio/mp4a-latm"
-            }
-        }
+        val fb = PlayerChromeArbitrator.resolveFallbackFormat(
+            nativeVariant, y0BitDepth, y0SampleRate, y0Codec, y0HasActiveTrack,
+        ) ?: return snapshotFormat
         return MenuRenderedFormat(
-            tier = tier,
-            codec = effectiveCodec,
-            sampleRateHz = y0SampleRate.coerceAtLeast(0),
-            bitDepth = y0BitDepth.coerceAtLeast(0),
+            tier = MenuQualityTier.valueOf(fb.tier().name),
+            codec = fb.codec(),
+            sampleRateHz = fb.sampleRateHz(),
+            bitDepth = fb.bitDepth(),
             bitrateBps = 0,
             title = null,
             encodingSummary = null,

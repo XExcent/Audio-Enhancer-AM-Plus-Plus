@@ -968,6 +968,7 @@ def main():
     jdk_bin = args.jdk_bin or Path(shutil.which("javac")).parent
     java_exe = str(jdk_bin / ("java.exe" if os.name == "nt" else "java"))
     subprocess.run([sys.executable, str(repo / "tests/artifact_lock_checks.py")], check=True)
+    subprocess.run([sys.executable, str(repo / "tests/arch_gate_selftest.py")], check=True)
     subprocess.run([sys.executable, str(repo / "tests/sing_tablet_badge.py"),
                     "--jdk-bin", str(jdk_bin)], check=True)
     javac_exe = str(jdk_bin / ("javac.exe" if os.name == "nt" else "javac"))
@@ -1012,6 +1013,8 @@ def main():
             encoding="utf8",
         )
         subprocess.run([javac_exe, "@" + str(javac_args)], check=True)
+        print("==> Running source + JVM bytecode architecture & ratchet checks...")
+        subprocess.run([sys.executable, str(repo / "tests/arch_checks.py"), "--classes", str(classes)], check=True)
 
         plugin_jar = out / "plugin.jar"
         with zipfile.ZipFile(plugin_jar, "w") as z:
@@ -1065,6 +1068,8 @@ def main():
             str(repo / "tests/SingChecks.java"),
             str(repo / "tests/DolbyCapabilityChecks.java"),
             str(repo / "tests/HookGroupChecks.java"),
+            str(repo / "tests/InvariantFuzzRunner.java"),
+            str(repo / "tests/ArchitectureInvariantChecks.java"),
             str(repo / "tests/HostCompatibilityChecks.java"),
         ]
         tjavac = out / "test-javac.args"
@@ -1112,7 +1117,7 @@ def main():
         if args.backdrop_host_jar:
             test_cmd.append(str(args.backdrop_host_jar))
         run_java(test_cmd[1:], "menu-test")
-        for suite in ("SettingsChecks", "StreamSelectionChecks", "NativeQualityPageChecks", "UsbOutputChecks", "NeriPolicyChecks", "SingChecks", "DolbyCapabilityChecks", "HookGroupChecks"):
+        for suite in ("SettingsChecks", "StreamSelectionChecks", "NativeQualityPageChecks", "UsbOutputChecks", "NeriPolicyChecks", "SingChecks", "DolbyCapabilityChecks", "HookGroupChecks", "ArchitectureInvariantChecks"):
             run_java(["-cp", run_cp, "com.excent.audioenhancer." + suite], suite)
 
         # Do not let the fake JNI bridge shadow any other suite.

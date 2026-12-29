@@ -1,13 +1,14 @@
 package com.excent.audioenhancer;
 
-enum Mode {
+public enum Mode {
     EFFICIENT("高效", "HIGH_EFFICIENCY"),
     HIGH("高质量", "HIGH_QUALITY"),
     LOSSLESS("无损", "LOSSLESS"),
     HI_RES("高解析度无损", "HIGH_RES_LOSSLESS"),
     ATMOS("空间音频", "LOSSLESS");
 
-    final String label, quality;
+    final String label;
+    public final String quality;
 
     Mode(String label, String quality) {
         this.label = label;

@@ -1,6 +1,11 @@
 package com.excent.audioenhancer;
 
 import android.media.AudioFormat;
+import com.excent.audioenhancer.usb.UsbDacVolumeStore;
+import com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine;
+import com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine.CommitSource;
+import com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine.DacIdentity;
+import com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine.RememberedVolume;
 import dev.amenhancer.plugin.api.PluginChain;
 
 import java.io.IOException;
@@ -308,8 +313,10 @@ public final class UsbOutputChecks {
                 "negative AudioTrack error passthrough");
 
         checkUsbVolume();
+        checkUsbVolumeMemoryRestore();
         checkLiveVolume();
         checkExclusiveConfig();
+        checkDacVolumeStore();
         checkExclusiveTransport();
 
         System.out.println(count + " USB output checks passed");
@@ -842,5 +849,160 @@ public final class UsbOutputChecks {
                 "volume and buffer settings preserve route policy");
         check(UsbExclusiveConfig.decode("spatialAudioPolicy=INVALID".getBytes()).spatialAudioPolicy == block,
                 "invalid policy fails closed");
+        check(def.rememberDacVolume && def.capRememberedDacVolume, "DAC volume memory & 60% cap default true");
+        UsbExclusiveConfig memOff = def.withRememberDacVolume(false).withCapRememberedDacVolume(false);
+        UsbExclusiveConfig memReload = UsbExclusiveConfig.decode(memOff.encode());
+        check(memReload.equals(memOff) && !memReload.rememberDacVolume && !memReload.capRememberedDacVolume,
+                "rememberDacVolume & capRememberedDacVolume round-trip");
+        UsbExclusiveConfig partialCapOff = def.withCapRememberedDacVolume(false);
+        check(UsbExclusiveConfig.decode(partialCapOff.encode()).equals(partialCapOff)
+                        && !partialCapOff.equals(def),
+                "capRememberedDacVolume independent toggle round-trip");
+        UsbExclusiveConfig corruptFlags = UsbExclusiveConfig.decode(
+                "rememberDacVolume=bogus\ncapRememberedDacVolume=invalid\n".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        check(corruptFlags.rememberDacVolume && corruptFlags.capRememberedDacVolume,
+                "corrupt volume memory booleans fail closed to safe defaults");
+        check(UsbExclusiveConfig.updateToast(def, def.withRememberDacVolume(false)).contains("关闭"),
+                "toast reflects rememberDacVolume change");
+        check(UsbExclusiveConfig.updateToast(def, def.withCapRememberedDacVolume(false)).contains("上限保护"),
+                "toast reflects capRememberedDacVolume change");
+    }
+
+    private static void checkUsbVolumeMemoryRestore() {
+        var time = new java.util.concurrent.atomic.AtomicLong(1_000_000_000L);
+        var memory = new UsbDacVolumeMemoryStateMachine();
+        DacIdentity dac = DacIdentity.of(0x18D1, 0x5026, "PIXEL-DAC-1", "Google", "USB-C Audio");
+        check(dac != null && dac.storageKey().startsWith("sn:"), "identified DAC key");
+        check(memory.recordUserCommittedVolume(dac, CommitSource.EXPLICIT_SLIDER, true, true, 13, 15, false, 100L),
+                "remember 13/15 for DAC");
+
+        // 1. Writable route with 60% cap enabled: restores 9/15 and syncs system volume; saved 13/15 stays unpolluted
+        MediaVolume media = new MediaVolume();
+        media.value = 15;
+        UsbVolume vol = new UsbVolume(time::get,
+                (max, known, muted) -> memory.resolveInitialLevel(dac, max, known, muted, true, true));
+        vol.beginTrack(1);
+        UsbVolume.View view = vol.update(media, null, 0, () -> true);
+        check(view.value == 9 && view.max == 15 && view.following && view.verified
+                        && media.value == 9 && media.writes == 1,
+                "writable route restores 60%-capped 9/15 and syncs system volume");
+        check(memory.lookup(dac).value() == 13, "capped restore does not overwrite saved 13/15");
+
+        // 2. Writable route with 60% cap disabled and system lower than restored: restores 13/15
+        media = new MediaVolume();
+        media.value = 3;
+        vol = new UsbVolume(time::get,
+                (max, known, muted) -> memory.resolveInitialLevel(dac, max, known, muted, true, false));
+        vol.beginTrack(2);
+        view = vol.update(media, null, 0, () -> true);
+        check(view.value == 13 && view.verified && media.value == 13 && media.writes == 1,
+                "writable route restores uncapped 13/15 even when system started lower");
+
+        // 3. Writable route refuses or ignores write: still applies restored level locally with writeSuppressed=true
+        for (boolean refuse : new boolean[]{true, false}) {
+            media = new MediaVolume();
+            media.value = 15;
+            media.refuse = refuse;
+            media.ignore = !refuse;
+            vol = new UsbVolume(time::get,
+                    (max, known, muted) -> memory.resolveInitialLevel(dac, max, known, muted, true, true));
+            vol.beginTrack(3);
+            view = vol.update(media, null, 0, () -> true);
+            check(view.value == 9 && view.following && !view.verified && media.writes == 1 && media.value == 15,
+                    "refused/ignored restore write keeps capped 9/15 locally without raising above restored");
+        }
+
+        // 4. Writable route swaps during restore write: drops safely <= 1
+        media = new MediaVolume();
+        media.value = 15;
+        media.swapOnWrite = true;
+        vol = new UsbVolume(time::get,
+                (max, known, muted) -> memory.resolveInitialLevel(dac, max, known, muted, true, false));
+        vol.beginTrack(4);
+        view = vol.update(media, null, 0, () -> true);
+        check(view.value <= 1, "route swap during restore write drops safely <= 1");
+
+        // 5. Non-writable relative route: restores locally without writing system volume
+        media = new MediaVolume();
+        media.writable = false;
+        media.value = 15;
+        vol = new UsbVolume(time::get,
+                (max, known, muted) -> memory.resolveInitialLevel(dac, max, known, muted, true, true));
+        vol.beginTrack(5);
+        view = vol.update(media, null, 0, () -> true);
+        check(view.value == 9 && view.following && !view.verified && media.writes == 0 && media.value == 15,
+                "non-writable route restores 9/15 locally without touching speaker");
+
+        // 6. Unknown initial route -> provisional 0 -> first verified unmuted route restores remembered level
+        media = new MediaVolume();
+        media.route = 0;
+        media.value = 14;
+        vol = new UsbVolume(time::get,
+                (max, known, muted) -> memory.resolveInitialLevel(dac, max, known, muted, true, true));
+        vol.beginTrack(6);
+        view = vol.update(media, null, 0, () -> true);
+        check(view.muted && media.writes == 0, "unknown route stays provisionally muted before first proof");
+        media.route = 1;
+        view = vol.update(media, null, 0, () -> true);
+        check(view.value == 9 && view.verified && media.value == 9 && media.writes == 1,
+                "first verified unmuted route resolves remembered 9/15");
+
+        // 7. Remembered explicit mute stays muted even if system volume is high
+        check(memory.recordUserCommittedVolume(dac, CommitSource.EXPLICIT_TAIL_MUTE, true, true, 0, 15, true, 200L),
+                "remember explicit mute");
+        media = new MediaVolume();
+        media.value = 12;
+        vol = new UsbVolume(time::get,
+                (max, known, muted) -> memory.resolveInitialLevel(dac, max, known, muted, true, true));
+        vol.beginTrack(7);
+        view = vol.update(media, null, 0, () -> true);
+        check(view.muted && view.value == 0 && media.writes == 0,
+                "remembered muted DAC starts muted without writing system volume");
+    }
+
+    private static void checkDacVolumeStore() throws IOException {
+        java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("ae-dac-vol-store-");
+        try {
+            UsbDacVolumeStore store = new UsbDacVolumeStore(dir.toFile());
+            check(store.load().isEmpty() && store.count() == 0, "empty store loads empty");
+            UsbDacVolumeMemoryStateMachine mem = new UsbDacVolumeMemoryStateMachine();
+            DacIdentity a = DacIdentity.of(0x1111, 0x2222, "SER-A", "MfgA", "Dongle A");
+            DacIdentity b = DacIdentity.of(0x3333, 0x4444, null, "MfgB", "Dongle B");
+            mem.recordUserCommittedVolume(a, CommitSource.EXPLICIT_SLIDER, true, true, 10, 15, false, 1000L);
+            mem.recordUserCommittedVolume(b, CommitSource.EXPLICIT_TAIL_MUTE, true, true, 0, 100, true, 2000L);
+            store.save(mem.snapshot());
+
+            UsbDacVolumeStore reloadedStore = new UsbDacVolumeStore(dir.toFile());
+            java.util.Map<String, RememberedVolume> reloaded = reloadedStore.load();
+            check(reloaded.size() == 2
+                            && reloaded.get(a.storageKey()).value() == 10
+                            && reloaded.get(a.storageKey()).max() == 15
+                            && !reloaded.get(a.storageKey()).muted()
+                            && reloaded.get(b.storageKey()).value() == 0
+                            && reloaded.get(b.storageKey()).muted(),
+                    "atomic store persists and reloads multiple DACs accurately");
+            var raw = new java.util.Properties();
+            raw.load(new java.io.ByteArrayInputStream(UsbDacVolumeStore.encode(mem.snapshot())));
+            raw.setProperty("dac.0.muted", "invalid");
+            var broken = new java.io.ByteArrayOutputStream();
+            raw.store(broken, null);
+            check(!UsbDacVolumeStore.decode(broken.toByteArray()).containsKey(a.storageKey()),
+                    "malformed mute receipt never restores a positive gain");
+            raw.setProperty("version", "2");
+            broken.reset();
+            raw.store(broken, null);
+            check(UsbDacVolumeStore.decode(broken.toByteArray()).isEmpty(), "unknown memory format fails closed");
+            check(reloadedStore.clear() == 2 && reloadedStore.count() == 0 && reloadedStore.load().isEmpty(),
+                    "clear deletes persisted DAC volumes and returns cleared count");
+            check(reloadedStore.clear() == 0, "second clear returns 0");
+
+            UsbDacVolumeStore nullStore = new UsbDacVolumeStore(null);
+            nullStore.save(mem.snapshot());
+            check(nullStore.load().isEmpty() && nullStore.clear() == 0, "null directory store is safe no-op");
+        } finally {
+            java.nio.file.Files.deleteIfExists(dir.resolve(UsbDacVolumeStore.FILENAME));
+            java.nio.file.Files.deleteIfExists(dir.resolve(UsbDacVolumeStore.FILENAME + ".tmp"));
+            java.nio.file.Files.deleteIfExists(dir);
+        }
     }
 }

@@ -202,9 +202,9 @@ public final class UsbHandoffChecks {
         lane.submit(() -> {
             if (dry) {
                 INSTANCE.underrunBytes += 4096;
-                s.emptySinceNs = System.nanoTime() - 1_000_000_000L;
+                s.health.sample(System.nanoTime() - 1_000_000_000L, true, s.head(), s.acceptedFrames, true);
             } else {
-                s.lastProgressNs = System.nanoTime() - 4_000_000_000L;
+                s.health.markProgress(System.nanoTime() - 4_000_000_000L);
             }
             method.invoke(devices, s);
             return true;
@@ -225,7 +225,7 @@ public final class UsbHandoffChecks {
         sample(s, false);
         int opens = usb.opens, pauses = usb.pauses;
         sample(s, true);
-        check(s.waitingForInput && !s.failed && s.gate.isOpen() && usb.pauses == pauses + 1
+        check(s.health.waitingForInput() && !s.failed && s.gate.isOpen() && usb.pauses == pauses + 1
                 && output.status().message.contains("等待播放器提供音频"), "starved transport waits with no zero traffic");
         check(s.queueTargetMs == 1500 && output.status().active && a.headFrames() == 1024,
                 "underrun expands reserve without disconnect or clock reset");
@@ -234,7 +234,7 @@ public final class UsbHandoffChecks {
         usb.completed = 2048;
         usb.queued = 0;
         sample(s, false);
-        check(!s.waitingForInput && a.headFrames() == 2048 && usb.opens == opens && usb.pcm.size() == 8192,
+        check(!s.health.waitingForInput() && a.headFrames() == 2048 && usb.opens == opens && usb.pcm.size() == 8192,
                 "same handle returns to normal, no duplicate frames");
         output.releaseSession(a, true);
         sync();
@@ -531,7 +531,7 @@ public final class UsbHandoffChecks {
     private static void acknowledgeSystemRelease(android.media.AudioTrack track, UsbExclusiveOutput.SystemTrack state) throws Exception {
         track.release();
         check(AudioRouteAuthority.platformReleased(track), "confirmed real mock platform release");
-        field(state, "terminalRelease").setBoolean(state, true);
+        state.releaseConfirmed();
         var method = UsbExclusiveOutput.class.getDeclaredMethod("finishSystemTrack",
                 android.media.AudioTrack.class, UsbExclusiveOutput.SystemTrack.class, boolean.class);
         method.setAccessible(true);
@@ -568,7 +568,7 @@ public final class UsbHandoffChecks {
         var replacement = new android.media.AudioDeviceInfo(11, 102, "New DAC", "/dev/bus/usb/001/008");
         manager.outputs = new android.media.AudioDeviceInfo[]{port, replacement};
         oldTrack.routed = replacement;
-        field(oldState, "lastPin").setLong(oldState, System.nanoTime() - 100_000_000L);
+        oldState.resetWait();
         check(writeThroughHook(oldTrack, oldState, pcm) <= 0 && pcm.position() == 0,
                 "old PCM owner cannot cross physical DAC attach");
         acknowledgeSystemRelease(oldTrack, oldState);
@@ -646,7 +646,8 @@ public final class UsbHandoffChecks {
         partial.play();
         check(partial.plays == 0 && partial.flushes == 0 && writeThroughHook(partial, null, tail) == 0
                 && tail.position() == 128, "unconsumed tail cannot follow manual resume to speaker");
-        field(partialState, "waitingSince").setLong(partialState, System.nanoTime() - 4_000_000_000L);
+        partialState.resetWait();
+        partialState.waitForRoute(System.nanoTime() - 4_000_000_000L);
         check(writeThroughHook(partial, null, tail) == -6 && tail.position() == 128,
                 "timed out partial write never passes to Android");
         var finish = UsbExclusiveOutput.class.getDeclaredMethod("finishSystemTrack",
@@ -654,7 +655,7 @@ public final class UsbHandoffChecks {
         finish.setAccessible(true);
         partial.release();
         check(AudioRouteAuthority.platformReleased(partial), "platform release receipt");
-        field(partialState, "terminalRelease").setBoolean(partialState, true);
+        partialState.releaseConfirmed();
         finish.invoke(output, partial, partialState, false);
         check(!drained.get(), "still waiting for clean paused track");
         track.play();
@@ -670,7 +671,9 @@ public final class UsbHandoffChecks {
         devices.acceptStreams(true);
         app.routeManager = null;
         app.usb.replacement = null;
-        ((java.util.Set<?>) field(devices, "detachedIds").get(devices)).clear();
+        var attach = devices.getClass().getDeclaredMethod("handleRawAttach", android.hardware.usb.UsbDevice.class);
+        attach.setAccessible(true);
+        attach.invoke(devices, new android.hardware.usb.UsbDevice());
     }
 
     private static void disconnect() throws Exception {
@@ -728,18 +731,15 @@ public final class UsbHandoffChecks {
         var releaseHook = UsbOutput34.class.getDeclaredMethod("ensureReleaseHook");
         releaseHook.setAccessible(true);
         check(Boolean.TRUE.equals(releaseHook.invoke(mixer)), "release hook installed");
-        field(mixer, "converting").setInt(mixer, 1);
+        var reservation = mixer.reserveCreation(UsbPcmConverter.Mode.FLOAT_TO_PCM_32, 1);
         mixer.close();
         mixer.close();
         check(audio.registered == null && audio.removals == 1 && registered.get() == 8,
                 "master close unregisters devices exactly once but preserves in-flight converter");
-        Class<?> pending = Class.forName(UsbOutput34.class.getName() + "$PendingCreation");
-        var ctor = pending.getDeclaredConstructor(UsbPcmConverter.Mode.class, int.class);
-        ctor.setAccessible(true);
-        var finish = UsbOutput34.class.getDeclaredMethod("finishCreatedTrack", pending, Object.class, Throwable.class);
+        var finish = UsbOutput34.class.getDeclaredMethod("finishCreatedTrack", UsbOutput34.PendingCreation.class, Object.class, Throwable.class);
         finish.setAccessible(true);
         var track = new android.media.AudioTrack();
-        finish.invoke(mixer, ctor.newInstance(UsbPcmConverter.Mode.FLOAT_TO_PCM_32, 1), track, null);
+        finish.invoke(mixer, reservation, track, null);
         var data = ByteBuffer.allocateDirect(4).order(java.nio.ByteOrder.nativeOrder());
         data.putFloat(0, 0.001f);
         Object wrote = write[0].intercept(new PluginChain() {

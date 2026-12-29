@@ -12,6 +12,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.widget.TextView
+import com.excent.audioenhancer.ui.chrome.PlayerChromeArbitrator
 import kotlin.math.sin
 
 /** The native badge owns the entire interval from VISIBLE through its last fade. */
@@ -20,27 +21,20 @@ internal enum class SingSlotContent {
 
     companion object {
         @JvmStatic fun resolve(shown: Boolean, nativeVisible: Boolean, enabled: Boolean): SingSlotContent =
-            when {
-                !shown -> EMPTY
-                nativeVisible -> GLOW
-                enabled -> DIM
-                else -> EMPTY
+            when (PlayerChromeArbitrator.resolveSingOverlay(shown, nativeVisible, enabled)) {
+                PlayerChromeArbitrator.SingOverlayState.EMPTY -> EMPTY
+                PlayerChromeArbitrator.SingOverlayState.GLOW -> GLOW
+                PlayerChromeArbitrator.SingOverlayState.DIM -> DIM
             }
     }
 }
 
-/** Animate only while separated audio advances. No PCM reads or audio-thread UI callbacks. */
+/** Animate only while separated audio advances. Delegates to pure [PlayerChromeArbitrator.WaveMotionStateMachine]. */
 internal class SingBadgeMotion {
-    private var frames = -1L
-    private var lastChange = -1L
+    private val machine = PlayerChromeArbitrator.WaveMotionStateMachine()
 
-    fun active(count: Long, now: Long, animations: Boolean): Boolean {
-        if (count != frames) {
-            lastChange = if (frames >= 0 && count > frames) now else -1L
-            frames = count
-        }
-        return animations && lastChange >= 0 && now - lastChange in 0L..320L
-    }
+    fun active(count: Long, now: Long, animations: Boolean): Boolean =
+        machine.step(count, now, animations)
 }
 
 /** One instance per karaoke_badge, independent of the optional quality menu.

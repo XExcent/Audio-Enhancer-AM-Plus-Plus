@@ -1,11 +1,11 @@
 package com.excent.audioenhancer;
 
+import com.excent.audioenhancer.host.PlaybackAndLyricsHostTargets;
 import dev.amenhancer.plugin.api.PluginContext;
 import dev.amenhancer.plugin.api.PluginHooks;
 import dev.amenhancer.plugin.api.PluginObservation;
 import dev.amenhancer.plugin.api.PluginObserver;
-import java.lang.reflect.Field;
-import java.lang.reflect.Method;
+import dev.amenhancer.plugin.api.PluginRegistration;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -16,6 +16,9 @@ import java.util.WeakHashMap;
  * MenuIntegration fallback badges, supporting both newer and older Apple Music ExoPlayer signatures.
  */
 final class PlaybackObserver implements AutoCloseable {
+    private static final String EXO_MEDIA_PLAYER = "com.apple.android.music.playback.player.ExoMediaPlayer";
+    private static final String EXO_FORMAT = "com.google.android.exoplayer2.Format";
+
     interface Listener {
         void onState(Object player, long queueId, int playbackState, boolean playWhenReady,
                      FormatSnapshot format, boolean periodReset) throws Exception;
@@ -59,55 +62,40 @@ final class PlaybackObserver implements AutoCloseable {
 
     void install() throws Exception {
         hooks.requireInstallAllowed();
-        ClassLoader loader = runtime.getHostClassLoader();
-        Class<?> player = Class.forName("com.apple.android.music.playback.player.ExoMediaPlayer", false, loader);
-        Class<?> format = Class.forName("com.google.android.exoplayer2.Format", false, loader);
-        Field queueField = declaredField(player, "playbackQueueId");
-        Field readyField = declaredField(player, "playWhenReady");
-        Field stateField = declaredField(player, "playbackState");
-        Field currentFormatField = optionalDeclaredField(player, "currentTrackFormat");
-        Field rateField = format.getField("sampleRate");
-        Field depthField = optionalField(format, "bitDepth");
-        Field bitrateField = format.getField("bitrate");
-        Field mimeField = format.getField("sampleMimeType");
-        Field codecField = format.getField("codecs");
+        PlaybackAndLyricsHostTargets.ExoPlaybackTarget target = PlaybackAndLyricsHostTargets.exoPlayback(
+                runtime.getHostClassLoader(), EXO_MEDIA_PLAYER, EXO_FORMAT);
 
         class Dispatcher {
             void dispatch(Object owner, boolean periodReset) throws Exception {
                 if (closed || owner == null) return;
-                long qid = queueField.getLong(owner);
-                int pbState = stateField.getInt(owner);
-                boolean ready = readyField.getBoolean(owner);
+                long qid = target.readQueueId(owner);
+                int pbState = target.readPlaybackState(owner);
+                boolean ready = target.readPlayWhenReady(owner);
                 Object f;
                 PlayerState st = state(owner);
                 synchronized (st) {
                     f = st.formats.get(qid);
-                    if (f == null && currentFormatField != null) {
-                        f = currentFormatField.get(owner);
+                    if (f == null) {
+                        f = target.readCurrentTrackFormat(owner);
                     }
                 }
                 FormatSnapshot snap = null;
                 if (f != null) {
                     snap = new FormatSnapshot(
-                            (String) mimeField.get(f),
-                            (String) codecField.get(f),
-                            rateField.getInt(f),
-                            depthField != null ? depthField.getInt(f) : 0,
-                            bitrateField.getInt(f));
+                            target.readFormatMime(f),
+                            target.readFormatCodecs(f),
+                            target.readFormatSampleRate(f),
+                            target.readFormatBitDepth(f),
+                            target.readFormatBitrate(f));
                 }
                 listener.onState(owner, qid, pbState, ready, snap, periodReset);
             }
         }
         Dispatcher dispatcher = new Dispatcher();
         PluginHooks registry = runtime.getHooks();
+        final boolean hasPeriodArg = target.hasPeriodArg();
 
-        Method formatChanged = optionalDeclaredMethod(player, "onAudioInputFormatChanged", Object.class, format);
-        boolean twoArgs = formatChanged != null;
-        if (formatChanged == null) {
-            formatChanged = player.getDeclaredMethod("onAudioInputFormatChanged", format);
-        }
-        final boolean hasPeriodArg = twoArgs;
-        hooks.add(registry.observe(formatChanged, new PluginObserver() {
+        hooks.add(target.observeFormatChanged(registry, new PluginObserver() {
             @Override public void after(PluginObservation call) {
                 if (closed) return;
                 try {
@@ -119,7 +107,7 @@ final class PlaybackObserver implements AutoCloseable {
                     if (owner == null || fmt == null) return;
                     long queueId = hasPeriodArg && args[0] instanceof Long ? (Long) args[0] : 0L;
                     if (queueId <= 0L) {
-                        long live = queueField.getLong(owner);
+                        long live = target.readQueueId(owner);
                         if (live > 0L) queueId = live;
                     }
                     if (queueId < 0L) return;
@@ -135,13 +123,13 @@ final class PlaybackObserver implements AutoCloseable {
             }
         }));
 
-        observeOptional(registry, player, "onPlayerStateChanged", new Class<?>[]{boolean.class, int.class},
+        observeOptional(registry, target, "onPlayerStateChanged", new Class<?>[]{boolean.class, int.class},
                 (owner, args) -> dispatcher.dispatch(owner, false));
-        observeOptional(registry, player, "onIsPlayingChanged", new Class<?>[]{boolean.class},
+        observeOptional(registry, target, "onIsPlayingChanged", new Class<?>[]{boolean.class},
                 (owner, args) -> dispatcher.dispatch(owner, false));
-        observeOptional(registry, player, "onRenderedAudioFirstFrame", new Class<?>[0],
+        observeOptional(registry, target, "onRenderedAudioFirstFrame", new Class<?>[0],
                 (owner, args) -> dispatcher.dispatch(owner, false));
-        observeOptional(registry, player, "onPositionDiscontinuity", new Class<?>[]{int.class},
+        observeOptional(registry, target, "onPositionDiscontinuity", new Class<?>[]{int.class},
                 (owner, args) -> dispatcher.dispatch(owner, args.length > 0 && Integer.valueOf(0).equals(args[0])));
     }
 
@@ -149,10 +137,13 @@ final class PlaybackObserver implements AutoCloseable {
         void handle(Object owner, Object[] args) throws Exception;
     }
 
-    private void observeOptional(PluginHooks registry, Class<?> player, String name, Class<?>[] params, EventCall handler) {
-        Method m = optionalDeclaredMethod(player, name, params);
-        if (m == null) return;
-        hooks.add(registry.observe(m, new PluginObserver() {
+    private void observeOptional(
+            PluginHooks registry,
+            PlaybackAndLyricsHostTargets.ExoPlaybackTarget target,
+            String name,
+            Class<?>[] params,
+            EventCall handler) {
+        PluginRegistration reg = target.observeOptionalMethod(registry, name, params, new PluginObserver() {
             @Override public void after(PluginObservation call) {
                 if (closed) return;
                 try {
@@ -162,7 +153,8 @@ final class PlaybackObserver implements AutoCloseable {
                     runtime.log(logPrefix + "监听播放状态失败", error);
                 }
             }
-        }));
+        });
+        if (reg != null) hooks.add(reg);
     }
 
     private PlayerState state(Object player) {
@@ -175,35 +167,5 @@ final class PlaybackObserver implements AutoCloseable {
         closed = true;
         hooks.close();
         states.clear();
-    }
-
-    private static Field declaredField(Class<?> owner, String name) throws ReflectiveOperationException {
-        Field f = owner.getDeclaredField(name);
-        f.setAccessible(true);
-        return f;
-    }
-
-    private static Field optionalDeclaredField(Class<?> owner, String name) {
-        try {
-            return declaredField(owner, name);
-        } catch (ReflectiveOperationException ignored) {
-            return null;
-        }
-    }
-
-    private static Field optionalField(Class<?> owner, String name) {
-        try {
-            return owner.getField(name);
-        } catch (ReflectiveOperationException ignored) {
-            return null;
-        }
-    }
-
-    private static Method optionalDeclaredMethod(Class<?> owner, String name, Class<?>... params) {
-        try {
-            return owner.getDeclaredMethod(name, params);
-        } catch (NoSuchMethodException ignored) {
-            return null;
-        }
     }
 }

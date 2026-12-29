@@ -1,5 +1,9 @@
 package com.excent.audioenhancer;
 
+import com.excent.audioenhancer.usb.UsbDacVolumeCoordinator;
+import com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine;
+import com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine.DacIdentity;
+import com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine.RestoreDecision;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 
@@ -57,6 +61,7 @@ final class UsbVolume {
 
     static final class View {
         final Object token;
+        final long commandEpoch;
         final int value, max;
         // following uses the observed system scale. verified means matching
         // system index on the exact writable USB route, not just a relative link.
@@ -64,7 +69,8 @@ final class UsbVolume {
         final String target;
 
         private View(Object token, int value, int max, boolean following,
-                     boolean verified, boolean muted, String target) {
+                     boolean verified, boolean muted, String target, long commandEpoch) {
+            this.commandEpoch = commandEpoch;
             this.token = token;
             this.value = value;
             this.max = max;
@@ -74,9 +80,13 @@ final class UsbVolume {
             this.target = target;
         }
 
+        View command(long epoch) {
+            return new View(token, value, max, following, verified, muted, target, epoch);
+        }
+
         View attenuated(int index) {
             int level = Math.max(0, Math.min(index, value));
-            return new View(token, level, max, following, verified && level == value, muted || level == 0, target);
+            return new View(token, level, max, following, verified && level == value, muted || level == 0, target, commandEpoch);
         }
 
         float ratio() { return muted ? 0f : (float) value / max; }
@@ -92,6 +102,7 @@ final class UsbVolume {
         final View origin;
         final int previous, current;
         final long receivedNs;
+        boolean confirmed; // Only set by the lane after matching both system readings.
         Step(View origin, int previous, int current, long receivedNs) {
             this.origin = origin;
             this.previous = previous;
@@ -100,10 +111,17 @@ final class UsbVolume {
         }
     }
 
+    @FunctionalInterface
+    interface InitialLevelResolver {
+        RestoreDecision resolve(int currentMax, boolean routeAndMuteKnown, boolean userOrSystemMuted);
+    }
+
     private static final int LOCAL_MAX = 100;
     private static final long MAX_STEP_AGE_NS = 350_000_000L;
     private static final long MIN_UP_STEP_NS = 100_000_000L;
+    final DacIdentity identity;
     private final LongSupplier clock;
+    private final InitialLevelResolver initialLevelResolver;
     private long lease = Long.MIN_VALUE;
     private int value, max = LOCAL_MAX;
     private boolean initialized, pendingFirstProof, muteIntent, previousSystemMute, writeSuppressed;
@@ -113,8 +131,19 @@ final class UsbVolume {
     private boolean mediaRouteInvalidated;
     private Object token = new Object();
 
-    UsbVolume() { this(System::nanoTime); }
-    UsbVolume(LongSupplier clock) { this.clock = clock; }
+    UsbVolume() { this(System::nanoTime, null); }
+    UsbVolume(LongSupplier clock) { this(clock, null); }
+    UsbVolume(LongSupplier clock, InitialLevelResolver initialLevelResolver) {
+        this(clock, initialLevelResolver, null);
+    }
+    UsbVolume(UsbDacVolumeCoordinator memory, DacIdentity identity) {
+        this(System::nanoTime, (max, known, muted) -> memory.resolveInitialLevel(identity, max, known, muted), identity);
+    }
+    private UsbVolume(LongSupplier clock, InitialLevelResolver initialLevelResolver, DacIdentity identity) {
+        this.identity = identity;
+        this.clock = clock;
+        this.initialLevelResolver = initialLevelResolver;
+    }
 
     /** New AudioTrack ticket, not necessarily a new physical output lease. */
     void beginTrack(long newLease) { beginTrack(newLease, false); }
@@ -200,7 +229,7 @@ final class UsbVolume {
         boolean following = usable(last);
         boolean aligned = following && last.writable && !writeSuppressed && last.level() == value;
         return new View(token, value, max, following, aligned, value == 0,
-                following ? last.target : "");
+                following ? last.target : "", -1);
     }
 
     /** New route means new control baseline. Retain a mute, and never raise the
@@ -218,24 +247,55 @@ final class UsbVolume {
         previousSystemMute = now != null && now.mute;
     }
 
-    private void initialize(Reading now) {
-        // First nonzero step, not the saved absolute Android volume. If Android
-        // cannot identify its route/mute safely, stay muted until explicit
-        // control. A known but excessively coarse scale uses an independent step.
+    private RestoreDecision initialize(Reading now) {
+        // First nonzero step for unseen DACs, or bounded remembered level for
+        // a known DAC. If Android cannot identify its route/mute safely, stay
+        // muted until explicit control or first verified unmuted route proof.
         max = usable(now) ? now.max : LOCAL_MAX;
-        // If even mute/readback is unavailable, do not override a possibly
-        // muted user. An explicit current DAC slider can recover from zero.
         boolean actualMute = muteIntent || now != null && now.mute;
         boolean known = knownMuteAndRoute(now);
-        value = actualMute || !known ? 0 : 1;
-        // An unproven startup is provisionally zero, not a user/system mute
-        // preference. Its first trustworthy unmuted observation can spend
-        // exactly one first-step initialization, once in this lease.
-        pendingFirstProof = !known && !actualMute;
-        muteIntent = actualMute;
+        RestoreDecision decision = initialLevelResolver != null
+                ? initialLevelResolver.resolve(max, known, actualMute)
+                : UsbDacVolumeMemoryStateMachine.unseenDecision(max, known, actualMute);
+        value = decision.level();
+        pendingFirstProof = decision.pendingFirstProof();
+        muteIntent = actualMute || decision.restoredMuted();
         last = usable(now) ? now : null;
         previousSystemMute = now != null && now.mute;
         initialized = true;
+        return decision;
+    }
+
+    /** Try syncing a remembered non-zero level to a confirmed writable USB media
+     * route. If system refuses or ignores the write, keep the remembered level
+     * locally with writeSuppressed=true (never raising above restored). */
+    private boolean tryRestoreWrite(SystemVolume system, Reading before, int restored, BooleanSupplier current) {
+        if (!current.getAsBoolean()) return false;
+        boolean wrote = false;
+        try {
+            system.write(restored, before, current);
+            wrote = true;
+        } catch (RuntimeException | LinkageError refused) { /* fall back to local DAC gain */ }
+        Reading after = read(system);
+        if (!current.getAsBoolean()) return false;
+        if (!usable(after) || !after.sameRoute(before)) {
+            changeRoute(after);
+            return false;
+        }
+        if (wrote && after.level() == restored) {
+            value = restored;
+            muteIntent = false;
+            last = after;
+            previousSystemMute = after.mute;
+            writeSuppressed = false;
+            return true;
+        }
+        value = after.mute ? 0 : restored;
+        muteIntent = value == 0;
+        last = after;
+        previousSystemMute = after.mute;
+        writeSuppressed = true;
+        return true;
     }
 
     /** Try an exact, currently observed writable USB route only. A false/ignored
@@ -274,16 +334,17 @@ final class UsbVolume {
 
     private boolean freshAdjacentStep(Step step, Reading now) {
         if (step == null || step.origin == null || step.origin.token != token
-                || !usable(now) || !now.sameRoute(last) || now.mute
+                || !usable(now) || !now.sameRoute(last)
                 || last.index != step.previous || now.index != step.current
-                || step.current != step.previous + 1) return false;
+                || Math.abs(step.current - step.previous) != 1) return false;
         long time = clock.getAsLong();
         long age = time - step.receivedNs;
-        // A raw event can still be an old route event delivered now. Matching
-        // the current baseline cannot prove its origin, hence bounded +1 only.
-        // Consume a suppressed event's observed baseline too, not a burst debt.
-        if (age < 0 || age > MAX_STEP_AGE_NS
-                || lastIncreaseNs != Long.MIN_VALUE && time - lastIncreaseNs < MIN_UP_STEP_NS)
+        if (age < 0 || age > MAX_STEP_AGE_NS) return false;
+        // A decrease always attenuates. Only a matching, unambiguous one-step
+        // receipt can turn that attenuation into a durable preference.
+        if (step.current < step.previous)
+            return !last.mute && (!now.mute || step.current == 0);
+        if (now.mute || lastIncreaseNs != Long.MIN_VALUE && time - lastIncreaseNs < MIN_UP_STEP_NS)
             return false;
         lastIncreaseNs = time;
         return true;
@@ -297,6 +358,7 @@ final class UsbVolume {
      * the existing lane. System events are optional, no periodic poll can raise. */
     View update(SystemVolume system, View gesture, int index, BooleanSupplier current, Step step) {
         if (!current.getAsBoolean()) return null;
+        if (step != null) step.confirmed = false;
         Reading now = read(system);
         if (!current.getAsBoolean()) return null;
         // A current explicit zero wins over the first unmuted route
@@ -313,11 +375,14 @@ final class UsbVolume {
         if (!initialized || pendingFirstProof && (knownMuteAndRoute(now) || now != null && now.mute)) {
             if (initialized) token = new Object(); // no gesture from the provisional unknown route
             mediaRouteInvalidated = false;
-            initialize(now);
+            RestoreDecision decision = initialize(now);
             // Either the first gated prepare, or the one deferred first
             // proof after provisional silence. Never inherit a high saved
-            // index. Only exact writable DAC media may be synchronized.
-            if (value == 1 && usable(now) && now.writable && now.index > 1
+            // Android index. Only exact writable DAC media may be synchronized.
+            if (decision.restoredFromMemory()) {
+                if (value >= 1 && usable(now) && now.writable && now.level() != value
+                        && !tryRestoreWrite(system, now, value, current) && !current.getAsBoolean()) return null;
+            } else if (value == 1 && usable(now) && now.writable && now.index > 1
                     && !tryWrite(system, now, 1, current) && !current.getAsBoolean()) return null;
             return current.getAsBoolean() ? view() : null;
         }
@@ -340,13 +405,14 @@ final class UsbVolume {
             mediaRouteInvalidated = false;
             changeRoute(now); // Also makes a delivered old gesture/step stale.
         } else {
+            if (gesture == null && step != null) step.confirmed = freshAdjacentStep(step, now);
             if (now != null && now.mute && !previousSystemMute) {
                 value = 0;
                 muteIntent = true;
             } else if (same && now.level() < last.level()) {
                 value = Math.max(0, value - (last.level() - now.level()));
                 if (value == 0) muteIntent = true;
-            } else if (gesture == null && freshAdjacentStep(step, now)) {
+            } else if (step != null && step.confirmed && step.current > step.previous) {
                 value = Math.min(max, value + 1);
                 if (value > 0) muteIntent = false;
             }

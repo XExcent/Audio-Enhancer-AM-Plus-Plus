@@ -6,6 +6,8 @@
  */
 package com.excent.audioenhancer
 
+import com.excent.audioenhancer.sing.model.SingProcessorFallbackStateMachine
+
 import android.os.Process
 import android.util.Log
 import org.francasio.sing.audio.StftEngine
@@ -115,8 +117,6 @@ class SingSeparationEngine @JvmOverloads constructor(
         private const val RING_SIZE = 1 shl 20                        // 1,048,576 frames (~23.7s)
         private const val RING_MASK = RING_SIZE - 1
         private const val VINET_LOOKAHEAD = 16384
-        private const val STALL_MS = 4000L
-        private const val SHORT_EOS_MS = 1000L
     }
 
     private val mdx = SingMdx()
@@ -213,9 +213,8 @@ class SingSeparationEngine @JvmOverloads constructor(
         true
     }
 
-    private var starveSinceMs = Long.MIN_VALUE
-    @Volatile var shortTailBypass = false
-        private set
+    private val deadline = SingProcessorFallbackStateMachine.Deadline()
+    val shortTailBypass get() = deadline.shortTailBypass
     @Volatile var bypass = false
         private set
     @Volatile private var endOfStreamSignaled = false
@@ -324,7 +323,7 @@ class SingSeparationEngine @JvmOverloads constructor(
     // Start the deadline once the model has enough context, even if the input
     // ring has not yet hit its limit. A short final block is runnable at EOS.
     fun checkProgress() {
-        if (endOfStreamSignaled || cushionFrames >= firstOutputFrames()) checkStall()
+        if (deadline.runnable(endOfStreamSignaled, cushionFrames, firstOutputFrames())) checkStall()
     }
 
     private fun firstOutputFrames(): Int = when {
@@ -334,17 +333,8 @@ class SingSeparationEngine @JvmOverloads constructor(
     }
 
     fun checkStall(nowMs: Long = clockMs.asLong) = lock.withLock {
-        if (!active || bypass || vocalWriteFrames > vocalReadFrames || vocalReadFrames >= inWriteFrames) {
-            starveSinceMs = Long.MIN_VALUE
-            return@withLock
-        }
-        if (starveSinceMs == Long.MIN_VALUE) starveSinceMs = nowMs
-        // Only an actual EOS proves a partial window will never fill. Give its
-        // zero-padded inference a chance; do not turn a short tail into a mic error.
-        val short = endOfStreamSignaled && vocalWriteFrames == 0L && inWriteFrames < firstOutputFrames()
-        val timeout = if (short) SHORT_EOS_MS else STALL_MS
-        if (nowMs - starveSinceMs >= timeout) {
-            shortTailBypass = short
+        if (deadline.expired(nowMs, active && !bypass, vocalWriteFrames, vocalReadFrames,
+                inWriteFrames, endOfStreamSignaled, firstOutputFrames())) {
             bypassRemaining()
             Log.w(TAG, "Sing stalled, draining original PCM")
         }
@@ -433,8 +423,7 @@ class SingSeparationEngine @JvmOverloads constructor(
             endOfStreamSignaled = false
             pendingPipelineReset = false
             bypass = false
-            shortTailBypass = false
-            starveSinceMs = Long.MIN_VALUE
+            deadline.reset()
             isBufferingInitialChunk = active
             newBackend.resetStates()
             if (newBackend.modelSpec.isVrModel) vrDspEngine.reset()
@@ -455,8 +444,7 @@ class SingSeparationEngine @JvmOverloads constructor(
                 isBufferingInitialChunk = true
                 endOfStreamSignaled = false
                 bypass = false
-                shortTailBypass = false
-                starveSinceMs = Long.MIN_VALUE
+                deadline.reset()
                 inWriteFrames = 0L
                 inProcessedFrames = 0L
                 vocalWriteFrames = 0L
@@ -479,8 +467,7 @@ class SingSeparationEngine @JvmOverloads constructor(
                 isBufferingInitialChunk = false
                 endOfStreamSignaled = false
                 bypass = false
-                shortTailBypass = false
-                starveSinceMs = Long.MIN_VALUE
+                deadline.reset()
                 workCond.signalAll()
                 pacingCond.signalAll()
             }
@@ -567,7 +554,7 @@ class SingSeparationEngine @JvmOverloads constructor(
         }
 
         // A stalled next block must be timed from the last real output.
-        starveSinceMs = Long.MIN_VALUE
+        deadline.progress()
         var rp = vocalReadFrames
 
         val isInst = isInstrumental
@@ -602,7 +589,7 @@ class SingSeparationEngine @JvmOverloads constructor(
         }
 
         vocalReadFrames = rp
-        if (endOfStreamSignaled && rp == vocalWriteFrames && rp < inWriteFrames) starveSinceMs = clockMs.asLong
+        if (endOfStreamSignaled && rp == vocalWriteFrames && rp < inWriteFrames) deadline.progress(clockMs.asLong)
         pacingCond.signalAll()
         framesToOutput
     }
@@ -619,8 +606,7 @@ class SingSeparationEngine @JvmOverloads constructor(
             centerEndFrame = 0L
             endOfStreamSignaled = false
             bypass = false
-            shortTailBypass = false
-            starveSinceMs = Long.MIN_VALUE
+            deadline.reset()
             isBufferingInitialChunk = active
             pendingPipelineReset = true
             workCond.signalAll()

@@ -5,6 +5,11 @@ import android.net.ConnectivityManager;
 import android.net.Network;
 import android.os.Handler;
 import android.os.Looper;
+import com.excent.audioenhancer.coordinator.PluginPolicyReducer;
+import com.excent.audioenhancer.coordinator.PluginPolicyReducer.CapabilityPolicyFacts;
+import com.excent.audioenhancer.coordinator.PluginPolicyReducer.EffectivePolicy;
+import com.excent.audioenhancer.coordinator.PluginPolicyReducer.TrackPolicyFacts;
+import com.excent.audioenhancer.usb.UsbDacVolumeStore;
 import dev.amenhancer.plugin.api.*;
 import java.io.IOException;
 import java.util.EnumMap;
@@ -16,10 +21,7 @@ public final class QualityPlugin extends AmppPlugin {
     static final String SAVED_OFF = "已保存并停用设置";
     static final String SAVED_RESTART = "已保存设置，重启 Apple Music 后启用或停用";
 
-    enum EffectTiming {
-        IMMEDIATE,
-        RESTART_REQUIRED
-    }
+    enum EffectTiming { IMMEDIATE, RESTART_REQUIRED }
 
     static EffectTiming effectTiming(Settings.Feature feature) {
         if (feature == null) throw new IllegalArgumentException("Expected a feature");
@@ -115,7 +117,7 @@ public final class QualityPlugin extends AmppPlugin {
     @Override public void onStop() { close(); }
 
     private void watchNetwork() {
-        boolean needed = !closed && config.checked(QUALITY) && externalSpatialBadge.ready;
+        boolean needed = PluginPolicyReducer.needsNetworkWatch(closed, config, externalSpatialBadge.ready);
         if (!needed && networkSubscription != null) {
             try { networkSubscription.close(); } catch (Exception ignored) {}
             networkSubscription = null;
@@ -141,19 +143,29 @@ public final class QualityPlugin extends AmppPlugin {
         if (menu != null) menu.refresh();
     }
 
+    private EffectivePolicy currentEffectivePolicy(StreamSelection sel, PlaybackSession.Snapshot snap) {
+        TrackPolicyFacts track = (sel != null && snap != null) ? sel.toTrackFacts(snap) : TrackPolicyFacts.empty();
+        CapabilityPolicyFacts cap = sel != null ? sel.toCapabilityFacts() : new CapabilityPolicyFacts(
+                quality != null, exclusiveActive,
+                dolbyCapability != null && dolbyCapability.currentSnapshot().systemFallback(),
+                dolbyCapability != null && dolbyCapability.deferSpatialForUsb(),
+                dolbyCapability != null && dolbyCapability.isSoftwareDolbySupported(),
+                config.effective(Settings.Scene.WIFI));
+        return PluginPolicyReducer.derive(track, cap);
+    }
+
     private SpatialBadgeBridge.AeOutboundState outbound(SpatialBadgeBridge bridge) {
-        Settings settings = config;
         long command = bridge.commands.get();
         StreamSelection sel = selection;
         PlaybackSession.Snapshot snap = sel == null ? null : sel.snapshot();
         MenuIntegration currentMenu = menu;
         MenuConfig effectiveMenu = currentMenu == null ? null : currentMenu.getConfig();
+        String policy = currentEffectivePolicy(sel, snap).spatialPolicy();
         return new SpatialBadgeBridge.AeOutboundState(quality != null,
                 effectiveMenu != null && (effectiveMenu.shortPressMenuEnabled || effectiveMenu.longPressMenuEnabled),
                 snap != null && snap.singStereoOnly, exclusiveActive, notifications != null,
                 snap == null ? 0 : snap.sessionId, snap == null ? null : snap.item,
-                snap != null ? sel.spatialPolicy(snap) : quality != null || dolbyCapability.deferSpatialForUsb()
-                        ? SpatialBadgeBridge.DEFER : SpatialBadgeBridge.FOLLOW, command);
+                policy, command);
     }
 
     // Session listeners may run on the player thread during synchronous plugin teardown.
@@ -163,14 +175,14 @@ public final class QualityPlugin extends AmppPlugin {
         if (closed || bridge == null) return;
         synchronized (bridge) {
             if (closed || bridge != spatialBadgeBridge) return;
-            // Selection listeners run before the renderer creates its AudioTrack.
-            // Only the active item's encoded format can identify a stereo Dolby render.
             AudioOutputController output = usb;
             StreamSelection current = selection;
-            if (output != null) output.setBypassUsbForNativeDolby(
-                    exclusiveActive && dolbyCapability.currentSnapshot().systemFallback(),
-                    exclusiveActive && current != null
-                    && current.bypassUsbForNativeDolby(current.snapshot()));
+            PlaybackSession.Snapshot snap = current == null ? null : current.snapshot();
+            EffectivePolicy effective = currentEffectivePolicy(current, snap);
+            if (output != null) {
+                output.setBypassUsbForNativeDolby(
+                        effective.usbNativeDolbyAllowed(), effective.bypassUsbForNativeDolby());
+            }
             SpatialBadgeBridge.AeOutboundState state = outbound(bridge);
             PlaybackNotifications observer = notifications;
             if (observer != null) observer.updateSpatial(state, externalSpatialBadge);
@@ -231,10 +243,8 @@ public final class QualityPlugin extends AmppPlugin {
     synchronized String moduleStatus(Settings.Feature module) { return errors.getOrDefault(module, ""); }
 
     synchronized DolbyCapabilityManager.Snapshot dolbyCapabilitySnapshot() {
-        return dolbyCapability == null
-                ? new DolbyCapabilityManager.Snapshot(
-                        DolbyCapabilityManager.Status.UNKNOWN, "uninitialized", "plugin not loaded", 0L, 0L)
-                : dolbyCapability.currentSnapshot();
+        return dolbyCapability != null ? dolbyCapability.currentSnapshot()
+                : new DolbyCapabilityManager.Snapshot(DolbyCapabilityManager.Status.UNKNOWN, "uninitialized", "plugin not loaded", 0L, 0L);
     }
 
     synchronized DolbyCapabilityManager.Snapshot refreshDolbyCapability() {
@@ -247,41 +257,29 @@ public final class QualityPlugin extends AmppPlugin {
         return () -> {};
     }
 
-    synchronized UsbOutput.Status usbStatus() {
-        return usb == null ? new UsbOutput.Status(false, "音频输出已关闭") : usb.bitPerfectStatus();
-    }
-
+    synchronized UsbOutput.Status usbStatus() { return usb == null ? new UsbOutput.Status(false, "音频输出已关闭") : usb.bitPerfectStatus(); }
     synchronized AutoCloseable observeUsbStatus(Consumer<UsbOutput.Status> observer) {
         if (usb != null) return usb.observeBitPerfectStatus(observer);
-        observer.accept(usbStatus());
-        return () -> {};
+        observer.accept(usbStatus()); return () -> {};
     }
-
-    synchronized UsbOutput.Status usbExclusiveStatus() {
-        return usb == null ? new UsbOutput.Status(false, "音频输出已关闭") : usb.exclusiveStatus();
-    }
-
+    synchronized UsbOutput.Status usbExclusiveStatus() { return usb == null ? new UsbOutput.Status(false, "音频输出已关闭") : usb.exclusiveStatus(); }
     synchronized AutoCloseable observeUsbExclusiveStatus(Consumer<UsbOutput.Status> observer) {
         if (usb != null) return usb.observeExclusiveStatus(observer);
-        observer.accept(usbExclusiveStatus());
-        return () -> {};
+        observer.accept(usbExclusiveStatus()); return () -> {};
     }
-
     synchronized UsbExclusiveConfig usbExclusiveConfig() {
-        if (usb != null) return usb.exclusiveConfig();
-        return runtime == null
-                ? UsbExclusiveConfig.defaults()
-                : new UsbExclusiveConfig.Store(runtime.getDataDirectory()).read();
+        return usb != null ? usb.exclusiveConfig()
+                : runtime == null ? UsbExclusiveConfig.defaults() : new UsbExclusiveConfig.Store(runtime.getDataDirectory()).read();
     }
 
     synchronized String updateUsbExclusiveConfig(UsbExclusiveConfig next) {
         if (closed) return "设置页面已关闭";
-        String saved = "已更新硬件音量设置";
+        UsbExclusiveConfig previous = usbExclusiveConfig();
+        String saved = UsbExclusiveConfig.updateToast(previous, next);
         if (usb != null) {
-            boolean policyChanged = next != null && usb.exclusiveConfig().spatialAudioPolicy != next.spatialAudioPolicy;
             if (!usb.updateExclusiveConfig(next)) return "保存设置失败，请重试";
             updateUsbRoute(usb.exclusiveStatus().active);
-            return policyChanged ? "已更新 USB 空间音频回退策略" : saved;
+            return saved;
         }
         if (runtime == null) return "设置尚未就绪";
         try {
@@ -293,41 +291,38 @@ public final class QualityPlugin extends AmppPlugin {
         }
     }
 
-    synchronized void setUsbExclusiveVolume(UsbVolume.View origin, int index) {
-        if (!closed && usb != null) usb.setExclusiveVolume(origin, index);
+    synchronized int rememberedDacVolumeCount() {
+        if (usb != null) return usb.rememberedDacVolumeCount();
+        return runtime == null ? 0 : new UsbDacVolumeStore(runtime.getDataDirectory()).count();
     }
 
-    synchronized boolean requestUsbPermission() {
-        return usb != null && usb.requestUsbPermission();
+    synchronized String clearRememberedDacVolumes() {
+        if (closed) return "设置页面已关闭";
+        if (usb != null) return UsbDacVolumeStore.clearToast(usb.clearRememberedDacVolumes());
+        if (runtime == null) return "设置尚未就绪";
+        try {
+            return UsbDacVolumeStore.clearToast(new UsbDacVolumeStore(runtime.getDataDirectory()).clear());
+        } catch (IOException | RuntimeException error) {
+            runtime.log("清除 USB DAC 音量记忆失败", error);
+            return "清除失败，请重试";
+        }
     }
 
-    synchronized SingController singController() {
-        return sing;
-    }
+    synchronized void setUsbExclusiveVolume(UsbVolume.View origin, int index) { if (!closed && usb != null) usb.setExclusiveVolume(origin, index); }
+    synchronized boolean requestUsbPermission() { return usb != null && usb.requestUsbPermission(); }
+    synchronized SingController singController() { return sing; }
 
     synchronized SingUiState singUiState() {
         if (sing != null) return sing.state();
         SingDeviceProfile profile = SingDeviceProfile.detect();
         SingConfig cfg = SingConfig.defaults();
         if (runtime != null) {
-            try {
-                cfg = new SingConfigStore(runtime.getDataDirectory()).read();
-            } catch (Throwable ignored) {}
+            try { cfg = new SingConfigStore(runtime.getDataDirectory()).read(); }
+            catch (Throwable ignored) {}
         }
-        return new SingUiState(
-                false, false, false, false, false, "",
-                false, false, false, false, "未启用",
-                profile.getSummaryText(),
-                cfg,
-                SingModelCatalog.builtInCatalog(),
-                null,
-                false,
-                false,
-                "",
-                "",
-                null,
-                false
-        );
+        return new SingUiState(false, false, false, false, false, "",
+                false, false, false, false, "未启用", profile.getSummaryText(),
+                cfg, SingModelCatalog.builtInCatalog(), null, false, false, "", "", null, false);
     }
 
     synchronized AutoCloseable observeSingState(Consumer<SingUiState> observer) {
@@ -461,7 +456,9 @@ public final class QualityPlugin extends AmppPlugin {
                     ensureLyricsTimer().setExtrasEnabled(true);
                 } else if (lyricsControls != null) {
                     lyricsControls.setExtrasEnabled(false);
-                    if (sing == null && (menu == null || !interactive(next))) closeLyricsTimer();
+                    if (!PluginPolicyReducer.needsLyricsTimer(next, sing != null, menu != null && interactive(next))) {
+                        closeLyricsTimer();
+                    }
                 }
                 break;
             case SING:
@@ -475,11 +472,11 @@ public final class QualityPlugin extends AmppPlugin {
     }
 
     private static boolean interactive(Settings settings) {
-        return settings.enabled(QUICK_MENU) || settings.enabled(FAST_MENU);
+        return PluginPolicyReducer.isInteractiveMenuEnabled(settings);
     }
 
     private void configureSelection(boolean automatic, boolean interactive, boolean singGuard) throws Exception {
-        if (!automatic && !interactive && !singGuard && !exclusiveActive) {
+        if (!PluginPolicyReducer.needsStreamSelection(automatic, interactive, singGuard, exclusiveActive)) {
             disconnectSelection();
             if (sing != null) sing.refreshSelectionBinding();
             return;
@@ -508,7 +505,7 @@ public final class QualityPlugin extends AmppPlugin {
                 sing.close();
                 sing = null;
             }
-            if (!interactive(next) && !next.checked(KEEP_LYRICS_CONTROLS)) closeLyricsTimer();
+            if (!PluginPolicyReducer.needsLyricsTimer(next, false, interactive(next))) closeLyricsTimer();
             configureSelection(quality != null, menu != null && interactive(next), false);
             return;
         }
@@ -545,8 +542,9 @@ public final class QualityPlugin extends AmppPlugin {
 
     synchronized void onExternalSpatialBadgeChanged(SpatialBadgeBridge.ExternalSpatialState next) {
         if (closed || externalSpatialBadge.equals(next)) return;
-        boolean usbPathChanged = exclusiveActive && (externalSpatialBadge.usbSpatialEnabled != next.usbSpatialEnabled
-                || externalSpatialBadge.ready != next.ready || !externalSpatialBadge.nativeDolby.equals(next.nativeDolby));
+        boolean usbPathChanged = PluginPolicyReducer.didUsbSpatialInputsChange(
+                exclusiveActive, externalSpatialBadge.usbSpatialEnabled, externalSpatialBadge.ready,
+                externalSpatialBadge.nativeDolby, next.usbSpatialEnabled, next.ready, next.nativeDolby);
         boolean previouslySystem = usbPathChanged && dolbyCapability.currentSnapshot().systemFallback();
         externalSpatialBadge = next;
         if (dolbyCapability != null) dolbyCapability.updateSpatial(next);
@@ -575,9 +573,8 @@ public final class QualityPlugin extends AmppPlugin {
 
     private void configureMenu(Settings next, boolean externalChange) throws Exception {
         boolean interactive = interactive(next);
-        boolean menuConfigured = interactive || next.enabled(EXTENDED_BADGE);
-        boolean active = menuConfigured || externalSpatialBadge.active
-                && (dolbyCapability == null || !dolbyCapability.deferSpatialForUsb());
+        boolean deferForUsb = dolbyCapability != null && dolbyCapability.deferSpatialForUsb();
+        boolean active = PluginPolicyReducer.needsMenuIntegration(next, externalSpatialBadge.active, deferForUsb);
         if (!active && menu != null) {
             menu.close();
             menu = null;
@@ -604,7 +601,7 @@ public final class QualityPlugin extends AmppPlugin {
             }
             menu.setLyricsTimer(timer);
         }
-        if (!externalChange && sing == null && !interactive && !next.checked(KEEP_LYRICS_CONTROLS)) closeLyricsTimer();
+        if (!externalChange && !PluginPolicyReducer.needsLyricsTimer(next, sing != null, interactive)) closeLyricsTimer();
     }
 
     // Each independent feature gets its cleanup attempt, even when another hook registration fails.

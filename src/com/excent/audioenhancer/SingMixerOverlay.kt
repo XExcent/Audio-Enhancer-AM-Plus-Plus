@@ -19,6 +19,7 @@ import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import java.util.concurrent.atomic.AtomicReference
 import java.util.function.Consumer
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -30,18 +31,16 @@ import kotlin.math.roundToInt
  * Accompaniment Volume (0–100%) with connected segmented presets and Material You accent.
  */
 internal object SingMixerOverlay {
-    @Volatile
-    private var activeDialog: Dialog? = null
+    private val activeDialog = AtomicReference<Dialog?>(null)
 
     fun show(anchorContext: Context, controller: SingController) {
         val activity = findActivity(anchorContext) ?: return
         if (activity.isFinishing || activity.isDestroyed) return
 
-        activeDialog?.let {
+        activeDialog.getAndSet(null)?.let {
             try {
                 if (it.isShowing) it.dismiss()
             } catch (_: Throwable) {}
-            activeDialog = null
         }
 
         val dp = activity.resources.displayMetrics.density
@@ -338,11 +337,11 @@ internal object SingMixerOverlay {
         })
         dialog.setOnDismissListener {
             try { sub.close() } catch (_: Throwable) {}
-            if (activeDialog === dialog) activeDialog = null
+            activeDialog.compareAndSet(dialog, null)
         }
 
         render(controller.state())
-        activeDialog = dialog
+        activeDialog.set(dialog)
         dialog.show()
     }
 

@@ -11,31 +11,43 @@ import java.util.WeakHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicLong
+import com.excent.audioenhancer.sing.model.SingClockOffsetPolicy
+import com.excent.audioenhancer.ui.chrome.SingBadgeAvoidanceStateMachine
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Shared thread-safe media clock offset holder used by SVAudioRendererV2.getPositionUs()
  * so lyrics stay synchronized while the Sing AI pipeline buffers or processes chunks.
  */
 object SingClockSync {
-    @Volatile var isBuffering: Boolean = false
-    @Volatile var bufferingOffsetUs: Long = 0L
-    @Volatile var latencyOffsetUs: Long = 0L
+    private val state = AtomicReference(SingClockOffsetPolicy.Snapshot.ZERO)
+
+    var isBuffering: Boolean
+        get() = state.get().buffering()
+        set(value) {
+            state.updateAndGet { it.withBuffering(value) }
+        }
+
+    var bufferingOffsetUs: Long
+        get() = state.get().bufferingOffsetUs()
+        set(value) {
+            state.updateAndGet { it.withBufferingOffsetUs(value) }
+        }
+
+    var latencyOffsetUs: Long
+        get() = state.get().latencyOffsetUs()
+        set(value) {
+            state.updateAndGet { it.withLatencyOffsetUs(value) }
+        }
 
     @JvmStatic
     fun reset() {
-        isBuffering = false
-        bufferingOffsetUs = 0L
-        latencyOffsetUs = 0L
+        state.set(SingClockOffsetPolicy.Snapshot.ZERO)
     }
 
     @JvmStatic
-    fun adjustPositionUs(rawPositionUs: Long): Long {
-        if (rawPositionUs <= 0L) return rawPositionUs
-        val offset = (if (isBuffering) bufferingOffsetUs else 0L) + latencyOffsetUs
-        if (offset <= 0L) return rawPositionUs
-        return (rawPositionUs - offset).coerceAtLeast(0L)
-    }
+    fun adjustPositionUs(rawPositionUs: Long): Long =
+        SingClockOffsetPolicy.adjustPositionUs(state.get(), rawPositionUs)
 }
 
 /**
@@ -66,55 +78,25 @@ object SingBadgeState {
     private val listeners = CopyOnWriteArrayList<Runnable>()
     private val activeBadgeBinders = AtomicInteger(0)
     private val managedViews = Collections.synchronizedMap(WeakHashMap<Any, Boolean>())
-    private val transitionSeqCounter = AtomicLong(0L)
+    private val avoidance = SingBadgeAvoidanceStateMachine()
+    private class Timer {
+        var pending: AutoCloseable? = null
+        var scheduler: ((Long, Runnable) -> AutoCloseable)? = null
+    }
+    private val timer = Timer()
 
-    @Volatile
-    var isSingEnabled: Boolean = false
-        private set
+    val isSingEnabled get() = avoidance.state().enabled()
+    val isSingBadgeAvoidanceActive get() = avoidance.state().active()
+    val lastTransition get() = SingBadgeTransition.valueOf(avoidance.state().transition().name)
+    val transitionSeq get() = avoidance.state().sequence()
 
-    @Volatile
-    var isSingBadgeAvoidanceActive: Boolean = false
-        private set
-
-    @Volatile
-    var lastTransition: SingBadgeTransition = SingBadgeTransition.RESTORE_IMMEDIATE
-        private set
-
-    @Volatile
-    var transitionSeq: Long = 0L
-        private set
-
-    private var pendingCooldownCancel: AutoCloseable? = null
-    private val glowing = HashSet<Any>()
-
-    // The host's VISIBLE interval includes both start delays and the final
-    // fade. Its length also follows Android's animation duration scale.
     fun nativeGlow(token: Any, visible: Boolean) {
         synchronized(lock) {
-            if (visible) {
-                // Returning to a still-visible exit animation must reclaim
-                // the quality slot, even after hiding released the last token.
-                if (!glowing.add(token) || isSingBadgeAvoidanceActive) return
-                isSingBadgeAvoidanceActive = true
-                lastTransition = SingBadgeTransition.HOLD_HIDDEN
-                transitionSeq = transitionSeqCounter.incrementAndGet()
-            } else {
-                if (!glowing.remove(token) || glowing.isNotEmpty() || isSingEnabled || !isSingBadgeAvoidanceActive) return
-                cancelPendingCooldownLocked()
-                restoreAfterGlowLocked()
-            }
+            if (!avoidance.nativeGlow(token, visible)) return
+            if (!visible) cancelPendingCooldownLocked()
         }
         notifyListeners()
     }
-
-    private fun restoreAfterGlowLocked() {
-        isSingBadgeAvoidanceActive = false
-        lastTransition = SingBadgeTransition.FADE_IN
-        transitionSeq = transitionSeqCounter.incrementAndGet()
-    }
-
-    @Volatile
-    private var customScheduler: ((Long, Runnable) -> AutoCloseable)? = null
 
     private val defaultMainHandler: Handler? by lazy {
         try {
@@ -164,28 +146,8 @@ object SingBadgeState {
         val shouldNotify: Boolean
         synchronized(lock) {
             cancelPendingCooldownLocked()
-            if (enabled) {
-                val changed = !isSingEnabled || !isSingBadgeAvoidanceActive || lastTransition != SingBadgeTransition.FADE_OUT
-                isSingEnabled = true
-                isSingBadgeAvoidanceActive = true
-                lastTransition = SingBadgeTransition.FADE_OUT
-                if (changed) {
-                    transitionSeq = transitionSeqCounter.incrementAndGet()
-                }
-                shouldNotify = changed
-            } else {
-                val wasActive = isSingEnabled || isSingBadgeAvoidanceActive
-                isSingEnabled = false
-                if (wasActive) {
-                    isSingBadgeAvoidanceActive = true
-                    lastTransition = SingBadgeTransition.HOLD_HIDDEN
-                    transitionSeq = transitionSeqCounter.incrementAndGet()
-                    scheduleCooldownLocked()
-                    shouldNotify = true
-                } else {
-                    shouldNotify = false
-                }
-            }
+            shouldNotify = avoidance.modeChanged(enabled)
+            if (shouldNotify && !enabled) scheduleCooldownLocked()
         }
         if (shouldNotify) {
             notifyListeners()
@@ -200,15 +162,8 @@ object SingBadgeState {
     fun onPlaybackSeekOrSkip() {
         val shouldNotify: Boolean
         synchronized(lock) {
-            if (isSingEnabled || !isSingBadgeAvoidanceActive || glowing.isNotEmpty()) {
-                shouldNotify = false
-            } else {
-                cancelPendingCooldownLocked()
-                isSingBadgeAvoidanceActive = false
-                lastTransition = SingBadgeTransition.RESTORE_IMMEDIATE
-                transitionSeq = transitionSeqCounter.incrementAndGet()
-                shouldNotify = true
-            }
+            shouldNotify = avoidance.seek()
+            if (shouldNotify) cancelPendingCooldownLocked()
         }
         if (shouldNotify) {
             notifyListeners()
@@ -223,15 +178,7 @@ object SingBadgeState {
         val shouldNotify: Boolean
         synchronized(lock) {
             cancelPendingCooldownLocked()
-            glowing.clear()
-            val changed = isSingEnabled || isSingBadgeAvoidanceActive
-            isSingEnabled = false
-            isSingBadgeAvoidanceActive = false
-            lastTransition = SingBadgeTransition.RESTORE_IMMEDIATE
-            if (changed) {
-                transitionSeq = transitionSeqCounter.incrementAndGet()
-            }
-            shouldNotify = changed
+            shouldNotify = avoidance.reset()
         }
         if (shouldNotify) {
             notifyListeners()
@@ -255,7 +202,7 @@ object SingBadgeState {
     fun setTimerSchedulerForTests(scheduler: ((Long, Runnable) -> AutoCloseable)?) {
         synchronized(lock) {
             cancelPendingCooldownLocked()
-            customScheduler = scheduler
+            timer.scheduler = scheduler
         }
     }
 
@@ -269,36 +216,32 @@ object SingBadgeState {
         val seq = transitionSeq
         val task = Runnable {
             synchronized(lock) {
-                if (seq != transitionSeq || isSingEnabled || !isSingBadgeAvoidanceActive) return@Runnable
-                pendingCooldownCancel = null
-                // 3.5s is a fallback for hosts with no visible native badge.
-                if (glowing.isNotEmpty()) return@Runnable
-                restoreAfterGlowLocked()
+                if (seq != transitionSeq) return@Runnable
+                timer.pending = null
+                if (!avoidance.cooldown(seq)) return@Runnable
             }
             notifyListeners()
         }
-        val scheduler = customScheduler
+        val scheduler = timer.scheduler
         if (scheduler != null) {
-            pendingCooldownCancel = scheduler(DISABLE_COOLDOWN_MS, task)
+            timer.pending = scheduler(DISABLE_COOLDOWN_MS, task)
             return
         }
         val handler = defaultMainHandler
         if (handler != null) {
             handler.postDelayed(task, DISABLE_COOLDOWN_MS)
-            pendingCooldownCancel = AutoCloseable { handler.removeCallbacks(task) }
+            timer.pending = AutoCloseable { handler.removeCallbacks(task) }
         } else {
-            // Pure-JVM fallback with no custom scheduler: restore immediately so non-Android callers never wedge.
-            isSingBadgeAvoidanceActive = false
-            lastTransition = SingBadgeTransition.FADE_IN
-            transitionSeq = transitionSeqCounter.incrementAndGet()
+            // Without a scheduler, settle immediately unless a visible glow holds the slot.
+            avoidance.cooldown(seq)
         }
     }
 
     private fun cancelPendingCooldownLocked() {
         try {
-            pendingCooldownCancel?.close()
+            timer.pending?.close()
         } catch (_: Throwable) {}
-        pendingCooldownCancel = null
+        timer.pending = null
     }
 
     private fun notifyListeners() {

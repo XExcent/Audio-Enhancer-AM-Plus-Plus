@@ -26,8 +26,7 @@ import dev.amenhancer.plugin.api.PluginObserver
 import org.francasio.sing.audio.PcmOutput
 import java.lang.ref.WeakReference
 import java.lang.reflect.Field
-import java.lang.reflect.Method
-import java.lang.reflect.Modifier
+import com.excent.audioenhancer.host.SingExoHostSupport as Host
 import java.nio.ByteBuffer
 import java.util.Collections
 import java.util.WeakHashMap
@@ -50,140 +49,19 @@ internal class SingPipelineHooks(
     companion object {
         // Main-thread only. Existing views survive module disable/enable in the same activity.
         private val controls = WeakHashMap<View, ControlState>()
-        private const val VOCAL_STATE_PROVIDER = "com.apple.android.music.playback.player.VocalAttenuationStateProvider"
-        private const val VOCAL_STATE_COMPANION = "$VOCAL_STATE_PROVIDER\$Companion"
-        private const val EXO_MEDIA_PLAYER = "com.apple.android.music.playback.player.ExoMediaPlayer"
-        private const val FORWARDING_MEDIA_PLAYER = "com.apple.android.music.playback.player.ForwardingMediaPlayer"
-        private const val DEFAULT_AUDIO_SINK = "com.google.android.exoplayer2.audio.DefaultAudioSink"
-        private const val EXO_FORMAT = "com.google.android.exoplayer2.Format"
-        private const val AUDIO_PROCESSOR = "com.google.android.exoplayer2.audio.AudioProcessor"
-        private const val AUDIO_FORMAT = "com.google.android.exoplayer2.audio.AudioProcessor\$AudioFormat"
-        private const val VOCALS_PROCESSOR = "com.apple.android.music.playback.processors.VocalsAudioProcessor"
-        private const val LOCAL_CONTROLLER = "com.apple.android.music.playback.controller.LocalMediaPlayerController"
-        private const val FADE_CONTROL = "com.apple.android.music.playback.player.PlayerAudioFadeControl"
-        private const val VOCAL_CONTROL_VIEW = "com.apple.android.music.common.views.VocalAttenuationControl"
-        private const val VOCAL_CONTROL_VIEW_FALLBACK = "com.apple.android.music.lyrics.views.VocalAttenuationControl"
-        private const val VOCAL_CONTROL_STATE_ENUM = "com.apple.android.music.common.views.VocalAttenuationControl\$d"
-        private const val LYRICS_FRAGMENT = "com.apple.android.music.player.fragment.PlayerLyricsViewFragment"
-        private const val HOST_BADGE_ANIM_HELPER = "q8.X2"
+        @JvmStatic
+        fun hasHostVocalsProcessor(host: Any, vocalsClass: Class<*>): Boolean =
+            Host.hasHostVocalsProcessor(host, vocalsClass)
 
         @JvmStatic
-        fun hasHostVocalsProcessor(
-            host: Any,
-            vocalsClass: Class<*>
-        ): Boolean {
-            var hasNonNull = false
-            fun inspectObject(target: Any, depth: Int) {
-                var c: Class<*>? = target.javaClass
-                while (c != null && c != Any::class.java) {
-                    for (f in c.declaredFields) {
-                        if (Modifier.isStatic(f.modifiers)) continue
-                        val ft = f.type
-                        if (vocalsClass.isAssignableFrom(ft)) {
-                            try {
-                                f.isAccessible = true
-                                if (f.get(target) != null) hasNonNull = true
-                            } catch (_: Throwable) {}
-                        } else if (depth == 0 && ft.isArray && ft.componentType?.isPrimitive != true) {
-                            try {
-                                f.isAccessible = true
-                                val arr = f.get(target) as? Array<*> ?: continue
-                                for (elem in arr) {
-                                    if (elem != null && elem.javaClass.name.contains("SVAudioRenderer")) {
-                                        inspectObject(elem, 1)
-                                    }
-                                }
-                            } catch (_: Throwable) {}
-                        } else if (depth == 0 && ft.name.contains("SVAudioRenderer")) {
-                            try {
-                                f.isAccessible = true
-                                val elem = f.get(target)
-                                if (elem != null) inspectObject(elem, 1)
-                            } catch (_: Throwable) {}
-                        }
-                    }
-                    c = c.superclass
-                }
-            }
-            inspectObject(host, 0)
-            return hasNonNull
-        }
+        fun extractFormatSpecFromConfiguration(cfg: Any): IntArray? =
+            Host.extractFormatSpecFromConfiguration(cfg, PcmOutput::bytesPerSample, PcmOutput::isSupportedEncoding)
 
-        /**
-         * Pure-JVM testable helper: resolves the post-resampler PCM format (outputSampleRate,
-         * channelCount, outputEncoding) from an ExoPlayer `DefaultAudioSink$Configuration` object.
-         *
-         * Crucial for 24-bit/32-bit Lossless tracks: ExoPlayer's `FloatResamplingAudioProcessor`
-         * sits upstream in `toFloatPcmAvailableAudioProcessors` and converts 24-bit/32-bit integer
-         * input into `ENCODING_PCM_FLOAT` (`outputEncoding = 4`, 4 bytes/sample). Reading
-         * `outputEncoding` + `outputPcmFrameSize` FIRST prevents 3-byte vs 4-byte framing corruption
-         * and prevents dividing `inputPcmFrameSize` (6 bytes) by `bytesPerSample(outputEncoding)` (4).
-         */
-        @JvmStatic
-        fun extractFormatSpecFromConfiguration(cfg: Any): IntArray? {
-            fun readInt(target: Any, name: String, def: Int): Int {
-                var c: Class<*>? = target.javaClass
-                while (c != null && c != Any::class.java) {
-                    try {
-                        val f = c.getDeclaredField(name)
-                        f.isAccessible = true
-                        return f.getInt(target)
-                    } catch (_: NoSuchFieldException) {
-                        c = c.superclass
-                    } catch (_: Throwable) {
-                        return def
-                    }
-                }
-                return def
-            }
-
-            var fmtObj: Any? = null
-            var c: Class<*>? = cfg.javaClass
-            while (c != null && c != Any::class.java && fmtObj == null) {
-                for (f in c.declaredFields) {
-                    if (Modifier.isStatic(f.modifiers)) continue
-                    if (f.type.name == EXO_FORMAT || f.name == "inputFormat") {
-                        try {
-                            f.isAccessible = true
-                            fmtObj = f.get(cfg)
-                            if (fmtObj != null) break
-                        } catch (_: Throwable) {}
-                    }
-                }
-                c = c.superclass
-            }
-
-            val inputCh = if (fmtObj != null) readInt(fmtObj, "channelCount", -1) else -1
-            val outSr = readInt(cfg, "outputSampleRate", readInt(cfg, "inputSampleRate", -1))
-            val outEnc = readInt(cfg, "outputEncoding", -1)
-            val outBps = PcmOutput.bytesPerSample(outEnc)
-            if (outSr > 0 && outBps > 0) {
-                val outFrameSize = readInt(cfg, "outputPcmFrameSize", -1)
-                val outCh = when {
-                    outFrameSize > 0 && outFrameSize % outBps == 0 -> outFrameSize / outBps
-                    inputCh > 0 -> inputCh
-                    else -> -1
-                }
-                if (outCh > 0) {
-                    return intArrayOf(outSr, outCh, outEnc)
-                }
-            }
-
-            if (fmtObj != null) {
-                val inSr = readInt(fmtObj, "sampleRate", -1)
-                val inEnc = readInt(fmtObj, "pcmEncoding", -1)
-                if (inSr > 0 && inputCh > 0 && PcmOutput.isSupportedEncoding(inEnc)) {
-                    return intArrayOf(inSr, inputCh, inEnc)
-                }
-            }
-            return null
-        }
         @JvmStatic
         fun isAutoMixEqualizer(proc: Any?): Boolean =
             proc != null && runCatching { proc.toString() }.getOrDefault("").contains("AutoMix", ignoreCase = true)
 
         @JvmStatic
-        @Suppress("UNCHECKED_CAST")
         fun withProcessor(type: Class<*>, array: Array<*>, element: Any): Array<Any?> {
             val kept = ArrayList<Any?>(array.size)
             for (p in array) {
@@ -192,7 +70,7 @@ internal class SingPipelineHooks(
             }
             val eqIdx = kept.indexOfFirst { isAutoMixEqualizer(it) }
             val insertIdx = if (eqIdx < 0) kept.size else eqIdx
-            val result = java.lang.reflect.Array.newInstance(type, kept.size + 1) as Array<Any?>
+            val result = Host.processorArray(type, kept.size + 1)
             var out = 0
             for (i in 0 until insertIdx) result[out++] = kept[i]
             result[out++] = element
@@ -319,9 +197,9 @@ internal class SingPipelineHooks(
         if (installed) return
         hooks.requireInstallAllowed()
         val cl = runtime.hostClassLoader
-        vocalsProcessorClass = findClass(VOCALS_PROCESSOR, cl)
-        audioProcessorClass = findClass(AUDIO_PROCESSOR, cl)
-        audioFormatClass = findClass(AUDIO_FORMAT, cl)
+        vocalsProcessorClass = Host.findClass(Host.VOCALS_PROCESSOR, cl)
+        audioProcessorClass = Host.findClass(Host.AUDIO_PROCESSOR, cl)
+        audioFormatClass = Host.findClass(Host.AUDIO_FORMAT, cl)
 
         try {
             installVocalStateHooks(cl)
@@ -415,8 +293,8 @@ internal class SingPipelineHooks(
         if (processor.fadeOutForUser()) return
         val controller = controllerRef?.get() ?: return
         val handler = mainHandler ?: return
-        val position = findMethod(controller.javaClass, "getCurrentPosition") ?: return
-        val seek = findMethod(controller.javaClass, "seekToPosition", java.lang.Long.TYPE) ?: return
+        val position = Host.findMethod(controller.javaClass, "getCurrentPosition") ?: return
+        val seek = Host.findMethod(controller.javaClass, "seekToPosition", java.lang.Long.TYPE) ?: return
         fun readPosition(): Long? = runCatching {
             (position.invoke(controller) as? Number)?.toLong()?.takeIf { it >= 0L }
         }.getOrNull()
@@ -455,10 +333,10 @@ internal class SingPipelineHooks(
             if (!installed || active != processor.isEnabled) return@post
             syncingHostState = true
             try {
-                val m = findMethod(controller.javaClass, "setVocalAttenuationMode", Int::class.javaPrimitiveType!!)
+                val m = Host.findMethod(controller.javaClass, "setVocalAttenuationMode", Int::class.javaPrimitiveType!!)
                 m?.invoke(controller, if (active) 1 else 0)
                 if (active) {
-                    val levelMethod = findMethod(controller.javaClass, "setVocalAttenuationLevel", Float::class.javaPrimitiveType!!)
+                    val levelMethod = Host.findMethod(controller.javaClass, "setVocalAttenuationLevel", Float::class.javaPrimitiveType!!)
                     levelMethod?.invoke(controller, lyricsSlider.currentPosition())
                 }
             } catch (_: Throwable) {
@@ -469,16 +347,16 @@ internal class SingPipelineHooks(
     }
 
     private fun installVocalStateHooks(cl: ClassLoader) {
-        for (clsName in listOf(VOCAL_STATE_COMPANION, VOCAL_STATE_PROVIDER)) {
-            val cls = findClass(clsName, cl) ?: continue
-            findMethod(cls, "isDeviceSupported")?.let { m ->
+        for (clsName in listOf(Host.VOCAL_STATE_COMPANION, Host.VOCAL_STATE_PROVIDER)) {
+            val cls = Host.findClass(clsName, cl) ?: continue
+            Host.findMethod(cls, "isDeviceSupported")?.let { m ->
                 hooks.add(runtime.hooks.hook(m, false, object : PluginHook {
                     override fun before(call: PluginCall) {
                         call.returnResult(true)
                     }
                 }))
             }
-            findMethod(cls, "isCodecInputSupported", String::class.java)?.let { m ->
+            Host.findMethod(cls, "isCodecInputSupported", String::class.java)?.let { m ->
                 hooks.add(runtime.hooks.hook(m, false, object : PluginHook {
                     override fun before(call: PluginCall) {
                         val mime = (call.arguments.firstOrNull() as? String)?.trim()?.lowercase().orEmpty()
@@ -501,8 +379,8 @@ internal class SingPipelineHooks(
             "com.apple.android.music.playback.model.RadioMediaItem"
         )
         for (name in itemClasses) {
-            val cls = findClass(name, cl) ?: continue
-            val m = findMethod(cls, "isVocalAttenuationAllowed") ?: continue
+            val cls = Host.findClass(name, cl) ?: continue
+            val m = Host.findMethod(cls, "isVocalAttenuationAllowed") ?: continue
             hooks.add(runtime.hooks.hook(m, false, object : PluginHook {
                 override fun before(call: PluginCall) {
                     if (isSingReadyForUi()) {
@@ -511,25 +389,6 @@ internal class SingPipelineHooks(
                 }
             }))
         }
-    }
-
-    // Direct float PCM bypasses processBuffers entirely in the host. Give this
-    // sink a private, processing-enabled configuration with the same layout.
-    // Never run the stale integer processors from the previous song on floats.
-    private fun floatConfiguration(cfg: Any, type: Class<*>, spec: IntArray): Any? {
-        if (getField(cfg, "isInputPcm") != true || spec[1] != 2 ||
-            spec[2] != PcmOutput.ENCODING_PCM_FLOAT || getField(cfg, "inputPcmFrameSize") != 8 ||
-            getField(cfg, "outputPcmFrameSize") != 8 || getField(cfg, "inputSampleRate") != spec[0] ||
-            getField(cfg, "outputChannelConfig") != 12 || getField(cfg, "canApplyPlaybackParameters") != false
-        ) return null
-        val size = getField(cfg, "bufferSize") as? Int ?: return null
-        if (size <= 0) return null
-        val empty = java.lang.reflect.Array.newInstance(type, 0)
-        val i = Integer.TYPE
-        val b = java.lang.Boolean.TYPE
-        return cfg.javaClass.getDeclaredConstructor(b, i, i, i, i, i, i, i, b, b, empty.javaClass)
-            .apply { isAccessible = true }
-            .newInstance(true, 8, spec[0], 8, spec[0], 12, spec[2], size, true, false, empty)
     }
 
     // Use only the format already committed by the host. Its next track may have a
@@ -555,26 +414,26 @@ internal class SingPipelineHooks(
             fun diagnostic(message: String) {
                 if (playing && processor.isEnabled) inputStatus = message
             }
-            if (getField(cfg, "isInputPcm") == false) {
+            if (Host.getField(cfg, "isInputPcm") == false) {
                 diagnostic("当前音轨为压缩直通，无法分离人声")
                 return
             }
             // Late module load still has to respect the sink's write cursors.
-            if (getField(sink, "inputBuffer") != null) return diagnostic("宿主正在处理上一段输入")
-            if ((getField(sink, "drainingAudioProcessorIndex") as? Int ?: -1) >= 0)
+            if (Host.getField(sink, "inputBuffer") != null) return diagnostic("宿主正在处理上一段输入")
+            if ((Host.getField(sink, "drainingAudioProcessorIndex") as? Int ?: -1) >= 0)
                 return diagnostic("宿主正在排空旧的音频处理链")
             diagnostic("等待宿主完成音频处理链配置")
-            val buffersField = findField(sink.javaClass, "outputBuffers") ?: return
+            val buffersField = Host.findField(sink.javaClass, "outputBuffers") ?: return
             val active = activeField.get(sink) as? Array<*> ?: return
             val buffers = buffersField.get(sink) as? Array<*> ?: return
             if (buffers.size != active.size) return
             // handleBuffer can consume every new input while the last processor's
             // output is still being written. Waiting for *all* buffers to be empty
             // can therefore prevent late activation for the rest of the song.
-            val pendingWrite = getField(sink, "outputBuffer")
+            val pendingWrite = Host.getField(sink, "outputBuffer")
             if (pendingWrite != null && (pendingWrite !is ByteBuffer || !pendingWrite.hasRemaining() ||
-                    buffers.lastOrNull() !== pendingWrite || getField(cfg, "processingEnabled") != true ||
-                    getField(sink, "pendingConfiguration") != null))
+                    buffers.lastOrNull() !== pendingWrite || Host.getField(cfg, "processingEnabled") != true ||
+                    Host.getField(sink, "pendingConfiguration") != null))
                 return diagnostic("宿主仍有未完成的音频写入")
             for (index in buffers.indices) {
                 val buffer = buffers[index] as? ByteBuffer ?: return
@@ -583,14 +442,14 @@ internal class SingPipelineHooks(
             }
             diagnostic("无法识别宿主的 PCM 输出格式")
             // A late attachment cannot infer output encoding from a compressed input format.
-            if (getField(cfg, "outputEncoding") == null) return
+            if (Host.getField(cfg, "outputEncoding") == null) return
             val spec = extractFormatSpecFromConfiguration(cfg) ?: return
             if (spec[1] != 2) {
                 diagnostic("当前输出为 ${spec[1]} 声道，分离需要双声道")
                 return
             }
-            val replacement = if (getField(cfg, "processingEnabled") == false)
-                floatConfiguration(cfg, type, spec) ?: return else null
+            val replacement = if (Host.getField(cfg, "processingEnabled") == false)
+                Host.floatConfiguration(cfg, type, spec, PcmOutput.ENCODING_PCM_FLOAT) ?: return else null
             val holder = proxyHolderForSink(sink) ?: return
             holder.playbackStarted = playing
             if (!holder.configureRaw(spec[0], spec[1], spec[2])) return
@@ -631,9 +490,9 @@ internal class SingPipelineHooks(
     private var burstDriver: BurstDriver? = null
 
     private fun installBurstDriver(cl: ClassLoader) {
-        val renderer = findClass("com.apple.android.music.playback.renderer.SVAudioRendererV2", cl) ?: return
-        val sink = findClass(DEFAULT_AUDIO_SINK, cl) ?: return
-        val render = findMethod(renderer, "render", java.lang.Long.TYPE, java.lang.Long.TYPE) ?: return
+        val renderer = Host.findClass("com.apple.android.music.playback.renderer.SVAudioRendererV2", cl) ?: return
+        val sink = Host.findClass(Host.DEFAULT_AUDIO_SINK, cl) ?: return
+        val render = Host.findMethod(renderer, "render", java.lang.Long.TYPE, java.lang.Long.TYPE) ?: return
         try {
             val driver = BurstDriver(renderer, sink)
             hooks.add(runtime.hooks.observe(render, driver))
@@ -646,20 +505,12 @@ internal class SingPipelineHooks(
     }
 
     private inner class BurstDriver(rendererClass: Class<*>, sinkClass: Class<*>) : PluginObserver {
-        private val handlerField = requireNotNull(findField(rendererClass, "handler"))
-        private val sinkField = requireNotNull(findField(rendererClass, "audioSink"))
-        private val ended = requireNotNull(findField(rendererClass, "inputStreamReceivedEOS"))
-        private val changing = requireNotNull(findField(rendererClass, "reconfigurationInProgress"))
-        private val playing = requireNotNull(findField(sinkClass, "playing"))
-        private val draining = requireNotNull(findField(sinkClass, "drainingAudioProcessorIndex"))
-        private val pendingConfig = requireNotNull(findField(sinkClass, "pendingConfiguration"))
-        private val output = requireNotNull(findMethod(rendererClass, "consumeDecoderOutputBuffers"))
-        private val input = requireNotNull(findMethod(rendererClass, "consumeFromInputStream"))
+        private val fields = Host.BurstFields(rendererClass, sinkClass)
         @Volatile private var pending: Pump? = null
         @Volatile private var disabled = false
 
         init {
-            require(output.returnType == java.lang.Boolean.TYPE && input.returnType == java.lang.Void.TYPE)
+            require(fields.output.returnType == java.lang.Boolean.TYPE && fields.input.returnType == java.lang.Void.TYPE)
         }
 
         fun stop() {
@@ -678,14 +529,14 @@ internal class SingPipelineHooks(
             val engine = processor.burstEngine ?: return
             val renderer = call.receiver ?: return
             try {
-                val sink = sinkField.get(renderer) ?: return
+                val sink = fields.sinkField.get(renderer) ?: return
                 val mounted = sinkSingState[sink] ?: return
                 if (mounted.processors.get() !== activeProcessorsField?.get(sink)) return
                 if (mounted.configuration.get() !== configurationField?.get(sink)) return
                 val proxy = mounted.proxy.proxyInstance
                 if (processor.activeOwner() !== proxy) return
                 val generation = engine.burstGeneration
-                val handler = handlerField.get(renderer) as? Handler
+                val handler = fields.handlerField.get(renderer) as? Handler
                 pending?.let {
                     if (it.renderer === renderer && it.handler === handler && it.engine === engine &&
                         it.generation == generation && it.proxy === proxy) return
@@ -717,12 +568,12 @@ internal class SingPipelineHooks(
 
             fun valid(): Boolean = installed && !disabled && pending === this && (!async || engine.needsStartupBurst) &&
                 processor.burstEngine === engine && engine.burstGeneration == generation &&
-                processor.activeOwner() === proxy && handlerField.get(renderer) === handler &&
-                sinkField.get(renderer) === sink && playing.getBoolean(sink) &&
+                processor.activeOwner() === proxy && fields.handlerField.get(renderer) === handler &&
+                fields.sinkField.get(renderer) === sink && fields.playing.getBoolean(sink) &&
                 mounted.processors.get() === activeProcessorsField?.get(sink) &&
                 mounted.configuration.get() === configurationField?.get(sink) &&
-                !ended.getBoolean(renderer) && !changing.getBoolean(renderer) &&
-                pendingConfig.get(sink) == null && draining.getInt(sink) < 0
+                !fields.ended.getBoolean(renderer) && !fields.changing.getBoolean(renderer) &&
+                fields.pendingConfig.get(sink) == null && fields.draining.getInt(sink) < 0
 
             override fun run() {
                 var posted = false
@@ -732,9 +583,9 @@ internal class SingPipelineHooks(
                     for (step in 0 until 32) {
                         if (!valid()) return
                         val before = processor.totalProcessedFrames
-                        val hadOutput = output.invoke(renderer) == true
+                        val hadOutput = fields.output.invoke(renderer) == true
                         if (!valid()) return
-                        input.invoke(renderer)
+                        fields.input.invoke(renderer)
                         if (processor.totalProcessedFrames == before) {
                             if (hadOutput || System.nanoTime() - lastProgress >= 50_000_000L) return
                             break
@@ -752,13 +603,12 @@ internal class SingPipelineHooks(
     }
 
     private fun installAudioSinkHooks(cl: ClassLoader) {
-        val cls = findClass(DEFAULT_AUDIO_SINK, cl) ?: return
-        audioTrackField = findField(cls, "audioTrack")
-        playingField = findField(cls, "playing") ?: return
-        configurationField = findField(cls, "configuration") ?: return
-        activeProcessorsField = findField(cls, "activeAudioProcessors") ?: return
-        for (name in listOf("flush", "reset")) {
-            val method = findMethod(cls, name) ?: continue
+        val fields = Host.sinkFields(cl) ?: return
+        audioTrackField = fields.audioTrack
+        playingField = fields.playing ?: return
+        configurationField = fields.configuration ?: return
+        activeProcessorsField = fields.active ?: return
+        for (method in fields.resets) {
             hooks.add(runtime.hooks.observe(method, object : PluginObserver {
                 override fun after(call: PluginObservation) {
                     val sink = call.receiver ?: return
@@ -768,7 +618,7 @@ internal class SingPipelineHooks(
                 }
             }))
         }
-        findMethod(cls, "setupAudioProcessors")?.let { method ->
+        fields.setup?.let { method ->
             hooks.add(runtime.hooks.observe(method, object : PluginObserver {
                 override fun after(call: PluginObservation) {
                     if (call.throwable != null) return
@@ -780,9 +630,7 @@ internal class SingPipelineHooks(
             }))
         }
         // Late enable, including players constructed before the plugin loaded.
-        for (method in cls.declaredMethods.filter {
-            it.name == "handleBuffer" && it.parameterTypes.firstOrNull() == ByteBuffer::class.java
-        }) {
+        for (method in fields.buffers) {
             hooks.add(runtime.hooks.observe(method, object : PluginObserver {
                 override fun before(call: PluginObservation) {
                     call.receiver?.let { attachToActiveChain(it) }
@@ -793,10 +641,10 @@ internal class SingPipelineHooks(
     }
 
     private fun installExoPlayerVocalGuards(cl: ClassLoader) {
-        val exoCls = findClass(EXO_MEDIA_PLAYER, cl)
+        val exoCls = Host.findClass(Host.EXO_MEDIA_PLAYER, cl)
         val vocalsCls = vocalsProcessorClass
         if (exoCls != null) {
-            findMethod(exoCls, "setVocalAttenuationMode", Int::class.javaPrimitiveType!!)?.let { m ->
+            Host.findMethod(exoCls, "setVocalAttenuationMode", Int::class.javaPrimitiveType!!)?.let { m ->
                 hooks.add(runtime.hooks.hook(m, false, object : PluginHook {
                     override fun before(call: PluginCall) {
                         val player = call.receiver ?: return
@@ -827,7 +675,7 @@ internal class SingPipelineHooks(
                 }))
             }
 
-            findMethod(exoCls, "setVocalAttenuationLevel", Float::class.javaPrimitiveType!!)?.let { m ->
+            Host.findMethod(exoCls, "setVocalAttenuationLevel", Float::class.javaPrimitiveType!!)?.let { m ->
                 hooks.add(runtime.hooks.hook(m, false, object : PluginHook {
                     override fun before(call: PluginCall) {
                         val player = call.receiver ?: return
@@ -853,9 +701,9 @@ internal class SingPipelineHooks(
             }
         }
 
-        val fwdCls = findClass(FORWARDING_MEDIA_PLAYER, cl)
+        val fwdCls = Host.findClass(Host.FORWARDING_MEDIA_PLAYER, cl)
         if (fwdCls != null) {
-            findMethod(fwdCls, "setVocalAttenuationMode", Int::class.javaPrimitiveType!!)?.let { m ->
+            Host.findMethod(fwdCls, "setVocalAttenuationMode", Int::class.javaPrimitiveType!!)?.let { m ->
                 hooks.add(runtime.hooks.hook(m, false, object : PluginHook {
                     override fun after(call: PluginCall) {
                         if (call.throwable is NullPointerException) {
@@ -864,7 +712,7 @@ internal class SingPipelineHooks(
                     }
                 }))
             }
-            findMethod(fwdCls, "setVocalAttenuationLevel", Float::class.javaPrimitiveType!!)?.let { m ->
+            Host.findMethod(fwdCls, "setVocalAttenuationLevel", Float::class.javaPrimitiveType!!)?.let { m ->
                 hooks.add(runtime.hooks.hook(m, false, object : PluginHook {
                     override fun after(call: PluginCall) {
                         if (call.throwable is NullPointerException) {
@@ -878,7 +726,7 @@ internal class SingPipelineHooks(
 
     private fun installFadeObserver(cl: ClassLoader) {
         try {
-            val type = cl.loadClass(FADE_CONTROL)
+            val type = cl.loadClass(Host.FADE_CONTROL)
             val holder = cl.loadClass("com.google.android.exoplayer2.MediaPeriodHolder")
             val observer = SingFadeObserver(type) { active ->
                 if (installed) {
@@ -902,13 +750,13 @@ internal class SingPipelineHooks(
         } catch (e: ReflectiveOperationException) {
             runtime.log("当前宿主缺少过渡状态接口，无法自动暂停人声分离", e)
         }
-        val player = findClass(EXO_MEDIA_PLAYER, cl) ?: return
+        val player = Host.findClass(Host.EXO_MEDIA_PLAYER, cl) ?: return
         for (name in listOf("stop", "release", "onPlayerError")) {
-            for (m in player.declaredMethods.filter { it.name == name }) {
+            for (m in Host.methods(player, name)) {
                 hooks.add(runtime.hooks.observe(m, object : PluginObserver {
                     override fun after(call: PluginObservation) {
                         if (fade?.active() != true) return
-                        val control = call.receiver?.let { getField(it, "fadeControl") }
+                        val control = call.receiver?.let { Host.getField(it, "fadeControl") }
                         if (control == null || fade?.owns(control) == true) fade?.cancel()
                     }
                 }))
@@ -950,9 +798,8 @@ internal class SingPipelineHooks(
     }
 
     private fun installPlaybackControllerHooks(cl: ClassLoader) {
-        val ctrlCls = findClass(LOCAL_CONTROLLER, cl) ?: return
-        for (ctor in ctrlCls.declaredConstructors) {
-            ctor.isAccessible = true
+        val ctrlCls = Host.findClass(Host.LOCAL_CONTROLLER, cl) ?: return
+        for (ctor in Host.constructors(ctrlCls)) {
             hooks.add(runtime.hooks.observe(ctor, object : PluginObserver {
                 override fun after(call: PluginObservation) {
                     call.receiver?.let { controllerRef = WeakReference(it) }
@@ -960,7 +807,7 @@ internal class SingPipelineHooks(
             }))
         }
 
-        findMethod(ctrlCls, "setVocalAttenuationLevel", Float::class.javaPrimitiveType!!)?.let { m ->
+        Host.findMethod(ctrlCls, "setVocalAttenuationLevel", Float::class.javaPrimitiveType!!)?.let { m ->
             hooks.add(runtime.hooks.hook(m, false, object : PluginHook {
                 override fun before(call: PluginCall) {
                     call.receiver?.let { controllerRef = WeakReference(it) }
@@ -980,7 +827,7 @@ internal class SingPipelineHooks(
             }))
         }
 
-        findMethod(ctrlCls, "setVocalAttenuationMode", Int::class.javaPrimitiveType!!)?.let { m ->
+        Host.findMethod(ctrlCls, "setVocalAttenuationMode", Int::class.javaPrimitiveType!!)?.let { m ->
             hooks.add(runtime.hooks.hook(m, false, object : PluginHook {
                 override fun before(call: PluginCall) {
                     val controller = call.receiver ?: return
@@ -1006,7 +853,7 @@ internal class SingPipelineHooks(
             }))
         }
 
-        findMethod(ctrlCls, "seekToPosition", Long::class.javaPrimitiveType!!)?.let { m ->
+        Host.findMethod(ctrlCls, "seekToPosition", Long::class.javaPrimitiveType!!)?.let { m ->
             hooks.add(runtime.hooks.observe(m, object : PluginObserver {
                 override fun after(call: PluginObservation) {
                     if (internalSeek.get() == true) return
@@ -1017,7 +864,7 @@ internal class SingPipelineHooks(
             }))
         }
         for (name in listOf("skipToNextItem", "skipToPreviousItem")) {
-            findMethod(ctrlCls, name)?.let { m ->
+            Host.findMethod(ctrlCls, name)?.let { m ->
                 hooks.add(runtime.hooks.observe(m, object : PluginObserver {
                     override fun after(call: PluginObservation) {
                         cancelCorrection()
@@ -1027,7 +874,7 @@ internal class SingPipelineHooks(
                 }))
             }
         }
-        findMethod(ctrlCls, "skipToQueueItemWithId", Long::class.javaPrimitiveType!!)?.let { m ->
+        Host.findMethod(ctrlCls, "skipToQueueItemWithId", Long::class.javaPrimitiveType!!)?.let { m ->
             hooks.add(runtime.hooks.observe(m, object : PluginObserver {
                 override fun after(call: PluginObservation) {
                     cancelCorrection()
@@ -1039,9 +886,7 @@ internal class SingPipelineHooks(
     }
 
     private fun installVocalControlLongPressHook(cl: ClassLoader) {
-        val controlCls = findClass(VOCAL_CONTROL_VIEW, cl)
-            ?: findClass(VOCAL_CONTROL_VIEW_FALLBACK, cl)
-            ?: return
+        val controlCls = Host.vocalControl(cl) ?: return
         try {
             val gesture = runCatching { hostResolver.resolveLyricsControls()?.touch }.getOrNull()
             if (!lyricsSlider.install(controlCls, runtime.hooks, hooks, gesture)) {
@@ -1051,8 +896,7 @@ internal class SingPipelineHooks(
             runtime.log("Sing 歌词滑块手势不可用，保留播放器音量回调", t)
         }
 
-        for (ctor in controlCls.declaredConstructors) {
-            ctor.isAccessible = true
+        for (ctor in Host.constructors(controlCls)) {
             hooks.add(runtime.hooks.observe(ctor, object : PluginObserver {
                 override fun after(call: PluginObservation) {
                     val view = call.receiver as? View ?: return
@@ -1168,9 +1012,9 @@ internal class SingPipelineHooks(
         }
 
         // 2. PlayerLyricsViewFragment.onCreateView & karaoke-badge updater void(VocalAttenuationControl$d)
-        val lyricsFragCls = findClass(LYRICS_FRAGMENT, cl)
+        val lyricsFragCls = Host.findClass(Host.LYRICS_FRAGMENT, cl)
         if (lyricsFragCls != null) {
-            findMethod(
+            Host.findMethod(
                 lyricsFragCls,
                 "onCreateView",
                 LayoutInflater::class.java,
@@ -1211,17 +1055,11 @@ internal class SingPipelineHooks(
 
             // Guard host karaoke-badge updater void(VocalAttenuationControl$d) so its fade animations
             // never flash the lossless/quality badge back over the "唱歌模式已开启 / Sing" pill.
-            val vacDCls = findClass(VOCAL_CONTROL_STATE_ENUM, cl)
+            val vacDCls = Host.findClass(Host.VOCAL_CONTROL_STATE_ENUM, cl)
             if (vacDCls != null) {
-                val candidates = lyricsFragCls.declaredMethods.filter { m ->
-                    m.returnType == Void.TYPE &&
-                        m.parameterTypes.size == 1 &&
-                        m.parameterTypes[0] == vacDCls
-                }
-                val updater = candidates.firstOrNull { it.name == "C2" } ?: candidates.singleOrNull()
-                val getView = findMethod(lyricsFragCls, "getView")
+                val updater = Host.badgeUpdater(lyricsFragCls, vacDCls)
+                val getView = Host.findMethod(lyricsFragCls, "getView")
                 if (updater != null) {
-                    updater.isAccessible = true
                     hooks.add(runtime.hooks.observe(updater, object : PluginObserver {
                         override fun after(call: PluginObservation) {
                             if (!installed || call.throwable != null) return
@@ -1243,9 +1081,9 @@ internal class SingPipelineHooks(
         }
 
         // 3. Guard host badge fade-animation helper q8.X2.I(View, int, boolean) when present
-        val x2Cls = findClass(HOST_BADGE_ANIM_HELPER, cl)
+        val x2Cls = Host.findClass(Host.HOST_BADGE_ANIM_HELPER, cl)
         if (x2Cls != null) {
-            findMethod(x2Cls, "I", View::class.java, Int::class.javaPrimitiveType!!, Boolean::class.javaPrimitiveType!!)?.let { m ->
+            Host.findMethod(x2Cls, "I", View::class.java, Int::class.javaPrimitiveType!!, Boolean::class.javaPrimitiveType!!)?.let { m ->
                 hooks.add(runtime.hooks.observe(m, object : PluginObserver {
                     override fun after(call: PluginObservation) {
                         val v = call.arguments.firstOrNull() as? View ?: return
@@ -1380,37 +1218,4 @@ internal class SingPipelineHooks(
             entry.savedKaraokeVis = null
         }
     }
-
-    private fun findClass(name: String, cl: ClassLoader): Class<*>? = try {
-        Class.forName(name, false, cl)
-    } catch (_: Throwable) {
-        null
-    }
-
-    private fun findMethod(cls: Class<*>, name: String, vararg params: Class<*>): Method? {
-        var c: Class<*>? = cls
-        while (c != null) {
-            try {
-                return c.getDeclaredMethod(name, *params).apply { isAccessible = true }
-            } catch (_: NoSuchMethodException) {
-                c = c.superclass
-            }
-        }
-        return null
-    }
-
-    private fun findField(cls: Class<*>, name: String): Field? {
-        var c: Class<*>? = cls
-        while (c != null) {
-            try {
-                return c.getDeclaredField(name).apply { isAccessible = true }
-            } catch (_: NoSuchFieldException) {
-                c = c.superclass
-            }
-        }
-        return null
-    }
-
-    private fun getField(target: Any, name: String): Any? =
-        findField(target.javaClass, name)?.get(target)
 }

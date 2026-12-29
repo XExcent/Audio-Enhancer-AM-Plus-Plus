@@ -28,15 +28,24 @@ final class UsbExclusiveConfig {
     final SpatialAudioPolicy spatialAudioPolicy;
     final boolean hardwareVolume;
     final int bufferDurationMs;
+    final boolean rememberDacVolume;
+    final boolean capRememberedDacVolume;
 
     UsbExclusiveConfig(boolean hardwareVolume, int bufferDurationMs) {
-        this(hardwareVolume, bufferDurationMs, SpatialAudioPolicy.BLOCK_SPATIAL);
+        this(hardwareVolume, bufferDurationMs, SpatialAudioPolicy.BLOCK_SPATIAL, true, true);
     }
 
-    private UsbExclusiveConfig(boolean hardwareVolume, int bufferDurationMs, SpatialAudioPolicy policy) {
+    private UsbExclusiveConfig(
+            boolean hardwareVolume,
+            int bufferDurationMs,
+            SpatialAudioPolicy policy,
+            boolean rememberDacVolume,
+            boolean capRememberedDacVolume) {
         this.spatialAudioPolicy = Objects.requireNonNull(policy);
         this.hardwareVolume = hardwareVolume;
         this.bufferDurationMs = clampBufferMs(bufferDurationMs);
+        this.rememberDacVolume = rememberDacVolume;
+        this.capRememberedDacVolume = capRememberedDacVolume;
     }
 
     static UsbExclusiveConfig defaults() {
@@ -48,15 +57,45 @@ final class UsbExclusiveConfig {
     }
 
     UsbExclusiveConfig withHardwareVolume(boolean enabled) {
-        return new UsbExclusiveConfig(enabled, bufferDurationMs, spatialAudioPolicy);
+        return new UsbExclusiveConfig(
+                enabled, bufferDurationMs, spatialAudioPolicy, rememberDacVolume, capRememberedDacVolume);
     }
 
     UsbExclusiveConfig withBufferDurationMs(int ms) {
-        return new UsbExclusiveConfig(hardwareVolume, ms, spatialAudioPolicy);
+        return new UsbExclusiveConfig(
+                hardwareVolume, ms, spatialAudioPolicy, rememberDacVolume, capRememberedDacVolume);
     }
 
     UsbExclusiveConfig withSpatialAudioPolicy(SpatialAudioPolicy policy) {
-        return new UsbExclusiveConfig(hardwareVolume, bufferDurationMs, policy);
+        return new UsbExclusiveConfig(
+                hardwareVolume, bufferDurationMs, policy, rememberDacVolume, capRememberedDacVolume);
+    }
+
+    UsbExclusiveConfig withRememberDacVolume(boolean enabled) {
+        return new UsbExclusiveConfig(
+                hardwareVolume, bufferDurationMs, spatialAudioPolicy, enabled, capRememberedDacVolume);
+    }
+
+    UsbExclusiveConfig withCapRememberedDacVolume(boolean enabled) {
+        return new UsbExclusiveConfig(
+                hardwareVolume, bufferDurationMs, spatialAudioPolicy, rememberDacVolume, enabled);
+    }
+
+    static String updateToast(UsbExclusiveConfig previous, UsbExclusiveConfig next) {
+        if (previous != null && next != null) {
+            if (previous.spatialAudioPolicy != next.spatialAudioPolicy) {
+                return "已更新 USB 空间音频回退策略";
+            }
+            if (previous.rememberDacVolume != next.rememberDacVolume) {
+                return next.rememberDacVolume ? "已开启各 USB DAC 音量记忆" : "已关闭各 USB DAC 音量记忆";
+            }
+            if (previous.capRememberedDacVolume != next.capRememberedDacVolume) {
+                return next.capRememberedDacVolume
+                        ? "已开启重插恢复音量上限保护（60%）"
+                        : "已关闭重插恢复音量上限保护";
+            }
+        }
+        return "已更新硬件音量设置";
     }
 
     byte[] encode() throws IOException {
@@ -65,9 +104,19 @@ final class UsbExclusiveConfig {
         props.setProperty("spatialAudioPolicy", spatialAudioPolicy.name());
         props.setProperty("hardwareVolume", Boolean.toString(hardwareVolume));
         props.setProperty("bufferDurationMs", Integer.toString(bufferDurationMs));
+        props.setProperty("rememberDacVolume", Boolean.toString(rememberDacVolume));
+        props.setProperty("capRememberedDacVolume", Boolean.toString(capRememberedDacVolume));
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         props.store(out, null);
         return out.toByteArray();
+    }
+
+    private static boolean parseBoolean(String raw, boolean defaultValue) {
+        if (raw == null) return defaultValue;
+        String trimmed = raw.trim();
+        if ("true".equalsIgnoreCase(trimmed)) return true;
+        if ("false".equalsIgnoreCase(trimmed)) return false;
+        return defaultValue;
     }
 
     static UsbExclusiveConfig decode(byte[] bytes) throws IOException {
@@ -82,7 +131,10 @@ final class UsbExclusiveConfig {
                 bufMs = Integer.parseInt(rawMs.trim());
             } catch (NumberFormatException ignored) {}
         }
-        return new UsbExclusiveConfig(hwVol, bufMs, SpatialAudioPolicy.parse(props.getProperty("spatialAudioPolicy")));
+        boolean rememberVol = parseBoolean(props.getProperty("rememberDacVolume"), true);
+        boolean capVol = parseBoolean(props.getProperty("capRememberedDacVolume"), true);
+        return new UsbExclusiveConfig(
+                hwVol, bufMs, SpatialAudioPolicy.parse(props.getProperty("spatialAudioPolicy")), rememberVol, capVol);
     }
 
     @Override public boolean equals(Object other) {
@@ -90,11 +142,14 @@ final class UsbExclusiveConfig {
         if (!(other instanceof UsbExclusiveConfig)) return false;
         UsbExclusiveConfig that = (UsbExclusiveConfig) other;
         return hardwareVolume == that.hardwareVolume && bufferDurationMs == that.bufferDurationMs
-                && spatialAudioPolicy == that.spatialAudioPolicy;
+                && spatialAudioPolicy == that.spatialAudioPolicy
+                && rememberDacVolume == that.rememberDacVolume
+                && capRememberedDacVolume == that.capRememberedDacVolume;
     }
 
     @Override public int hashCode() {
-        return Objects.hash(hardwareVolume, bufferDurationMs, spatialAudioPolicy);
+        return Objects.hash(
+                hardwareVolume, bufferDurationMs, spatialAudioPolicy, rememberDacVolume, capRememberedDacVolume);
     }
 
     static final class Store {

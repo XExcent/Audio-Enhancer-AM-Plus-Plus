@@ -1,6 +1,8 @@
 # AM++ 音质增强
 
-> **[1.6.10 · USB 独占与唱歌标识](https://github.com/XExcent/Audio-Enhancer-AM-Plus-Plus/releases/tag/v1.6.10)** 修复几种 USB 独占一直等待旧音轨或无声的情况。开关麦时，播控会保持显示到「唱歌」辉光结束。开麦后保留低亮度标识和动态声波。覆盖导入后请重启 Apple Music，首次测试 DAC 前请先调低音量。
+> **[1.7.0 · 按 DAC 记忆音量与模块化架构重构](https://github.com/XExcent/Audio-Enhancer-AM-Plus-Plus/releases/tag/v1.7.0)** 支持按 USB DAC 硬件标识分别记忆独占音量（新设备首次接入仍为 `1/15` 安全起步，默认开启 60% 自动恢复上限，并支持一键清空记录），同时完成核心状态机与宿主反射层模块化重构。覆盖导入后请重启 Apple Music，首次测试 DAC 前请先调低音量或断开耳机。
+
+> **[1.6.10 · USB 独占与唱歌标识](https://github.com/XExcent/Audio-Enhancer-AM-Plus-Plus/releases/tag/v1.6.10)** 修复几种 USB 独占一直等待旧音轨或无声的情况。开关麦时，播控会保持显示到「唱歌」辉光结束。开麦后保留低亮度标识和动态声波。
 
 > **[1.6.8 · 人声分离更新](https://github.com/XExcent/Audio-Enhancer-AM-Plus-Plus/releases/tag/v1.6.8)** 改进 Sing 音量渐变和启动缓冲，新增播放性能统计与两款可选人声模型。开关麦渐变、切歌时优先分离和人声净化默认关闭，MDX 默认仍推理一次。覆盖导入后请重启 Apple Music。
 
@@ -132,7 +134,7 @@ SE 1.4.1 仍可使用原有徽标联动。SE 接管时，即使 AE 的音质菜�
 - **USB 独占直出（UAC 1.0 / 2.0）** 使用 [NeriPlayer](https://github.com/cwuom/NeriPlayer) 的 USB 后端，直接接管已授权的 USB DAC（支持 Root 及免 Root 嵌入版 AM++，Android 8.0+），绕过 Android SRC，并支持硬件 Feature Unit 音量直控；首次使用时请在「音频输出」内授予 USB 设备访问权限（若未自动弹窗可点击「USB DAC 授权与设备重检」）。
 - 播放中关闭「USB 独占直出」或「音频输出」时，只有当前占用 DAC 的音轨可以继续播放，暂停后恢复会保留队列。预加载音轨不能再接管 DAC，新建音轨按新设置输出。当前音轨正常播完时，插件等待 DAC 确认曲尾，在此之前仍向 SpatialEnhancer 报告 USB 路由。曲尾排空期间只能调低音量或静音。
 - 切到后台或息屏后，USB 独占会自动增加缓冲。若显示“等待播放器提供音频”，请先检查歌曲是否仍在播放。新音频到达后会自动恢复。若提示无法确认播放进度或队列异常，请重新播放。
-- **USB 独占音量**可在独占播放时调节。页面会显示联动状态。新连接默认最低非零档位（例如15档的第1档），已静音则保持。经确认路由的系统按键变化允许有界相邻档加减；降音量及静音优先，升音量需吻合已观察的当前route、上一系统值和读回，不能把保存的高系统值直接赋给DAC。已确认为同一USB媒体route时拖动尝试同步系统指数，其他情况相对步进或独占滑条独立控制（系统显示可不同）。请留意设备切换期间音量。
+- **USB 独占音量**可在独占播放时调节，并支持按硬件标识（`VID:PID + 序列号`，无有效序列号时按型号指纹，同款无序列号设备共用记录）**记住各 USB DAC 音量**。未记录的新设备首次接入默认最低非零档位（例如 15 档的第 1 档），已静音则保持；已记录设备重连时默认受「自动恢复上限（60%）」保护（不覆盖原保存值，可在设置中关闭上限或一键清空记录）。经确认路由的系统按键变化允许有界相邻档加减；降音量及静音优先，升音量需吻合已观察的当前 route、上一系统值和读回，不能把保存的高系统值直接赋给 DAC。已确认为同一 USB 媒体 route 时尝试同步系统指数，其他情况相对步进或独占滑条独立控制（系统显示可不同）。请留意设备切换期间音量。
 - 独占模式下，预加载音轨会等待当前音轨释放 DAC，AutoMix 过渡可能出现短暂间隔。若无法确认采样率或 USB 速度，插件会回退到系统输出。关闭「DAC 硬件音量直控」或无法验证硬件音量时，插件会使用软件音量。软件衰减会改变 PCM 样本，无法保持逐比特输出。
 - **逐比特输出（Bit-perfect · 实验性）** 继续保留在「音频输出」内，依赖 Android 14+ 系统 HAL 开放支持，开启「USB 独占直出」后将优先由 USB 独占接管；遇到无声或音量异常时请关闭实验性选项或改用 USB 独占。
 
@@ -147,7 +149,7 @@ SE 1.4.1 仍可使用原有徽标联动。SE 接管时，即使 AE 的音质菜�
 | Apple Music 7.1.0（1635） | 读取实际 APK，核对 Sing 渲染、歌曲过渡、音轨字段与平板徽标布局 |
 | AM++ 1.7.4 独立版、嵌入版 | 核对插件引用的类型、方法和字段 |
 
-1.6.10 通过 4,915 项本地自动化检查，包括 840 项 Sing 集成检查和 294 项 USB 路由检查。另行核对了 Apple Music 1631 和 1635 实际 APK 的相关接口、AM++ 1.7.4 的静态 ABI 和双架构插件包。
+1.7.0 通过 772,351 项本地自动化检查（含 1,734 项源码与字节码架构边界检查、765,603 项随机状态机不变式检查、840 项 Sing 集成检查、447 项 USB 设备连接与双 DAC 音量记忆检查及 294 项 USB 路由检查），并核对 Apple Music 1635 实包接口及双架构 R8 插件包与 ABI。
 
 **SE 联动、Sing 手势与分离效果、USB 后台长时间播放、切歌同步和 DAC 双向交接仍需真机验证。** 反馈问题时，请附上 Apple Music 构建号、AM++ 版本、Android 版本、设备型号和复现步骤。涉及 USB 切歌时，请注明 DAC 型号、切歌前后的采样率，以及声音和歌词哪边更慢。涉及 Sing 时请附上完整提示、模型版本和「运行详情」中的引擎与播放实测数据。
 
@@ -158,7 +160,7 @@ Windows 或 Linux 环境需要 JDK 21、Python 3.10+、Android SDK 的 `platform
 ```powershell
 $cache = Join-Path $HOME '.gradle/caches/modules-2/files-2.1'
 python build.py --sdk $env:ANDROID_HOME --gradle-cache $cache --output-dir build/dist
-python tests/run.py --sdk $env:ANDROID_HOME --gradle-cache $cache --plugin-zip build/dist/AudioEnhancer-1.6.10.zip
+python tests/run.py --sdk $env:ANDROID_HOME --gradle-cache $cache --plugin-zip build/dist/AudioEnhancer-1.7.0.zip
 ```
 
 可向测试命令追加以下参数。未提供 APK 时会跳过对应的实包检查。

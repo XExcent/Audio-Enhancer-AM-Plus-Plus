@@ -1,5 +1,7 @@
 package com.excent.audioenhancer;
 
+import com.excent.audioenhancer.usb.model.UsbRouteTypes;
+import com.excent.audioenhancer.usb.model.UsbRoutePhaseStateMachine;
 import android.content.Context;
 import android.media.AudioAttributes;
 import android.media.AudioManager;
@@ -31,10 +33,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * blocking a transition just by being paused,
  * stopped, forgotten by GC, or getting a normal void return from a Hook.
  */
-final class AudioRouteAuthority implements AutoCloseable {
-    enum Mode { NATIVE, SYSTEM_MIXER, EXCLUSIVE }
+final class AudioRouteAuthority implements AutoCloseable, UsbRouteTypes {
     private enum Kind { UNDECIDED, PLATFORM, CONTROLLED }
-    enum Phase { STABLE, QUIESCING, STARTING, FAILED, CLOSED }
 
     private static final class Ticket {
         final WeakReference<AudioTrack> track;
@@ -80,15 +80,8 @@ final class AudioRouteAuthority implements AutoCloseable {
     private Runnable onChange;
     private volatile UsbExclusiveOutput exclusive;
     private UsbAudioDeviceController physical;
-    private Mode actual = Mode.NATIVE, desired = Mode.NATIVE;
-    private Phase phase = Phase.STABLE;
-    private long generation;
-    private int creating, calls;
+    private final UsbRoutePhaseStateMachine route = new UsbRoutePhaseStateMachine();
     private boolean installed, gateInstalled, callbackRegistered, closeRequested;
-    private boolean lostObservation;
-    private int lateOwners;
-    private volatile String platformWait;
-    private String failure;
 
     AudioRouteAuthority(PluginContext runtime) {
         this.runtime = runtime;
@@ -135,12 +128,12 @@ final class AudioRouteAuthority implements AutoCloseable {
             manager.registerAudioPlaybackCallback(playback, main);
             callbackRegistered = true;
             installed = true;
-            failure = null;
+            route.hookStatus(null);
         } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
             try { lifetime.close(); } catch (RuntimeException cleanup) { e.addSuppressed(cleanup); }
             installed = false;
-            failure = "未能安装连续音轨生命周期监听，USB 接管未启动";
-            throw new IllegalStateException(failure, e);
+            route.hookStatus("未能安装连续音轨生命周期监听，USB 接管未启动");
+            throw new IllegalStateException(route.failure(), e);
         }
     }
 
@@ -200,51 +193,44 @@ final class AudioRouteAuthority implements AutoCloseable {
     }
 
     synchronized long request(Mode target) {
-        if (phase == Phase.CLOSED || closeRequested) throw new IllegalStateException("USB 路由已关闭");
-        if (phase == Phase.STABLE && target == actual) return generation;
+        if (route.phase() == Phase.CLOSED || closeRequested) throw new IllegalStateException("USB 路由已关闭");
+        if (route.phase() == Phase.STABLE && target == route.actual()) return route.generation();
         if (!installed) install();
         // Before revoking admission, ensure writes cannot escape between mode hooks.
         installGate();
         // Native writes before play can fill a stopped AudioTrack, but cannot
         // render without play(). Seal those objects behind the gate. If a
         // play escaped observation, conservatively retain the actual owner.
-        if (actual == Mode.NATIVE) for (Ticket t : tickets) {
+        if (route.actual() == Mode.NATIVE) for (Ticket t : tickets) {
             AudioTrack track = t.track.get();
             if (t.mode == Mode.NATIVE && !t.mayOwnPcm && !t.blocked && !t.released
                     && track != null && alreadyStarted(track)) t.mayOwnPcm = true;
         }
-        if (phase != Phase.STABLE && desired == target && phase != Phase.FAILED) return generation;
-        platformWait = null;
-        desired = target;
-        phase = Phase.QUIESCING;
-        failure = null;
-        return ++generation;
+        return route.request(target);
     }
 
     synchronized void fail(long token, String message) {
-        if (token == generation && phase != Phase.CLOSED) { phase = Phase.FAILED; failure = message; }
+        route.fail(token, message);
     }
 
-    synchronized Mode mode() { return actual; }
-    synchronized Mode desired() { return desired; }
-    synchronized Phase phase() { return phase; }
-    synchronized boolean awaitingLateRelease() { return phase == Phase.STABLE && lateOwners != 0; }
-    synchronized long generation() { return generation; }
+    synchronized Mode mode() { return route.actual(); }
+    synchronized Mode desired() { return route.desired(); }
+    synchronized Phase phase() { return route.phase(); }
+    synchronized boolean awaitingLateRelease() { return route.awaitingLateRelease(); }
+    synchronized long generation() { return route.generation(); }
     synchronized boolean hasUnconfirmedHooks() {
         return gate.closeUnconfirmed() || lifetime.closeUnconfirmed();
     }
 
     synchronized boolean canPrepare(long token) {
-        return token == generation && (phase == Phase.QUIESCING || phase == Phase.STARTING)
-                && creating == 0 && calls == 0
-                && (desired == Mode.NATIVE && actual == Mode.NATIVE || !hasUnretiredOwners());
+        return route.quiescent(token) && (route.nativeOnly() || !hasUnretiredOwners());
     }
 
     // Once the common gate is installed a never-admitted USB deck needs only
     // its revocation, not a permanent child session. Freeze identities before
     // inspecting the engine so the two monitors are never held together.
     synchronized List<AudioTrack> sealDormantTracks(long token) {
-        if (!gateInstalled || generation != token || phase != Phase.QUIESCING) return java.util.Collections.emptyList();
+        if (!gateInstalled || route.generation() != token || route.phase() != Phase.QUIESCING) return java.util.Collections.emptyList();
         List<AudioTrack> sealed = new ArrayList<>();
         for (Ticket ticket : tickets) {
             if (ticket.mode != Mode.EXCLUSIVE || ticket.released || ticket.ownsResources()) continue;
@@ -258,14 +244,13 @@ final class AudioRouteAuthority implements AutoCloseable {
 
     synchronized boolean beginSetup(long token) {
         if (!canPrepare(token)) return false;
-        if (phase == Phase.STARTING) return true;
+        if (route.phase() == Phase.STARTING) return true;
         // Old preloaded tracks with no possible PCM still get a dormant lease,
         // never a new grant based on their earlier creation. A cancelled enable
         // returning to native may keep genuinely original native owners.
-        if (!(desired == Mode.NATIVE && actual == Mode.NATIVE))
+        if (!route.nativeOnly())
             for (Ticket t : tickets) if (!t.mayOwnPcm && !t.released) t.blocked = true;
-        phase = Phase.STARTING;
-        return true;
+        return route.start(token);
     }
 
     // AudioManager reports device-wide playback. Its public rows have no
@@ -275,7 +260,7 @@ final class AudioRouteAuthority implements AutoCloseable {
     boolean platformReady() {
         boolean requireQuiet;
         synchronized (this) {
-            requireQuiet = lostObservation || desired == Mode.SYSTEM_MIXER;
+            requireQuiet = route.requireQuiet();
         }
         String wait = null;
         try {
@@ -294,31 +279,27 @@ final class AudioRouteAuthority implements AutoCloseable {
             }
         } catch (RuntimeException | LinkageError error) {
             wait = "无法读取系统播放状态，正在自动复查";
-            if (!wait.equals(platformWait)) runtime.log("USB 无法查询系统播放状态", error);
+            if (!wait.equals(route.platformWait())) runtime.log("USB 无法查询系统播放状态", error);
         }
-        platformWait = wait;
+        route.platformWait(wait);
         return wait == null;
     }
 
     boolean commit(long token) {
         Mode target;
         synchronized (this) {
-            if (!canPrepare(token) || phase != Phase.STARTING) return false;
-            target = desired;
+            if (!canPrepare(token) || route.phase() != Phase.STARTING) return false;
+            target = route.desired();
         }
         // Never call Binder while holding the gate lock.
         if (target != Mode.NATIVE && !platformReady()) return false;
         synchronized (this) {
-            if (!canPrepare(token) || phase != Phase.STARTING || desired != target) return false;
-            actual = target;
+            if (!canPrepare(token) || route.phase() != Phase.STARTING || route.desired() != target) return false;
+            if (!route.commit(token)) return false;
             if (target == Mode.EXCLUSIVE) for (Ticket t : tickets) {
                 if (t.pending != null && t.generation == token && !t.ownsResources() && !t.released)
                     t.blocked = false;
             }
-            phase = Phase.STABLE;
-            failure = null;
-            if (target != Mode.NATIVE) lostObservation = false;
-            platformWait = null;
             detachGateIfIdle();
             return true;
         }
@@ -335,7 +316,7 @@ final class AudioRouteAuthority implements AutoCloseable {
                 // reference disappeared. Native-only lost observations have
                 // the independent platform-idle + admission gate boundary.
                 if (t.rawPlatformLease != null) return true;
-                if (t.ownsResources()) lostObservation = true;
+                if (t.ownsResources()) route.observationLost();
                 tickets.remove(i);
             } else if (t.ownsResources()) return true;
         }
@@ -343,25 +324,25 @@ final class AudioRouteAuthority implements AutoCloseable {
     }
 
     synchronized String notice() {
-        if (failure != null) return failure;
+        if (route.failure() != null) return route.failure();
         if (awaitingLateRelease()) return "发现启动前的旧音轨，正在自动复查释放状态";
-        if (phase == Phase.STABLE) return null;
-        if (phase == Phase.CLOSED) return "USB 路由已关闭";
-        if (creating != 0) return "等待播放器完成音轨创建，正在自动复查";
-        if (calls != 0) return "等待播放器完成音频写入，正在自动复查";
+        if (route.phase() == Phase.STABLE) return null;
+        if (route.phase() == Phase.CLOSED) return "USB 路由已关闭";
+        if (route.creating()) return "等待播放器完成音轨创建，正在自动复查";
+        if (route.writing()) return "等待播放器完成音频写入，正在自动复查";
         for (Ticket t : tickets) {
             if (t.ownsResources()) return "Apple Music 仍持有旧音轨，正在自动复查。可停止播放后重新选歌";
         }
-        if (platformWait != null) return platformWait;
+        if (route.platformWait() != null) return route.platformWait();
         return "正在切换音频输出";
     }
 
     synchronized void beginCreation() {
-        creating++;
-        boolean pending = desired == Mode.EXCLUSIVE && exclusive != null && !closeRequested
-                && (phase == Phase.QUIESCING || phase == Phase.STARTING);
-        creations.get().push(new Creation(generation, pending ? Mode.EXCLUSIVE : actual,
-                phase == Phase.STABLE && (!closeRequested || actual == Mode.NATIVE), pending));
+        route.beginCreation();
+        boolean pending = route.desired() == Mode.EXCLUSIVE && exclusive != null && !closeRequested
+                && (route.phase() == Phase.QUIESCING || route.phase() == Phase.STARTING);
+        creations.get().push(new Creation(route.generation(), pending ? Mode.EXCLUSIVE : route.actual(),
+                route.phase() == Phase.STABLE && (!closeRequested || route.actual() == Mode.NATIVE), pending));
     }
 
     void finishCreation(AudioTrack track, Throwable error) {
@@ -371,19 +352,19 @@ final class AudioRouteAuthority implements AutoCloseable {
             Creation creation = list.poll();
             if (list.isEmpty()) creations.remove();
             if (creation == null) return;
-            creating--;
+            route.finishCreation();
             if (media && !platformReleased(track)) {
-                boolean eligible = creation.admissible() && creation.generation() == generation
-                        && phase == Phase.STABLE && (!closeRequested || actual == Mode.NATIVE);
-                boolean pending = creation.pendingDirect() && creation.generation() == generation
-                        && desired == Mode.EXCLUSIVE && !closeRequested;
+                boolean eligible = creation.admissible() && creation.generation() == route.generation()
+                        && route.phase() == Phase.STABLE && (!closeRequested || route.actual() == Mode.NATIVE);
+                boolean pending = creation.pendingDirect() && creation.generation() == route.generation()
+                        && route.desired() == Mode.EXCLUSIVE && !closeRequested;
                 Ticket existing = find(track);
                 if (existing == null) {
                     if (!gateInstalled) {
                         tickets.removeIf(t -> {
                             if (t.track.get() != null) return false;
                             if (t.rawPlatformLease != null || t.inFlight != 0) return false;
-                            if (t.ownsResources()) lostObservation = true;
+                            if (t.ownsResources()) route.observationLost();
                             return true;
                         });
                     }
@@ -475,7 +456,7 @@ final class AudioRouteAuthority implements AutoCloseable {
                 // Unknown pre-load AudioTrack can be observed as a normal route
                 // only while normal native output is actually stable. Else deny
                 // its future writes/play; never pretend it belongs to a new grant.
-                boolean canObserve = phase == Phase.STABLE && actual == Mode.NATIVE;
+                boolean canObserve = route.phase() == Phase.STABLE && route.actual() == Mode.NATIVE;
                 // An invalid play after release must keep the platform's native
                 // error semantics, without manufacturing a new owner. Check
                 // again below in case release raced the state observation.
@@ -484,29 +465,29 @@ final class AudioRouteAuthority implements AutoCloseable {
                 // unlike the anonymous device list. Block it and retain its
                 // ownership until the exact release is observed.
                 boolean priorOwner = canObserve || alreadyStarted(track);
-                ticket = new Ticket(track, generation, Mode.NATIVE, !canObserve, priorOwner);
+                ticket = new Ticket(track, route.generation(), Mode.NATIVE, !canObserve, priorOwner);
                 if (!ticket.initializedObserved && platformReleased(track)) return canObserve ? null : DENIED;
                 ticket.kind = Kind.PLATFORM;
                 tickets.add(ticket);
                 if (gateInstalled) guarded.put(track, ticket);
-                if (priorOwner && !canObserve && phase == Phase.STABLE) {
+                if (priorOwner && !canObserve && route.phase() == Phase.STABLE) {
                     ticket.lateOwner = true;
-                    lateOwners++;
+                    route.lateOwner();
                     return LATE_OWNER;
                 }
             }
-            if (ticket.blocked || ticket.released || phase == Phase.CLOSED) {
-                if (play && ticket.pending != null && ticket.generation == generation && !ticket.released
-                        && (phase == Phase.QUIESCING || phase == Phase.STARTING))
+            if (ticket.blocked || ticket.released || route.phase() == Phase.CLOSED) {
+                if (play && ticket.pending != null && ticket.generation == route.generation() && !ticket.released
+                        && (route.phase() == Phase.QUIESCING || route.phase() == Phase.STARTING))
                     ticket.pending.play = true;
                 return DENIED;
             }
             // Quiescing may finish a *previously owned* route, never admit
             // a dormant preloaded USB ticket for the first time. Otherwise it
             // starts a new owner while retirement is already pending.
-            if (phase != Phase.STABLE && (!ticket.mayOwnPcm || ticket.generation >= generation)) return DENIED;
+            if (route.phase() != Phase.STABLE && (!ticket.mayOwnPcm || ticket.generation >= route.generation())) return DENIED;
             if (ticket.mode == Mode.EXCLUSIVE) {
-                if (ticket.pending != null && (ticket.inFlight != 0 || generation != ticket.generation))
+                if (ticket.pending != null && (ticket.inFlight != 0 || route.generation() != ticket.generation))
                     return DENIED;
                 Kind next = managed || ticket.pending != null ? Kind.CONTROLLED : Kind.PLATFORM;
                 if (ticket.kind != Kind.UNDECIDED && ticket.kind != next) return DENIED;
@@ -528,7 +509,7 @@ final class AudioRouteAuthority implements AutoCloseable {
             // The grant belongs to this ticket, never to its contents or name.
             if (ticket.pending == null) ticket.mayOwnPcm = true;
             ticket.inFlight++;
-            calls++;
+            route.enter();
             return ticket;
         }
     }
@@ -552,7 +533,7 @@ final class AudioRouteAuthority implements AutoCloseable {
                 boolean attached = direct != null && direct.attachPendingTrack(track, pending);
                 synchronized (this) {
                     if (!attached || ticket.pending != pending || ticket.released || ticket.blocked
-                            || phase != Phase.STABLE || generation != ticket.generation) {
+                            || route.phase() != Phase.STABLE || route.generation() != ticket.generation) {
                         if (play) return null;
                         return AudioTrack.ERROR_DEAD_OBJECT;
                     }
@@ -565,9 +546,9 @@ final class AudioRouteAuthority implements AutoCloseable {
         finally {
             boolean wake;
             synchronized (this) {
-                ticket.inFlight--; calls--;
+                ticket.inFlight--; route.leave();
                 if (ticket.inFlight == 0 && ticket.released) remove(ticket);
-                wake = phase != Phase.STABLE && calls == 0;
+                wake = route.phase() != Phase.STABLE && !route.writing();
                 if (wake || closeRequested) detachGateIfIdle();
             }
             if (wake) changed();
@@ -605,16 +586,14 @@ final class AudioRouteAuthority implements AutoCloseable {
     }
 
     synchronized void restoreNativeAfterFailedSetup(long token) {
-        if (token == generation && phase == Phase.FAILED && (actual == Mode.NATIVE
-                || creating == 0 && calls == 0 && !hasUnretiredOwners())) {
-            actual = Mode.NATIVE;
-            phase = Phase.STABLE;
+        if (route.canRestore(token) && (route.actual() == Mode.NATIVE || !hasUnretiredOwners())) {
+            route.restore(token);
             detachGateIfIdle();
         }
     }
 
     private void remove(Ticket ticket) {
-        if (ticket.lateOwner) lateOwners--;
+        if (ticket.lateOwner) route.releaseLateOwner();
         if (ticket.rawPlatformLease != null) {
             // Only called when the initialized platform track has a verified
             // release AND its in-flight play/write reservations have completed.
@@ -627,7 +606,7 @@ final class AudioRouteAuthority implements AutoCloseable {
     }
 
     private void detachGateIfIdle() {
-        if (gateInstalled && phase == Phase.STABLE && actual == Mode.NATIVE && calls == 0 && creating == 0) {
+        if (gateInstalled && route.phase() == Phase.STABLE && route.actual() == Mode.NATIVE && route.idle()) {
             boolean remaining = false;
             for (int i = tickets.size() - 1; i >= 0; i--) {
                 Ticket t = tickets.get(i);
@@ -645,19 +624,19 @@ final class AudioRouteAuthority implements AutoCloseable {
             }
             if (remaining) return;
             if (gate.closeUnconfirmed()) {
-                failure = "USB 写入监听卸载未确认，请重启 Apple Music";
+                route.hookStatus("USB 写入监听卸载未确认，请重启 Apple Music");
                 return; // never retry an unconfirmed deregistration
             }
             try { gate.close(); }
             catch (RuntimeException error) {
-                failure = "USB 写入监听卸载未确认，请重启 Apple Music";
+                route.hookStatus("USB 写入监听卸载未确认，请重启 Apple Music");
                 runtime.log("USB write guard cleanup failed", error);
                 return;
             }
             gateInstalled = false;
             guarded.clear();
         }
-        if (closeRequested && phase == Phase.STABLE && actual == Mode.NATIVE && !gateInstalled) finishClose();
+        if (closeRequested && route.phase() == Phase.STABLE && route.actual() == Mode.NATIVE && !gateInstalled) finishClose();
     }
 
     private void changed() { changed(false); }
@@ -665,7 +644,7 @@ final class AudioRouteAuthority implements AutoCloseable {
     private void changed(boolean refreshStatus) {
         Runnable cb;
         synchronized (this) {
-            cb = phase == Phase.CLOSED || phase == Phase.STABLE && lateOwners == 0 && !refreshStatus
+            cb = route.phase() == Phase.CLOSED || route.phase() == Phase.STABLE && !route.awaitingLateRelease() && !refreshStatus
                     ? null : onChange;
         }
         if (cb == null || !updatePosted.compareAndSet(false, true)) return;
@@ -679,7 +658,7 @@ final class AudioRouteAuthority implements AutoCloseable {
 
     private void finishClose() {
         if (gate.closeUnconfirmed() || lifetime.closeUnconfirmed()) {
-            failure = "USB 生命周期监听卸载未确认，请重启 Apple Music";
+            route.hookStatus("USB 生命周期监听卸载未确认，请重启 Apple Music");
             return;
         }
         if (callbackRegistered) {
@@ -692,11 +671,11 @@ final class AudioRouteAuthority implements AutoCloseable {
             // Remaining native play hooks must continue as normal native, not
             // observe CLOSED and erroneously suppress further play. No USB
             // installation can occur after closeRequested.
-            failure = "USB 生命周期监听卸载未确认，请重启 Apple Music";
+            route.hookStatus("USB 生命周期监听卸载未确认，请重启 Apple Music");
             runtime.log("USB lifetime cleanup failed", e);
             return;
         }
-        phase = Phase.CLOSED;
+        route.close();
         installed = false;
         tickets.clear();
         guarded.clear();

@@ -251,6 +251,8 @@ final class AudioOutputController implements AutoCloseable {
     AutoCloseable observeBitPerfectStatus(Consumer<UsbOutput.Status> observer) { return mixerObservers.add(observer); }
     UsbExclusiveConfig exclusiveConfig() { return exclusive.currentConfig(); }
     boolean updateExclusiveConfig(UsbExclusiveConfig next) { return exclusive.updateConfig(next); }
+    int rememberedDacVolumeCount() { return exclusive.rememberedDacVolumeCount(); }
+    int clearRememberedDacVolumes() { return exclusive.clearRememberedDacVolumes(); }
     void setExclusiveVolume(UsbVolume.View origin, int index) { if (!closed) exclusive.setVolume(origin, index); }
     boolean requestUsbPermission() {
         boolean prompted = exclusive.requestPermission();

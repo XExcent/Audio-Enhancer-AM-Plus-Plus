@@ -58,6 +58,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import com.excent.audioenhancer.ui.settings.UsbVolumeMemorySection
+import com.excent.audioenhancer.ui.settings.UsbVolumeSliderPreference
 import java.util.function.Consumer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -69,7 +71,6 @@ import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.preference.ArrowPreference
 import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
-import top.yukonga.miuix.kmp.preference.SliderPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
@@ -448,39 +449,6 @@ internal fun QualityModulePage(
 }
 
 @Composable
-private fun UsbVolumeSlider(plugin: QualityPlugin, volume: UsbVolume.View?, enabled: Boolean) {
-    val max = volume?.max ?: 100
-    val note = when {
-        volume == null -> "新连接从最低非零档开始；设备切换期间请留意音量"
-        !volume.following -> if (volume.muted) "系统未联动 · 已静音，可拖动滑条明确解除"
-            else "系统未联动 · 滑条仅调节 USB（独立刻度）"
-        else -> {
-            val state = if (volume.verified) "系统音量联动" else "相对联动，系统刻度可不同"
-            "$state（${volume.target}）· 新连接从最低非零档开始；设备切换期间请留意音量"
-        }
-    }
-    key(volume?.token) {
-        SliderPreference(
-            title = "USB 独占音量",
-            summary = note,
-            valueText = when {
-                volume == null -> "—"
-                volume.following -> "${volume.value} / $max"
-                else -> "${volume.value}%"
-            },
-            value = volume?.value?.toFloat() ?: 0f,
-            valueRange = 0f..max.toFloat(),
-            enabled = enabled && volume != null,
-            onValueChange = { position ->
-                if (enabled && volume != null && position.isFinite()) {
-                    plugin.setUsbExclusiveVolume(volume, Math.round(position).coerceIn(0, max))
-                }
-            },
-        )
-    }
-}
-
-@Composable
 internal fun UsbModulePage(
     plugin: QualityPlugin,
     toast: SettingsToastPresenter,
@@ -494,6 +462,7 @@ internal fun UsbModulePage(
     var usbStatus by remember { mutableStateOf(safeUsbStatus(plugin)) }
     var exclusiveStatus by remember { mutableStateOf(safeUsbExclusiveStatus(plugin)) }
     var exclusiveConfig by remember { mutableStateOf(safeUsbExclusiveConfig(plugin)) }
+    var rememberedDacCount by remember { mutableIntStateOf(safeRememberedDacCount(plugin)) }
     var seUsbSpatial by remember { mutableStateOf(safeDolbySnapshot(plugin).usbSpatialEnabled) }
     DisposableEffect(plugin) {
         val handle = plugin.observeDolbyCapability { next -> seUsbSpatial = next.usbSpatialEnabled }
@@ -507,19 +476,25 @@ internal fun UsbModulePage(
         (!exclusiveChecked && usbStatus.supported) || bitPerfectChecked
     )
 
+    fun saveExclusiveConfig(updated: UsbExclusiveConfig) {
+        val msg = runCatching { plugin.updateUsbExclusiveConfig(updated) }.getOrDefault("更新设置失败")
+        exclusiveConfig = safeUsbExclusiveConfig(plugin)
+        rememberedDacCount = safeRememberedDacCount(plugin)
+        toast.show(msg)
+    }
+
     DisposableEffect(plugin, usbEnabled) {
         var active = true
         val bitPerfectHandle = runCatching {
             plugin.observeUsbStatus(Consumer { next ->
-                if (active && next != null) {
-                    usbStatus = next
-                }
+                if (active && next != null) usbStatus = next
             })
         }.getOrNull()
         val exclusiveHandle = runCatching {
             plugin.observeUsbExclusiveStatus(Consumer { next ->
                 if (active && next != null) {
                     exclusiveStatus = next
+                    rememberedDacCount = safeRememberedDacCount(plugin)
                 }
             })
         }.getOrNull()
@@ -566,10 +541,37 @@ internal fun UsbModulePage(
                     )
                 },
             )
-            UsbVolumeSlider(
-                plugin = plugin,
-                volume = exclusiveStatus.volume,
+            val vol = exclusiveStatus.volume
+            UsbVolumeSliderPreference(
+                value = vol?.value,
+                max = vol?.max ?: 100,
+                following = vol?.following == true,
+                verified = vol?.verified == true,
+                muted = vol?.muted == true,
+                target = vol?.target.orEmpty(),
+                token = vol?.token,
+                rememberDacVolume = exclusiveConfig.rememberDacVolume,
                 enabled = exclusiveStatus.active && !runner.busy,
+                onValueChange = { idx -> if (vol != null) plugin.setUsbExclusiveVolume(vol, idx) },
+            )
+            UsbVolumeMemorySection(
+                rememberDacVolume = exclusiveConfig.rememberDacVolume,
+                capRememberedDacVolume = exclusiveConfig.capRememberedDacVolume,
+                rememberedCount = rememberedDacCount,
+                controlsEnabled = usbEnabled && exclusiveChecked && !runner.busy,
+                clearEnabled = !runner.busy,
+                onRememberChanged = { next ->
+                    if (usbEnabled && exclusiveChecked && !runner.busy) saveExclusiveConfig(exclusiveConfig.withRememberDacVolume(next))
+                },
+                onCapChanged = { next ->
+                    if (usbEnabled && exclusiveChecked && !runner.busy) saveExclusiveConfig(exclusiveConfig.withCapRememberedDacVolume(next))
+                },
+                onClearClicked = {
+                    if (runner.busy) return@UsbVolumeMemorySection
+                    val msg = runCatching { plugin.clearRememberedDacVolumes() }.getOrDefault("清除失败，请重试")
+                    rememberedDacCount = safeRememberedDacCount(plugin)
+                    toast.show(msg)
+                },
             )
             SwitchPreference(
                 title = "DAC 硬件音量直控",
@@ -577,12 +579,7 @@ internal fun UsbModulePage(
                 checked = exclusiveConfig.hardwareVolume,
                 enabled = usbEnabled && exclusiveChecked && !runner.busy,
                 onCheckedChange = { next ->
-                    if (!usbEnabled || !exclusiveChecked || runner.busy) return@SwitchPreference
-                    val updated = exclusiveConfig.withHardwareVolume(next)
-                    val msg = runCatching { plugin.updateUsbExclusiveConfig(updated) }
-                        .getOrDefault("更新设置失败")
-                    exclusiveConfig = safeUsbExclusiveConfig(plugin)
-                    toast.show(msg)
+                    if (usbEnabled && exclusiveChecked && !runner.busy) saveExclusiveConfig(exclusiveConfig.withHardwareVolume(next))
                 },
             )
             val fallback = exclusiveConfig.spatialAudioPolicy == UsbExclusiveConfig.SpatialAudioPolicy.SYSTEM_FALLBACK
@@ -600,10 +597,7 @@ internal fun UsbModulePage(
                     if (!usbEnabled || !exclusiveChecked || runner.busy) return@SwitchPreference
                     val policy = if (allow) UsbExclusiveConfig.SpatialAudioPolicy.SYSTEM_FALLBACK
                         else UsbExclusiveConfig.SpatialAudioPolicy.BLOCK_SPATIAL
-                    val message = runCatching { plugin.updateUsbExclusiveConfig(exclusiveConfig.withSpatialAudioPolicy(policy)) }
-                        .getOrDefault("更新设置失败")
-                    exclusiveConfig = safeUsbExclusiveConfig(plugin)
-                    toast.show(message)
+                    saveExclusiveConfig(exclusiveConfig.withSpatialAudioPolicy(policy))
                 },
             )
         }
@@ -886,6 +880,9 @@ private fun safeUsbExclusiveStatus(plugin: QualityPlugin): UsbOutput.Status =
 
 private fun safeUsbExclusiveConfig(plugin: QualityPlugin): UsbExclusiveConfig =
     runCatching { plugin.usbExclusiveConfig() }.getOrElse { UsbExclusiveConfig.defaults() }
+
+private fun safeRememberedDacCount(plugin: QualityPlugin): Int =
+    runCatching { plugin.rememberedDacVolumeCount() }.getOrDefault(0)
 
 private fun safeDolbySnapshot(plugin: QualityPlugin): DolbyCapabilityManager.Snapshot =
     runCatching { plugin.dolbyCapabilitySnapshot() }.getOrElse {

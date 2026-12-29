@@ -7,13 +7,12 @@
 package com.excent.audioenhancer
 
 import android.util.Log
+import com.excent.audioenhancer.sing.SingPcmBuffers
+import com.excent.audioenhancer.sing.SingStreamOwner
+import com.excent.audioenhancer.sing.model.SingProcessorFallbackStateMachine
 import org.francasio.sing.audio.PcmOutput
-import org.francasio.sing.audio.StftEngine
 import org.francasio.sing.audio.backend.InferenceBackend
-import java.lang.ref.WeakReference
 import java.nio.ByteBuffer
-import java.nio.ByteOrder
-import java.util.Arrays
 
 /**
  * Bridges ExoPlayer's proxy PCM lifecycle (`queueInput`, `queueEndOfStream`,
@@ -24,7 +23,6 @@ class SingAudioProcessor(
 ) {
     companion object {
         private const val TAG = "AM++_Sing_Processor"
-        private const val OWNER_HANDOFF_IDLE_MS = 450L
     }
 
     private val mix = java.util.concurrent.atomic.AtomicReference(
@@ -77,8 +75,7 @@ class SingAudioProcessor(
             field = value
             if (value && !was) {
                 pendingIntro = micFade
-                fatalFallback = false
-                reportedFallback = false
+                fallback.enable()
             }
             if (!value && was) {
                 pendingIntro = false
@@ -98,24 +95,10 @@ class SingAudioProcessor(
     @Volatile
     private var released = false
 
-    private var inFloats = FloatArray(65536)
-    private var outFloats = FloatArray(65536)
-    private var resampledInFloats = FloatArray(65536)
-    private var resampledOutFloats = FloatArray(65536)
-
-    private var downResampler: StftEngine.NativeSpeexResampler? = null
-    private var upResampler: StftEngine.NativeSpeexResampler? = null
-    private var currentSampleRate = -1
-    private var currentTargetSampleRate = -1
-    private var sourceFrames = 0L
-    private var outputFramesWritten = 0L
+    private val pcm = SingPcmBuffers()
+    private val fallback = SingProcessorFallbackStateMachine()
     private var resumeAfterDrain = false
-    private var sourceEnded = false
-    private var outputResamplerDrained = false
-    // Read on every pre-mounted passthrough buffer. Do not wait for backend
-    // setup on an idle or preloading deck just to check who owns the stream.
-    @Volatile private var activeOwnerRef: WeakReference<Any>? = null
-    private var activeOwnerLastFeedMs: Long = 0L
+    private val owners = SingStreamOwner()
 
     val burstEngine: SingSeparationEngine?
         get() = if (isEnabled && isEngineReady) aiEngine?.takeIf { it.needsBurst } else null
@@ -139,8 +122,7 @@ class SingAudioProcessor(
         engine?.deactivate()
         isEnabled = false
         resetResampling()
-        activeOwnerRef = null
-        activeOwnerLastFeedMs = 0L
+        owners.clear()
         return ms
     }
 
@@ -156,26 +138,17 @@ class SingAudioProcessor(
     }
 
     @Volatile var onFallback: (() -> Unit)? = null
-    private var reportedFallback = false
-    private var fatalFallback = false
-    private var fatalStreamPending: Throwable? = null
-    @Volatile var fallbackGeneration = 0L
-        private set
+    val fallbackGeneration get() = fallback.generation
 
     @Synchronized
     fun stillBypassing(generation: Long): Boolean =
-        reportedFallback && fallbackGeneration == generation &&
-            (fatalFallback || (isEnabled && !resumeAfterDrain && aiEngine?.bypass == true))
+        fallback.bypassing(generation, isEnabled && !resumeAfterDrain && aiEngine?.bypass == true)
 
     @Synchronized
-    fun isFatalFallback(generation: Long): Boolean = fatalFallback && fallbackGeneration == generation
+    fun isFatalFallback(generation: Long): Boolean = fallback.isFatal(generation)
 
     private fun reportFallback() {
-        if (!reportedFallback && !resumeAfterDrain && isEnabled && aiEngine?.shortTailBypass != true) {
-            reportedFallback = true
-            fallbackGeneration++
-            onFallback?.invoke()
-        }
+        if (fallback.report(isEnabled, resumeAfterDrain, aiEngine?.shortTailBypass == true)) onFallback?.invoke()
     }
 
     internal fun sampleTrack(owner: Any, track: Any, count: Int) {
@@ -192,7 +165,7 @@ class SingAudioProcessor(
 
     val backendBusy: Boolean
         @Synchronized get() = aiEngine?.let {
-            it.inferenceInFlight || (it.active && (it.cushionFrames > 0 || sourceFrames > outputFramesWritten))
+            it.inferenceInFlight || (it.active && (it.cushionFrames > 0 || pcm.sourceFrames > pcm.outputFramesWritten))
         } == true
 
     @Synchronized
@@ -227,8 +200,7 @@ class SingAudioProcessor(
     fun detachBackend() {
         isEngineReady = false
         isEnabled = false
-        activeOwnerRef = null
-        activeOwnerLastFeedMs = 0L
+        owners.clear()
         val old = aiEngine
         aiEngine = null
         resetResampling()
@@ -238,108 +210,31 @@ class SingAudioProcessor(
     @JvmOverloads
     @Synchronized
     fun tryAcquireStreamOwner(owner: Any?, nowMs: Long = System.nanoTime() / 1_000_000L): Boolean {
-        if (owner == null) return true
-        val current = activeOwnerRef?.get()
-        if (current === owner) {
-            activeOwnerLastFeedMs = nowMs
-            return true
-        }
         val engine = aiEngine
-        if (current != null && engine?.active == true && !isEnded() && engine.cushionFrames > 0) return false
-        val inactiveOrEnded = engine != null && (!engine.active || isEnded())
-        val canHandoff = current == null || inactiveOrEnded || (nowMs - activeOwnerLastFeedMs) >= OWNER_HANDOFF_IDLE_MS
-        if (!canHandoff) return false
-        if (engine?.active == true && (current != null || activeOwnerRef != null)) {
-            reset()
-        }
-        activeOwnerRef = WeakReference(owner)
-        activeOwnerLastFeedMs = nowMs
-        return true
+        return owners.acquire(owner, nowMs, engine?.active, ::isEnded,
+            { (engine?.cushionFrames ?: 0L) > 0 }, ::reset)
     }
 
     @Synchronized
-    fun isCurrentOwner(owner: Any?): Boolean {
-        if (owner == null) return true
-        val current = activeOwnerRef?.get()
-        return current == null || current === owner
-    }
+    fun isCurrentOwner(owner: Any?) = owners.accepts(owner)
 
-    fun activeOwner(): Any? = activeOwnerRef?.get()
+    fun activeOwner(): Any? = owners.current
 
     @Synchronized
     fun resetForOwner(owner: Any?): Boolean {
-        val current = activeOwnerRef?.get()
-        if (owner != null && current != null && current !== owner) {
-            return false
-        }
+        if (!owners.accepts(owner)) return false
         reset()
         return true
     }
 
-    private fun ensureCapacity(requiredSamples: Int) {
-        if (inFloats.size < requiredSamples) {
-            val newSize = maxOf(inFloats.size * 2, requiredSamples + 8192)
-            inFloats = FloatArray(newSize)
-            outFloats = FloatArray(newSize)
-            resampledInFloats = FloatArray(newSize)
-            resampledOutFloats = FloatArray(newSize)
-        }
-    }
-
-    private fun configureResampling(sampleRate: Int, targetSampleRate: Int) {
-        if (sampleRate == currentSampleRate &&
-            targetSampleRate == currentTargetSampleRate &&
-            downResampler != null &&
-            upResampler != null
-        ) return
-        downResampler?.close()
-        upResampler?.close()
-        downResampler = StftEngine.NativeSpeexResampler(sampleRate, targetSampleRate)
-        upResampler = StftEngine.NativeSpeexResampler(targetSampleRate, sampleRate)
-        currentSampleRate = sampleRate
-        currentTargetSampleRate = targetSampleRate
-        outputResamplerDrained = false
-    }
-
-    private fun clearResamplersKeepCursors(sampleRate: Int, targetSampleRate: Int) {
-        if (downResampler != null || upResampler != null) {
-            downResampler?.close()
-            upResampler?.close()
-            downResampler = null
-            upResampler = null
-        }
-        currentSampleRate = sampleRate
-        currentTargetSampleRate = targetSampleRate
-        outputResamplerDrained = false
-    }
-
     private fun resetResampling() {
-        downResampler?.close()
-        upResampler?.close()
-        downResampler = null
-        upResampler = null
-        currentSampleRate = -1
-        currentTargetSampleRate = -1
-        sourceFrames = 0L
-        outputFramesWritten = 0L
-        sourceEnded = false
+        pcm.resetResampling()
         resumeAfterDrain = false
-        if (!fatalFallback) reportedFallback = false
-        outputResamplerDrained = false
+        fallback.resetStream()
     }
 
-    private fun writePcmOutput(allocator: OutputBufferAllocator, frames: Int, encoding: Int): Int {
-        val count = minOf(frames.toLong(), maxOf(0L, sourceFrames - outputFramesWritten)).toInt()
-        val bytes = count * 2 * PcmOutput.bytesPerSample(encoding)
-        val output = allocator.allocate(bytes)
-        output.clear()
-        output.order(ByteOrder.LITTLE_ENDIAN)
-        if (count > 0) PcmOutput.write(output, outFloats, count * 2, encoding)
-        output.position(bytes)
-        output.flip()
-        outputFramesWritten += count
-        return count
-    }
+    private fun writePcmOutput(allocator: OutputBufferAllocator, frames: Int, encoding: Int) =
+        pcm.writePcmOutput(allocator::allocate, frames, encoding)
 
     private fun writeAvailableOutput(
         allocator: OutputBufferAllocator,
@@ -350,14 +245,14 @@ class SingAudioProcessor(
     ): Int {
         val targetRate = engine.modelSampleRate
         val outputCapacity = ((framesModel * sampleRate.toLong() + targetRate - 1) / targetRate + 2).toInt()
-        ensureCapacity(maxOf(65536, maxOf(framesModel, outputCapacity) * 2))
+        pcm.ensureCapacity(maxOf(65536, maxOf(framesModel, outputCapacity) * 2))
         val gains = mix.get()
         val produced = if (sampleRate == targetRate) {
-            engine.popAndBlend(outFloats, framesModel, gains.vocalGain, gains.accompanimentGain, smoothRamp, pendingIntro)
+            engine.popAndBlend(pcm.outFloats, framesModel, gains.vocalGain, gains.accompanimentGain, smoothRamp, pendingIntro)
         } else {
-            configureResampling(sampleRate, targetRate)
-            val popped = engine.popAndBlend(resampledOutFloats, framesModel, gains.vocalGain, gains.accompanimentGain, smoothRamp, pendingIntro)
-            if (popped == 0) 0 else upResampler!!.resample(resampledOutFloats, popped, outFloats)
+            pcm.configureResampling(sampleRate, targetRate)
+            val popped = engine.popAndBlend(pcm.resampledOutFloats, framesModel, gains.vocalGain, gains.accompanimentGain, smoothRamp, pendingIntro)
+            if (popped == 0) 0 else pcm.upResampler!!.resample(pcm.resampledOutFloats, popped, pcm.outFloats)
         }
         val written = writePcmOutput(allocator, produced, encoding)
         if (!engine.bypass && !resumeAfterDrain && written > 0) {
@@ -382,7 +277,7 @@ class SingAudioProcessor(
         allocator: OutputBufferAllocator,
         owner: Any? = null
     ) {
-        fatalStreamPending?.let { throw IllegalStateException("Sing stream failed; host flush required", it) }
+        fallback.pending?.let { throw IllegalStateException("Sing stream failed; host flush required", it) }
         if (!inputBuffer.hasRemaining()) return
         try {
             val singActive = isEnabled
@@ -391,8 +286,8 @@ class SingAudioProcessor(
             val invalidFormat = channelCount != 2 || sampleRate !in 8000..384000 || bytesPerSample <= 0
             // A retired sink can disappear without another flush. Do not let
             // its bypass flag or buffered PCM leak into a new track.
-            if (owner != null && activeOwnerRef != null && activeOwnerRef?.get() == null) reset()
-            if (engine?.active == true && sourceEnded && !isCurrentOwner(owner) && isEnded()) reset()
+            if (owner != null && owners.retired) reset()
+            if (engine?.active == true && pcm.sourceEnded && !isCurrentOwner(owner) && isEnded()) reset()
             // Decide drain vs. enqueue once. If the worker fails after this read,
             // pushInput appends behind the unread PCM under the engine lock.
             // Reading bypass again for passthrough could send the new buffer first.
@@ -400,7 +295,7 @@ class SingAudioProcessor(
             if (engine != null && !invalidFormat && isCurrentOwner(owner) && engine.active) {
                 if (resumeAfterDrain || bypassing) {
                     if (bypassing) reportFallback()
-                    if (!sourceEnded) onEndOfStream()
+                    if (!pcm.sourceEnded) onEndOfStream()
                     if (drainPendingDirect(sampleRate, channelCount, encoding, allocator)) return
                     if (resumeAfterDrain) {
                         engine.deactivate()
@@ -451,21 +346,21 @@ class SingAudioProcessor(
             }
 
             val totalSamples = frameCount * channelCount
-            ensureCapacity(maxOf(65536, totalSamples * 8))
+            pcm.ensureCapacity(maxOf(65536, totalSamples * 8))
 
-            PcmOutput.readToFloat(inputBuffer, inFloats, totalSamples, encoding)
-            sourceFrames += frameCount
+            PcmOutput.readToFloat(inputBuffer, pcm.inFloats, totalSamples, encoding)
+            pcm.sourceFrames += frameCount
             totalProcessedFrames += frameCount
             activePathLabel = "DirectAudioSink"
 
             val framesModel = if (sampleRate == targetRate) {
-                clearResamplersKeepCursors(sampleRate, targetRate)
-                engine.pushInput(inFloats, frameCount)
+                pcm.clearResamplersKeepCursors(sampleRate, targetRate)
+                engine.pushInput(pcm.inFloats, frameCount)
                 frameCount
             } else {
-                configureResampling(sampleRate, targetRate)
-                val produced = downResampler!!.resample(inFloats, frameCount, resampledInFloats)
-                engine.pushInput(resampledInFloats, produced)
+                pcm.configureResampling(sampleRate, targetRate)
+                val produced = pcm.downResampler!!.resample(pcm.inFloats, frameCount, pcm.resampledInFloats)
+                engine.pushInput(pcm.resampledInFloats, produced)
                 produced
             }
             engine.checkProgress()
@@ -487,12 +382,9 @@ class SingAudioProcessor(
     }
 
     private fun recordFatal(t: Throwable) {
-        if (fatalStreamPending != null) return
+        if (fallback.pending != null) return
         aiEngine?.deactivate()
-        fatalStreamPending = t
-        fatalFallback = true
-        reportedFallback = true
-        fallbackGeneration++
+        fallback.latch(t)
         isEnabled = false
         runCatching { resetResampling() }
         runCatching { onFallback?.invoke() }
@@ -509,7 +401,7 @@ class SingAudioProcessor(
     @Synchronized
     fun pullPending(owner: Any, inputEnded: Boolean, sampleRate: Int, channelCount: Int,
                     encoding: Int, allocator: OutputBufferAllocator) {
-        fatalStreamPending?.let { throw IllegalStateException("Sing stream failed; host flush required", it) }
+        fallback.pending?.let { throw IllegalStateException("Sing stream failed; host flush required", it) }
         try {
             pullPendingInternal(owner, inputEnded, sampleRate, channelCount, encoding, allocator)
         } catch (t: Throwable) {
@@ -520,7 +412,7 @@ class SingAudioProcessor(
     private fun pullPendingInternal(owner: Any, inputEnded: Boolean, sampleRate: Int, channelCount: Int,
                                     encoding: Int, allocator: OutputBufferAllocator) {
         val engine = aiEngine ?: return
-        if (activeOwnerRef?.get() !== owner || !engine.active) return
+        if (owners.current !== owner || !engine.active) return
         if (!inputEnded && !engine.isEndOfStream) {
             if (!isEnabled && !engine.bypass) return
             val priming = engine.awaitingFirstOutput
@@ -553,9 +445,9 @@ class SingAudioProcessor(
         val availableModel = engine.availableVocalFrames
         val written = if (availableModel > 0L) {
             writeAvailableOutput(allocator, engine, sampleRate, encoding, minOf(2048L, availableModel).toInt())
-        } else if (engine.isEnded() && sampleRate != engine.modelSampleRate && !outputResamplerDrained) {
-            val tail = upResampler?.finish(outFloats) ?: 0
-            outputResamplerDrained = true
+        } else if (engine.isEnded() && sampleRate != engine.modelSampleRate && !pcm.outputResamplerDrained) {
+            val tail = pcm.upResampler?.finish(pcm.outFloats) ?: 0
+            pcm.outputResamplerDrained = true
             writePcmOutput(allocator, tail, encoding)
         } else 0
         return written > 0
@@ -563,30 +455,26 @@ class SingAudioProcessor(
 
     @Synchronized
     fun reset() {
-        fatalStreamPending = null
-        activeOwnerRef = null
-        activeOwnerLastFeedMs = 0L
+        fallback.flush()
+        owners.clear()
         aiEngine?.reset()
         resetResampling()
-        Arrays.fill(inFloats, 0.0f)
-        Arrays.fill(outFloats, 0.0f)
-        Arrays.fill(resampledInFloats, 0.0f)
-        Arrays.fill(resampledOutFloats, 0.0f)
+        pcm.clear()
     }
 
     @Synchronized
     fun onEndOfStream() {
-        fatalStreamPending?.let { throw IllegalStateException("Sing stream failed; host flush required", it) }
+        fallback.pending?.let { throw IllegalStateException("Sing stream failed; host flush required", it) }
         try { endOfStreamInternal() } catch (t: Throwable) { failPcmStream(t) }
     }
 
     private fun endOfStreamInternal() {
-        if (sourceEnded) return
-        sourceEnded = true
+        if (pcm.sourceEnded) return
+        pcm.sourceEnded = true
         val engine = aiEngine
-        if (engine?.active == true && currentSampleRate != engine.modelSampleRate) {
-            val tail = downResampler?.finish(resampledInFloats) ?: 0
-            if (tail > 0) engine.pushInput(resampledInFloats, tail)
+        if (engine?.active == true && pcm.currentSampleRate != engine.modelSampleRate) {
+            val tail = pcm.downResampler?.finish(pcm.resampledInFloats) ?: 0
+            if (tail > 0) engine.pushInput(pcm.resampledInFloats, tail)
         }
         engine?.onEndOfStream()
     }
@@ -595,15 +483,14 @@ class SingAudioProcessor(
     fun isEnded(): Boolean {
         val engine = aiEngine ?: return true
         if (!engine.active) return true
-        return engine.isEnded() && (upResampler == null || outputResamplerDrained)
+        return engine.isEnded() && (pcm.upResampler == null || pcm.outputResamplerDrained)
     }
 
     @Synchronized
     fun release() {
         if (released) return
         released = true
-        activeOwnerRef = null
-        activeOwnerLastFeedMs = 0L
+        owners.clear()
         aiEngine?.release()
         aiEngine = null
         resetResampling()

@@ -3,8 +3,8 @@ package com.excent.audioenhancer;
 import java.io.*;
 import java.util.*;
 
-final class Settings {
-    enum Feature {
+public final class Settings {
+    public enum Feature {
         QUALITY(null), USB(null), MENU(null), TOAST(null), SING(null), KEEP_LYRICS_CONTROLS(null),
         USB_EXCLUSIVE(USB), BIT_PERFECT(USB), EXTENDED_BADGE(MENU), QUICK_MENU(MENU), FAST_MENU(MENU),
         LIQUID_GLASS_MENU(MENU);
@@ -20,7 +20,7 @@ final class Settings {
     static final List<Mode> TIERS = Collections.unmodifiableList(
             Arrays.asList(Mode.HI_RES, Mode.LOSSLESS, Mode.HIGH, Mode.EFFICIENT, Mode.ATMOS));
 
-    static final class Route {
+    public static final class Route {
         final List<Mode> order;
         final int enabledCount;
         Route(List<Mode> order, int enabledCount) {
@@ -29,7 +29,7 @@ final class Settings {
             this.order = Collections.unmodifiableList(new ArrayList<>(order));
             this.enabledCount = enabledCount;
         }
-        List<Mode> active() { return order.subList(0, enabledCount); }
+        public List<Mode> active() { return order.subList(0, enabledCount); }
         List<Mode> active(boolean includeAtmos) {
             if (includeAtmos) return active();
             List<Mode> visible = new ArrayList<>(enabledCount);
@@ -125,8 +125,8 @@ final class Settings {
         this.cellularSame = cellularSame;
         this.downloadSame = downloadSame;
     }
-    boolean checked(Feature feature) { return switches.contains(feature); }
-    boolean enabled(Feature feature) {
+    public boolean checked(Feature feature) { return switches.contains(feature); }
+    public boolean enabled(Feature feature) {
         return checked(feature) && (feature.parent == null || enabled(feature.parent));
     }
     Settings withSwitch(Feature feature, boolean checked) {

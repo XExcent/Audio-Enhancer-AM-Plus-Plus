@@ -210,11 +210,14 @@ public final class UsbLifecycleChecks implements AutoCloseable {
             track.play();
             check(send(pcm(512),512,512)==0, "API26 has no public AudioPort address, no automatic fallback");
             ByteBuffer first = pcm(512);
-            state.account(first,0,512,128);
+            var guard = new com.excent.audioenhancer.usb.model.UsbPcmTrackGuardStateMachine(true);
+            guard.beginWrite(1);
+            guard.finishWrite(first, 0, 512, 128);
             ByteBuffer unrelated = pcm(512).position(128);
             if (mode == 8) unrelated.put(200,(byte)7);
-            state.account(unrelated,128,384,384);
-            check(!state.clean(), "API26 direct content never certifies owner");
+            guard.beginWrite(1);
+            guard.finishWrite(unrelated, 128, 384, 384);
+            check(!guard.isClean(), "API26 direct content never certifies owner");
             return;
         }
         system();
@@ -468,8 +471,8 @@ public final class UsbLifecycleChecks implements AutoCloseable {
         check(send(data, 512, 512) == (exact ? 512 : 0) && data.position() == (exact ? 512 : 0),
                 "late detach and port reassignment " + mode);
         if (!exact) {
-            field(state, "waitingSince").setLong(state, System.nanoTime() - 4_000_000_000L);
-            field(state, "lastPin").setLong(state, 0L);
+            state.resetWait();
+            state.waitForRoute(System.nanoTime() - 4_000_000_000L);
             check(send(data, 512, 512) == -6 && data.position() == 0, "timeout never bypasses guard");
         }
     }
@@ -672,7 +675,7 @@ public final class UsbLifecycleChecks implements AutoCloseable {
         flush(track::flush);
         check(tracks.containsKey(track), "zero-head flush cannot prove discarded unplayed queue");
         track.release();
-        field(state,"terminalRelease").setBoolean(state,true);
+        state.releaseConfirmed();
         var departed=out.getClass().getDeclaredMethod("finishSystemTrack",AudioTrack.class,SystemTrack.class,boolean.class);
         departed.setAccessible(true);departed.invoke(out,track,state,false);
         check(!tracks.containsKey(track), "confirmed platform release after ambiguous flush permits exit");
@@ -709,8 +712,9 @@ public final class UsbLifecycleChecks implements AutoCloseable {
         m.invoke(devices,7,new UsbDevice(),old);
         sync();
         // Captured old event is deliberately delivered again after current attach.
-        @SuppressWarnings("unchecked") var ids = (java.util.Set<Integer>) field(devices,"detachedIds").get(devices);
-        ids.remove(7);
+        var attach = devices.getClass().getDeclaredMethod("handleRawAttach", UsbDevice.class);
+        attach.setAccessible(true);
+        attach.invoke(devices, new UsbDevice());
         var session = new VirtualSession(44100,2,2,8192);
         out.playSession(session);
         sync();
@@ -801,13 +805,10 @@ public final class UsbLifecycleChecks implements AutoCloseable {
             AudioTrack old = new AudioTrack();
             authority.finishCreation(old, null);
             field(system,"enabled").setBoolean(system,true);
-            field(system,"converting").setInt(system,1);
-            Class<?> pending = Class.forName(UsbOutput34.class.getName()+"$PendingCreation");
-            var ctor = pending.getDeclaredConstructor(UsbPcmConverter.Mode.class,int.class);
-            ctor.setAccessible(true);
-            var finish = system.getClass().getDeclaredMethod("finishCreatedTrack",pending,Object.class,Throwable.class);
+            var reservation = system.reserveCreation(UsbPcmConverter.Mode.FLOAT_TO_PCM_32, 2);
+            var finish = system.getClass().getDeclaredMethod("finishCreatedTrack",UsbOutput34.PendingCreation.class,Object.class,Throwable.class);
             finish.setAccessible(true);
-            finish.invoke(system,ctor.newInstance(UsbPcmConverter.Mode.FLOAT_TO_PCM_32,2),old,null);
+            finish.invoke(system,reservation,old,null);
             var retiring = (java.util.Set<AudioTrack>)field(system,"retiringTracks").get(system);
             var converters = (Map<AudioTrack,UsbWriteInterceptor>)field(system,"conversions").get(system);
             Settings desired = Settings.defaults().withSwitch(Settings.Feature.USB,true)
