@@ -12,7 +12,6 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.NoSuchElementException;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 
@@ -67,7 +66,7 @@ public final class PlaybackAndLyricsHostTargets {
         }
 
         public PluginRegistration hookPriority(
-                PluginHooks hooks, Class<?> holder, BooleanSupplier shouldDecline)
+                PluginHooks hooks, Class<?> holder, Predicate<Object> shouldDeclineForControl)
                 throws ReflectiveOperationException {
             Method canFade = control.getDeclaredMethod("canFadeBetweenPeriods", holder, holder);
             Field planned = control.getDeclaredField("transitionDataAvailable");
@@ -82,7 +81,7 @@ public final class PlaybackAndLyricsHostTargets {
             return hooks.hook(canFade, false, new PluginHook() {
                 @Override public void before(PluginCall call) {
                     Object target = call.getReceiver();
-                    if (target == null || !shouldDecline.getAsBoolean()) return;
+                    if (target == null || !shouldDeclineForControl.test(target)) return;
                     try {
                         if (phase.get(target) instanceof Enum<?> state
                                 && "IDLE".equals(state.name())

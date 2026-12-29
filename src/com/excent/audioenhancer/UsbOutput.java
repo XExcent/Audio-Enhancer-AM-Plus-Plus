@@ -1,5 +1,6 @@
 package com.excent.audioenhancer;
 
+import com.excent.audioenhancer.usb.model.UsbSignalPathPolicy;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
@@ -21,23 +22,30 @@ interface UsbOutput extends AutoCloseable {
         final boolean active;
         final String message;
         final UsbVolume.View volume;
+        final UsbSignalPathPolicy.SignalPathSnapshot signalPath;
         Status(boolean supported, String message) { this(supported, message, null); }
         Status(boolean supported, String message, UsbVolume.View volume) {
-            this(supported, message, volume, false);
+            this(supported, message, volume, false, null);
         }
         Status(boolean supported, String message, UsbVolume.View volume, boolean active) {
+            this(supported, message, volume, active, null);
+        }
+        Status(boolean supported, String message, UsbVolume.View volume, boolean active,
+                UsbSignalPathPolicy.SignalPathSnapshot signalPath) {
             this.active = active;
             this.volume = volume;
             this.supported = supported;
             this.message = message;
+            this.signalPath = signalPath;
         }
         @Override public boolean equals(Object other) {
             if (this == other) return true;
             if (!(other instanceof Status)) return false;
             Status status = (Status)other;
-            return active == status.active && supported == status.supported && volume == status.volume && Objects.equals(message, status.message);
+            return active == status.active && supported == status.supported && volume == status.volume
+                    && Objects.equals(message, status.message) && Objects.equals(signalPath, status.signalPath);
         }
-        @Override public int hashCode() { return Objects.hash(supported, message, volume, active); }
+        @Override public int hashCode() { return Objects.hash(supported, message, volume, active, signalPath); }
         @Override public String toString() { return (supported ? "supported: " : "unsupported: ") + message; }
     }
 

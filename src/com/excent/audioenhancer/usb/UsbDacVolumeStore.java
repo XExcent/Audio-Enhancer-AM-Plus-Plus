@@ -10,7 +10,9 @@ import java.io.IOException;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Properties;
@@ -63,6 +65,23 @@ public final class UsbDacVolumeStore {
         Properties props = new Properties();
         props.load(new ByteArrayInputStream(bytes));
         if (!"1".equals(props.getProperty("version"))) return result;
+        return decodeVersion1(props);
+    }
+
+    private static Map<String, RememberedVolume> decodeStrict(byte[] bytes) throws IOException {
+        if (bytes == null || bytes.length == 0) {
+            throw new IOException("Empty DAC volume store file");
+        }
+        Properties props = new Properties();
+        props.load(new ByteArrayInputStream(bytes));
+        if (!"1".equals(props.getProperty("version"))) {
+            throw new IOException("Unsupported DAC volume store version: " + props.getProperty("version"));
+        }
+        return decodeVersion1(props);
+    }
+
+    private static Map<String, RememberedVolume> decodeVersion1(Properties props) {
+        LinkedHashMap<String, RememberedVolume> result = new LinkedHashMap<>();
         int count = parseInt(props.getProperty("count"), 0);
         if (count <= 0) {
             return result;
@@ -103,15 +122,16 @@ public final class UsbDacVolumeStore {
         if (file == null) {
             return new LoadResult(LoadStatus.MISSING, new LinkedHashMap<>());
         }
+        Path path = file.toPath();
         try {
-            if (!Files.exists(file.toPath())) {
-                return new LoadResult(LoadStatus.MISSING, new LinkedHashMap<>());
-            }
-            if (!Files.isRegularFile(file.toPath())) {
+            // Avoid Files.exists(): indeterminate access errors (exists==false && notExists==false)
+            // must fail closed as FAILED instead of being misclassified as MISSING.
+            BasicFileAttributes attrs = Files.readAttributes(path, BasicFileAttributes.class);
+            if (!attrs.isRegularFile()) {
                 return new LoadResult(LoadStatus.FAILED, new LinkedHashMap<>());
             }
-            byte[] bytes = Files.readAllBytes(file.toPath());
-            return new LoadResult(LoadStatus.LOADED, decode(bytes));
+            byte[] bytes = Files.readAllBytes(path);
+            return new LoadResult(LoadStatus.LOADED, decodeStrict(bytes));
         } catch (NoSuchFileException missing) {
             return new LoadResult(LoadStatus.MISSING, new LinkedHashMap<>());
         } catch (IOException | RuntimeException error) {
@@ -159,9 +179,10 @@ public final class UsbDacVolumeStore {
         if (file == null) {
             return true;
         }
+        Path path = file.toPath();
         try {
-            Files.deleteIfExists(file.toPath());
-            return !file.exists();
+            Files.deleteIfExists(path);
+            return Files.notExists(path);
         } catch (IOException | RuntimeException ignored) {
             return false;
         }

@@ -50,19 +50,29 @@ internal class SingLyricsSlider(
     }
     private var pressed: WeakReference<View>? = null
     private var pressedAt = 0L
+    private var tapReadyAt = Long.MIN_VALUE
+    private var inTapRelease = false
     private var draggingControl = false
 
-    fun releaseTouch() {
+    fun cancelTap() {
         pressed = null
+        tapReadyAt = Long.MIN_VALUE
+        inTapRelease = false
+    }
+
+    fun releaseTouch() {
+        cancelTap()
         touchGuard.release()
     }
 
-    // Only acknowledge a real, accepted tap. A transient view animation never
-    // leaves scaleX/scaleY or the host's alpha and translation in a modified state.
+    // Only acknowledge a real, accepted tap released from this exact control (not an
+    // abandoned ACTION_DOWN, long-press, drag, or unrelated programmatic mode toggle).
     fun confirmToggle() {
         val view = pressed?.get() ?: return
-        pressed = null
-        if (draggingControl || android.os.SystemClock.uptimeMillis() - pressedAt !in 0L..400L) return
+        val ready = inTapRelease || (tapReadyAt != Long.MIN_VALUE
+            && android.os.SystemClock.uptimeMillis() - tapReadyAt in 0L..120L)
+        cancelTap()
+        if (draggingControl || !ready) return
         view.post {
             if (!view.isShown || !view.isEnabled) return@post
             view.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY)
@@ -131,6 +141,7 @@ internal class SingLyricsSlider(
         group.add(api.intercept(scroll, false) { chain ->
             if (!active() || dragging.get() == true) return@intercept chain.proceed()
             draggingControl = true
+            cancelTap()
             dragging.set(true)
             try {
                 chain.proceed()
@@ -154,19 +165,32 @@ internal class SingLyricsSlider(
         group.add(api.observe(touch, object : PluginObserver {
             override fun before(call: PluginObservation) {
                 val event = call.arguments[1] as? MotionEvent ?: return
+                val view = call.arguments[0] as? View
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
-                        pressed = WeakReference(call.arguments[0] as? View ?: return)
+                        pressed = if (view != null) WeakReference(view) else null
                         pressedAt = event.eventTime
+                        tapReadyAt = Long.MIN_VALUE
+                        inTapRelease = false
                         draggingControl = false
                     }
-                    MotionEvent.ACTION_CANCEL -> pressed = null
+                    MotionEvent.ACTION_UP -> {
+                        if (!draggingControl && view != null && pressed?.get() === view
+                            && event.eventTime - pressedAt in 0L..500L) {
+                            inTapRelease = true
+                            tapReadyAt = event.eventTime
+                        } else {
+                            cancelTap()
+                        }
+                    }
+                    MotionEvent.ACTION_CANCEL -> cancelTap()
                 }
             }
 
             override fun after(call: PluginObservation) {
-                val view = call.arguments[0] as? View ?: return
                 val event = call.arguments[1] as? MotionEvent ?: return
+                if (event.actionMasked == MotionEvent.ACTION_UP) inTapRelease = false
+                val view = call.arguments[0] as? View ?: return
                 touchGuard.afterTouch(view, event.actionMasked, call.result == true)
             }
         }))

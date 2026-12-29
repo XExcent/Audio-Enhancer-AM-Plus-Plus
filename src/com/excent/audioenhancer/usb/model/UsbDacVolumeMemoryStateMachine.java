@@ -51,6 +51,13 @@ public final class UsbDacVolumeMemoryStateMachine {
             int vid = vendorId;
             int pid = productId;
             String validSerial = sanitizeSerial(serialNumber);
+            String validMfg = sanitizeDescriptorToken(manufacturerName);
+            String validProd = sanitizeDescriptorToken(productName);
+            if (validSerial == null && (validMfg == null || validProd == null)) {
+                // Without a verified serial, both manufacturer and product descriptors are
+                // required to distinguish models sharing a generic USB bridge VID/PID.
+                return null;
+            }
             String key = validSerial != null
                     ? String.format(Locale.ROOT, "sn:%04x:%04x:%s", vid, pid, validSerial)
                     : String.format(
@@ -58,16 +65,16 @@ public final class UsbDacVolumeMemoryStateMachine {
                             "id2:%04x:%04x:%s:%s",
                             vid,
                             pid,
-                            encodeLosslessToken(manufacturerName),
-                            encodeLosslessToken(productName));
+                            encodeLosslessToken(validMfg),
+                            encodeLosslessToken(validProd));
             String display = buildDisplayName(vid, pid, manufacturerName, productName);
             return new DacIdentity(
                     key,
                     vid,
                     pid,
                     validSerial,
-                    trimOrEmpty(manufacturerName),
-                    trimOrEmpty(productName),
+                    validMfg != null ? validMfg : trimOrEmpty(manufacturerName),
+                    validProd != null ? validProd : trimOrEmpty(productName),
                     display);
         }
 
@@ -231,6 +238,10 @@ public final class UsbDacVolumeMemoryStateMachine {
         return identity == null ? null : entries.get(identity.storageKey());
     }
 
+    public RememberedVolume lookupKey(String storageKey) {
+        return storageKey == null ? null : entries.get(storageKey);
+    }
+
     public int count() {
         return entries.size();
     }
@@ -299,10 +310,16 @@ public final class UsbDacVolumeMemoryStateMachine {
                 return false;
             }
             int sep = key.indexOf(':', 14);
-            if (sep < 0 || key.indexOf(':', sep + 1) >= 0) {
+            if (sep <= 14 || sep + 1 >= key.length() || key.indexOf(':', sep + 1) >= 0) {
                 return false;
             }
-            return isValidEncodedToken(key, 14, sep) && isValidEncodedToken(key, sep + 1, key.length());
+            if (!isValidEncodedToken(key, 14, sep) || !isValidEncodedToken(key, sep + 1, key.length())) {
+                return false;
+            }
+            String decodedMfg = decodeLosslessToken(key, 14, sep);
+            String decodedProd = decodeLosslessToken(key, sep + 1, key.length());
+            return sanitizeDescriptorToken(decodedMfg) != null
+                    && sanitizeDescriptorToken(decodedProd) != null;
         }
         return false;
     }
@@ -348,68 +365,69 @@ public final class UsbDacVolumeMemoryStateMachine {
     }
 
     static String sanitizeSerial(String raw) {
-        if (raw == null) {
-            return null;
-        }
+        return sanitizePrintableToken(raw, false);
+    }
+
+    static String sanitizeDescriptorToken(String raw) {
+        return sanitizePrintableToken(raw, true);
+    }
+
+    private static String sanitizePrintableToken(String raw, boolean rejectGenericPlaceholders) {
+        if (raw == null) return null;
         String trimmed = raw.trim();
-        if (trimmed.isEmpty()) {
-            return null;
-        }
+        if (trimmed.isEmpty() || isAllZeros(trimmed)) return null;
         for (int i = 0; i < trimmed.length(); i++) {
             char c = trimmed.charAt(i);
-            if (c < 0x20 || c == 0x7F || Character.isISOControl(c)) {
-                return null;
-            }
+            if (c < 0x20 || c == 0x7F || Character.isISOControl(c)) return null;
         }
-        if ("unknown".equalsIgnoreCase(trimmed) || "null".equalsIgnoreCase(trimmed) || isAllZeros(trimmed)) {
-            return null;
-        }
-        // Properties escapes punctuation. Lossy replacement or truncation here
-        // would alias different serials and could restore another DAC's gain.
+        String lower = trimmed.toLowerCase(Locale.ROOT);
+        if ("unknown".equals(lower) || "null".equals(lower)) return null;
+        if (rejectGenericPlaceholders && ("none".equals(lower) || "n/a".equals(lower)
+                || "na".equals(lower) || "undefined".equals(lower))) return null;
         return trimmed;
     }
 
-    /**
-     * Lossless, injective UTF-8 percent-encoding preserving full length, trailing underscores,
-     * and every distinct character so two serial-less DAC models can never collide.
-     */
+    /** Lossless, injective UTF-8 percent-encoding so distinct serial-less models never collide. */
     static String encodeLosslessToken(String raw) {
-        if (raw == null) {
-            return "";
-        }
+        if (raw == null) return "";
         String trimmed = raw.trim();
-        if (trimmed.isEmpty()) {
-            return "";
-        }
+        if (trimmed.isEmpty()) return "";
         byte[] utf8 = trimmed.getBytes(StandardCharsets.UTF_8);
         StringBuilder out = new StringBuilder(utf8.length);
         for (byte b : utf8) {
             int u = b & 0xFF;
-            if (isUnreservedByte(u)) {
-                out.append((char) u);
-            } else {
-                out.append('%')
-                        .append(HEX[(u >>> 4) & 0x0F])
-                        .append(HEX[u & 0x0F]);
-            }
+            if (isUnreservedByte(u)) out.append((char) u);
+            else out.append('%').append(HEX[(u >>> 4) & 0x0F]).append(HEX[u & 0x0F]);
         }
         return out.toString();
     }
 
+    static String decodeLosslessToken(String s, int start, int end) {
+        byte[] buf = new byte[end - start];
+        int len = 0;
+        for (int i = start; i < end; i++) {
+            char c = s.charAt(i);
+            if (c == '%') {
+                int hi = Character.digit(s.charAt(i + 1), 16), lo = Character.digit(s.charAt(i + 2), 16);
+                if (hi < 0 || lo < 0) return null;
+                buf[len++] = (byte) ((hi << 4) | lo);
+                i += 2;
+            } else {
+                buf[len++] = (byte) c;
+            }
+        }
+        return new String(buf, 0, len, StandardCharsets.UTF_8);
+    }
+
     private static boolean isUnreservedByte(int u) {
-        return (u >= 'A' && u <= 'Z')
-                || (u >= 'a' && u <= 'z')
-                || (u >= '0' && u <= '9')
+        return (u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z') || (u >= '0' && u <= '9')
                 || u == '.' || u == '-' || u == '_';
     }
 
     private static boolean isLowerHex4(String s, int offset) {
         for (int i = 0; i < 4; i++) {
             char c = s.charAt(offset + i);
-            boolean ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-            if (!ok) {
-                return false;
-            }
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
         }
         return true;
     }
@@ -422,39 +440,27 @@ public final class UsbDacVolumeMemoryStateMachine {
         for (int i = start; i < end; i++) {
             char c = s.charAt(i);
             if (c == '%') {
-                if (i + 2 >= end || !isUpperHex(s.charAt(i + 1)) || !isUpperHex(s.charAt(i + 2))) {
-                    return false;
-                }
+                if (i + 2 >= end || !isUpperHex(s.charAt(i + 1)) || !isUpperHex(s.charAt(i + 2))) return false;
                 i += 2;
-            } else if (!isUnreservedByte(c)) {
-                return false;
-            }
+            } else if (!isUnreservedByte(c)) return false;
         }
         return true;
     }
 
     private static boolean isAllZeros(String value) {
         for (int i = 0; i < value.length(); i++) {
-            if (value.charAt(i) != '0') {
-                return false;
-            }
+            if (value.charAt(i) != '0') return false;
         }
         return !value.isEmpty();
     }
 
-    private static String trimOrEmpty(String value) {
-        return value == null ? "" : value.trim();
-    }
+    private static String trimOrEmpty(String value) { return value == null ? "" : value.trim(); }
 
     private static String buildDisplayName(int vid, int pid, String manufacturerName, String productName) {
         String prod = trimOrEmpty(productName);
-        if (!prod.isEmpty()) {
-            return prod;
-        }
+        if (!prod.isEmpty()) return prod;
         String mfg = trimOrEmpty(manufacturerName);
-        if (!mfg.isEmpty()) {
-            return mfg;
-        }
+        if (!mfg.isEmpty()) return mfg;
         return String.format(Locale.ROOT, "USB DAC (%04X:%04X)", vid, pid);
     }
 }

@@ -17,7 +17,7 @@ public final class Settings {
         final String label;
         Scene(String label) { this.label = label; }
     }
-    static final List<Mode> TIERS = Collections.unmodifiableList(
+    public static final List<Mode> TIERS = Collections.unmodifiableList(
             Arrays.asList(Mode.HI_RES, Mode.LOSSLESS, Mode.HIGH, Mode.EFFICIENT, Mode.ATMOS));
 
     public static final class Route {

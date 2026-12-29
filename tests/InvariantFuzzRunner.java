@@ -1,20 +1,28 @@
 package com.excent.audioenhancer;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.TreeMap;
 import java.util.function.Function;
-import java.util.function.Supplier;
 
 /**
  * Zero-dependency deterministic property & state-machine invariant fuzz harness with automatic
- * counterexample shrinking (delta debugging) and event-order permutation checking.
- *
- * <p>Required by {@code AGENTS.md} and {@code tests/arch_checks.py} for verifying pure state
- * machines, reducers, and arbitrators across thousands of randomized interleavings.
+ * counterexample shrinking (delta debugging), event-order permutation checking, and a runtime
+ * coverage ledger proving each pure state machine/reducer/arbitrator actually executed >= 2,000
+ * randomized sequences/trials.
  */
 public final class InvariantFuzzRunner {
+    public static final int MIN_REQUIRED_SEQUENCES = 2000;
+    private static final Map<String, Integer> VERIFIED_COVERAGE = new LinkedHashMap<>();
+
     private InvariantFuzzRunner() {}
 
     /** SplitMix64 deterministic PRNG — reproducible across all JVMs and platforms. */
@@ -77,19 +85,28 @@ public final class InvariantFuzzRunner {
         default void checkLiveness(S finalState, List<A> history) {}
     }
 
-    /**
-     * Executes {@code sequences} randomized action traces of up to {@code maxSteps} each.
-     * On any invariant or liveness failure, automatically shrinks the failing trace to a minimal
-     * counterexample sequence before throwing {@link AssertionError}.
-     *
-     * @return total invariant &amp; liveness assertion passes executed
-     */
     public static <S, A> int runSequences(
             String suiteName,
             long baseSeed,
             int sequences,
             int maxSteps,
             ModelSpec<S, A> spec) {
+        return runSequences(suiteName, baseSeed, sequences, maxSteps, spec, new Class<?>[0]);
+    }
+
+    /**
+     * Executes {@code sequences} randomized action traces of up to {@code maxSteps} each.
+     * On any invariant or liveness failure, automatically shrinks the failing trace to a minimal
+     * counterexample sequence before throwing {@link AssertionError}. Records verified coverage
+     * for {@code coveredModels} only after every sequence passes.
+     */
+    public static <S, A> int runSequences(
+            String suiteName,
+            long baseSeed,
+            int sequences,
+            int maxSteps,
+            ModelSpec<S, A> spec,
+            Class<?>... coveredModels) {
         Objects.requireNonNull(suiteName, "suiteName");
         Objects.requireNonNull(spec, "spec");
         if (sequences <= 0 || maxSteps <= 0) {
@@ -125,7 +142,19 @@ public final class InvariantFuzzRunner {
                         minimalFailure != null ? minimalFailure : failure);
             }
         }
+        recordVerifiedCoverage(sequences, coveredModels);
         return checks;
+    }
+
+    public static <E, R> int verifyOrderIndependence(
+            String suiteName,
+            long baseSeed,
+            int trials,
+            int permutationsPerTrial,
+            Function<DeterministicRng, List<E>> eventsGenerator,
+            Function<List<E>, R> evaluator) {
+        return verifyOrderIndependence(
+                suiteName, baseSeed, trials, permutationsPerTrial, eventsGenerator, evaluator, new Class<?>[0]);
     }
 
     /**
@@ -138,7 +167,8 @@ public final class InvariantFuzzRunner {
             int trials,
             int permutationsPerTrial,
             Function<DeterministicRng, List<E>> eventsGenerator,
-            Function<List<E>, R> evaluator) {
+            Function<List<E>, R> evaluator,
+            Class<?>... coveredModels) {
         int checks = 0;
         for (int t = 0; t < trials; t++) {
             long seed = baseSeed + t * 1315423911L;
@@ -158,7 +188,38 @@ public final class InvariantFuzzRunner {
                 checks++;
             }
         }
+        recordVerifiedCoverage(trials, coveredModels);
         return checks;
+    }
+
+    public static synchronized void writeCoverageReport(Path outputFile) throws IOException {
+        TreeMap<String, Integer> sorted = new TreeMap<>(VERIFIED_COVERAGE);
+        StringBuilder sb = new StringBuilder();
+        sb.append("{\n");
+        sb.append("  \"schema_version\": 1,\n");
+        sb.append("  \"min_required_sequences\": ").append(MIN_REQUIRED_SEQUENCES).append(",\n");
+        sb.append("  \"executed_sequences\": {\n");
+        int idx = 0;
+        for (Map.Entry<String, Integer> entry : sorted.entrySet()) {
+            sb.append("    \"").append(entry.getKey()).append("\": ").append(entry.getValue());
+            if (++idx < sorted.size()) sb.append(',');
+            sb.append('\n');
+        }
+        sb.append("  }\n");
+        sb.append("}\n");
+        if (outputFile.getParent() != null) Files.createDirectories(outputFile.getParent());
+        Files.writeString(outputFile, sb.toString(), StandardCharsets.UTF_8);
+    }
+
+    private static synchronized void recordVerifiedCoverage(int executedCount, Class<?>... models) {
+        if (models == null || executedCount <= 0) return;
+        for (Class<?> cls : models) {
+            if (cls == null) continue;
+            String internal = cls.getName().replace('.', '/');
+            int dollar = internal.indexOf('$');
+            if (dollar > 0) internal = internal.substring(0, dollar);
+            VERIFIED_COVERAGE.merge(internal, executedCount, Integer::sum);
+        }
     }
 
     private static <S, A> List<A> shrink(long seed, List<A> failingHistory, ModelSpec<S, A> spec) {

@@ -80,6 +80,8 @@ final class DolbyCapabilityManager implements AutoCloseable {
         }
         boolean isStreamingDolbySupported() { return nativeStreaming() || software; }
         boolean isUsbSpatialBlocked() { return usbPolicy != null && !isStreamingDolbySupported(); }
+        boolean usbActive() { return usbPolicy != null; }
+        boolean deferSpatialForUsb() { return usbPolicy != null && !software; }
         boolean systemFallback() { return usbPolicy != null && nativeStreaming(); }
 
         boolean isKnownUnsupported() {
@@ -123,25 +125,26 @@ final class DolbyCapabilityManager implements AutoCloseable {
     private final NativeProbe probe;
     private final CopyOnWriteArrayList<Consumer<Snapshot>> observers = new CopyOnWriteArrayList<>();
     private final AtomicLong routeGeneration = new AtomicLong(1L);
+    private final AtomicLong capabilityEpoch = new AtomicLong(1L);
     private final Object cacheLock = new Object();
 
     private volatile SpatialBadgeBridge.ExternalSpatialState external = SpatialBadgeBridge.ExternalSpatialState.INACTIVE;
     private volatile Snapshot cachedNoArg;
     private volatile UsbExclusiveConfig.SpatialAudioPolicy usbPolicy;
 
+    long policyEpoch() { return capabilityEpoch.get(); }
+
     boolean updateUsb(boolean active, UsbExclusiveConfig.SpatialAudioPolicy policy) {
         UsbExclusiveConfig.SpatialAudioPolicy next = active ? Objects.requireNonNull(policy) : null;
         if (usbPolicy == next) return false;
         usbPolicy = next;
+        capabilityEpoch.incrementAndGet();
         notifyObservers(currentSnapshot());
         return true;
     }
 
     boolean usbActive() { return usbPolicy != null; }
-    boolean deferSpatialForUsb() {
-        SpatialBadgeBridge.ExternalSpatialState se = external;
-        return usbActive() && !(se.ready && se.usbSpatialEnabled);
-    }
+    boolean deferSpatialForUsb() { return currentSnapshot().deferSpatialForUsb(); }
 
     SpatialBadgeBridge.ExternalSpatialState externalSpatial() { return external; }
 
@@ -150,7 +153,10 @@ final class DolbyCapabilityManager implements AutoCloseable {
         external = next;
         if (previous.ready != next.ready || previous.usbSpatialEnabled != next.usbSpatialEnabled
                 || !previous.nativeDolby.equals(next.nativeDolby)
-                || previous.version != next.version) notifyObservers(refresh());
+                || previous.version != next.version) {
+            capabilityEpoch.incrementAndGet();
+            notifyObservers(refresh());
+        }
     }
 
     // SE measured the device before DolbyForce changed both host overloads.
@@ -190,26 +196,15 @@ final class DolbyCapabilityManager implements AutoCloseable {
     DolbyCapabilityManager(PluginContext runtime, NativeProbe probe, boolean registerAudioCallbacks) {
         this.runtime = runtime;
         this.probe = Objects.requireNonNull(probe, "probe");
-        if (registerAudioCallbacks) {
-            registerAudioDeviceCallback();
-        }
+        if (registerAudioCallbacks) registerAudioDeviceCallback();
     }
 
     static DolbyCapabilityManager forTesting(NativeProbe probe) {
         return new DolbyCapabilityManager(null, probe, false);
     }
 
-    /**
-     * Returns the current device/route native Dolby Atmos capability (backed by
-     * {@code AudioDeviceCapabilities.isDolbyAtmosAvailable()} with route-aware caching).
-     */
-    Snapshot currentSnapshot() {
-        return capability(evaluateNoArg(false));
-    }
-
-    boolean isNativeDolbySupported() {
-        return isHardwareDolbySupported();
-    }
+    Snapshot currentSnapshot() { return capability(evaluateNoArg(false)); }
+    boolean isNativeDolbySupported() { return isHardwareDolbySupported(); }
 
     /**
      * Evaluates native Dolby Atmos capability live for a specific ExoPlayer
@@ -246,6 +241,7 @@ final class DolbyCapabilityManager implements AutoCloseable {
      */
     Snapshot refresh() {
         routeGeneration.incrementAndGet();
+        capabilityEpoch.incrementAndGet();
         synchronized (cacheLock) {
             cachedNoArg = null;
         }

@@ -152,18 +152,48 @@ public final class UsbRouteAuthorityChecks {
                 if (scenario == Startup.INCOMPLETE) {
                     early.play();
                     app.routeManager.activeConfigs=Collections.singletonList(null);
-                } else {
-                    if (scenario != Startup.BUSY_DEVICE) early.play();
+                } else if (scenario == Startup.BUSY_DEVICE) {
+                    // U3: Cold start with an ambiguous anonymous MEDIA row MUST hold off until a
+                    // quiet baseline proves no pre-start local AudioTrack is still actively playing!
+                    early.play();
                     app.routeManager.activeConfigs=List.of(new AudioPlaybackConfiguration(AudioAttributes.USAGE_MEDIA));
+                } else {
+                    // Pre-start local AudioTrack exists but was initially stopped/quiet when onStart ran,
+                    // so trustedBaseline is established; later writes from `early` are caught by late-owner gate.
+                    early.stop();
+                    app.routeManager.activeConfigs=List.of();
                 }
                 hooks.scopeActive=true;
                 plugin.onStart();
                 AudioRouteAuthority auth=(AudioRouteAuthority)field(plugin,"routeAuthority");
                 AudioOutputController ctl=(AudioOutputController)field(plugin,"usb");
-                if (scenario != Startup.INCOMPLETE) {
+                if (scenario == Startup.BUSY_DEVICE) {
+                    check(auth.mode()==AudioRouteAuthority.Mode.NATIVE
+                            && auth.phase()!=AudioRouteAuthority.Phase.STABLE
+                            && ctl.exclusiveStatus().message.contains("暂停播放"),
+                            "U3: cold start with anonymous MEDIA row withholds EXCLUSIVE until quiet baseline");
+                    // Once media pauses (quiet baseline proven), EXCLUSIVE commits cleanly.
+                    early.release();
+                    app.routeManager.activeConfigs=List.of();
+                    app.routeManager.playbackCallback.onPlaybackConfigChanged(List.of());
+                    await(()->auth.mode()==AudioRouteAuthority.Mode.EXCLUSIVE
+                            && auth.phase()==AudioRouteAuthority.Phase.STABLE,
+                            "U3: quiet baseline unlocks cold-start EXCLUSIVE");
+                    // After continuous local observation is established, another app's anonymous MEDIA row
+                    // MUST NOT block subsequent NATIVE -> EXCLUSIVE transitions!
+                    ctl.apply(NATIVE);
+                    await(()->auth.mode()==AudioRouteAuthority.Mode.NATIVE
+                            && auth.phase()==AudioRouteAuthority.Phase.STABLE, "U3: clean return to NATIVE");
+                    app.routeManager.activeConfigs=List.of(new AudioPlaybackConfiguration(AudioAttributes.USAGE_MEDIA));
+                    ctl.apply(DIRECT);
+                    await(()->auth.mode()==AudioRouteAuthority.Mode.EXCLUSIVE
+                            && auth.phase()==AudioRouteAuthority.Phase.STABLE,
+                            "U3: established local observation permits EXCLUSIVE despite unrelated app MEDIA row");
+                } else if (scenario != Startup.INCOMPLETE) {
                     check(app.usb.authorized && auth.mode()==AudioRouteAuthority.Mode.EXCLUSIVE
                             && auth.phase()==AudioRouteAuthority.Phase.STABLE,
-                            "valid anonymous media rows permit startup, subject to exact track checks "+scenario);
+                            "quiet cold start establishes trusted baseline and grants EXCLUSIVE "+scenario);
+                    early.play(); // Pre-start track later resumes -> late owner discovered on first write
                 } else {
                     check(auth!=null&&ctl!=null&&auth.mode()==AudioRouteAuthority.Mode.NATIVE
                             &&auth.phase()!=AudioRouteAuthority.Phase.STABLE,
@@ -941,7 +971,148 @@ public final class UsbRouteAuthorityChecks {
         watchdog.start();
         hostStartup();
         coldStartLateOwnerPreservesPlayIntent();
+        deferredPlayCancelledByConcurrentPauseStopReleaseAndGeneration();
         combined();rawPlatformOwnership();intentPermutations();nestedOwnerWithoutReceipt();releaseDuringOwnedOperation();uncertainGateRetirement();staleFormatOwner();flushProof();
         System.out.println("USB route authority checks: "+checks);
+    }
+
+    private static void deferredPlayCancelledByConcurrentPauseStopReleaseAndGeneration() throws Throwable {
+        android.os.Handler.deferPosts = true;
+        INSTANCE.forcedCloseStatus = 2;
+        Build.VERSION.SDK_INT = 34;
+        Method play = AudioTrack.class.getDeclaredMethod("play"),
+                pause = AudioTrack.class.getDeclaredMethod("pause"),
+                stop = AudioTrack.class.getDeclaredMethod("stop"),
+                release = AudioTrack.class.getDeclaredMethod("release"),
+                write = AudioTrack.class.getDeclaredMethod("write", ByteBuffer.class, int.class, int.class);
+        try {
+            // Scenarios 0..3: VirtualSession concurrent write inside deferred play vs pause/stop/release/generation.
+            // Scenario 4: SystemTrack concurrent write inside deferred play vs pause.
+            for (int scenario = 0; scenario < 5; scenario++) {
+                var path = java.nio.file.Files.createTempDirectory("ae-deferred-race");
+                java.nio.file.Files.write(path.resolve("modules-v2"), DIRECT.encode());
+                Application app = new Application();
+                app.routeManager = new AudioManager() {
+                    final Set<AudioDeviceCallback> callbacks = Collections.newSetFromMap(new IdentityHashMap<>());
+                    @Override public void registerAudioDeviceCallback(AudioDeviceCallback cb, android.os.Handler h) {
+                        if (!callbacks.add(cb)) throw new AssertionError("duplicated observer");
+                    }
+                    @Override public void unregisterAudioDeviceCallback(AudioDeviceCallback cb) {
+                        if (!callbacks.remove(cb)) throw new AssertionError("unknown observer");
+                    }
+                };
+                app.routeManager.outputs = new AudioDeviceInfo[]{new AudioDeviceInfo(11, 101)};
+                Hooks hooks = new Hooks();
+                PluginContext runtime = (PluginContext) Proxy.newProxyInstance(PluginContext.class.getClassLoader(),
+                        new Class<?>[]{PluginContext.class}, (o, m, a) -> switch (m.getName()) {
+                            case "getApplication" -> app;
+                            case "getHooks" -> hooks.api;
+                            case "getHostPackageName" -> "com.apple.android.music";
+                            case "getHostVersionCode" -> 1631L;
+                            case "getHostVersionName" -> "7.1";
+                            case "getDataDirectory", "getCacheDirectory" -> path.toFile();
+                            case "getHostClassLoader" -> UsbRouteAuthorityChecks.class.getClassLoader();
+                            default -> null;
+                        });
+                QualityPlugin plugin = new QualityPlugin();
+                try {
+                    plugin.onLoad(runtime);
+                    plugin.onStart();
+                    AudioRouteAuthority auth = (AudioRouteAuthority) field(plugin, "routeAuthority");
+                    AudioOutputController ctl = (AudioOutputController) field(plugin, "usb");
+                    UsbExclusiveOutput direct = (UsbExclusiveOutput) field(ctl, "exclusive");
+                    UsbAudioDeviceController physical = direct.deviceAuthority();
+                    var lane = (ScheduledThreadPoolExecutor) field(physical, "lane");
+
+                    AudioTrack early = new AudioTrack();
+                    early.play();
+                    check(gateWrite(hooks, write, early) == AudioTrack.ERROR_DEAD_OBJECT
+                            && auth.awaitingLateRelease(), "race late owner discovered s=" + scenario);
+                    android.os.Handler.drainPosted();
+
+                    AudioTrack fresh = make(auth);
+                    UsbExclusiveOutput.VirtualSession session = null;
+                    UsbExclusiveOutput.SystemTrack sysTrack = null;
+                    if (scenario < 4) {
+                        session = direct.createEligibleSession(new AudioAttributes(), new AudioFormat(), 1, false, 8192);
+                        Method register = UsbExclusiveOutput.class.getDeclaredMethod(
+                                "registerSession", AudioTrack.class, UsbExclusiveOutput.VirtualSession.class);
+                        register.setAccessible(true);
+                        register.invoke(direct, fresh, session);
+                    } else {
+                        direct.setNativeDolbyRoute(true, true);
+                        Method regSys = UsbExclusiveOutput.class.getDeclaredMethod(
+                                "registerSystemTrack", AudioTrack.class, boolean.class);
+                        regSys.setAccessible(true);
+                        regSys.invoke(direct, fresh, true);
+                        @SuppressWarnings("unchecked")
+                        Map<AudioTrack, UsbExclusiveOutput.SystemTrack> sysMap =
+                                (Map<AudioTrack, UsbExclusiveOutput.SystemTrack>) field(direct, "systemTracks");
+                        sysTrack = sysMap.get(fresh);
+                        check(sysTrack != null, "race system track registered");
+                    }
+
+                    call(hooks.interceptor(play, true), play, fresh, new Object[0],
+                            () -> call(hooks.interceptor(play, false), play, fresh, new Object[0], () -> { fresh.play(); return null; }));
+                    call(hooks.interceptor(release, true), release, early, new Object[0], () -> { early.release(); return null; });
+                    await(() -> !auth.awaitingLateRelease(), "race legacy released s=" + scenario);
+
+                    Object monitor = scenario < 4 ? session : sysTrack;
+                    var written = new java.util.concurrent.atomic.AtomicInteger(Integer.MIN_VALUE);
+                    var workerErr = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+                    Thread worker = new Thread(() -> {
+                        try {
+                            ByteBuffer pcm = ByteBuffer.allocateDirect(8192);
+                            int n = (int) call(hooks.interceptor(write, true), write, fresh, new Object[]{pcm, 8192, 1},
+                                    () -> call(hooks.interceptor(write, false), write, fresh, new Object[]{pcm, 8192, 1}, () -> 8192));
+                            written.set(n);
+                        } catch (Throwable t) { workerErr.set(t); }
+                    });
+                    synchronized (monitor) {
+                        worker.start();
+                        await(() -> Arrays.stream(worker.getStackTrace())
+                                .anyMatch(f -> f.getMethodName().equals("resumeDeferredPlay")
+                                        || f.getMethodName().equals("playSession")),
+                                "worker blocked at session boundary inside deferred play s=" + scenario);
+                        if (scenario == 0 || scenario == 4) {
+                            call(hooks.interceptor(pause, true), pause, fresh, new Object[0],
+                                    () -> call(hooks.interceptor(pause, false), pause, fresh, new Object[0], () -> { fresh.pause(); return null; }));
+                        } else if (scenario == 1) {
+                            call(hooks.interceptor(stop, true), stop, fresh, new Object[0],
+                                    () -> call(hooks.interceptor(stop, false), stop, fresh, new Object[0], () -> { fresh.stop(); return null; }));
+                        } else if (scenario == 2) {
+                            call(hooks.interceptor(release, true), release, fresh, new Object[0],
+                                    () -> call(hooks.interceptor(release, false), release, fresh, new Object[0], () -> { fresh.release(); return null; }));
+                        } else {
+                            auth.request(AudioRouteAuthority.Mode.NATIVE);
+                        }
+                    }
+                    worker.join(3000);
+                    check(!worker.isAlive() && workerErr.get() == null, "deferred writer unwound cleanly s=" + scenario);
+                    lane.submit(() -> {}).get(3, TimeUnit.SECONDS);
+                    if (scenario < 4) {
+                        int expectedState = scenario == 0 ? 2 : 1;
+                        check(session.playState == expectedState && physical.owner() == null,
+                                "P1-2: concurrent cancel blocked stale deferred play (state=" + session.playState
+                                        + ", owner=" + physical.owner() + ") s=" + scenario);
+                    } else {
+                        check(!sysTrack.pendingPlay && fresh.plays == 0,
+                                "P1-2: concurrent pause cancelled SystemTrack deferred play");
+                    }
+                    if (fresh.getState() != 0) {
+                        call(hooks.interceptor(release, true), release, fresh, new Object[0],
+                                () -> call(hooks.interceptor(release, false), release, fresh, new Object[0], () -> { fresh.release(); return null; }));
+                    }
+                    lane.submit(() -> {}).get(3, TimeUnit.SECONDS);
+                } finally {
+                    plugin.onStop();
+                    android.os.Handler.drainPosted();
+                    java.nio.file.Files.deleteIfExists(path.resolve("modules-v2"));
+                    java.nio.file.Files.deleteIfExists(path);
+                }
+            }
+        } finally {
+            android.os.Handler.deferPosts = false;
+        }
     }
 }

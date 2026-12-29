@@ -12,7 +12,8 @@ class SingSessionStateMachine {
                                val checks: Int = 0, val token: Long = 0)
     private data class Track(val dolby: Boolean = false, val guarded: Boolean = false,
                              val switching: Boolean = false, val stereoSessionId: Long = -1L,
-                             val stereoAttempts: Int = 0)
+                             val stereoAttempts: Int = 0, val restorePending: Boolean = false,
+                             val restoreSeq: Long = 0L)
     @Volatile private var session = Session()
     @Volatile private var runtime = Runtime()
     @Volatile private var backend = Backend()
@@ -30,14 +31,30 @@ class SingSessionStateMachine {
         get() = session.active
         set(value) {
             session = session.copy(active = value)
-            if (!value) track = track.copy(stereoSessionId = -1L, stereoAttempts = 0)
+            if (value) track = track.copy(restorePending = false, restoreSeq = track.restoreSeq + 1L)
+            else track = track.copy(stereoSessionId = -1L, stereoAttempts = 0)
         }
     var transitioning: Boolean
         get() = session.transitioning
         set(value) {
             session = session.copy(transitioning = value)
-            if (value) track = track.copy(stereoSessionId = -1L, stereoAttempts = 0)
+            if (value) track = track.copy(stereoSessionId = -1L, stereoAttempts = 0,
+                restorePending = false, restoreSeq = track.restoreSeq + 1L)
         }
+    val atmosRestorePending get() = track.restorePending
+    fun deferAtmosRestore(): Long {
+        val next = track.restoreSeq + 1L
+        track = track.copy(restorePending = true, restoreSeq = next)
+        return next
+    }
+    fun consumeDeferredAtmosRestore(seq: Long): Boolean {
+        if (!track.restorePending || track.restoreSeq != seq || closed || separationActive || transitioning) return false
+        track = track.copy(restorePending = false, restoreSeq = seq + 1L)
+        return true
+    }
+    fun cancelDeferredAtmosRestore() {
+        track = track.copy(restorePending = false, restoreSeq = track.restoreSeq + 1L)
+    }
     var switchingForSing: Boolean
         get() = track.switching
         set(value) { track = track.copy(switching = value) }
@@ -52,6 +69,7 @@ class SingSessionStateMachine {
     fun runtimeChecked(ready: Boolean) { runtime = Runtime(ready, false) }
     fun close() {
         session = Session(closed = true, active = separationActive, transitioning = transitioning)
+        cancelDeferredAtmosRestore()
         cancelBackend()
     }
 
@@ -90,7 +108,7 @@ class SingSessionStateMachine {
     }
 
     fun restored(guarded: Boolean, applied: Boolean, message: String?, reason: String) {
-        dolbyOverrideActive = guarded
+        track = track.copy(guarded = guarded, restorePending = false, restoreSeq = track.restoreSeq + 1L)
         lastMessage = if (applied && !message.isNullOrBlank()) message else reason
     }
 

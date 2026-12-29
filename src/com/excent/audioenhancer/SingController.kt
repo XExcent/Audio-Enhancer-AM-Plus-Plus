@@ -366,6 +366,8 @@ internal class SingController(
         session.transitioning = active
         if (active) pipelineHooks?.cancelCorrection()
         if (active && (session.separationActive || audioProcessor.isEnabled || session.dolbyOverrideActive)) {
+            session.cancelDeferredAtmosRestore()
+            audioProcessor.setOnExitFadeComplete(null)
             deactivateSeparationInternal("已为歌曲过渡关闭人声分离", restoreSelection = false,
                 immediateBadgeRestore = true)
             selectionSupplier()?.releaseSingForTransition()
@@ -383,20 +385,21 @@ internal class SingController(
             return false
         }
         if (!enable) {
-            if (!session.separationActive && !audioProcessor.isEnabled && !session.dolbyOverrideActive) {
-                return true
-            }
+            if (!session.separationActive && !audioProcessor.isEnabled && !session.dolbyOverrideActive) return true
             val selection = selectionSupplier()
             val song = selection?.snapshot()
-            if (session.separationActive && !session.transitioning) {
+            val fadingOut = session.separationActive && !session.transitioning &&
                 pipelineHooks?.stopFromMic {
                     !session.closed && !session.transitioning && !session.separationActive && selectionSupplier() === selection &&
                         (selection == null || selection.canCorrectSingPosition(song))
-                }
-            }
-            deactivateSeparationInternal(reason = "已关闭人声分离", restoreSelection = true)
+                } == true
+            val deferAtmos = fadingOut && session.dolbyOverrideActive
+            deactivateSeparationInternal(reason = "已关闭人声分离", restoreSelection = !deferAtmos)
+            if (deferAtmos) scheduleDeferredAtmosRestore()
             return true
         }
+        session.cancelDeferredAtmosRestore()
+        audioProcessor.setOnExitFadeComplete(null)
         if (!session.mayStart()) {
             if (!session.transitioning) showToast(session.lastError)
             return false
@@ -482,25 +485,41 @@ internal class SingController(
     }
 
     @Synchronized
+    private fun scheduleDeferredAtmosRestore() {
+        val seq = session.deferAtmosRestore()
+        audioProcessor.setOnExitFadeComplete { mainHandler.post { completeDeferredAtmosRestore(seq) } }
+        if (!audioProcessor.isExitFading) { completeDeferredAtmosRestore(seq); return }
+        mainHandler.postDelayed({ completeDeferredAtmosRestore(seq) }, 750L)
+    }
+
+    @Synchronized
+    private fun completeDeferredAtmosRestore(seq: Long) {
+        if (!session.consumeDeferredAtmosRestore(seq)) return
+        audioProcessor.setOnExitFadeComplete(null)
+        val result = selectionSupplier()?.setSingStereoOnly(false, 0L)
+        session.restored(result?.snapshot?.singStereoOnly == true,
+            result?.status == PlaybackSession.SwitchResult.Status.APPLIED, result?.reason, "已关闭人声分离")
+        if (session.backendDeferred && !session.closed) scheduleBackendInit()
+        publishState()
+    }
+
+    @Synchronized
     private fun deactivateSeparationInternal(
-        reason: String,
-        restoreSelection: Boolean,
-        waitReloadMs: Long = 0L,
-        immediateBadgeRestore: Boolean = false
+        reason: String, restoreSelection: Boolean, waitReloadMs: Long = 0L, immediateBadgeRestore: Boolean = false
     ) {
         session.separationActive = false
         activationCheck?.let { mainHandler.removeCallbacks(it) }
         activationCheck = null
         audioProcessor.isEnabled = false
-        if (immediateBadgeRestore) {
-            SingBadgeState.resetImmediate()
-        } else {
-            SingBadgeState.onSingModeChanged(false)
-        }
+        if (immediateBadgeRestore) SingBadgeState.resetImmediate() else SingBadgeState.onSingModeChanged(false)
         SingClockSync.reset()
         val result = if (restoreSelection) selectionSupplier()?.setSingStereoOnly(false, waitReloadMs) else null
-        session.restored(result?.snapshot?.singStereoOnly == true,
-            result?.status == PlaybackSession.SwitchResult.Status.APPLIED, result?.reason, reason)
+        if (restoreSelection) {
+            session.restored(result?.snapshot?.singStereoOnly == true,
+                result?.status == PlaybackSession.SwitchResult.Status.APPLIED, result?.reason, reason)
+        } else {
+            session.reportSuccess(reason)
+        }
         if (session.backendDeferred && !session.closed) scheduleBackendInit()
         publishState()
     }
@@ -780,11 +799,8 @@ internal class SingController(
     private fun resolveConfiguredVersion(cfg: SingConfig, cat: SingCatalogSnapshot = modelManager.catalog()): Pair<SingModelEntry, SingModelVersion>? {
         if (cfg.selectedModelId.isBlank()) return null
         val entry = cat.findModel(cfg.selectedModelId) ?: return null
-        val ver = if (cfg.selectedVersionFile.isNotBlank()) {
-            entry.versions.firstOrNull { it.fileName == cfg.selectedVersionFile }
-        } else {
-            null
-        } ?: SingModelCatalog.selectRecommendedVersion(entry, deviceProfile, cfg.hardwareTarget)
+        val ver = cfg.selectedVersionFile.takeIf { it.isNotBlank() }?.let { f -> entry.versions.firstOrNull { it.fileName == f } }
+            ?: SingModelCatalog.selectRecommendedVersion(entry, deviceProfile, cfg.hardwareTarget)
         return if (SingModelCatalog.validResolvedModel(entry, ver)) entry to ver else null
     }
 
@@ -798,30 +814,17 @@ internal class SingController(
     }
 
     private fun persistQuietly(cfg: SingConfig) {
-        try {
-            configStore.write(cfg)
-        } catch (t: Throwable) {
-            runtime.log("后台持久化 Sing 配置失败", t)
-        }
+        try { configStore.write(cfg) } catch (t: Throwable) { runtime.log("后台持久化 Sing 配置失败", t) }
     }
 
     private fun releaseBackendQuietly() {
-        // The worker closes its own backend after the last inference returns.
-        synchronized(this) {
-            audioProcessor.detachBackend()
-            currentBackend = null
-            loadedModel = null
-        }
+        synchronized(this) { audioProcessor.detachBackend(); currentBackend = null; loadedModel = null }
     }
 
     private fun showToast(text: String) {
         if (text.isBlank()) return
         val ctx: Context = runtime.application ?: return
-        mainHandler.post {
-            try {
-                Toast.makeText(ctx, text, Toast.LENGTH_SHORT).show()
-            } catch (_: Throwable) {}
-        }
+        mainHandler.post { runCatching { Toast.makeText(ctx, text, Toast.LENGTH_SHORT).show() } }
     }
 
     @Synchronized
@@ -829,29 +832,18 @@ internal class SingController(
         if (session.closed) return
         session.close()
         audioProcessor.onFallback = null
+        audioProcessor.setOnExitFadeComplete(null)
         shutdown.set(true)
         mainHandler.removeCallbacksAndMessages(null)
         downloadCancel.set(true)
-        selectionListener?.let { try { it.close() } catch (_: Throwable) {} }
+        selectionListener?.let { runCatching { it.close() } }
         selectionListener = null
-        // Every owned resource gets a retirement attempt even if one host
-        // callback or runtime fails. The HookGroup receipt remains authoritative.
         val failure = QualityPlugin.closeSteps(
-            {
-                deactivateSeparationInternal(
-                    reason = "Sing 模块已停用",
-                    restoreSelection = true,
-                    waitReloadMs = 600L,
-                    immediateBadgeRestore = true
-                )
-            },
+            { deactivateSeparationInternal("Sing 模块已停用", restoreSelection = true, waitReloadMs = 600L, immediateBadgeRestore = true) },
             { try { pipelineHooks?.close() } finally { pipelineHooks = null } },
             { audioProcessor.release() },
             { configStore.close() },
-            {
-                currentBackend = null
-                loadedModel = null
-            },
+            { currentBackend = null; loadedModel = null },
             { initExecutor.shutdownNow() },
             { downloadExecutor.shutdownNow() },
             { runtimeManager.close() },

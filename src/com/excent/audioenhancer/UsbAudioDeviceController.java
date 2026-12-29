@@ -7,6 +7,7 @@ import com.excent.audioenhancer.usb.model.UsbCloseBarrierStateMachine;
 import com.excent.audioenhancer.usb.model.UsbCloseBarrierStateMachine.Action;
 import com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine.CommitSource;
 import com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine.DacIdentity;
+import com.excent.audioenhancer.usb.model.UsbSignalPathPolicy;
 import com.excent.audioenhancer.usb.model.UsbTransportHealthStateMachine;
 import com.excent.audioenhancer.usb.model.UsbTransportHealthStateMachine.Decision;
 import com.excent.audioenhancer.usb.model.UsbVolumeSafetyStateMachine;
@@ -213,6 +214,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
         }
     }
 
+    record NegotiatedFormat(int rate, int bits, int subslot, int uac, String rateControl) {}
     static final class ActiveStream extends NeriSession {
         final UsbDevice device;
         final int deviceId, durationMs;
@@ -228,6 +230,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
         final NeriPolicy.Recovery recovery = new NeriPolicy.Recovery();
         volatile UsbVolume.View volume;
         volatile int targetBits, uacVersion;
+        final java.util.concurrent.atomic.AtomicReference<NegotiatedFormat> negotiated = new java.util.concurrent.atomic.AtomicReference<>();
         volatile boolean detached, fallback;
         // stateLock: a fresh reservation is not paused, even before its first play().
         volatile boolean paused;
@@ -340,21 +343,10 @@ final class UsbAudioDeviceController implements AutoCloseable {
     }
     private final Runnable onStateChanged;
 
-    private static final class OpenError {
-        final int deviceId;
-        final String message;
-        OpenError(int deviceId, String message) {
-            this.deviceId = deviceId;
-            this.message = message;
-        }
-    }
-
+    record OpenError(int deviceId, String message, int sampleRate, boolean waitingSystemUsb, boolean negotiationFailure) {}
     private volatile OpenError lastOpenError;
-
-    String lastOpenError(DeviceSnapshot device) {
-        OpenError error = lastOpenError;
-        return error != null && error.deviceId == device.deviceId ? error.message : null;
-    }
+    OpenError openError(DeviceSnapshot device) { OpenError e = lastOpenError; return e != null && e.deviceId == device.deviceId ? e : null; }
+    String lastOpenError(DeviceSnapshot device) { OpenError e = openError(device); return e != null ? e.message : null; }
     static final class Busy extends Exception {}
     private volatile boolean registered;
     private volatile boolean closed;
@@ -1178,11 +1170,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
     }
 
     static boolean verifiedRate(int uac, String status) {
-        if (uac == 2) return "active_alt_get_cur_verified".equals(status);
-        return uac == 1 && ("set_cur_verified".equals(status)
-                || "set_cur_verified_after_settle".equals(status)
-                || "fixed_descriptor_no_control".equals(status)
-                || status != null && status.startsWith("fixed_descriptor_set_cur_unsupported:"));
+        return UsbSignalPathPolicy.isVerifiedRateControl(uac, status);
     }
 
     private boolean verified(ActiveStream s, NeriPolicy.Report report, NeriPolicy.Candidate c) {
@@ -1220,6 +1208,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
         s.ready = s.started = s.playing = false;
         s.startRequest = null;
         s.volume = null;
+        s.negotiated.set(null);
         releaseWakeLockLocked();
         synchronized (stateLock) {
             if (!acceptingStreams || nativeDolby || closed || disabled.get() || s.detached
@@ -1266,6 +1255,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
 
     private boolean prepare(ActiveStream s) {
         s.nativeOpenStatus = null;
+        s.negotiated.set(null);
         s.volumeVerified = false; // actual report for the new/inherited handle is required again
         if (!owns(s) || !permitted(s.device)) return false;
         synchronized (stateLock) {
@@ -1282,9 +1272,12 @@ final class UsbAudioDeviceController implements AutoCloseable {
                 if (!authorized(s)) return false;
                 if (!beginVolumeTrack(s)) return false;
                 if (!level(s, null, 0, true) || !owns(s)) return false;
+                s.negotiated.set(new NegotiatedFormat(report.getNegotiatedRate(), report.getBitDepth(),
+                        report.getSubslotBytes(), report.getUacVersion(), report.getRateControl()));
                 s.ready = true;
                 return s.applySystemGain(s.systemGain, s.hardwareVolumeActive);
             }
+            s.negotiated.set(null);
             if (!closeHandle(s)) return false;
             s.gain.handleClosed();
         }
@@ -1335,6 +1328,8 @@ final class UsbAudioDeviceController implements AutoCloseable {
             if (s.capacityFrames <= 0 || !authorized(s) || !owns(s)) return false;
             if (!beginVolumeTrack(s)) return false;
             if (!level(s, null, 0, true) || !owns(s)) return false;
+            s.negotiated.set(new NegotiatedFormat(report.getNegotiatedRate(), report.getBitDepth(),
+                    report.getSubslotBytes(), report.getUacVersion(), report.getRateControl()));
             s.ready = true;
             // A focus or player-volume change may have arrived during the blocking open.
             if (!s.applySystemGain(s.systemGain, s.hardwareVolumeActive)) return false;
@@ -1740,6 +1735,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
         if (s.released.get()) return;
         cancelChecks(s);
         s.volume = null;
+        s.negotiated.set(null);
         s.startRequest = null;
         if (closeHandle(s)) s.released.set(true);
     }
@@ -1749,7 +1745,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
             if (activeStream != s || s.retiring || s.released.get()) return;
             s.failed = true;
             s.gate.close();
-            lastOpenError = new OpenError(s.deviceId, reason);
+            lastOpenError = new OpenError(s.deviceId, reason, s.sampleRate, s.fallback, !s.ready);
         }
         runtime.log(reason, null);
         releaseStream(s, false);
@@ -1973,8 +1969,8 @@ final class UsbAudioDeviceController implements AutoCloseable {
 
     private boolean level(ActiveStream s, UsbVolume.View origin, int index, boolean initial, UsbVolume.Step step) {
         if (!volumeAuthority(s)) return false;
-        // The event epoch may change after the policy read, but before native
-        // gain is applied. Discard that command and reconcile once as a poll.
+        if (initial || s.volumeState.awaitingInitialization()) persistId(s);
+        // The event epoch may change after the policy read, but before native gain is applied.
         long routeEpoch = mediaVolumeEpoch();
         s.volumeState.observeMediaEpoch(routeEpoch);
         long commitEpoch = routeEpoch;

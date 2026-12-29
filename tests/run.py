@@ -1016,6 +1016,9 @@ def main():
         print("==> Running source + JVM bytecode architecture & ratchet checks...")
         subprocess.run([sys.executable, str(repo / "tests/arch_checks.py"), "--classes", str(classes)], check=True)
 
+        from sing_slider_chrome import verify as verify_sing_visual_adapters
+        verify_sing_visual_adapters(out, classes, cp, javac_exe, run_java)
+
         plugin_jar = out / "plugin.jar"
         with zipfile.ZipFile(plugin_jar, "w") as z:
             for f in classes.rglob("*.class"):
@@ -1117,8 +1120,12 @@ def main():
         if args.backdrop_host_jar:
             test_cmd.append(str(args.backdrop_host_jar))
         run_java(test_cmd[1:], "menu-test")
-        for suite in ("SettingsChecks", "StreamSelectionChecks", "NativeQualityPageChecks", "UsbOutputChecks", "NeriPolicyChecks", "SingChecks", "DolbyCapabilityChecks", "HookGroupChecks", "ArchitectureInvariantChecks"):
+        fuzz_report = out / "fuzz-coverage.json"
+        for suite in ("SettingsChecks", "StreamSelectionChecks", "NativeQualityPageChecks", "UsbOutputChecks", "NeriPolicyChecks", "SingChecks", "DolbyCapabilityChecks", "HookGroupChecks"):
             run_java(["-cp", run_cp, "com.excent.audioenhancer." + suite], suite)
+        run_java(["-cp", run_cp, "com.excent.audioenhancer.ArchitectureInvariantChecks", "--fuzz-report", str(fuzz_report)], "ArchitectureInvariantChecks")
+        print("==> Verifying >=2,000-sequence runtime invariant fuzz coverage for all pure state machines...")
+        subprocess.run([sys.executable, str(repo / "tests/arch_checks.py"), "--classes", str(classes), "--fuzz-report", str(fuzz_report)], check=True)
 
         # Do not let the fake JNI bridge shadow any other suite.
         neri_session = out / "neri-session-classes"

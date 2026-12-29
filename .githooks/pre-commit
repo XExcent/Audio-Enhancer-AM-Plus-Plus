@@ -14,4 +14,4 @@ else
     exit 1
 fi
 
-exec "$PYTHON_BIN" "$REPO_ROOT/tests/arch_checks.py" --repo "$REPO_ROOT"
+exec "$PYTHON_BIN" "$REPO_ROOT/tests/arch_checks.py" --repo "$REPO_ROOT" --compile-if-available

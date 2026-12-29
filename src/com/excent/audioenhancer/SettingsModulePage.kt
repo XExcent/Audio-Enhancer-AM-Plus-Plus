@@ -58,6 +58,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import com.excent.audioenhancer.ui.settings.UsbBitPerfectAndAttributionSections
+import com.excent.audioenhancer.ui.settings.UsbSignalPathCard
 import com.excent.audioenhancer.ui.settings.UsbVolumeMemorySection
 import com.excent.audioenhancer.ui.settings.UsbVolumeSliderPreference
 import java.util.function.Consumer
@@ -519,9 +521,10 @@ internal fun UsbModulePage(
             val exclusiveLine = exclusiveStatus.message.orEmpty().ifBlank {
                 if (usbEnabled) "正在检测 USB 音频设备" else "启用音频输出后可配置"
             }
+            val sp = exclusiveStatus.signalPath
             SwitchPreference(
                 title = "USB 独占直出（UAC 1.0 / 2.0）",
-                summary = "通过用户态 USB 传输直接驱动外接 DAC，绕过 Android 系统重采样（SRC）。兼容 Root 与免 Root 嵌入模式；开启后优先于系统逐比特输出生效。\n$exclusiveLine",
+                summary = "通过用户态 USB 传输直接驱动外接 DAC，绕过 Android 系统重采样（SRC）。兼容 Root 与免 Root 嵌入模式；开启后优先于系统逐比特输出生效。",
                 checked = exclusiveChecked,
                 enabled = usbEnabled && !runner.busy,
                 onCheckedChange = { next ->
@@ -529,9 +532,20 @@ internal fun UsbModulePage(
                     runner.toggle(Settings.Feature.USB_EXCLUSIVE, next)
                 },
             )
+            UsbSignalPathCard(
+                badgeText = sp?.headerBadge() ?: if (usbEnabled) "正在检测" else "未启用",
+                deviceLine = sp?.deviceLine() ?: "未确认",
+                inputPcmLine = sp?.inputPcmLine() ?: "未确认",
+                dacNegotiationLine = sp?.dacNegotiationLine() ?: "未确认",
+                processingLine = sp?.processingLine() ?: "未确认",
+                volumePathLine = sp?.volumePathLine() ?: "未确认",
+                transportLine = sp?.transportLine() ?: "未确认",
+                detailNote = sp?.detailNote() ?: exclusiveLine,
+                liveTransfer = sp?.liveTransfer() == true,
+            )
             ArrowPreference(
                 title = "USB DAC 授权与设备重检",
-                summary = if (!usbEnabled) "开启音频输出后可检测设备并申请 USB 访问权限" else exclusiveLine,
+                summary = if (!usbEnabled) "开启音频输出后可检测设备并申请 USB 访问权限" else "手动扫描外接 DAC 并申请 USB 访问权限",
                 enabled = usbEnabled && !runner.busy,
                 onClick = {
                     val prompted = runCatching { plugin.requestUsbPermission() }.getOrDefault(false)
@@ -602,47 +616,29 @@ internal fun UsbModulePage(
             )
         }
 
-        SmallTitle(text = "系统逐比特输出（实验性）")
-        Card(Modifier.fillMaxWidth()) {
-            val statusLine = usbStatus.message.orEmpty().ifBlank {
-                if (usbEnabled) "正在检测 USB 音频设备" else "启用音频输出后可配置"
-            }
-            val summaryText = when {
-                usbEnabled && exclusiveChecked ->
-                    "已由「USB 独占直出」优先接管；关闭 USB 独占后恢复此实验性系统模式。\n$statusLine"
-                usbEnabled && bitPerfectChecked && !usbStatus.supported ->
-                    "$statusLine\n此设置暂未生效。"
-                else -> statusLine
-            }
-            SwitchPreference(
-                title = "逐比特输出（Bit-perfect · 实验性）",
-                summary = "实验性功能，依赖 Android 14+ 系统 HAL 开放支持。开启后将在音轨创建前请求系统逐比特混音器，并将高解析 Float PCM 对齐为 24/32-bit 整数。如遇无声或异常，请关闭或改用上方 USB 独占。\n$summaryText",
-                checked = bitPerfectChecked,
-                enabled = bitPerfectEnabled,
-                onCheckedChange = { next ->
-                    if (!usbEnabled || runner.busy) return@SwitchPreference
-                    if (next && (exclusiveChecked || !usbStatus.supported)) return@SwitchPreference
-                    runner.toggle(Settings.Feature.BIT_PERFECT, next)
-                },
-            )
-        }
-
-        SmallTitle(text = "关于此功能")
-        Card(Modifier.fillMaxWidth()) {
-            ArrowPreference(
-                title = "NeriPlayer",
-                summary = "USB 独占驱动来自 NeriPlayer（cwuom / ouom · GPL-3.0）和 libusb（LGPL-2.1-or-later）。\n$UPSTREAM_NERI_GITHUB_URL",
-                onClick = {
-                    val opened = runCatching {
-                        context.startActivity(
-                            Intent(Intent.ACTION_VIEW, Uri.parse(UPSTREAM_NERI_GITHUB_URL))
-                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                        )
-                    }.isSuccess
-                    if (!opened) toast.show("无法打开链接：$UPSTREAM_NERI_GITHUB_URL")
-                },
-            )
-        }
+        UsbBitPerfectAndAttributionSections(
+            usbEnabled = usbEnabled,
+            exclusiveChecked = exclusiveChecked,
+            bitPerfectChecked = bitPerfectChecked,
+            bitPerfectSupported = usbStatus.supported,
+            bitPerfectEnabled = bitPerfectEnabled,
+            statusMessage = usbStatus.message.orEmpty(),
+            upstreamUrl = UPSTREAM_NERI_GITHUB_URL,
+            onBitPerfectChanged = { next ->
+                if (!usbEnabled || runner.busy) return@UsbBitPerfectAndAttributionSections
+                if (next && (exclusiveChecked || !usbStatus.supported)) return@UsbBitPerfectAndAttributionSections
+                runner.toggle(Settings.Feature.BIT_PERFECT, next)
+            },
+            onOpenUpstreamUrl = {
+                val opened = runCatching {
+                    context.startActivity(
+                        Intent(Intent.ACTION_VIEW, Uri.parse(UPSTREAM_NERI_GITHUB_URL))
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                    )
+                }.isSuccess
+                if (!opened) toast.show("无法打开链接：$UPSTREAM_NERI_GITHUB_URL")
+            },
+        )
     }
 }
 

@@ -1,19 +1,22 @@
 package com.excent.audioenhancer;
 
 import com.excent.audioenhancer.host.PlaybackAndLyricsHostTargets;
+import com.excent.audioenhancer.sing.model.SingFadeGateStateMachine;
 import dev.amenhancer.plugin.api.PluginHooks;
 import dev.amenhancer.plugin.api.PluginObservation;
 import dev.amenhancer.plugin.api.PluginObserver;
 import dev.amenhancer.plugin.api.PluginRegistration;
-import java.util.function.BooleanSupplier;
+import java.util.WeakHashMap;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 /** AutoMix and native crossfade share the same fade control. Observe their final decision. */
 final class SingFadeObserver implements PluginObserver {
     private final Consumer<Boolean> changed;
     private final PlaybackAndLyricsHostTargets.FadeControlTarget target;
-    private volatile Object owner;
-    private volatile long generation;
+    private final SingFadeGateStateMachine gate = new SingFadeGateStateMachine();
+    private final WeakHashMap<Object, Long> controlIds = new WeakHashMap<>();
+    private long nextControlId;
 
     SingFadeObserver(Class<?> control, Consumer<Boolean> changed) throws ReflectiveOperationException {
         this.changed = changed;
@@ -25,49 +28,76 @@ final class SingFadeObserver implements PluginObserver {
     }
 
     // Apple may already have sent volume changes while the phase still says IDLE.
-    // Only decline a new plan. Never cancel a prepared one or set renderer volume.
-    void installPriority(PluginHooks hooks, HookGroup group, Class<?> holder, BooleanSupplier preferSing)
+    // Only decline a fresh unplanned fade owned by the active Sing playback session.
+    void installPriority(PluginHooks hooks, HookGroup group, Class<?> holder, Predicate<Object> preferSingForControl)
             throws ReflectiveOperationException {
-        PluginRegistration reg = target.hookPriority(hooks, holder, () -> !active() && preferSing.getAsBoolean());
+        PluginRegistration reg = target.hookPriority(hooks, holder,
+                control -> !active() && preferSingForControl.test(control));
         if (reg != null) group.add(reg);
     }
 
-    boolean active() { return owner != null; }
-    boolean owns(Object control) { return owner == control; }
-    long generation() { return generation; }
+    private long idFor(Object control) {
+        Long existing = controlIds.get(control);
+        if (existing != null) return existing;
+        long id = ++nextControlId;
+        controlIds.put(control, id);
+        return id;
+    }
+
+    private void pruneDeadLocked() {
+        if (gate.pruneMissing(controlIds.values())) changed.accept(false);
+    }
+
+    synchronized boolean active() {
+        pruneDeadLocked();
+        return gate.isActive();
+    }
+
+    synchronized boolean owns(Object control) {
+        if (control == null) return false;
+        pruneDeadLocked();
+        Long id = controlIds.get(control);
+        return id != null && gate.owns(id);
+    }
+
+    synchronized long generation() { return gate.generation(); }
 
     @Override public synchronized void after(PluginObservation call) {
+        pruneDeadLocked();
         Object control = call.getReceiver();
         if (control == null) return;
         String method = call.getMethod().getName();
+        long id = idFor(control);
         if ("reset".equals(method) || call.getThrowable() != null) {
-            if (owner == control) cancel();
+            if (gate.onResetOrError(id)) changed.accept(false);
             return;
         }
         String state;
         try {
             state = target.readPhaseName(control);
         } catch (IllegalAccessException ignored) {
-            if (owner == control) cancel();
+            if (gate.onResetOrError(id)) changed.accept(false);
             return;
         }
-        if ("FADE_OUT".equals(state) || "FADE_IN".equals(state)
+        boolean phaseActive = "FADE_OUT".equals(state) || "FADE_IN".equals(state)
                 || ("maybeStartCrossFading".equals(method) && Boolean.TRUE.equals(call.getResult())
-                    && !"COMPLETED".equals(state))) {
-            boolean entering = owner == null;
-            owner = control;
-            if (entering) {
-                generation++;
-                changed.accept(true);
-            }
-        } else if (owner == control) {
-            cancel();
+                    && !"COMPLETED".equals(state));
+        if (gate.onPhaseObserved(id, phaseActive)) {
+            changed.accept(gate.isActive());
         }
     }
 
+    synchronized void cancelControl(Object control) {
+        pruneDeadLocked();
+        if (control == null) {
+            cancel();
+            return;
+        }
+        Long id = controlIds.get(control);
+        if (id != null && gate.cancelControl(id)) changed.accept(false);
+    }
+
     synchronized void cancel() {
-        if (owner == null) return;
-        owner = null;
-        changed.accept(false);
+        if (gate.cancelAll()) changed.accept(false);
     }
 }

@@ -31,9 +31,7 @@ import java.nio.ByteBuffer
 import java.util.Collections
 import java.util.WeakHashMap
 
-/**
- * Manages all Apple Music Sing hooks inside a single AM++ [HookGroup].
- */
+/** Manages Apple Music Sing hooks inside a single [HookGroup]. */
 internal class SingPipelineHooks(
     private val runtime: PluginContext,
     private val hostResolver: HostResolver,
@@ -49,12 +47,10 @@ internal class SingPipelineHooks(
     companion object {
         // Main-thread only. Existing views survive module disable/enable in the same activity.
         private val controls = WeakHashMap<View, ControlState>()
-        @JvmStatic
-        fun hasHostVocalsProcessor(host: Any, vocalsClass: Class<*>): Boolean =
+        @JvmStatic fun hasHostVocalsProcessor(host: Any, vocalsClass: Class<*>): Boolean =
             Host.hasHostVocalsProcessor(host, vocalsClass)
 
-        @JvmStatic
-        fun extractFormatSpecFromConfiguration(cfg: Any): IntArray? =
+        @JvmStatic fun extractFormatSpecFromConfiguration(cfg: Any): IntArray? =
             Host.extractFormatSpecFromConfiguration(cfg, PcmOutput::bytesPerSample, PcmOutput::isSupportedEncoding)
 
         @JvmStatic
@@ -150,15 +146,16 @@ internal class SingPipelineHooks(
     fun inputDiagnostic(): String = if (!bufferHookInstalled) "未找到宿主音频输入接口"
         else inputStatus ?: "等待宿主送入音频"
     @Volatile var lyricsTimer: LyricsControls? = null
-    // The attach listener keeps a slot alive exactly as long as its host view.
     private val badgeSlots = WeakHashMap<View, WeakReference<SingBadgeSlot>>()
     private val trackedBadges = Collections.synchronizedMap(WeakHashMap<View, TrackedBadgeViews>())
     private val sinkProxies = Collections.synchronizedMap(WeakHashMap<Any, SingProxyAudioProcessor>())
+    private val fadeOwners = Host.SingFadeOwnerTracker()
     private val allProxyHolders = Collections.synchronizedList(ArrayList<WeakReference<SingProxyAudioProcessor>>())
 
     @Volatile private var installed = false
     @Volatile private var syncingHostState = false
     @Volatile private var suppressHostInitLevelUntilMs: Long = 0L
+    private val sliderGlints = com.excent.audioenhancer.ui.chrome.SingSliderGlints({ installed && processor.isEnabled }, { processor.separatedFrames })
     private val lyricsSlider = SingLyricsSlider(sliderConfig, { installed && processor.isEnabled && !syncingHostState }) {
         // A real drag takes precedence over the initial 1.0 sent by the host.
         suppressHostInitLevelUntilMs = 0L
@@ -222,6 +219,10 @@ internal class SingPipelineHooks(
                 val seq = SingBadgeState.transitionSeq
                 mainHandler?.post {
                     if (!installed || seq != SingBadgeState.transitionSeq) return@post
+                    if (SingBadgeState.isSingEnabled) controls.forEach { (view, state) ->
+                        if (state.binding === this) bindSliderGlyph(view)
+                    }
+                    sliderGlints.stateChanged()
                     badgeSlots.values.toList().forEach { it.get()?.refresh() }
                     applyBadgeAvoidanceToTrackedViews(active, transition, seq, fromHostBind = false)
                 }
@@ -251,6 +252,7 @@ internal class SingPipelineHooks(
             }
             mainHandler?.post {
                 lyricsSlider.releaseTouch()
+                sliderGlints.close()
                 for ((view, state) in controls.entries.toList()) {
                     if (state.binding !== this) continue
                     updateControl(view, state, false)
@@ -262,6 +264,7 @@ internal class SingPipelineHooks(
             controllerRef = null
             sinkSingState.clear()
             sinkProxies.clear()
+            fadeOwners.clear()
             badgeStateSub?.let { try { it.close() } catch (_: Throwable) {} }
             badgeStateSub = null
             SingBadgeState.resetImmediate()
@@ -292,19 +295,19 @@ internal class SingPipelineHooks(
 
     // SFA VocalControlHooks: compensate only explicit mic-off, never an
     // automatic crossfade, inference failure, unload or a different song.
-    fun stopFromMic(stillCurrent: () -> Boolean) {
+    fun stopFromMic(stillCurrent: () -> Boolean): Boolean {
         cancelCorrection()
-        if (processor.fadeOutForUser()) return
-        val controller = controllerRef?.get() ?: return
-        val handler = mainHandler ?: return
-        val position = Host.findMethod(controller.javaClass, "getCurrentPosition") ?: return
-        val seek = Host.findMethod(controller.javaClass, "seekToPosition", java.lang.Long.TYPE) ?: return
+        if (processor.fadeOutForUser()) return true
+        val controller = controllerRef?.get() ?: return false
+        val handler = mainHandler ?: return false
+        val position = Host.findMethod(controller.javaClass, "getCurrentPosition") ?: return false
+        val seek = Host.findMethod(controller.javaClass, "seekToPosition", java.lang.Long.TYPE) ?: return false
         fun readPosition(): Long? = runCatching {
             (position.invoke(controller) as? Number)?.toLong()?.takeIf { it >= 0L }
         }.getOrNull()
-        val start = readPosition() ?: return // Without a controller, keep the safe PCM drain.
+        val start = readPosition() ?: return false // Without a controller, keep the safe PCM drain.
         val cushion = processor.stopForUser()
-        if (cushion <= 240L) return
+        if (cushion <= 240L) return false
         val task = object : Runnable {
             override fun run() {
                 if (pendingCorrection !== this) return
@@ -326,9 +329,11 @@ internal class SingPipelineHooks(
         }
         pendingCorrection = task
         if (!handler.postDelayed(task, 120L)) pendingCorrection = null
+        return false
     }
 
     fun notifyHostSeparationState(active: Boolean) {
+        lyricsSlider.cancelTap()
         val controller = controllerRef?.get() ?: return
         if (active) {
             suppressHostInitLevelUntilMs = System.currentTimeMillis() + 800L
@@ -644,84 +649,71 @@ internal class SingPipelineHooks(
         }
     }
 
+    private fun activeAudioSink(): Any? {
+        val owner = processor.activeOwner() ?: return null
+        synchronized(sinkSingState) {
+            return sinkSingState.entries.firstOrNull { it.value.proxy.proxyInstance === owner }?.key
+        }
+    }
+
     private fun installExoPlayerVocalGuards(cl: ClassLoader) {
         val exoCls = Host.findClass(Host.EXO_MEDIA_PLAYER, cl)
+        fadeOwners.setExoPlayerClass(exoCls)
         val vocalsCls = vocalsProcessorClass
         if (exoCls != null) {
+            for (ctor in Host.constructors(exoCls)) {
+                hooks.add(runtime.hooks.observe(ctor, object : PluginObserver {
+                    override fun after(call: PluginObservation) { fadeOwners.observePlayer(call.receiver) }
+                }))
+            }
             Host.findMethod(exoCls, "setVocalAttenuationMode", Int::class.javaPrimitiveType!!)?.let { m ->
                 hooks.add(runtime.hooks.hook(m, false, object : PluginHook {
                     override fun before(call: PluginCall) {
                         val player = call.receiver ?: return
+                        fadeOwners.observePlayer(player)
                         val mode = (call.arguments.firstOrNull() as? Number)?.toInt() ?: 0
                         if (mode == 1) {
-                            // Sing owns the audio processor. Never enable a second
-                            // native attenuation stage on an otherwise supported device.
                             if (!processor.isEnabled || fade?.active() == true) {
                                 call.returnResult(null)
                                 return
                             }
+                            fadeOwners.markSingPlayer(player)
                             call.arguments[0] = 0
                         }
-                        val hasProcessor = vocalsCls != null &&
-                            hasHostVocalsProcessor(player, vocalsCls)
-                        if (!hasProcessor) {
-                            call.returnResult(null)
-                        }
+                        if (vocalsCls == null || !hasHostVocalsProcessor(player, vocalsCls)) call.returnResult(null)
                     }
-
                     override fun after(call: PluginCall) {
-                        val err = call.throwable
-                        if (err is NullPointerException) {
-                            runtime.log("Sing 拦截 ExoMediaPlayer.setVocalAttenuationMode 空指针", err)
+                        if (call.throwable is NullPointerException) {
+                            runtime.log("Sing 拦截 ExoMediaPlayer.setVocalAttenuationMode 空指针", call.throwable)
                             call.returnResult(null)
                         }
                     }
                 }))
             }
-
             Host.findMethod(exoCls, "setVocalAttenuationLevel", Float::class.javaPrimitiveType!!)?.let { m ->
                 hooks.add(runtime.hooks.hook(m, false, object : PluginHook {
                     override fun before(call: PluginCall) {
                         val player = call.receiver ?: return
-                        if (processor.isEnabled) {
-                            call.returnResult(null)
-                            return
-                        }
-                        val hasProcessor = vocalsCls != null &&
-                            hasHostVocalsProcessor(player, vocalsCls)
-                        if (!hasProcessor) {
-                            call.returnResult(null)
-                        }
+                        fadeOwners.observePlayer(player)
+                        if (processor.isEnabled) { fadeOwners.markSingPlayer(player); call.returnResult(null); return }
+                        if (vocalsCls == null || !hasHostVocalsProcessor(player, vocalsCls)) call.returnResult(null)
                     }
-
                     override fun after(call: PluginCall) {
-                        val err = call.throwable
-                        if (err is NullPointerException) {
-                            runtime.log("Sing 拦截 ExoMediaPlayer.setVocalAttenuationLevel 空指针", err)
+                        if (call.throwable is NullPointerException) {
+                            runtime.log("Sing 拦截 ExoMediaPlayer.setVocalAttenuationLevel 空指针", call.throwable)
                             call.returnResult(null)
                         }
                     }
                 }))
             }
         }
-
-        val fwdCls = Host.findClass(Host.FORWARDING_MEDIA_PLAYER, cl)
-        if (fwdCls != null) {
-            Host.findMethod(fwdCls, "setVocalAttenuationMode", Int::class.javaPrimitiveType!!)?.let { m ->
+        val fwdCls = Host.findClass(Host.FORWARDING_MEDIA_PLAYER, cl) ?: return
+        for (pair in listOf("setVocalAttenuationMode" to Int::class.javaPrimitiveType!!,
+            "setVocalAttenuationLevel" to Float::class.javaPrimitiveType!!)) {
+            Host.findMethod(fwdCls, pair.first, pair.second)?.let { m ->
                 hooks.add(runtime.hooks.hook(m, false, object : PluginHook {
                     override fun after(call: PluginCall) {
-                        if (call.throwable is NullPointerException) {
-                            call.returnResult(null)
-                        }
-                    }
-                }))
-            }
-            Host.findMethod(fwdCls, "setVocalAttenuationLevel", Float::class.javaPrimitiveType!!)?.let { m ->
-                hooks.add(runtime.hooks.hook(m, false, object : PluginHook {
-                    override fun after(call: PluginCall) {
-                        if (call.throwable is NullPointerException) {
-                            call.returnResult(null)
-                        }
+                        if (call.throwable is NullPointerException) call.returnResult(null)
                     }
                 }))
             }
@@ -745,8 +737,9 @@ internal class SingPipelineHooks(
             observer.install(runtime.hooks, hooks, holder)
             fade = observer
             try {
-                observer.installPriority(runtime.hooks, hooks, holder) {
-                    installed && processor.isEnabled && sliderConfig().preferSing
+                observer.installPriority(runtime.hooks, hooks, holder) { control ->
+                    installed && processor.isEnabled && sliderConfig().preferSing &&
+                        fadeOwners.isOwnedByActiveSing(control, activeAudioSink(), controllerRef?.get())
                 }
             } catch (e: Exception) {
                 runtime.log("宿主不支持优先人声分离，沿用原生歌曲过渡", e)
@@ -759,9 +752,10 @@ internal class SingPipelineHooks(
             for (m in Host.methods(player, name)) {
                 hooks.add(runtime.hooks.observe(m, object : PluginObserver {
                     override fun after(call: PluginObservation) {
+                        call.receiver?.let(fadeOwners::observePlayer)
                         if (fade?.active() != true) return
-                        val control = call.receiver?.let { Host.getField(it, "fadeControl") }
-                        if (control == null || fade?.owns(control) == true) fade?.cancel()
+                        val control = call.receiver?.let(Host::readFadeControl)
+                        if (control == null) fade?.cancel() else fade?.cancelControl(control)
                     }
                 }))
             }
@@ -785,13 +779,17 @@ internal class SingPipelineHooks(
         }
     }
 
+    private fun bindSliderGlyph(view: View) = Host.bindVocalGlyph(view, runtime.hostPackageName, sliderGlints::bind)
+
     private fun bindControl(view: View) {
         if (!installed) return
+        bindSliderGlyph(view)
         val state = controls.getOrPut(view) { ControlState() }
         if (state.binding == null) state.originalLongClickable = view.isLongClickable
         state.binding = this
         view.isLongClickable = true
         view.setOnLongClickListener {
+            lyricsSlider.cancelTap()
             if (installed && fade?.active() != true) {
                 it.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                 onLongPressVocalControl(it)
@@ -919,8 +917,8 @@ internal class SingPipelineHooks(
         if (slot == null) {
             val text = badge.findViewById<android.widget.TextView>(res.getIdentifier("karaoke_badge_text", "id", pkg)) ?: return
             val titleId = res.getIdentifier("karaoke_badge_on", "string", pkg)
-            val title = if (titleId != 0) res.getString(titleId) else "唱歌"
-            slot = SingBadgeSlot(badge, text, title, processor) { lyricsTimer }
+            val title = if (res.configuration.locales[0]?.language == "zh") "唱歌" else if (titleId != 0) res.getString(titleId) else "Sing"
+            slot = SingBadgeSlot(badge, text, title) { lyricsTimer }
             badgeSlots[badge] = WeakReference(slot)
         }
         slot.refresh()
@@ -953,11 +951,7 @@ internal class SingPipelineHooks(
         }
     }
 
-    /**
-     * Structural quality-badge avoidance so Apple Music's "唱歌模式已开启 / Sing" pill shows cleanly
-     * in the badge slot even when AM++'s MENU / EXTENDED_BADGE module is OFF.
-     * Uses non-exclusive observe() so it coexists cleanly with [PlayerBadgeBinder] when MENU is ON.
-     */
+    /** Nonexclusive badge arbitration coexists with the optional quality menu. */
     private fun installBadgeAvoidanceHooks(cl: ClassLoader) {
         // 1. Structural player badge binding (works on 1626, 1629, and repackaged builds)
         val badgeTarget = try {

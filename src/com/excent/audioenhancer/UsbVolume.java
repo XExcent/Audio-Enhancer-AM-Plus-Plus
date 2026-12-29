@@ -4,6 +4,8 @@ import com.excent.audioenhancer.usb.UsbDacVolumeCoordinator;
 import com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine;
 import com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine.DacIdentity;
 import com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine.RestoreDecision;
+import com.excent.audioenhancer.usb.model.UsbVolumeEchoStateMachine;
+import com.excent.audioenhancer.usb.model.UsbVolumeEchoStateMachine.ObservationKind;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
@@ -126,9 +128,10 @@ final class UsbVolume {
     private final AtomicReference<DacIdentity> persistenceIdentity;
     private final LongSupplier clock;
     private final InitialLevelResolver initialLevelResolver;
+    private final UsbVolumeEchoStateMachine echo = new UsbVolumeEchoStateMachine();
     private long lease = Long.MIN_VALUE;
     private int value, max = LOCAL_MAX;
-    private boolean initialized, pendingFirstProof, muteIntent, previousSystemMute, writeSuppressed;
+    private boolean initialized, pendingFirstProof, muteIntent, previousSystemMute;
     private Reading last;
     private long lastIncreaseNs = Long.MIN_VALUE;
     private long observedMediaEpoch = Long.MIN_VALUE;
@@ -141,9 +144,10 @@ final class UsbVolume {
         this(clock, initialLevelResolver, null);
     }
     UsbVolume(UsbDacVolumeCoordinator memory, DacIdentity initialIdentity) {
-        this(System::nanoTime,
-                (max, known, muted) -> memory.resolveInitialLevel(initialIdentity, max, known, muted),
-                initialIdentity);
+        this.persistenceIdentity = new AtomicReference<>(initialIdentity);
+        this.clock = System::nanoTime;
+        this.initialLevelResolver = (max, known, muted) ->
+                memory.resolveInitialLevel(this.persistenceIdentity.get(), max, known, muted);
     }
     private UsbVolume(LongSupplier clock, InitialLevelResolver initialLevelResolver, DacIdentity identity) {
         this.persistenceIdentity = new AtomicReference<>(identity);
@@ -152,6 +156,7 @@ final class UsbVolume {
     }
 
     DacIdentity persistenceIdentity() { return persistenceIdentity.get(); }
+    boolean awaitingInitialization() { return !initialized || pendingFirstProof; }
 
     void refinePersistenceIdentity(DacIdentity observed) {
         persistenceIdentity.updateAndGet(current -> DacIdentity.refine(current, observed));
@@ -182,7 +187,8 @@ final class UsbVolume {
         lease = newLease;
         initialized = false;
         pendingFirstProof = false;
-        previousSystemMute = writeSuppressed = false;
+        previousSystemMute = false;
+        echo.clear();
         value = 0;
         max = LOCAL_MAX;
         last = null;
@@ -243,12 +249,13 @@ final class UsbVolume {
             last = new Reading(last.route, last.target, last.min, last.max,
                     observed.index, observed.mute, last.writable);
             previousSystemMute = observed.mute;
+            echo.clearPendingOnly();
         }
     }
 
     private View view() {
         boolean following = usable(last);
-        boolean aligned = following && last.writable && !writeSuppressed && last.level() == value;
+        boolean aligned = following && last.writable && !echo.writeSuppressed() && last.level() == value;
         return new View(token, value, max, following, aligned, value == 0,
                 following ? last.target : "", -1);
     }
@@ -262,7 +269,7 @@ final class UsbVolume {
         if (!knownMuteAndRoute(now) || now.mute || muteIntent) value = 0;
         if (value == 0) muteIntent = true;
         token = new Object();
-        writeSuppressed = false;
+        echo.clear();
         lastIncreaseNs = Long.MIN_VALUE;
         last = usable(now) ? now : null;
         previousSystemMute = now != null && now.mute;
@@ -308,20 +315,22 @@ final class UsbVolume {
             muteIntent = false;
             last = after;
             previousSystemMute = after.mute;
-            writeSuppressed = false;
+            echo.onWriteAttempt(lease, before.route, before.min, before.max,
+                    before.level(), restored, true, after.index, after.mute, true);
             return true;
         }
         value = after.mute ? 0 : restored;
         muteIntent = value == 0;
         last = after;
         previousSystemMute = after.mute;
-        writeSuppressed = true;
+        echo.onWriteAttempt(lease, before.route, before.min, before.max,
+                before.level(), restored, wrote, after.index, after.mute, true);
         return true;
     }
 
     /** Try an exact, currently observed writable USB route only. A false/ignored
      * write or changed route is not a receipt and will never authorize a jump. */
-    private boolean tryWrite(SystemVolume system, Reading before, int requested, BooleanSupplier current) {
+    private boolean tryWrite(SystemVolume system, Reading before, int requested, BooleanSupplier current, boolean automatic) {
         if (!current.getAsBoolean()) return false;
         boolean wrote = false;
         try {
@@ -339,7 +348,8 @@ final class UsbVolume {
             muteIntent = value == 0;
             last = after;
             previousSystemMute = after.mute;
-            writeSuppressed = false;
+            echo.onWriteAttempt(lease, before.route, before.min, before.max,
+                    before.level(), requested, true, after.index, after.mute, automatic);
             return true;
         }
         // A failed system write never turns the DAC up. A later explicit drag
@@ -349,7 +359,8 @@ final class UsbVolume {
         if (value == 0) muteIntent = true;
         last = after;
         previousSystemMute = after.mute;
-        writeSuppressed = true;
+        echo.onWriteAttempt(lease, before.route, before.min, before.max,
+                before.level(), requested, wrote, after.index, after.mute, automatic);
         return true;
     }
 
@@ -406,7 +417,7 @@ final class UsbVolume {
                 if (value >= 1 && usable(now) && now.writable && now.level() != value
                         && !tryRestoreWrite(system, now, value, current) && !current.getAsBoolean()) return null;
             } else if (value == 1 && usable(now) && now.writable && now.index > 1
-                    && !tryWrite(system, now, 1, current) && !current.getAsBoolean()) return null;
+                    && !tryWrite(system, now, 1, current, true) && !current.getAsBoolean()) return null;
             return current.getAsBoolean() ? view() : null;
         }
         if (pendingFirstProof) {
@@ -419,16 +430,21 @@ final class UsbVolume {
             mediaRouteInvalidated = false;
             changeRoute(now); // Also makes a delivered old gesture/step stale.
         } else {
-            if (gesture == null && step != null) step.confirmed = freshAdjacentStep(step, now);
-            if (now != null && now.mute && !previousSystemMute) {
-                value = 0;
-                muteIntent = true;
-            } else if (same && now.level() < last.level()) {
-                value = Math.max(0, value - (last.level() - now.level()));
-                if (value == 0) muteIntent = true;
-            } else if (step != null && step.confirmed && step.current > step.previous) {
-                value = Math.min(max, value + 1);
-                if (value > 0) muteIntent = false;
+            boolean absorbedEcho = same && echo.observeSameRoute(
+                    lease, now.route, now.min, now.max, last.level(), now.index, now.mute).kind()
+                    == ObservationKind.ABSORB_BASELINE_ONLY;
+            if (!absorbedEcho) {
+                if (gesture == null && step != null) step.confirmed = freshAdjacentStep(step, now);
+                if (now != null && now.mute && !previousSystemMute) {
+                    value = 0;
+                    muteIntent = true;
+                } else if (same && now.level() < last.level()) {
+                    value = Math.max(0, value - (last.level() - now.level()));
+                    if (value == 0) muteIntent = true;
+                } else if (step != null && step.confirmed && step.current > step.previous) {
+                    value = Math.min(max, value + 1);
+                    if (value > 0) muteIntent = false;
+                }
             }
             last = usable(now) ? now : null;
             previousSystemMute = now != null && now.mute;
@@ -439,11 +455,11 @@ final class UsbVolume {
         if (!current.getAsBoolean()) return null;
         // System volume output is device-scoped only by the verified route check.
         // For other routes/unknown failures use an explicit local USB adjustment.
-        if (usable(now) && now.writable && !writeSuppressed) {
+        if (usable(now) && now.writable && !echo.writeSuppressed()) {
             if (now.level() == index) {
                 value = index;
                 muteIntent = value == 0;
-            } else if (!tryWrite(system, now, index, current) && !current.getAsBoolean()) {
+            } else if (!tryWrite(system, now, index, current, false) && !current.getAsBoolean()) {
                 return null;
             }
         } else {

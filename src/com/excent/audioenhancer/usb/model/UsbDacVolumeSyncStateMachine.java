@@ -15,15 +15,21 @@ import java.util.Set;
  *
  * <p>Distinguishes missing, successfully loaded, and unreadable disk states so a temporary
  * read failure never overwrites existing records on disk; isolates write failures to the
- * failing DAC without wiping other DACs; and retains per-key tombstones for failed
- * lowering/mute writes so stale louder gains are stripped on the next writable flush.
+ * failing DAC without wiping other DACs; retains per-device unverified lower/mute intents
+ * during unreadable-store outages so disk recovery never restores louder levels than the
+ * user's unpersisted intent while still preserving lower or muted persisted records; and
+ * strips tombstoned louder keys on the next writable flush.
  */
 public final class UsbDacVolumeSyncStateMachine {
+    public static final int MAX_PENDING_INTENTS = UsbDacVolumeMemoryStateMachine.MAX_REMEMBERED_DACS * 2;
+
     public enum LoadStatus {
         MISSING,
         LOADED,
         FAILED
     }
+
+    public record PendingIntent(int value, int max, boolean muted) {}
 
     public record CommitPlan(
             boolean needsDiskReload,
@@ -32,6 +38,7 @@ public final class UsbDacVolumeSyncStateMachine {
 
     private final UsbDacVolumeMemoryStateMachine persisted = new UsbDacVolumeMemoryStateMachine();
     private final Set<String> tombstones = new LinkedHashSet<>();
+    private final Map<String, PendingIntent> pendingIntents = new LinkedHashMap<>();
     private boolean diskSynced;
 
     public boolean diskSynced() {
@@ -46,12 +53,29 @@ public final class UsbDacVolumeSyncStateMachine {
         return Collections.unmodifiableSet(new LinkedHashSet<>(tombstones));
     }
 
+    public Map<String, PendingIntent> pendingIntentsSnapshot() {
+        return Collections.unmodifiableMap(new LinkedHashMap<>(pendingIntents));
+    }
+
     public boolean onDiskLoaded(LoadStatus status, Map<String, RememberedVolume> entries) {
         if (status == null || status == LoadStatus.FAILED) {
             return false;
         }
         diskSynced = true;
         persisted.loadEntries(entries);
+        if (!pendingIntents.isEmpty()) {
+            for (Map.Entry<String, PendingIntent> entry : pendingIntents.entrySet()) {
+                String key = entry.getKey();
+                PendingIntent intent = entry.getValue();
+                RememberedVolume loaded = persisted.lookupKey(key);
+                if (loaded != null
+                        && UsbDacVolumeMemoryStateMachine.isStrictlyLower(
+                                intent.value(), intent.max(), intent.muted(), loaded)) {
+                    tombstones.add(key);
+                }
+            }
+            pendingIntents.clear();
+        }
         return true;
     }
 
@@ -125,30 +149,41 @@ public final class UsbDacVolumeSyncStateMachine {
         diskSynced = true;
         persisted.loadEntries(savedSnapshot);
         tombstones.clear();
+        pendingIntents.clear();
     }
 
     /**
      * Records a failed write for one DAC without corrupting other DACs' entries.
+     *
+     * <p>When {@link #diskSynced()} is {@code false}, stores the per-device unverified intent
+     * so subsequent disk recovery compares normalized ratios against the loaded record and
+     * tombstones any strictly louder record while preserving equal, lower, or muted ones.
      *
      * @return {@code true} only when this DAC was the sole persisted entry on a synchronized
      *         store and the caller may safely delete the store file as an immediate fail-safe
      *         purge for a failed lowering/mute write.
      */
     public boolean onSaveFailed(DacIdentity identity, int value, int max, boolean muted) {
-        if (identity == null) {
+        if (identity == null || max < UsbDacVolumeMemoryStateMachine.MIN_SCALE_MAX
+                || value < 0 || value > max || muted != (value == 0)) {
             return false;
         }
-        RememberedVolume previous = persisted.lookup(identity);
-        boolean loweredOrMuted = previous != null
-                && UsbDacVolumeMemoryStateMachine.isStrictlyLower(value, max, muted, previous);
-        if (loweredOrMuted) {
-            tombstones.add(identity.storageKey());
-            return diskSynced && persisted.count() == 1 && previous != null;
+        String key = identity.storageKey();
+        if (diskSynced) {
+            RememberedVolume previous = persisted.lookup(identity);
+            boolean loweredOrMuted = previous != null
+                    && UsbDacVolumeMemoryStateMachine.isStrictlyLower(value, max, muted, previous);
+            if (loweredOrMuted) {
+                tombstones.add(key);
+                pendingIntents.remove(key);
+                return persisted.count() == 1;
+            }
+            return false;
         }
-        if (!diskSynced && muted) {
-            // Even when disk was unreadable at startup, an explicit mute that failed to save
-            // must block any louder record for this DAC once disk becomes readable again.
-            tombstones.add(identity.storageKey());
+        pendingIntents.remove(key);
+        pendingIntents.put(key, new PendingIntent(value, max, muted));
+        while (pendingIntents.size() > MAX_PENDING_INTENTS) {
+            pendingIntents.remove(pendingIntents.keySet().iterator().next());
         }
         return false;
     }
@@ -157,12 +192,14 @@ public final class UsbDacVolumeSyncStateMachine {
         diskSynced = true;
         persisted.clear();
         tombstones.clear();
+        pendingIntents.clear();
     }
 
     public int onClearSucceeded() {
         diskSynced = true;
         int removed = persisted.clear();
         tombstones.clear();
+        pendingIntents.clear();
         return removed;
     }
 

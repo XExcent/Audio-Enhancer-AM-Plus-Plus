@@ -770,17 +770,15 @@ public final class UsbAttachmentReceiptChecks {
                     0x1234, 0x5678, "S-GLITCH", "Fixture", "Glitch DAC");
             var modelId = com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine.DacIdentity.of(
                     0x1234, 0x5678, null, "Fixture", "Glitch DAC");
-            var emptyProductId = com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine.DacIdentity.of(
-                    0x1234, 0x5678, null, "Fixture", null);
+            check(com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine.DacIdentity.of(
+                    0x1234, 0x5678, null, "Fixture", null) == null,
+                    "U1: missing product without serial produces null persistence identity");
             mem.recordUserCommittedVolume(serialId,
                     com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine.CommitSource.EXPLICIT_SLIDER,
                     true, true, 12, 15, false, 100L);
             mem.recordUserCommittedVolume(modelId,
                     com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine.CommitSource.EXPLICIT_SLIDER,
                     true, true, 12, 15, false, 200L);
-            mem.recordUserCommittedVolume(emptyProductId,
-                    com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine.CommitSource.EXPLICIT_SLIDER,
-                    true, true, 12, 15, false, 300L);
             store.save(mem.snapshot());
 
             // Case A: product name transiently returns null on song 2 while user is at 2/15.
@@ -866,20 +864,227 @@ public final class UsbAttachmentReceiptChecks {
                         "Issue #1R2: recovered serial persists manual 2/15 instead of leaving stale 12/15");
                 cB.releaseStream(s2, false);
                 laneB.submit(() -> {}).get(2, TimeUnit.SECONDS);
-                // Replug DAC -> must restore saved 2/15, NOT stale 9/15!
+                // Deterministic close-receipt-pending Busy + retry contrast on detach -> replug!
+                INSTANCE.forcedCloseStatus = 1;
                 appB.usb.enumerated = false;
                 invoke(cB, "handleRawDetach", new Class<?>[]{UsbDevice.class}, flakySerialDac);
                 mgrB.outputs = new AudioDeviceInfo[0];
                 cB.reconcilePorts(cB.routeGeneration(), mgrB.outputs);
+                laneB.submit(() -> {}).get(2, TimeUnit.SECONDS);
                 appB.usb.enumerated = true;
                 invoke(cB, "handleRawAttach", new Class<?>[]{UsbDevice.class}, flakySerialDac);
                 mgrB.outputs = new AudioDeviceInfo[]{new AudioDeviceInfo(11, 102)};
                 mgrB.level = 15;
+                boolean busyWhileClosing = false;
+                try { cB.openStream(44100, 2, 2, cfg); }
+                catch (UsbAudioDeviceController.Busy expected) { busyWhileClosing = true; }
+                check(busyWhileClosing && cB.closeInProgress(),
+                        "pending native close receipt on detach legitimately rejects premature open with Busy");
+                INSTANCE.forcedCloseStatus = 2;
+                cB.requestCloseReconcile();
+                await(() -> !cB.closeInProgress());
                 var s3 = cB.openStream(44100, 2, 2, cfg);
                 check(s3 != null && prepareOnLane(cB, s3) && s3.volume.value == 2,
                         "Issue #1R2: replug after recovered-serial adjustment restores 2/15 instead of 9/15");
                 cB.releaseStream(s3, false);
-            } finally { cB.close(); laneB.awaitTermination(5, TimeUnit.SECONDS); }
+                laneB.submit(() -> {}).get(2, TimeUnit.SECONDS);
+            } finally { INSTANCE.forcedCloseStatus = 2; cB.close(); laneB.awaitTermination(5, TimeUnit.SECONDS); }
+
+            // Case U1: two distinct physical attachments sharing VID/PID with null serial & missing descriptors
+            // must NEVER share remembered high volume (12/15 -> B stays safely at 1/15 with cap ON and OFF).
+            var anonA = new UsbDevice(0x2345, 0x6789, null, "Anon A") {
+                @Override public int getDeviceId() { return 41; }
+                @Override public String getProductName() { return null; }
+                @Override public String getManufacturerName() { return null; }
+            };
+            var anonB = new UsbDevice(0x2345, 0x6789, null, "Anon B") {
+                @Override public int getDeviceId() { return 42; }
+                @Override public String getProductName() { return null; }
+                @Override public String getManufacturerName() { return null; }
+            };
+            check(com.excent.audioenhancer.usb.UsbDacVolumeCoordinator.identify(anonA) == null
+                            && com.excent.audioenhancer.usb.UsbDacVolumeCoordinator.identify(anonB) == null,
+                    "U1: missing serial and descriptors produce null persistence identity");
+            Application appU1 = new Application();
+            var mgrU1 = new AudioManager();
+            mgrU1.outputs = new AudioDeviceInfo[]{new AudioDeviceInfo(11, 201, "Anon A", "/dev/bus/usb/001/041")};
+            mgrU1.level = 15;
+            appU1.routeManager = mgrU1;
+            appU1.usb.replacement = anonA;
+            PluginContext rtU1 = (PluginContext) Proxy.newProxyInstance(PluginContext.class.getClassLoader(),
+                    new Class<?>[]{PluginContext.class}, (o, m, args) -> switch (m.getName()) {
+                        case "getApplication" -> appU1;
+                        case "getDataDirectory", "getCacheDirectory" -> dir.toFile();
+                        default -> null;
+                    });
+            var cU1 = new UsbAudioDeviceController(rtU1, () -> {});
+            var laneU1 = (ScheduledThreadPoolExecutor) field(cU1, "lane");
+            try {
+                check(cU1.startListening(), "U1 listener");
+                cU1.acceptStreams(true);
+                var uncappedCfg = UsbExclusiveConfig.defaults().withCapRememberedDacVolume(false);
+                var sa = cU1.openStream(44100, 2, 2, uncappedCfg);
+                check(sa != null && prepareOnLane(cU1, sa) && sa.volume.value == 1,
+                        "U1: anonymous DAC A starts safely at 1/15");
+                sa.playing = true;
+                cU1.setVolume(sa.volume, 12);
+                await(() -> sa.volume.value == 12);
+                cU1.releaseStream(sa, false);
+                laneU1.submit(() -> {}).get(2, TimeUnit.SECONDS);
+                appU1.usb.enumerated = false;
+                invoke(cU1, "handleRawDetach", new Class<?>[]{UsbDevice.class}, anonA);
+                mgrU1.outputs = new AudioDeviceInfo[0];
+                cU1.reconcilePorts(cU1.routeGeneration(), mgrU1.outputs);
+                laneU1.submit(() -> {}).get(2, TimeUnit.SECONDS);
+                appU1.usb.replacement = anonB;
+                appU1.usb.enumerated = true;
+                invoke(cU1, "handleRawAttach", new Class<?>[]{UsbDevice.class}, anonB);
+                mgrU1.outputs = new AudioDeviceInfo[]{new AudioDeviceInfo(11, 202, "Anon B", "/dev/bus/usb/001/042")};
+                mgrU1.level = 15;
+                var sb = cU1.openStream(44100, 2, 2, uncappedCfg);
+                check(sb != null && prepareOnLane(cU1, sb) && sb.volume.value == 1,
+                        "U1: distinct anonymous DAC B starts safely at 1/15 (never inherits A's 12/15)");
+                cU1.releaseStream(sb, false);
+                laneU1.submit(() -> {}).get(2, TimeUnit.SECONDS);
+            } finally { cU1.close(); laneU1.awaitTermination(5, TimeUnit.SECONDS); }
+
+            // Case C (Review P1-1): serial returns null (fallback modelId=12/15 -> capped 9/15), then serial recovers,
+            // user saves 2/15 (and later 0/15 mute), then lease changes on the SAME physical connection
+            // (acceptStreams false/true, permission revoke+regrant, nativeDolby toggle) -> MUST read refined serial!
+            boolean[] nullSerial = {true};
+            var nullSerialDac = new UsbDevice(0x1234, 0x5678, "S-GLITCH", "Glitch DAC") {
+                @Override public String getSerialNumber() { return nullSerial[0] ? null : super.getSerialNumber(); }
+            };
+            store.save(mem.snapshot()); // Restore 12/15 for both modelId and serialId
+            Application appC = new Application();
+            var mgrC = new AudioManager();
+            mgrC.outputs = new AudioDeviceInfo[]{new AudioDeviceInfo(11, 101)};
+            mgrC.level = 15;
+            appC.routeManager = mgrC;
+            appC.usb.replacement = nullSerialDac;
+            PluginContext rtC = (PluginContext) Proxy.newProxyInstance(PluginContext.class.getClassLoader(),
+                    new Class<?>[]{PluginContext.class}, (o, m, args) -> switch (m.getName()) {
+                        case "getApplication" -> appC;
+                        case "getDataDirectory", "getCacheDirectory" -> dir.toFile();
+                        default -> null;
+                    });
+            var cC = new UsbAudioDeviceController(rtC, () -> {});
+            var laneC = (ScheduledThreadPoolExecutor) field(cC, "lane");
+            try {
+                check(cC.startListening(), "case C listener");
+                cC.acceptStreams(true);
+                var cfg = UsbExclusiveConfig.defaults();
+                var s1 = cC.openStream(44100, 2, 2, cfg);
+                check(s1 != null && prepareOnLane(cC, s1) && s1.volume.value == 9,
+                        "P1-1: initial null serial restores capped model 9/15");
+                cC.releaseStream(s1, false);
+                laneC.submit(() -> {}).get(2, TimeUnit.SECONDS);
+                nullSerial[0] = false;
+                var s2 = cC.openStream(48000, 2, 2, cfg);
+                check(s2 != null && s2.volumeState == s1.volumeState && prepareOnLane(cC, s2)
+                                && s2.volume.value == 9,
+                        "P1-1: same-lease identity refinement never raises live playback volume");
+                s2.playing = true;
+                cC.setVolume(s2.volume, 2);
+                await(() -> s2.volume.value == 2);
+                var savedSerial = store.load().get(serialId.storageKey());
+                check(savedSerial != null && savedSerial.value() == 2, "P1-1: manual 2/15 saved under serial");
+                cC.releaseStream(s2, false);
+                laneC.submit(() -> {}).get(2, TimeUnit.SECONDS);
+
+                // New lease via acceptStreams(false/true) on SAME physical device -> MUST restore 2/15, NOT 9/15!
+                cC.acceptStreams(false);
+                laneC.submit(() -> {}).get(2, TimeUnit.SECONDS);
+                cC.acceptStreams(true);
+                mgrC.level = 15;
+                var s3 = cC.openStream(44100, 2, 2, cfg);
+                check(s3 != null && s3.volumeState == s1.volumeState && prepareOnLane(cC, s3)
+                                && s3.volume.value == 2 && mgrC.level == 2,
+                        "P1-1: new lease on same attachment reads refined serial 2/15 instead of stale model 9/15");
+                cC.releaseStream(s3, false);
+                laneC.submit(() -> {}).get(2, TimeUnit.SECONDS);
+
+                // New lease via nativeDolby bypass toggle -> still reads refined serial 2/15!
+                cC.setNativeDolby(true);
+                laneC.submit(() -> {}).get(2, TimeUnit.SECONDS);
+                cC.setNativeDolby(false);
+                mgrC.level = 15;
+                var s4 = cC.openStream(44100, 2, 2, cfg);
+                check(s4 != null && s4.volumeState == s1.volumeState && prepareOnLane(cC, s4)
+                                && s4.volume.value == 2 && mgrC.level == 2,
+                        "P1-1: Dolby bypass lease rotation reads refined serial 2/15");
+                // Explicit mute under refined serial persists across permission revoke+regrant!
+                s4.playing = true;
+                cC.setVolume(s4.volume, 0);
+                await(() -> s4.volume.muted);
+                appC.usb.authorized = false;
+                cC.snapshot();
+                await(() -> s4.released.get());
+                laneC.submit(() -> {}).get(2, TimeUnit.SECONDS);
+                appC.usb.authorized = true;
+                mgrC.level = 15;
+                var s5 = cC.openStream(44100, 2, 2, cfg);
+                check(s5 != null && prepareOnLane(cC, s5) && s5.volume.muted && s5.volume.value == 0,
+                        "P1-1: permission regrant on same attachment honors refined serial mute 0/15");
+                cC.releaseStream(s5, false);
+                laneC.submit(() -> {}).get(2, TimeUnit.SECONDS);
+
+                // Case D (Review P1-3): Delayed system broadcast echo of capped auto-restore (8 -> 9) must NEVER
+                // raise DAC to 10 or overwrite memory 12 -> 10, while a real subsequent 9 -> 10 user step STILL works!
+                var memory = (com.excent.audioenhancer.usb.UsbDacVolumeCoordinator) field(cC, "dacVolumeMemory");
+                check(memory.recordCommittedVolume(serialId,
+                                com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine.CommitSource.EXPLICIT_SLIDER,
+                                memory.epoch(), 12, 15, false, null),
+                        "P1-3: seed 12/15 for serialId");
+                appC.usb.enumerated = false;
+                invoke(cC, "handleRawDetach", new Class<?>[]{UsbDevice.class}, nullSerialDac);
+                mgrC.outputs = new AudioDeviceInfo[0];
+                cC.reconcilePorts(cC.routeGeneration(), mgrC.outputs);
+                appC.usb.enumerated = true;
+                invoke(cC, "handleRawAttach", new Class<?>[]{UsbDevice.class}, nullSerialDac);
+                mgrC.outputs = new AudioDeviceInfo[]{new AudioDeviceInfo(11, 102)};
+                // Unmute explicit cross-attach mute intent from s4 by using fresh controller on same store
+                cC.close();
+                laneC.awaitTermination(5, TimeUnit.SECONDS);
+                cC = new UsbAudioDeviceController(rtC, () -> {});
+                laneC = (ScheduledThreadPoolExecutor) field(cC, "lane");
+                check(cC.startListening(), "P1-3 fresh controller listener");
+                cC.acceptStreams(true);
+                mgrC.ignoreStreamWrite = true;
+                mgrC.level = 8;
+                var s6 = cC.openStream(44100, 2, 2, cfg);
+                check(s6 != null && prepareOnLane(cC, s6) && s6.volume.value == 9,
+                        "P1-3: capped restore targets 9/15 while immediate readback stays 8");
+                s6.playing = true;
+                s6.allowWrites();
+                var zero = java.nio.ByteBuffer.allocateDirect(16384);
+                check(s6.write(zero, zero.remaining(), false) > 0, "P1-3: silence queued");
+                await(() -> s6.started);
+                INSTANCE.confirmTail();
+                check(s6.head() > 0 && s6.transferred, "P1-3: transfer confirmed");
+                // Delayed Android echo 8 -> 9 arrives with NO user key press!
+                mgrC.level = 9;
+                deliverVolumeBroadcast(appC, volumeChanged(8, 9));
+                Thread.sleep(150);
+                laneC.submit(() -> {}).get(2, TimeUnit.SECONDS);
+                check(s6.volume.value == 9 && s6.volume.verified
+                                && store.load().get(serialId.storageKey()).value() == 12,
+                        "P1-3: delayed 8->9 echo updates baseline only, keeps DAC at 9 and memory at 12");
+                // Duplicate echo 8 -> 9 still ignored
+                deliverVolumeBroadcast(appC, volumeChanged(8, 9));
+                Thread.sleep(120);
+                laneC.submit(() -> {}).get(2, TimeUnit.SECONDS);
+                check(s6.volume.value == 9 && store.load().get(serialId.storageKey()).value() == 12,
+                        "P1-3: duplicate 8->9 broadcast ignored");
+                // Real explicit user Volume UP 9 -> 10 STILL exceeds 60% cap and commits 10!
+                mgrC.level = 10;
+                deliverVolumeBroadcast(appC, volumeChanged(9, 10));
+                await(() -> s6.volume.value == 10);
+                check(store.load().get(serialId.storageKey()).value() == 10,
+                        "P1-3: real user 9->10 after echo still raises above 60% cap and persists 10");
+                cC.releaseStream(s6, false);
+                laneC.submit(() -> {}).get(2, TimeUnit.SECONDS);
+            } finally { cC.close(); laneC.awaitTermination(5, TimeUnit.SECONDS); }
         } finally {
             java.nio.file.Files.deleteIfExists(dir.resolve(com.excent.audioenhancer.usb.UsbDacVolumeStore.FILENAME));
             java.nio.file.Files.deleteIfExists(dir.resolve(com.excent.audioenhancer.usb.UsbDacVolumeStore.FILENAME + ".tmp"));

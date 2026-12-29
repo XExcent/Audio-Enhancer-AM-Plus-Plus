@@ -1,5 +1,6 @@
 package com.excent.audioenhancer;
 
+import com.excent.audioenhancer.host.AudioTrackHostTargets;
 import com.excent.audioenhancer.usb.model.UsbRouteTypes;
 import com.excent.audioenhancer.usb.model.UsbRoutePhaseStateMachine;
 import com.excent.audioenhancer.usb.model.UsbRouteTicketStateMachine;
@@ -15,7 +16,6 @@ import android.os.Looper;
 import dev.amenhancer.plugin.api.*;
 
 import java.lang.ref.WeakReference;
-import java.lang.reflect.Executable;
 import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -49,7 +49,7 @@ final class AudioRouteAuthority implements AutoCloseable, UsbRouteTypes {
         }
         boolean ownsResources() { return state.ownsResources(rawPlatformLease != null); }
     }
-    private record Entry(Ticket ticket, boolean resumeDeferredPlay) {}
+    private record Entry(Ticket ticket, long deferredPlaySeq) {}
     private record Creation(long generation, Mode mode, boolean admissible, boolean pendingDirect) {}
 
     private final PluginContext runtime;
@@ -57,13 +57,17 @@ final class AudioRouteAuthority implements AutoCloseable, UsbRouteTypes {
     private final AudioManager manager;
     private final HookGroup lifetime, gate;
     private final ArrayList<Ticket> tickets = new ArrayList<>();
-    // Only populated when the write gate is installed. Native-mode observations
-    // have weak references so this feature does not prevent host GC/finalization.
+    // Native-mode observations use weak references so GC/finalization is never blocked.
     private final IdentityHashMap<AudioTrack, Ticket> guarded = new IdentityHashMap<>();
     private final ThreadLocal<ArrayDeque<Creation>> creations = ThreadLocal.withInitial(ArrayDeque::new);
     private final AtomicBoolean updatePosted = new AtomicBoolean();
     private final AudioManager.AudioPlaybackCallback playback = new AudioManager.AudioPlaybackCallback() {
-        @Override public void onPlaybackConfigChanged(List<AudioPlaybackConfiguration> configs) { changed(); }
+        @Override public void onPlaybackConfigChanged(List<AudioPlaybackConfiguration> configs) {
+            if (AudioTrackHostTargets.classifyPlaybackConfigs(configs) == 0) synchronized (AudioRouteAuthority.this) {
+                if (installed && route.observationEpoch() == 0L) route.confirmQuietBaseline(0L);
+            }
+            changed();
+        }
     };
     private Runnable onChange;
     private volatile UsbExclusiveOutput exclusive;
@@ -80,9 +84,21 @@ final class AudioRouteAuthority implements AutoCloseable, UsbRouteTypes {
 
     synchronized void setListener(Runnable next, UsbExclusiveOutput direct,
                                   UsbAudioDeviceController deviceAuthority) {
-        onChange = next;
-        exclusive = direct;
-        physical = deviceAuthority;
+        onChange = next; exclusive = direct; physical = deviceAuthority;
+    }
+
+    void installAndProbe() {
+        install();
+        long epoch;
+        synchronized (this) {
+            if (!installed || route.trustedBaseline()) return;
+            epoch = route.observationEpoch();
+        }
+        try {
+            if (AudioTrackHostTargets.classifyPlaybackConfigs(manager.getActivePlaybackConfigurations()) == 0) {
+                synchronized (this) { if (installed) route.confirmQuietBaseline(epoch); }
+            }
+        } catch (RuntimeException | LinkageError ignored) {}
     }
 
     synchronized void install() {
@@ -90,6 +106,7 @@ final class AudioRouteAuthority implements AutoCloseable, UsbRouteTypes {
         lifetime.requireInstallAllowed();
         if (closeRequested) throw new IllegalStateException("USB 路由观察器已关闭");
         try {
+            if (manager == null) throw new IllegalStateException("AudioManager unavailable");
             PluginHooks hooks = runtime.getHooks();
             PluginObserver create = new PluginObserver() {
                 @Override public void before(PluginObservation call) { beginCreation(); }
@@ -98,25 +115,21 @@ final class AudioRouteAuthority implements AutoCloseable, UsbRouteTypes {
                     finishCreation(made instanceof AudioTrack ? (AudioTrack) made : null, call.getThrowable());
                 }
             };
-            lifetime.add(hooks.observe(AudioTrack.class.getDeclaredConstructor(AudioAttributes.class,
-                    android.media.AudioFormat.class, int.class, int.class, int.class),
+            lifetime.add(hooks.observe(AudioTrackHostTargets.attributesConstructor(),
                     PluginHooks.PRIORITY_HIGHEST, create));
-            lifetime.add(hooks.observe(AudioTrack.Builder.class.getDeclaredMethod("build"),
+            lifetime.add(hooks.observe(AudioTrackHostTargets.builder("build"),
                     PluginHooks.PRIORITY_HIGHEST, create));
-            lifetime.add(hooks.intercept(AudioTrack.class.getDeclaredMethod("play"),
+            lifetime.add(hooks.intercept(AudioTrackHostTargets.track("play"),
                     PluginHooks.PRIORITY_HIGHEST, false, chain -> operate(chain, true)));
-            lifetime.add(hooks.intercept(AudioTrack.class.getDeclaredMethod("release"),
+            lifetime.add(hooks.intercept(AudioTrackHostTargets.track("release"),
                     PluginHooks.PRIORITY_HIGHEST, false, chain -> {
                         AudioTrack track = (AudioTrack) chain.getThisObject();
                         Object result = chain.proceed();
                         if (platformReleased(track)) confirmedRelease(track);
                         return result;
                     }));
-            if (manager == null) throw new IllegalStateException("AudioManager unavailable");
             manager.registerAudioPlaybackCallback(playback, main);
-            callbackRegistered = true;
-            installed = true;
-            route.hookStatus(null);
+            callbackRegistered = true; installed = true; route.hookStatus(null);
         } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
             try { lifetime.close(); } catch (RuntimeException cleanup) { e.addSuppressed(cleanup); }
             installed = false;
@@ -139,7 +152,7 @@ final class AudioRouteAuthority implements AutoCloseable, UsbRouteTypes {
                 Class<?>[] params = name.equals("setVolume") ? new Class<?>[]{float.class}
                         : name.equals("setStereoVolume") ? new Class<?>[]{float.class, float.class}
                         : new Class<?>[0];
-                gate.add(hooks.intercept(AudioTrack.class.getDeclaredMethod(name, params),
+                gate.add(hooks.intercept(AudioTrackHostTargets.track(name, params),
                         PluginHooks.PRIORITY_HIGHEST, false, chain -> {
                             UsbExclusiveOutput.PendingTrack pending;
                             synchronized (AudioRouteAuthority.this) {
@@ -151,15 +164,15 @@ final class AudioRouteAuthority implements AutoCloseable, UsbRouteTypes {
                             return chain.proceed();
                         }));
             }
-            gate.add(hooks.intercept(AudioTrack.class.getDeclaredMethod("write", ByteBuffer.class,
+            gate.add(hooks.intercept(AudioTrackHostTargets.track("write", ByteBuffer.class,
                     int.class, int.class), PluginHooks.PRIORITY_HIGHEST, false, c -> operate(c, false)));
-            gate.add(hooks.intercept(AudioTrack.class.getDeclaredMethod("write", ByteBuffer.class,
+            gate.add(hooks.intercept(AudioTrackHostTargets.track("write", ByteBuffer.class,
                     int.class, int.class, long.class), PluginHooks.PRIORITY_HIGHEST, false, c -> operate(c, false)));
             for (Class<?> type : new Class<?>[]{byte[].class, short[].class, float[].class}) {
                 if (type != float[].class) gate.add(hooks.intercept(
-                        AudioTrack.class.getDeclaredMethod("write", type, int.class, int.class),
+                        AudioTrackHostTargets.track("write", type, int.class, int.class),
                         PluginHooks.PRIORITY_HIGHEST, false, c -> operate(c, false)));
-                gate.add(hooks.intercept(AudioTrack.class.getDeclaredMethod("write", type, int.class, int.class, int.class),
+                gate.add(hooks.intercept(AudioTrackHostTargets.track("write", type, int.class, int.class, int.class),
                         PluginHooks.PRIORITY_HIGHEST, false, c -> operate(c, false)));
             }
             gateInstalled = true;
@@ -242,29 +255,25 @@ final class AudioRouteAuthority implements AutoCloseable, UsbRouteTypes {
         return route.start(token);
     }
 
-    // AudioManager reports device-wide playback. Its public rows have no
-    // usable process identity. A valid row alone is not a lease on this app's
-    // USB transport. Require a quiet media boundary if local observation was
-    // lost. Exact tracks, including late discoveries, still need release.
+    // AudioManager rows are anonymous; require a quiet media boundary until
+    // continuous local observation is proven (or after observation loss / mixer).
     boolean platformReady() {
-        boolean requireQuiet;
+        boolean requireQuiet, trusted;
+        long epoch;
         synchronized (this) {
             requireQuiet = route.requireQuiet();
+            trusted = route.trustedBaseline();
+            epoch = route.observationEpoch();
         }
         String wait = null;
         try {
-            List<AudioPlaybackConfiguration> configs = manager.getActivePlaybackConfigurations();
-            if (configs == null) throw new IllegalStateException("Missing playback snapshot");
-            for (AudioPlaybackConfiguration config : configs) {
-                if (config == null || config.getAudioAttributes() == null) {
-                    wait = "系统返回的播放状态不完整，正在自动复查";
-                    break;
-                }
-                int usage = config.getAudioAttributes().getUsage();
-                if (requireQuiet && (usage == AudioAttributes.USAGE_MEDIA || usage == AudioAttributes.USAGE_UNKNOWN)) {
-                    wait = "正在等待系统媒体播放停止，请暂停其他播放器";
-                    break;
-                }
+            int state = AudioTrackHostTargets.classifyPlaybackConfigs(manager.getActivePlaybackConfigurations());
+            if (state < 0) wait = "系统返回的播放状态不完整，正在自动复查";
+            else if (state == 0) {
+                synchronized (this) { if (installed) route.confirmQuietBaseline(epoch); }
+            } else if (requireQuiet) {
+                wait = trusted ? "正在等待系统媒体播放停止，请暂停其他播放器"
+                        : "正在等待播放停止以确认旧音轨释放，请先暂停播放";
             }
         } catch (RuntimeException | LinkageError error) {
             wait = "无法读取系统播放状态，正在自动复查";
@@ -385,30 +394,10 @@ final class AudioRouteAuthority implements AutoCloseable, UsbRouteTypes {
         return null;
     }
 
-    static boolean platformInitialized(AudioTrack track) {
-        if (track == null) return false;
-        try {
-            int state = track.getState();
-            return state == AudioTrack.STATE_INITIALIZED || state == AudioTrack.STATE_NO_STATIC_DATA;
-        } catch (RuntimeException | LinkageError unavailable) { return false; }
-    }
-
-    private static boolean isMedia(AudioTrack track) {
-        if (track == null) return false;
-        try { return track.getAudioAttributes().getUsage() == AudioAttributes.USAGE_MEDIA; }
-        catch (RuntimeException | LinkageError error) { return true; } // unknown must not fail open
-    }
-
-    private static boolean alreadyStarted(AudioTrack track) {
-        try { return track.getPlayState() != AudioTrack.PLAYSTATE_STOPPED; }
-        catch (RuntimeException | LinkageError unavailable) { return true; }
-    }
-
-    static boolean platformReleased(AudioTrack track) {
-        if (track == null) return false;
-        try { return track.getState() == AudioTrack.STATE_UNINITIALIZED; }
-        catch (RuntimeException | LinkageError unavailable) { return false; }
-    }
+    static boolean platformInitialized(AudioTrack track) { return AudioTrackHostTargets.isInitialized(track); }
+    private static boolean isMedia(AudioTrack track) { return AudioTrackHostTargets.isMedia(track); }
+    private static boolean alreadyStarted(AudioTrack track) { return AudioTrackHostTargets.alreadyStarted(track); }
+    static boolean platformReleased(AudioTrack track) { return AudioTrackHostTargets.isReleased(track); }
 
     // Shared concrete release receipt for the two engines. Called only *after*
     // the downstream release path; it needn't have executed the actual method.
@@ -423,8 +412,8 @@ final class AudioRouteAuthority implements AutoCloseable, UsbRouteTypes {
     /** Non-null entry reserves an operation; null means bypass (non-media); DENIED is explicit. */
     private static final Ticket DENIED = new Ticket(null, -1, Mode.NATIVE, true, false);
     private static final Ticket LATE_OWNER = new Ticket(null, -1, Mode.NATIVE, true, false);
-    private static final Entry DENIED_ENTRY = new Entry(DENIED, false);
-    private static final Entry LATE_OWNER_ENTRY = new Entry(LATE_OWNER, false);
+    private static final Entry DENIED_ENTRY = new Entry(DENIED, 0L);
+    private static final Entry LATE_OWNER_ENTRY = new Entry(LATE_OWNER, 0L);
 
     private Entry enter(AudioTrack track, boolean play) {
         // Resolve managed ownership before authority lock (child maps have own locks).
@@ -482,10 +471,14 @@ final class AudioRouteAuthority implements AutoCloseable, UsbRouteTypes {
                     ticket.rawPlatformLease = physical;
                 }
             } else next = Kind.PLATFORM;
-            boolean resumePlay = ticket.state.enter(next, play, ticket.pending != null, route.generation());
+            long deferredPlaySeq = ticket.state.enter(next, play, ticket.pending != null, route.generation());
             route.enter();
-            return new Entry(ticket, resumePlay);
+            return new Entry(ticket, deferredPlaySeq);
         }
+    }
+
+    private synchronized boolean confirmDeferredPlay(Ticket ticket, long deferredPlaySeq) {
+        return ticket.state.confirmDeferredPlay(deferredPlaySeq, route.phase(), route.generation());
     }
 
     private Object operate(PluginChain chain, boolean play) throws Throwable {
@@ -495,8 +488,7 @@ final class AudioRouteAuthority implements AutoCloseable, UsbRouteTypes {
         Ticket ticket = entry.ticket();
         if (ticket == LATE_OWNER || ticket == DENIED) {
             if (ticket == LATE_OWNER) changed();
-            if (play) return null;
-            return AudioTrack.ERROR_DEAD_OBJECT;
+            return play ? null : AudioTrack.ERROR_DEAD_OBJECT;
         }
         try {
             UsbExclusiveOutput.PendingTrack pending = ticket.pending;
@@ -506,21 +498,22 @@ final class AudioRouteAuthority implements AutoCloseable, UsbRouteTypes {
                 synchronized (this) {
                     if (!attached || ticket.pending != pending || ticket.state.released() || ticket.state.blocked()
                             || route.phase() != Phase.STABLE || route.generation() != ticket.state.generation()) {
-                        if (play) return null;
-                        return AudioTrack.ERROR_DEAD_OBJECT;
+                        return play ? null : AudioTrack.ERROR_DEAD_OBJECT;
                     }
                     ticket.pending = null;
                     ticket.state.markMayOwnPcm();
                 }
-            } else if (entry.resumeDeferredPlay()) {
+            } else if (entry.deferredPlaySeq() > 0L) {
                 UsbExclusiveOutput direct = exclusive;
-                if (direct != null) direct.resumeDeferredPlay(track);
+                if (direct != null) direct.resumeDeferredPlay(track,
+                        () -> confirmDeferredPlay(ticket, entry.deferredPlaySeq()));
             }
             return chain.proceed();
         }
         finally {
             boolean wake;
             synchronized (this) {
+                if (entry.deferredPlaySeq() > 0L) ticket.state.abortDeferredPlay(entry.deferredPlaySeq());
                 ticket.state.leave(); route.leave();
                 if (ticket.state.inFlight() == 0 && ticket.state.released()) remove(ticket);
                 wake = route.phase() != Phase.STABLE && !route.writing();

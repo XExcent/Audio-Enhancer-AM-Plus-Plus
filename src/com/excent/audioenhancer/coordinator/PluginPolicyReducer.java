@@ -9,9 +9,10 @@ import java.util.Objects;
 /**
  * Pure level-triggered cross-module policy reducer for AudioEnhancer.
  *
- * <p>Computes effective SpatialEnhancer outbound policy, USB native-Dolby bypass decisions, Sing
- * position-correction eligibility, and feature module lifecycle requirements strictly from current
- * immutable {@code Facts} snapshots (zero locks, zero Android I/O, zero reflection, order-invariant).
+ * <p>Computes effective SpatialEnhancer outbound policy, USB native-Dolby bypass decisions,
+ * level-triggered USB track-reselection requirements, Sing position-correction eligibility, and
+ * feature module lifecycle requirements strictly from current immutable {@code Facts} snapshots
+ * (zero locks, zero Android I/O, zero reflection, zero historical edge flags, order-invariant).
  */
 public final class PluginPolicyReducer {
     public static final String POLICY_PREFER = "AUTO_PREFER";
@@ -60,7 +61,8 @@ public final class PluginPolicyReducer {
     public record EffectivePolicy(
             String spatialPolicy,
             boolean usbNativeDolbyAllowed,
-            boolean bypassUsbForNativeDolby) {}
+            boolean bypassUsbForNativeDolby,
+            boolean usbReselectionNeeded) {}
 
     /** Pure level-triggered derivation of combined SpatialEnhancer &amp; USB Dolby routing policy. */
     public static EffectivePolicy derive(TrackPolicyFacts track, CapabilityPolicyFacts cap) {
@@ -74,7 +76,8 @@ public final class PluginPolicyReducer {
                         && track.hasItem()
                         && !track.singStereoOnly()
                         && track.encodedDolby();
-        return new EffectivePolicy(spatial, allowNativeDolby, bypassUsb);
+        boolean reselectUsb = needsUsbReselection(track, cap);
+        return new EffectivePolicy(spatial, allowNativeDolby, bypassUsb, reselectUsb);
     }
 
     /** Pure level-triggered SpatialEnhancer wire policy derivation. */
@@ -116,30 +119,35 @@ public final class PluginPolicyReducer {
         return false;
     }
 
-    /** Pure decision on whether a USB spatial-fallback transition requires a host track reload. */
-    public static boolean shouldReselectForUsbPath(
-            TrackPolicyFacts track,
-            CapabilityPolicyFacts cap,
-            boolean selectionStarted,
-            boolean previouslySystemFallback) {
-        if (!selectionStarted
-                || !cap.usbExclusiveActive()
+    /**
+     * Pure level-triggered decision on whether the current track's selected/actual format conflicts
+     * with the active USB spatial policy and requires a bounded host reselection.
+     *
+     * <p>Depends strictly on current facts (no historical {@code previouslySystem} edge flags):
+     * <ul>
+     *   <li>Encoded Dolby while USB disallows native fallback always requires stereo reselection.</li>
+     *   <li>Stereo while USB allows native fallback requests Atmos only when automatic quality is
+     *       enabled, Atmos is present and outranks stereo, and the user has neither manually pinned
+     *       stereo nor bypassed automatic selection.</li>
+     * </ul>
+     */
+    public static boolean needsUsbReselection(TrackPolicyFacts track, CapabilityPolicyFacts cap) {
+        if (!cap.usbExclusiveActive()
                 || !track.hasSnapshot()
                 || !track.hasItem()
                 || !track.streamingAutoEligible()
-                || track.singStereoOnly()
-                || track.switching()
                 || !track.hasFormat()) {
             return false;
         }
         if (track.encodedDolby()) {
             return !cap.usbSystemFallbackAllowed();
         }
-        return cap.usbSystemFallbackAllowed()
-                && !previouslySystemFallback
+        return !track.singStereoOnly()
+                && cap.usbSystemFallbackAllowed()
                 && cap.automaticQualityEnabled()
                 && track.manualMode() == null
                 && !track.nativeBypassed()
+                && track.availableModes().contains(Mode.ATMOS)
                 && preferSpatial(cap.activeRoute(), track.availableModes());
     }
 

@@ -6,7 +6,8 @@ public final class UsbRoutePhaseStateMachine implements UsbRouteTypes {
     private record Route(Mode actual, Mode desired, Phase phase, long generation) {}
     private Route route = new Route(Mode.NATIVE, Mode.NATIVE, Phase.STABLE, 0);
     private int creating, calls, lateOwners;
-    private boolean lostObservation;
+    private boolean trustedBaseline;
+    private long observationEpoch;
     private String failure;
     private volatile String platformWait;
 
@@ -18,8 +19,14 @@ public final class UsbRoutePhaseStateMachine implements UsbRouteTypes {
     public void platformWait(String status) { platformWait = status; }
     public String failure() { return failure; }
     public void hookStatus(String message) { failure = message; }
-    public boolean requireQuiet() { return lostObservation || desired() == Mode.SYSTEM_MIXER; }
-    public void observationLost() { lostObservation = true; }
+    public boolean trustedBaseline() { return trustedBaseline; }
+    public long observationEpoch() { return observationEpoch; }
+    public boolean requireQuiet() { return !trustedBaseline || desired() == Mode.SYSTEM_MIXER; }
+    public void confirmQuietBaseline() { trustedBaseline = true; }
+    public void confirmQuietBaseline(long expectedEpoch) {
+        if (observationEpoch == expectedEpoch && phase() != Phase.CLOSED) trustedBaseline = true;
+    }
+    public void observationLost() { trustedBaseline = false; observationEpoch++; }
     public void beginCreation() { creating++; }
     public void finishCreation() { creating--; }
     public void enter() { calls++; }
@@ -55,7 +62,6 @@ public final class UsbRoutePhaseStateMachine implements UsbRouteTypes {
         if (!quiescent(token) || phase() != Phase.STARTING) return false;
         route = new Route(desired(), desired(), Phase.STABLE, token);
         platformWait = failure = null;
-        if (actual() != Mode.NATIVE) lostObservation = false;
         return true;
     }
 
@@ -73,5 +79,8 @@ public final class UsbRoutePhaseStateMachine implements UsbRouteTypes {
         if (canRestore(token)) route = new Route(Mode.NATIVE, desired(), Phase.STABLE, token);
     }
 
-    public void close() { route = new Route(actual(), desired(), Phase.CLOSED, generation()); }
+    public void close() {
+        trustedBaseline = false;
+        route = new Route(actual(), desired(), Phase.CLOSED, generation());
+    }
 }

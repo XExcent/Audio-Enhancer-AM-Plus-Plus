@@ -212,6 +212,35 @@ def main() -> int:
             raise AssertionError(f"Expected both tampering violations to be caught, got: {errs}")
         checks += 1
 
+        # 10. Runtime fuzz-coverage report check (missing or <2,000 sequences must fail even if source mentions name)
+        valid_sm = classes_dir / "com/excent/audioenhancer/usb/model/GoodSampleStateMachine.class"
+        valid_sm.parent.mkdir(parents=True, exist_ok=True)
+        valid_sm.write_bytes(make_synthetic_class("com/excent/audioenhancer/usb/model/GoodSampleStateMachine"))
+        fake_suite = root / "tests/FakeFuzzSuite.java"
+        fake_suite.write_text("// InvariantFuzzRunner GoodSampleStateMachine\n", encoding="utf-8")
+        errs = []
+        arch_checks.check_bytecode(
+            root,
+            baseline,
+            arch_checks.scan_bytecode(classes_dir),
+            errs,
+            fuzz_report={"executed_sequences": {"com/excent/audioenhancer/usb/model/GoodSampleStateMachine": 1999}},
+        )
+        assert_violation("insufficient-fuzz-count", errs, "INSUFFICIENT INVARIANT FUZZ COVERAGE")
+        errs = []
+        arch_checks.check_bytecode(
+            root,
+            baseline,
+            arch_checks.scan_bytecode(classes_dir),
+            errs,
+            fuzz_report={"executed_sequences": {"com/excent/audioenhancer/usb/model/GoodSampleStateMachine": 2000}},
+        )
+        if errs:
+            raise AssertionError(f"Expected >=2000 verified fuzz sequences to pass, got: {errs}")
+        valid_sm.unlink()
+        fake_suite.unlink()
+        checks += 2
+
     print(f"{checks} architecture gate negative self-test checks passed.")
     return 0
 

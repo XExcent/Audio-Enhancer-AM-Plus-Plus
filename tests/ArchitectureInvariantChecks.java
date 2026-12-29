@@ -12,18 +12,26 @@ import com.excent.audioenhancer.ui.chrome.PlayerChromeArbitrator;
 import com.excent.audioenhancer.ui.chrome.PlayerChromeArbitrator.QualityBadgeMode;
 import com.excent.audioenhancer.ui.chrome.PlayerChromeArbitrator.QualityTier;
 import com.excent.audioenhancer.ui.chrome.PlayerChromeArbitrator.WaveMotionStateMachine;
+import com.excent.audioenhancer.ui.chrome.SingSliderMotion;
 import com.excent.audioenhancer.usb.model.UsbAttachmentPortStateMachine;
 import com.excent.audioenhancer.usb.model.UsbAttachmentPortStateMachine.Port;
 import com.excent.audioenhancer.usb.model.UsbPcmTrackGuardStateMachine;
 import com.excent.audioenhancer.usb.model.UsbPcmTrackGuardStateMachine.Write;
 import com.excent.audioenhancer.usb.model.UsbCloseBarrierStateMachine;
 import com.excent.audioenhancer.usb.model.UsbCloseBarrierStateMachine.Action;
+import com.excent.audioenhancer.usb.model.UsbSignalPathPolicy;
+import com.excent.audioenhancer.usb.model.UsbSignalPathPolicy.InputFacts;
+import com.excent.audioenhancer.usb.model.UsbSignalPathPolicy.SignalPathSnapshot;
+import com.excent.audioenhancer.usb.model.UsbSignalPathPolicy.Stage;
 import com.excent.audioenhancer.usb.model.UsbTransportHealthStateMachine;
 import com.excent.audioenhancer.usb.model.UsbTransportHealthStateMachine.Decision;
 import com.excent.audioenhancer.usb.model.UsbVolumeSafetyStateMachine;
 import com.excent.audioenhancer.usb.model.UsbVolumeSafetyStateMachine.Level;
+import com.excent.audioenhancer.selection.model.HostReloadWatchdogStateMachine;
 import com.excent.audioenhancer.selection.model.SpatialTakeoverStateMachine;
 import com.excent.audioenhancer.selection.model.SelectionOverrideStateMachine;
+import com.excent.audioenhancer.selection.model.SelectionOverrideStateMachine.ReloadStage;
+import com.excent.audioenhancer.sing.model.SingFadeGateStateMachine;
 import com.excent.audioenhancer.sing.model.SingProcessorFallbackStateMachine;
 import com.excent.audioenhancer.sing.model.SingSessionStateMachine;
 import com.excent.audioenhancer.ui.chrome.SingBadgeAvoidanceStateMachine;
@@ -42,7 +50,10 @@ import com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine.Restore
 import com.excent.audioenhancer.usb.model.UsbDacVolumeSyncStateMachine;
 import com.excent.audioenhancer.usb.model.UsbDacVolumeSyncStateMachine.CommitPlan;
 import com.excent.audioenhancer.usb.model.UsbDacVolumeSyncStateMachine.LoadStatus;
+import com.excent.audioenhancer.usb.model.UsbVolumeEchoStateMachine;
+import com.excent.audioenhancer.usb.model.UsbVolumeEchoStateMachine.ObservationKind;
 import java.nio.ByteBuffer;
+import java.nio.file.Path;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.Set;
@@ -68,10 +79,18 @@ public final class ArchitectureInvariantChecks {
         checks++;
     }
 
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
+        Path fuzzReport = null;
+        for (int i = 0; i < args.length; i++) {
+            if ("--fuzz-report".equals(args[i]) && i + 1 < args.length) {
+                fuzzReport = Path.of(args[++i]);
+            }
+        }
         testFuzzRunnerCounterexampleShrinking();
         testSingSlotArbitrationAndMotionInvariants();
+        testSliderGlintLifetimes();
         testPlaybackSessionRandomizedInvariants();
+        testCrossModulePolicyAndSessionFuzz();
         testNeriPolicyNoSrcInvariants();
         testLyricsHolds();
         testChromeAndPolicy();
@@ -82,18 +101,25 @@ public final class ArchitectureInvariantChecks {
         testVolumeSafety();
         testIndependentUsbObservations();
         testIndependentReceipts();
-        sequences("spatial commands", 0x53E1L, SpatialTrace::new);
-        sequences("override tokens", 0x53E2L, OverrideTrace::new);
-        sequences("Sing fallback", 0x53E3L, FallbackTrace::new);
-        sequences("Sing session", 0x53E4L, SingTrace::new);
-        sequences("route phases", 0x53E5L, RouteTrace::new);
-        sequences("route tickets", 0x53E9L, RouteTicketTrace::new);
-        sequences("mixer leases", 0x53E6L, MixerTrace::new);
-        sequences("badge avoidance", 0x53E7L, BadgeTrace::new);
+        sequences("spatial commands", 0x53E1L, SpatialTrace::new, SpatialTakeoverStateMachine.class);
+        sequences("override tokens", 0x53E2L, OverrideTrace::new, SelectionOverrideStateMachine.class);
+        sequences("reload watchdog", 0x53EAL, WatchdogTrace::new, HostReloadWatchdogStateMachine.class);
+        sequences("Sing fallback", 0x53E3L, FallbackTrace::new, SingProcessorFallbackStateMachine.class);
+        sequences("Sing fade gate", 0x53EBL, SingFadeGateTrace::new, SingFadeGateStateMachine.class);
+        sequences("Sing session", 0x53E4L, SingTrace::new, SingSessionStateMachine.class);
+        sequences("route phases", 0x53E5L, RouteTrace::new, UsbRoutePhaseStateMachine.class);
+        sequences("route tickets", 0x53E9L, RouteTicketTrace::new, UsbRouteTicketStateMachine.class);
+        sequences("mixer leases", 0x53E6L, MixerTrace::new, UsbMixerConversionStateMachine.class);
+        sequences("badge avoidance", 0x53E7L, BadgeTrace::new, SingBadgeAvoidanceStateMachine.class);
         testSingClockAndMenuMaterialPolicies();
         testUsbDacVolumeMemoryInvariants();
-        sequences("volume sync fault isolation", 0xDAC055L, VolumeSyncTrace::new);
+        testUsbSignalPathPolicyInvariants();
+        sequences("volume sync fault isolation", 0xDAC055L, VolumeSyncTrace::new, UsbDacVolumeSyncStateMachine.class);
+        sequences("volume echo sync", 0xDAC0E0L, VolumeEchoTrace::new, UsbVolumeEchoStateMachine.class);
         sequences("volume receipts", 0xDAC048L, VolumeReceiptTrace::new);
+        if (fuzzReport != null) {
+            InvariantFuzzRunner.writeCoverageReport(fuzzReport);
+        }
         System.out.println(checks + " architecture invariant fuzz checks passed");
     }
 
@@ -167,7 +193,7 @@ public final class ArchitectureInvariantChecks {
     }
 
     // -------------------------------------------------------------------------
-    // 2. SingSlotContent priority & SingBadgeMotion randomized invariant fuzzing
+    // 2. SingSlotContent priority & SingSliderMotion randomized invariant fuzzing
     // -------------------------------------------------------------------------
     private enum BadgeFactEvent {
         SHOW_ON,
@@ -181,7 +207,7 @@ public final class ArchitectureInvariantChecks {
     private record MotionStep(long frameDelta, long timeDeltaMs, boolean animationsEnabled) {}
 
     private record MotionModelState(
-            SingBadgeMotion motion, WaveMotionStateMachine wave,
+            SingSliderMotion motion, WaveMotionStateMachine wave,
             long frames,
             long nowMs,
             long lastAdvanceMs,
@@ -225,16 +251,16 @@ public final class ArchitectureInvariantChecks {
                     return resolved;
                 });
 
-        // 2b. Randomized time/frame sequence invariants on SingBadgeMotion
+        // 2b. Randomized time/frame sequence invariants on SingSliderMotion
         checks += InvariantFuzzRunner.runSequences(
-                "sing-badge-motion",
+                "sing-slider-motion",
                 0x7712L,
                 2000,
                 25,
                 new InvariantFuzzRunner.ModelSpec<MotionModelState, MotionStep>() {
                     @Override
                     public MotionModelState initialState(InvariantFuzzRunner.DeterministicRng rng) {
-                        return new MotionModelState(new SingBadgeMotion(), new WaveMotionStateMachine(), 0L, 1_000L, -1L, false, false);
+                        return new MotionModelState(new SingSliderMotion(), new WaveMotionStateMachine(), 0L, 1_000L, -1L, false, false);
                     }
 
                     @Override
@@ -289,10 +315,59 @@ public final class ArchitectureInvariantChecks {
                         // Liveness/quiescence: after 400ms of zero frame progress, wave MUST rest
                         boolean stillMoving = finalState.motion.active(finalState.frames, finalState.nowMs + 400L, true);
                         if (stillMoving || finalState.wave.step(finalState.frames, finalState.nowMs + 321, true)) {
-                            throw new AssertionError("SingBadgeMotion failed quiescence liveness after 400ms pause");
+                            throw new AssertionError("SingSliderMotion failed quiescence liveness after 400ms pause");
                         }
                     }
-                });
+                }, SingSliderMotion.class, PlayerChromeArbitrator.class);
+    }
+
+    private record GlintFrame(boolean visible, boolean attached, boolean sing, boolean animations,
+                              int frames, int elapsed) {}
+    private static final class GlintTrace {
+        final SingSliderMotion motion = new SingSliderMotion();
+        long now, frames, observed = -1, advance = -1;
+        boolean moving;
+    }
+    private static void testSliderGlintLifetimes() {
+        checks += InvariantFuzzRunner.runSequences("slider-glint-lifecycle", 0x516C1L, 2400, 36,
+                new InvariantFuzzRunner.ModelSpec<GlintTrace, GlintFrame>() {
+            public GlintTrace initialState(DeterministicRng rng) { return new GlintTrace(); }
+            public GlintFrame randomAction(GlintTrace s, DeterministicRng r) {
+                return new GlintFrame(r.nextInt(7)!=0, r.nextInt(9)!=0, r.nextInt(9)!=0,
+                        r.nextInt(10)!=0, r.pick(List.of(-1,0,0,0,256,512)), r.nextInt(440));
+            }
+            public GlintTrace step(GlintTrace s, GlintFrame a) {
+                s.now += a.elapsed;
+                s.frames = a.frames<0 ? 0 : s.frames+a.frames;
+                boolean eligible = a.visible && a.attached && a.sing && a.animations;
+                if (!eligible) s.observed = s.advance = -1;
+                else if (s.frames != s.observed) {
+                    s.advance = (s.observed >= 0 && s.frames > s.observed) ? s.now : -1;
+                    s.observed = s.frames;
+                }
+                s.moving = s.motion.update(eligible, s.frames, s.now);
+                if (s.moving != (eligible && s.advance >= 0 && s.now - s.advance <= 320))
+                    throw new AssertionError("inactive, reduced-motion, and stale-clock states must not animate");
+                return s;
+            }
+            public void checkInvariants(GlintTrace s, List<GlintFrame> h) {
+                int lit=0;
+                for (int i=0; i<3; i++) {
+                    float p = s.motion.pulse(i,s.now);
+                    if (!(p >= 0 && p <= 1) || (!s.moving && p != 0)) throw new AssertionError("bad glint");
+                    if (p>0) lit++;
+                }
+                if (lit>1) throw new AssertionError("stars should not flash in unison");
+            }
+            public void checkLiveness(GlintTrace s, List<GlintFrame> h) {
+                if (s.motion.update(false,s.frames,s.now+1) || s.motion.update(true,s.frames+99,s.now+2))
+                    throw new AssertionError("reattach must establish a new counter baseline");
+                if (!s.motion.update(true,s.frames+100,s.now+3)) throw new AssertionError("fresh progress resumes");
+                if (s.motion.pulse(0,s.now+303) != 1 || s.motion.pulse(1,s.now+303)!=0)
+                    throw new AssertionError("the first glint must peak locally");
+                if (s.motion.update(true,s.frames+100,s.now+324)) throw new AssertionError("pause settles");
+            }
+        }, SingSliderMotion.class, PlayerChromeArbitrator.class);
     }
 
     // -------------------------------------------------------------------------
@@ -516,6 +591,206 @@ public final class ArchitectureInvariantChecks {
                 });
     }
 
+    private enum CrossPolicyOp {
+        USB_BLOCK, USB_SYSTEM_FALLBACK, USB_DETACH,
+        SE_USB_ON, SE_USB_OFF,
+        SING_ON, SING_OFF,
+        PRELOAD_NEXT, PROMOTE_PRELOADED,
+        MANUAL_STEREO, MANUAL_ATMOS,
+        COMPLETE_RELOAD, RECONCILE_USB
+    }
+
+    private static final class CrossPolicyModel {
+        final PlaybackSession session = new PlaybackSession();
+        final PlaybackSession.FormatInfo atmos =
+                new PlaybackSession.FormatInfo(Mode.ATMOS, "audio/eac3-joc", "ec-3", 48000, 0, 768000, 6);
+        final PlaybackSession.FormatInfo lossless =
+                new PlaybackSession.FormatInfo(Mode.LOSSLESS, "audio/alac", "alac", 48000, 24, 0, 2);
+        final List<Mode> modes = List.of(Mode.ATMOS, Mode.LOSSLESS);
+        final Map<Mode, PlaybackSession.FormatInfo> fmts = Map.of(Mode.ATMOS, atmos, Mode.LOSSLESS, lossless);
+        final Settings.Route route = Settings.defaults().stored(Settings.Scene.WIFI)
+                .toggle(Mode.ATMOS, true).toggle(Mode.LOSSLESS, true);
+
+        boolean usbActive = true;
+        boolean usbBlockSpatial;
+        boolean seUsbSpatial;
+        long policyEpoch = 1L;
+        long nextQueue = 100L;
+        long nextWin = 10L;
+        long preloadedQueue = -1L;
+        PlaybackSession.Item preloadedItem;
+        PlaybackSession.ReloadRequest pendingReload;
+
+        CrossPolicyModel() {
+            session.setConfiguration(true, true, true);
+            session.setHostSwitchAvailability(true, null);
+            PlaybackSession.Item first = new PlaybackSession.Item(100L, "100", "Init", "A", 1, 0, false);
+            var p = session.planSelection(first, 100L, 1L);
+            session.onSelectionCompleted(p, first, 100L, 1L, modes, fmts,
+                    PlaybackSession.ControlMode.AUTOMATIC, true, Mode.ATMOS, atmos, "init");
+            session.onAudioInputFormatChanged(100L, atmos);
+        }
+
+        CapabilityPolicyFacts capFacts() {
+            boolean software = usbActive && seUsbSpatial;
+            boolean systemFallback = usbActive && !usbBlockSpatial && !software;
+            boolean defer = usbActive && !software;
+            return new CapabilityPolicyFacts(true, usbActive, systemFallback, defer, software, route);
+        }
+
+        TrackPolicyFacts trackFacts(PlaybackSession.Snapshot snap) {
+            boolean hasItem = snap.item != null;
+            PlaybackSession.FormatInfo f = snap.actualFormat != null ? snap.actualFormat : snap.selectedFormat;
+            return new TrackPolicyFacts(true, hasItem, hasItem && snap.item.isStreamingAutoEligible(),
+                    snap.singStereoOnly, snap.nativeBypassed, snap.switching, false,
+                    f != null && f.isDolby(), f != null, snap.manualMode, snap.availableModes);
+        }
+
+        void completePendingIfAny() {
+            PlaybackSession.ReloadRequest req = pendingReload;
+            if (req == null) return;
+            pendingReload = null;
+            if (!session.markReloadSourceReplaced(req)) return;
+            PlaybackSession.Snapshot snap = session.snapshot();
+            if (snap.item == null) return;
+            long win = ++nextWin;
+            var plan = session.planSelection(snap.item, snap.item.queueId, win, false);
+            boolean allowNativeAtmos = !plan.excludeAtmos && (!usbActive || capFacts().usbSystemFallbackAllowed());
+            Mode picked;
+            PlaybackSession.ControlMode ctrl;
+            if (plan.decision == PlaybackSession.ControlMode.MANUAL && plan.manualTarget != null) {
+                picked = (plan.manualTarget == Mode.ATMOS && !allowNativeAtmos) ? Mode.LOSSLESS : plan.manualTarget;
+                ctrl = (picked == plan.manualTarget) ? PlaybackSession.ControlMode.MANUAL : PlaybackSession.ControlMode.NATIVE;
+            } else {
+                picked = allowNativeAtmos ? Mode.ATMOS : Mode.LOSSLESS;
+                ctrl = PlaybackSession.ControlMode.AUTOMATIC;
+            }
+            PlaybackSession.FormatInfo fmt = picked == Mode.ATMOS ? atmos : lossless;
+            session.onSelectionCompleted(plan, snap.item, snap.item.queueId, win, modes, fmts,
+                    ctrl, ctrl == PlaybackSession.ControlMode.AUTOMATIC,
+                    ctrl == PlaybackSession.ControlMode.AUTOMATIC ? picked : null, fmt, "reload");
+            session.onAudioInputFormatChanged(snap.item.queueId, fmt);
+        }
+
+        void reconcileUsb() {
+            PlaybackSession.Snapshot snap = session.snapshot();
+            CapabilityPolicyFacts cap = capFacts();
+            var eff = PluginPolicyReducer.derive(trackFacts(snap), cap);
+            if (!snap.switching && eff.usbReselectionNeeded()
+                    && session.canRequestUsbReselection(snap.sessionId, cap.usbSystemFallbackAllowed(), policyEpoch)) {
+                var req = session.requestUsbReselection(snap.sessionId, cap.usbSystemFallbackAllowed(), policyEpoch);
+                if (req != null) pendingReload = req;
+            }
+        }
+    }
+
+    private static void testCrossModulePolicyAndSessionFuzz() {
+        checks += InvariantFuzzRunner.runSequences(
+                "cross-module-usb-se-sing-preload",
+                0xC055171L,
+                2400,
+                32,
+                new InvariantFuzzRunner.ModelSpec<CrossPolicyModel, CrossPolicyOp>() {
+                    @Override public CrossPolicyModel initialState(DeterministicRng rng) { return new CrossPolicyModel(); }
+                    @Override public CrossPolicyOp randomAction(CrossPolicyModel m, DeterministicRng rng) {
+                        return rng.pick(CrossPolicyOp.values());
+                    }
+                    @Override public CrossPolicyModel step(CrossPolicyModel m, CrossPolicyOp op) {
+                        PlaybackSession.Snapshot snap = m.session.snapshot();
+                        switch (op) {
+                            case USB_BLOCK -> { m.usbActive = true; m.usbBlockSpatial = true; m.policyEpoch++; }
+                            case USB_SYSTEM_FALLBACK -> { m.usbActive = true; m.usbBlockSpatial = false; m.policyEpoch++; }
+                            case USB_DETACH -> { m.usbActive = false; m.policyEpoch++; }
+                            case SE_USB_ON -> { m.seUsbSpatial = true; m.policyEpoch++; }
+                            case SE_USB_OFF -> { m.seUsbSpatial = false; m.policyEpoch++; }
+                            case SING_ON -> {
+                                var r = m.session.requestSingStereoMode(true, m.route);
+                                if (r != null && r.needsHostReload) m.pendingReload = r;
+                            }
+                            case SING_OFF -> {
+                                var r = m.session.requestSingStereoMode(false, m.route);
+                                if (r != null && r.needsHostReload) m.pendingReload = r;
+                            }
+                            case PRELOAD_NEXT -> {
+                                long qid = ++m.nextQueue;
+                                long win = ++m.nextWin;
+                                PlaybackSession.Item item = new PlaybackSession.Item(qid, String.valueOf(qid), "P", "A", 1, 0, false);
+                                var plan = m.session.planSelection(item, qid, win, false);
+                                boolean allowAtmos = !plan.excludeAtmos && (!m.usbActive || m.capFacts().usbSystemFallbackAllowed());
+                                Mode picked = allowAtmos ? Mode.ATMOS : Mode.LOSSLESS;
+                                m.session.onSelectionCompleted(plan, item, qid, win, m.modes, m.fmts,
+                                        PlaybackSession.ControlMode.AUTOMATIC, true, picked,
+                                        picked == Mode.ATMOS ? m.atmos : m.lossless, "preload");
+                                m.preloadedQueue = qid;
+                                m.preloadedItem = item;
+                            }
+                            case PROMOTE_PRELOADED -> {
+                                if (m.preloadedItem != null) {
+                                    m.session.onPlaybackPositionEvent(m.preloadedQueue, m.preloadedItem, 0, false);
+                                    m.pendingReload = null;
+                                    m.preloadedItem = null;
+                                    m.reconcileUsb();
+                                }
+                            }
+                            case MANUAL_STEREO -> {
+                                var r = m.session.requestManualMode(snap.sessionId, Mode.LOSSLESS);
+                                if (r != null && r.needsHostReload) m.pendingReload = r;
+                            }
+                            case MANUAL_ATMOS -> {
+                                if (!m.usbActive || m.capFacts().usbSystemFallbackAllowed()) {
+                                    var r = m.session.requestManualMode(snap.sessionId, Mode.ATMOS);
+                                    if (r != null && r.needsHostReload) m.pendingReload = r;
+                                }
+                            }
+                            case COMPLETE_RELOAD -> {
+                                m.completePendingIfAny();
+                                m.reconcileUsb();
+                            }
+                            case RECONCILE_USB -> m.reconcileUsb();
+                        }
+                        return m;
+                    }
+                    @Override public void checkInvariants(CrossPolicyModel m, List<CrossPolicyOp> history) {
+                        PlaybackSession.Snapshot snap = m.session.snapshot();
+                        CapabilityPolicyFacts cap = m.capFacts();
+                        TrackPolicyFacts track = m.trackFacts(snap);
+                        var eff = PluginPolicyReducer.derive(track, cap);
+                        // Safety: Manual stereo pin must NEVER trigger automatic USB Atmos upgrade
+                        if (snap.manualMode == Mode.LOSSLESS && !track.encodedDolby()) {
+                            if (eff.usbReselectionNeeded()) {
+                                throw new AssertionError("USB reselection tried to override manual stereo pin");
+                            }
+                        }
+                        // Safety: bypassUsbForNativeDolby is never true when native Dolby disallowed or Sing active
+                        if ((!cap.usbExclusiveActive() || !cap.usbSystemFallbackAllowed() || snap.singStereoOnly)
+                                && eff.bypassUsbForNativeDolby()) {
+                            throw new AssertionError("bypassUsbForNativeDolby leaked illegally");
+                        }
+                    }
+                    @Override public void checkLiveness(CrossPolicyModel m, List<CrossPolicyOp> history) {
+                        // Bounded convergence: completing in-flight reload + at most 1 USB reconciliation
+                        // MUST converge to a non-switching, policy-compliant track with zero loop!
+                        m.completePendingIfAny();
+                        m.reconcileUsb();
+                        m.completePendingIfAny();
+                        PlaybackSession.Snapshot settled = m.session.snapshot();
+                        CapabilityPolicyFacts cap = m.capFacts();
+                        TrackPolicyFacts track = m.trackFacts(settled);
+                        var eff = PluginPolicyReducer.derive(track, cap);
+                        if (settled.switching) {
+                            throw new AssertionError("Cross-module session stuck in switching");
+                        }
+                        if (cap.usbExclusiveActive() && !cap.usbSystemFallbackAllowed() && track.encodedDolby()) {
+                            throw new AssertionError("Settled track still encoded Dolby under USB spatial block");
+                        }
+                        if (eff.usbReselectionNeeded()) {
+                            throw new AssertionError("Bounded reconciliation failed to converge: " + eff);
+                        }
+                    }
+                },
+                PluginPolicyReducer.class);
+    }
+
     // -------------------------------------------------------------------------
     // 4. NeriPolicy zero-SRC & bit-depth safety invariants across random formats
     // -------------------------------------------------------------------------
@@ -637,7 +912,8 @@ public final class ArchitectureInvariantChecks {
                             throw new AssertionError("final lease did not restart timer exactly once");
                         checkInvariants(m, history);
                     }
-                });
+                },
+                LyricsHoldArbitrator.class);
     }
 
     private record BadgeUpdate(int index, boolean value, QualityTier tier) {}
@@ -671,7 +947,8 @@ public final class ArchitectureInvariantChecks {
                         if (expected != actual) throw new AssertionError("badge priority");
                     }
                     return actual;
-                });
+                },
+                PlayerChromeArbitrator.class);
         checks += InvariantFuzzRunner.verifyOrderIndependence("plugin-policy", 0xFACADEL, 2000, 5,
                 rng -> {
                     var tiers = rng.shuffledCopy(Settings.TIERS);
@@ -695,7 +972,8 @@ public final class ArchitectureInvariantChecks {
                         result = PluginPolicyReducer.derive(track, cap);
                         if (track.singStereoOnly()) {
                             if (!PluginPolicyReducer.POLICY_SING.equals(result.spatialPolicy())
-                                    || result.bypassUsbForNativeDolby())
+                                    || result.bypassUsbForNativeDolby()
+                                    || (!track.encodedDolby() && result.usbReselectionNeeded()))
                                 throw new AssertionError("Sing lost priority");
                         } else if (cap.deferSpatialForUsb()
                                 && !PluginPolicyReducer.POLICY_DEFER.equals(result.spatialPolicy()))
@@ -705,9 +983,12 @@ public final class ArchitectureInvariantChecks {
                                 || result.bypassUsbForNativeDolby() != (allowed && track.hasSnapshot()
                                     && track.hasItem() && track.encodedDolby() && !track.singStereoOnly()))
                             throw new AssertionError("native bypass mismatch");
+                        if (result.usbReselectionNeeded() != PluginPolicyReducer.needsUsbReselection(track, cap))
+                            throw new AssertionError("usbReselectionNeeded mismatch");
                     }
                     return result;
-                });
+                },
+                PluginPolicyReducer.class);
     }
 
     private enum PcmAction {
@@ -822,7 +1103,8 @@ public final class ArchitectureInvariantChecks {
                         if (!m.guard.isClean() || m.guard.hasQueuedBytes())
                             throw new AssertionError("receipt failed to settle");
                     }
-                });
+                },
+                UsbPcmTrackGuardStateMachine.class);
     }
 
     private enum PortAction {
@@ -965,7 +1247,8 @@ public final class ArchitectureInvariantChecks {
                         if (!m.bind(m.ports.routeGeneration(), m.epoch))
                             throw new AssertionError("fresh port cannot bind");
                     }
-                });
+                },
+                UsbAttachmentPortStateMachine.class);
     }
 
     private static final class BarrierModel {
@@ -1044,7 +1327,8 @@ public final class ArchitectureInvariantChecks {
                                 || m.barrier.closeWaitStatus(m.now + 2_000_000_000L, m.now) == null)
                             throw new AssertionError("stream notice or settlement");
                     }
-                });
+                },
+                UsbCloseBarrierStateMachine.class);
     }
 
     private enum HealthEvent { DRY, ADVANCE, STALL, PAUSED, FRESH, FRESH_QUEUED, FRESH_UNPLAYED, EXTEND }
@@ -1121,7 +1405,8 @@ public final class ArchitectureInvariantChecks {
                                 || m.health.sample(m.now + 3_000_000_001L, true, m.head, m.head + 1, false) != Decision.REARM)
                             throw new AssertionError("progress did not renew recovery budget");
                     }
-                });
+                },
+                UsbTransportHealthStateMachine.class);
     }
 
     private static final class GainModel {
@@ -1191,7 +1476,8 @@ public final class ArchitectureInvariantChecks {
                                 || old == m.safety.lease(7, "p", m.epoch + 1) || m.safety.explicitMute() != m.muted)
                             throw new AssertionError("mute preference lost on replug");
                     }
-                });
+                },
+                UsbVolumeSafetyStateMachine.class);
     }
 
     private record UsbObservation(int kind, int value) {}
@@ -1282,15 +1568,17 @@ public final class ArchitectureInvariantChecks {
         void settle();
     }
 
-    private static void sequences(String name, long seed, java.util.function.Supplier<Trace> factory) {
-        checks += InvariantFuzzRunner.runSequences(name, seed, 2000, 40,
+    private static void sequences(
+            String name, long seed, java.util.function.Supplier<Trace> factory, Class<?>... coveredModels) {
+        checks += InvariantFuzzRunner.runSequences(name, seed, 2400, 40,
                 new InvariantFuzzRunner.ModelSpec<Trace, Integer>() {
                     public Trace initialState(DeterministicRng rng) { return factory.get(); }
                     public Integer randomAction(Trace state, DeterministicRng rng) { return rng.nextInt(256); }
                     public Trace step(Trace state, Integer action) { state.step(action); return state; }
                     public void checkInvariants(Trace state, List<Integer> history) { state.verify(); }
                     public void checkLiveness(Trace state, List<Integer> history) { state.settle(); }
-                });
+                },
+                coveredModels);
     }
 
     private static final class SpatialTrace implements Trace {
@@ -1336,16 +1624,39 @@ public final class ArchitectureInvariantChecks {
         final SelectionOverrideStateMachine selection = new SelectionOverrideStateMachine();
         final SpatialTakeoverStateMachine spatial = new SpatialTakeoverStateMachine();
         long token;
+        long nextWindow = 10L;
+        long excludedWindow = 1L;
+        long usbEpoch = 1L;
         boolean automatic = true, interactive = true;
         public void step(int a) {
             var prior = selection.capture(spatial, 1);
-            switch (a % 13) {
+            switch (a % 16) {
                 case 0 -> { if (interactive) selection.select(Mode.HIGH, 44100, prior); }
                 case 1 -> { if (interactive && automatic) selection.select(null, 0, null); }
                 case 2 -> selection.invalidate();
                 case 3 -> { selection.changeSing(true); selection.forceStereo(Mode.HIGH, prior); }
                 case 4 -> { selection.cancelSingReload(); selection.changeSing(false); selection.restorePin(automatic, interactive); }
-                case 5 -> { if (selection.current(token)) selection.confirm(); }
+                case 5 -> {
+                    // Attempt confirm BEFORE source replacement (must NEVER be allowed while QUEUED!)
+                    if (selection.reloadStage() == ReloadStage.QUEUED) {
+                        check(!selection.canAdmitReplacementPeriod(nextWindow + 1, false)
+                                        && !selection.canConfirm(selection.token(), nextWindow + 1),
+                                "P2-5: QUEUED reload must never admit or confirm a preload period");
+                    } else if (selection.reloadStage() == ReloadStage.SOURCE_REPLACED) {
+                        // Excluded window and pre-replacement timeline must NEVER admit or confirm
+                        check(!selection.canAdmitReplacementPeriod(excludedWindow, false)
+                                        && !selection.canAdmitReplacementPeriod(nextWindow + 1, true)
+                                        && !selection.canConfirm(selection.token(), excludedWindow),
+                                "P2-5: excluded window or old timeline must never confirm reload");
+                        long freshWin = ++nextWindow;
+                        check(selection.canAdmitReplacementPeriod(freshWin, false), "fresh replacement window admitted");
+                        selection.claimReplacementWindow(freshWin);
+                        check(!selection.canAdmitReplacementPeriod(freshWin + 1, false),
+                                "concurrent repeat preload blocked while replacement window is claimed");
+                        check(selection.canConfirm(selection.token(), freshWin), "claimed replacement window confirms");
+                        selection.confirm();
+                    }
+                }
                 case 6 -> { if (!selection.awaiting()) selection.settled(); }
                 case 7 -> {
                     if (!selection.corrected(1) && !selection.awaiting()) selection.correct(1, prior);
@@ -1371,12 +1682,30 @@ public final class ArchitectureInvariantChecks {
                         }
                     }
                 }
+                case 12 -> {
+                    // Transition QUEUED -> SOURCE_REPLACED with excluded pre-replacement windows
+                    if (selection.reloadStage() == ReloadStage.QUEUED) {
+                        excludedWindow = ++nextWindow;
+                        check(selection.markSourceReplaced(selection.token(), Set.of(excludedWindow)),
+                                "QUEUED reload transitions cleanly to SOURCE_REPLACED");
+                    }
+                }
+                case 13 -> {
+                    // Bounded USB correction per (session, window, policyEpoch)
+                    if (!selection.awaiting() && !selection.usbCorrected(1L, excludedWindow, usbEpoch)) {
+                        selection.beginUsbCorrection(1L, excludedWindow, usbEpoch, prior);
+                        check(selection.usbCorrected(1L, excludedWindow, usbEpoch), "USB correction budget recorded");
+                    }
+                }
+                case 14 -> usbEpoch++;
                 default -> selection.reset();
             }
         }
         public void verify() {
             check(selection.token() >= token && !selection.current(selection.token() - 1)
                     && (!selection.awaiting() || selection.switching()), "reload token or switching drift");
+            check(selection.awaiting() == (selection.reloadStage() != ReloadStage.NONE),
+                    "awaiting must match ReloadStage != NONE");
             check(selection.manualRateHz() == 0 || selection.manualMode() == Mode.HIGH, "orphan rate pin");
             if (!interactive) {
                 check(selection.overrideState() == PlaybackSession.ControlMode.NATIVE,
@@ -1390,7 +1719,8 @@ public final class ArchitectureInvariantChecks {
         }
         public void settle() {
             selection.expire();
-            check(!selection.current(token) && !selection.switching() && selection.manualMode() == null,
+            check(!selection.current(token) && !selection.switching() && selection.manualMode() == null
+                    && selection.reloadStage() == ReloadStage.NONE,
                     "reload did not retire");
             selection.restorePin(automatic, interactive);
             check(selection.overrideState() == PlaybackSession.ControlMode.NATIVE,
@@ -1400,16 +1730,200 @@ public final class ArchitectureInvariantChecks {
         }
     }
 
+    private static final class WatchdogTrace implements Trace {
+        final HostReloadWatchdogStateMachine watchdog = new HostReloadWatchdogStateMachine();
+        long sessionId = 1L;
+        long latestToken = 0L;
+        boolean latestCurrent;
+        long staleTimerId = 0L;
+        long staleToken = 0L;
+        long staleSession = 1L;
+
+        public void step(int a) {
+            switch (a % 9) {
+                case 0, 1 -> {
+                    // Issue new reload token and arm watchdog (simulates normal & nested inner requests)
+                    if (watchdog.isArmed()) {
+                        staleTimerId = watchdog.current().timerId();
+                        staleToken = watchdog.current().reloadToken();
+                        staleSession = watchdog.current().sessionId();
+                    }
+                    latestToken++;
+                    latestCurrent = true;
+                    var d = watchdog.arm(sessionId, latestToken, 10L, true);
+                    check(d.armedNewTimer() && watchdog.isArmed()
+                                    && watchdog.current().reloadToken() == latestToken,
+                            "current reload must arm watchdog");
+                }
+                case 2, 3 -> {
+                    // Outer/stale reload tries to arm AFTER newer token already armed -> MUST NOT cancel newer!
+                    var before = watchdog.current();
+                    long oldToken = Math.max(1L, latestToken - 1L);
+                    var d = watchdog.arm(sessionId, oldToken, 10L, false);
+                    check(!d.armedNewTimer() && d.cancelTimerId() == 0L && java.util.Objects.equals(before, watchdog.current()),
+                            "P2-7: stale reload cancelled or disturbed active watchdog");
+                    if (before != null && oldToken < before.reloadToken()) {
+                        var dRace = watchdog.arm(sessionId, oldToken, 10L, true);
+                        check(!dRace.armedNewTimer() && java.util.Objects.equals(before, watchdog.current()),
+                                "P2-7: strictly older same-session token cannot supersede newer watchdog");
+                    }
+                }
+                case 4 -> {
+                    // Stale timeout fires -> MUST NOT clear newer armed timer!
+                    if (staleTimerId > 0L) {
+                        var before = watchdog.current();
+                        boolean fired = watchdog.onTimeoutFired(staleTimerId, staleSession, staleToken, 10L);
+                        boolean matched = before != null && before.timerId() == staleTimerId
+                                && before.sessionId() == staleSession && before.reloadToken() == staleToken;
+                        check(fired == matched, "stale timeout firing mismatch");
+                        if (!matched) check(java.util.Objects.equals(before, watchdog.current()),
+                                "stale timeout cleared newer watchdog");
+                    }
+                }
+                case 5 -> {
+                    // Current reload confirmed -> cancelIfNotCurrent disarms cleanly
+                    latestCurrent = false;
+                    var before = watchdog.current();
+                    long cancelled = watchdog.cancelIfNotCurrent(false);
+                    check((before != null) == (cancelled != 0L) && !watchdog.isArmed(),
+                            "resolved reload must disarm watchdog");
+                }
+                case 6 -> {
+                    // Current timeout fires on host hang -> disarms cleanly
+                    var before = watchdog.current();
+                    if (before != null) {
+                        check(watchdog.onTimeoutFired(before.timerId(), before.sessionId(), before.reloadToken(), before.queueId())
+                                        && !watchdog.isArmed(),
+                                "active watchdog timeout must fire and disarm");
+                        latestCurrent = false;
+                    }
+                }
+                case 7 -> {
+                    // Session bump (song switch)
+                    sessionId++;
+                    latestToken = 0L;
+                    latestCurrent = false;
+                    watchdog.cancelIfNotCurrent(false);
+                }
+                default -> {
+                    // cancelMatching with stale token must NOT disturb active watchdog
+                    var before = watchdog.current();
+                    if (before != null && before.reloadToken() > 1L) {
+                        check(watchdog.cancelMatching(before.sessionId(), before.reloadToken() - 1L, before.queueId()) == 0L
+                                        && java.util.Objects.equals(before, watchdog.current()),
+                                "stale cancelMatching disturbed newer watchdog");
+                    }
+                }
+            }
+        }
+        public void verify() {
+            if (latestCurrent && latestToken > 0L) {
+                check(watchdog.isArmed() && watchdog.current().sessionId() == sessionId
+                                && watchdog.current().reloadToken() == latestToken,
+                        "active unresolved reload lost its watchdog");
+            }
+        }
+        public void settle() {
+            long tok = ++latestToken;
+            var d = watchdog.arm(sessionId, tok, 10L, true);
+            check(d.armedNewTimer() && watchdog.isArmed(), "liveness arm");
+            check(watchdog.onTimeoutFired(d.startTimerId(), sessionId, tok, 10L) && !watchdog.isArmed(),
+                    "liveness timeout expiration");
+            watchdog.cancelAll();
+            check(!watchdog.isArmed(), "liveness teardown");
+        }
+    }
+
+    private static final class SingFadeGateTrace implements Trace {
+        final SingFadeGateStateMachine gate = new SingFadeGateStateMachine();
+        final Set<Long> oracle = new java.util.HashSet<>();
+        long generation;
+        public void step(int a) {
+            long id = 1L + (a % 6);
+            boolean wasActive = !oracle.isEmpty();
+            switch (a % 9) {
+                case 0, 1 -> {
+                    oracle.add(id);
+                    boolean edge = gate.onPhaseObserved(id, true);
+                    check(edge == !wasActive, "entering active edge mismatch");
+                }
+                case 2 -> {
+                    oracle.remove(id);
+                    boolean edge = gate.onPhaseObserved(id, false);
+                    check(edge == (wasActive && oracle.isEmpty()), "exiting active edge mismatch");
+                }
+                case 3 -> {
+                    oracle.remove(id);
+                    boolean edge = gate.onResetOrError(id);
+                    check(edge == (wasActive && oracle.isEmpty()), "reset edge mismatch");
+                }
+                case 4 -> {
+                    oracle.remove(id);
+                    boolean edge = gate.cancelControl(id);
+                    check(edge == (wasActive && oracle.isEmpty()), "cancelControl edge mismatch");
+                }
+                case 5 -> {
+                    // Priority check: MUST decline ONLY when priorityEnabled, !active, ownerMatched, idle, !planned, !started
+                    boolean prio = (a & 8) != 0, matched = (a & 16) != 0, idle = (a & 32) != 0,
+                            planned = (a & 64) != 0, started = (a & 128) != 0;
+                    boolean expected = prio && oracle.isEmpty() && matched && idle && !planned && !started;
+                    check(gate.shouldDeclineNewFade(prio, matched, idle, planned, started) == expected,
+                            "Issue #3-A: priority decline predicate mismatch");
+                }
+                case 6 -> {
+                    // Prune subset of live IDs (simulates GC of dead host controllers)
+                    Set<Long> live = new java.util.HashSet<>();
+                    for (long k = 1L; k <= 6L; k++) if (((a >>> (int) (k % 5)) & 1) != 0) live.add(k);
+                    oracle.retainAll(live);
+                    boolean edge = gate.pruneMissing(live);
+                    check(edge == (wasActive && oracle.isEmpty()), "pruneMissing edge mismatch");
+                }
+                default -> {
+                    oracle.clear();
+                    boolean edge = gate.cancelAll();
+                    check(edge == wasActive, "cancelAll edge mismatch");
+                }
+            }
+        }
+        public void verify() {
+            check(gate.isActive() == !oracle.isEmpty() && gate.activeCount() == oracle.size()
+                            && gate.generation() >= generation,
+                    "Issue #3-B: multi-controller fade gate diverged from oracle");
+            for (long k = 1L; k <= 6L; k++) {
+                check(gate.owns(k) == oracle.contains(k), "owns(" + k + ") diverged");
+            }
+            generation = gate.generation();
+        }
+        public void settle() {
+            // Overlap liveness: A active, B active, B resets -> A stays active; A finishes -> inactive!
+            gate.cancelAll();
+            oracle.clear();
+            check(gate.onPhaseObserved(10L, true) && !gate.onPhaseObserved(11L, true), "overlap enter");
+            check(!gate.onResetOrError(11L) && gate.isActive() && gate.owns(10L) && !gate.owns(11L),
+                    "Issue #3-B liveness: B reset cannot unlock A");
+            check(gate.onPhaseObserved(10L, false) && !gate.isActive(), "A completion unlocks cleanly");
+        }
+    }
+
     private static final class FallbackTrace implements Trace {
         final SingProcessorFallbackStateMachine fault = new SingProcessorFallbackStateMachine();
         final SingProcessorFallbackStateMachine.Deadline deadline = new SingProcessorFallbackStateMachine.Deadline();
         final Throwable error = new IllegalStateException("test");
-        long now, since = -1;
+        long now, since = -1, lastPass = -1, gen = 1L;
+        int passes = 1, completedPasses = 0;
         boolean shortTail;
         public void step(int a) {
-            now += (a + 1) * 5L;
-            switch (a % 8) {
-                case 0 -> { deadline.reset(); since = -1; shortTail = a > 100; fault.enable(); }
+            now += (a + 1) * 15L;
+            switch (a % 9) {
+                case 0 -> {
+                    deadline.reset();
+                    gen++;
+                    passes = (a % 3 == 0) ? 1 : (a % 3 == 1) ? 2 : 4;
+                    deadline.beginWork(gen, passes);
+                    since = -1; lastPass = -1; completedPasses = 0;
+                    shortTail = a > 120;
+                    fault.enable();
+                }
                 case 1 -> { fault.flush(); fault.resetStream(); }
                 case 2 -> {
                     long token = fault.getGeneration();
@@ -1417,18 +1931,34 @@ public final class ArchitectureInvariantChecks {
                     fault.latch(error);
                     check(fault.getGeneration() == token + (first ? 1 : 0), "duplicate fatal receipt");
                 }
-                case 3 -> { deadline.progress(now); since = now; }
+                case 3 -> { deadline.progress(now); since = now; lastPass = now; completedPasses = 0; }
                 case 4 -> check(!fault.report(true, false, true), "short tail killed microphone");
                 case 5 -> fault.report(true, false, false);
+                case 6 -> {
+                    // Intermediate pass progress (current gen vs stale gen)
+                    boolean stale = (a & 16) != 0;
+                    int nextPass = completedPasses + 1;
+                    boolean accepted = deadline.recordPassProgress(now, stale ? gen - 1L : gen, nextPass, passes);
+                    boolean shouldAccept = !stale && passes > 1 && nextPass < passes;
+                    check(accepted == shouldAccept, "pass progress acceptance mismatch");
+                    if (accepted) {
+                        completedPasses = nextPass;
+                        if (since >= 0 && now >= since) lastPass = Math.max(lastPass, now);
+                    }
+                }
                 default -> {
-                    if (since < 0) since = now;
-                    boolean due = now - since >= (shortTail ? 1000 : 4000);
-                    check(deadline.expired(now, true, 0, 0, shortTail ? 9 : 10, shortTail, 10) == due,
-                            "startup deadline mismatch");
+                    if (since < 0) { since = now; lastPass = now; }
+                    long passBudget = shortTail ? 1000L : 4000L;
+                    long totalBudget = shortTail ? (passes >= 4 ? 3500L : passes >= 2 ? 2000L : 1000L)
+                            : (passes >= 4 ? 8000L : passes >= 2 ? 6000L : 4000L);
+                    boolean due = (now - since >= totalBudget) || (now - lastPass >= passBudget);
+                    check(deadline.expired(now, true, 0, 0, shortTail ? 9 : 10, shortTail, 10, passes, gen) == due,
+                            "startup/multi-pass deadline mismatch");
                     if (due) {
                         check(deadline.getShortTailBypass() == shortTail, "wrong tail disposition");
                         deadline.reset();
-                        since = -1;
+                        deadline.beginWork(gen, passes);
+                        since = -1; lastPass = -1; completedPasses = 0;
                     }
                 }
             }
@@ -1521,18 +2051,26 @@ public final class ArchitectureInvariantChecks {
 
     private static final class RouteTicketTrace implements Trace {
         long generation = 1L;
+        UsbRoutePhaseStateMachine.Phase phase = UsbRoutePhaseStateMachine.Phase.STABLE;
         UsbRouteTicketStateMachine ticket = new UsbRouteTicketStateMachine(
                 generation, UsbRoutePhaseStateMachine.Mode.EXCLUSIVE, false, false, true);
         boolean expectedDeferred;
         boolean pausedOrStopped;
+        // Split "claim grant in enter()" and "consume grant in confirmDeferredPlay()" into separate steps
+        // across BOTH VirtualSession (playing) and SystemTrack (pendingPlay) side-effect boundaries!
+        long inFlightGrantSeq = 0L;
+        int enteredCalls = 0;
+        boolean virtualPlaying = false;
+        boolean systemPendingPlay = false;
+
         public void step(int a) {
-            switch (a % 9) {
+            switch (a % 11) {
                 case 0 -> {
-                    // Cold-start play() blocked by a late platform owner while STABLE EXCLUSIVE.
-                    boolean setPending = ticket.recordConflictingPlay(
-                            false, true, UsbRoutePhaseStateMachine.Phase.STABLE, generation, Kind.CONTROLLED);
+                    boolean setPending = ticket.recordConflictingPlay(false, true, phase, generation, Kind.CONTROLLED);
                     check(!setPending, "managed non-pending ticket stores deferred play internally");
-                    if (!ticket.blocked() && !ticket.released() && ticket.generation() == generation) {
+                    if (!ticket.blocked() && !ticket.released()
+                            && phase == UsbRoutePhaseStateMachine.Phase.STABLE
+                            && ticket.generation() == generation) {
                         expectedDeferred = true;
                         pausedOrStopped = false;
                     }
@@ -1541,75 +2079,135 @@ public final class ArchitectureInvariantChecks {
                     ticket.onControl("pause");
                     expectedDeferred = false;
                     pausedOrStopped = true;
+                    virtualPlaying = false;
+                    systemPendingPlay = false;
                 }
                 case 2 -> {
                     ticket.onControl("stop");
                     expectedDeferred = false;
                     pausedOrStopped = true;
+                    virtualPlaying = false;
+                    systemPendingPlay = false;
                 }
-                case 3 -> {
-                    ticket.onControl("setVolume");
-                    // Volume changes must NOT cancel a pending deferred play.
-                }
+                case 3 -> ticket.onControl("setVolume");
                 case 4 -> {
-                    if (!ticket.blocked() && !ticket.released()) {
-                        boolean resume = ticket.enter(Kind.CONTROLLED, false, false, generation);
-                        check(resume == (expectedDeferred && ticket.generation() == generation),
-                                "write() resumeDeferredPlay mismatch: expected=" + expectedDeferred + " got=" + resume);
-                        if (pausedOrStopped) check(!resume, "pause/stop must suppress deferred play resume");
+                    // Step A ONLY: enter write() claims grantSeq, does NOT yet run playSession / leave!
+                    if (!ticket.blocked() && !ticket.released() && enteredCalls < 3) {
+                        long claimed = ticket.enter(Kind.CONTROLLED, false, false, generation);
+                        enteredCalls++;
+                        boolean shouldClaim = expectedDeferred && ticket.generation() == generation;
+                        check((claimed > 0L) == shouldClaim,
+                                "write() claim mismatch: expected=" + shouldClaim + " got=" + claimed);
+                        if (pausedOrStopped) check(claimed == 0L, "pause/stop must suppress claim");
+                        if (claimed > 0L) inFlightGrantSeq = claimed;
                         expectedDeferred = false;
-                        ticket.leave();
                     }
                 }
                 case 5 -> {
-                    if (!ticket.blocked() && !ticket.released()) {
-                        boolean resume = ticket.enter(Kind.CONTROLLED, true, false, generation);
-                        check(!resume, "explicit play() call must not double-trigger resumeDeferredPlay");
-                        expectedDeferred = false;
-                        ticket.leave();
+                    // Step B ONLY: delayed writer reaches session lock & verifies grant AFTER arbitrary interleaving!
+                    if (inFlightGrantSeq > 0L) {
+                        long grant = inFlightGrantSeq;
+                        inFlightGrantSeq = 0L;
+                        boolean ok = ticket.confirmDeferredPlay(grant, phase, generation);
+                        if (pausedOrStopped || ticket.blocked() || ticket.released()
+                                || phase != UsbRoutePhaseStateMachine.Phase.STABLE
+                                || ticket.generation() != generation) {
+                            check(!ok, "P1-2: invalidated deferred play grant MUST be rejected at session boundary");
+                        }
+                        if (ok) {
+                            virtualPlaying = true;
+                            systemPendingPlay = true;
+                        }
+                        // A grant can never be consumed twice!
+                        check(!ticket.confirmDeferredPlay(grant, phase, generation), "deferred grant double-consumed");
                     }
                 }
                 case 6 -> {
+                    // Step C: leave one in-flight call
+                    if (enteredCalls > 0) {
+                        if (inFlightGrantSeq > 0L && enteredCalls == 1) {
+                            ticket.abortDeferredPlay(inFlightGrantSeq);
+                            inFlightGrantSeq = 0L;
+                        }
+                        ticket.leave();
+                        enteredCalls--;
+                    }
+                }
+                case 7 -> {
+                    if (!ticket.blocked() && !ticket.released() && enteredCalls < 3) {
+                        long claimed = ticket.enter(Kind.CONTROLLED, true, false, generation);
+                        check(claimed == 0L, "explicit play() call must not double-trigger deferred play");
+                        ticket.leave();
+                        expectedDeferred = false;
+                        pausedOrStopped = false;
+                    }
+                }
+                case 8 -> {
                     ticket.revokeAdmission();
                     expectedDeferred = false;
                 }
-                case 7 -> {
+                case 9 -> {
                     generation++;
+                    phase = (a & 0x20) == 0 ? UsbRoutePhaseStateMachine.Phase.QUIESCING
+                            : UsbRoutePhaseStateMachine.Phase.STABLE;
                     expectedDeferred = false;
                 }
                 default -> {
                     ticket.markReleased();
                     expectedDeferred = false;
+                    virtualPlaying = false;
+                    systemPendingPlay = false;
                 }
             }
         }
         public void verify() {
             if (ticket.blocked() || ticket.released()) {
-                check(!ticket.deferredPlay(), "blocked or released ticket retained deferredPlay");
+                check(!ticket.deferredPlay() && ticket.activeDeferredSeq() == 0L,
+                        "blocked or released ticket retained deferredPlay");
             }
-            check(ticket.inFlight() == 0, "unbalanced ticket in-flight count");
+            if (pausedOrStopped) {
+                check(!virtualPlaying && !systemPendingPlay,
+                        "P1-2: paused/stopped session reopened by stale deferred play");
+            }
+            check(ticket.inFlight() == enteredCalls, "ticket in-flight count diverged");
         }
         public void settle() {
+            while (enteredCalls > 0) {
+                if (inFlightGrantSeq > 0L) {
+                    ticket.abortDeferredPlay(inFlightGrantSeq);
+                    inFlightGrantSeq = 0L;
+                }
+                ticket.leave();
+                enteredCalls--;
+            }
             long g = ++generation;
             var fresh = new UsbRouteTicketStateMachine(g, UsbRoutePhaseStateMachine.Mode.EXCLUSIVE, false, false, true);
             fresh.recordConflictingPlay(false, true, UsbRoutePhaseStateMachine.Phase.STABLE, g, Kind.CONTROLLED);
             check(fresh.deferredPlay(), "conflicting cold-start play must be preserved");
-            boolean resumed = fresh.enter(Kind.CONTROLLED, false, false, g);
+            long grant = fresh.enter(Kind.CONTROLLED, false, false, g);
+            check(grant > 0L && !fresh.deferredPlay(), "first post-release write claims deferred grant");
+            check(fresh.confirmDeferredPlay(grant, UsbRoutePhaseStateMachine.Phase.STABLE, g),
+                    "uninterrupted deferred grant confirms cleanly");
             fresh.leave();
-            check(resumed && !fresh.deferredPlay(), "first post-release write must consume and resume deferred play");
-            boolean secondWrite = fresh.enter(Kind.CONTROLLED, false, false, g);
+            // Interleaved pause between claim and confirm MUST reject confirm!
+            fresh.recordConflictingPlay(false, true, UsbRoutePhaseStateMachine.Phase.STABLE, g, Kind.CONTROLLED);
+            long racedGrant = fresh.enter(Kind.CONTROLLED, false, false, g);
+            fresh.onControl("pause");
+            check(racedGrant > 0L && !fresh.confirmDeferredPlay(racedGrant, UsbRoutePhaseStateMachine.Phase.STABLE, g),
+                    "P1-2 liveness: pause between enter and playSession rejects stale grant");
             fresh.leave();
-            check(!secondWrite, "subsequent write must not re-trigger deferred play");
         }
     }
 
     private static final class RouteTrace implements Trace {
         final UsbRoutePhaseStateMachine route = new UsbRoutePhaseStateMachine();
         int creating, calls, late;
+        boolean trusted;
+        long obsEpoch;
         public void step(int a) {
             long token = route.generation();
             var before = route.actual();
-            switch (a % 11) {
+            switch (a % 14) {
                 case 0 -> { route.beginCreation(); creating++; }
                 case 1 -> { if (creating > 0) { route.finishCreation(); creating--; } }
                 case 2 -> { route.enter(); calls++; }
@@ -1619,6 +2217,20 @@ public final class ArchitectureInvariantChecks {
                 case 6 -> route.fail(token, "error");
                 case 7 -> { route.lateOwner(); late++; }
                 case 8 -> { if (late > 0) { route.releaseLateOwner(); late--; } }
+                case 9 -> {
+                    route.observationLost();
+                    trusted = false;
+                    obsEpoch++;
+                }
+                case 10 -> {
+                    // Confirm quiet baseline with current epoch vs stale epoch
+                    if ((a & 32) != 0 && obsEpoch > 0L) {
+                        route.confirmQuietBaseline(obsEpoch - 1L); // stale epoch MUST NOT restore trusted!
+                    } else {
+                        route.confirmQuietBaseline(obsEpoch);
+                        trusted = true;
+                    }
+                }
                 default -> route.request(UsbRoutePhaseStateMachine.Mode.values()[a % 3]);
             }
             if (creating + calls > 0) check(before == route.actual(), "route changed under in-flight operation");
@@ -1629,20 +2241,31 @@ public final class ArchitectureInvariantChecks {
             route.fail(stale, "stale");
             check(!route.start(stale) && !route.commit(stale) && route.phase() == phase
                     && route.idle() == (creating + calls == 0)
+                    && route.trustedBaseline() == trusted
+                    && route.requireQuiet() == (!trusted || route.desired() == UsbRoutePhaseStateMachine.Mode.SYSTEM_MIXER)
                     && route.awaitingLateRelease() == (late > 0 && phase == UsbRoutePhaseStateMachine.Phase.STABLE),
-                    "route phase or owner drift");
+                    "route phase, baseline, or owner drift");
         }
         public void settle() {
             while (creating-- > 0) route.finishCreation();
             while (calls-- > 0) route.leave();
             while (late-- > 0) route.releaseLateOwner();
+            // Cold-start fresh machine MUST require quiet baseline until confirmed!
+            var cold = new UsbRoutePhaseStateMachine();
+            cold.request(UsbRoutePhaseStateMachine.Mode.EXCLUSIVE);
+            check(!cold.trustedBaseline() && cold.requireQuiet(),
+                    "U3 liveness: cold-start EXCLUSIVE requires quiet baseline");
+            cold.confirmQuietBaseline(cold.observationEpoch());
+            check(cold.trustedBaseline() && !cold.requireQuiet(),
+                    "U3 liveness: quiet baseline clears EXCLUSIVE requireQuiet");
             long token = route.request(UsbRoutePhaseStateMachine.Mode.NATIVE);
             if (route.phase() != UsbRoutePhaseStateMachine.Phase.STABLE)
                 check(route.start(token) && route.commit(token), "native handback blocked");
             route.close();
             route.fail(token, "late");
             check(route.actual() == UsbRoutePhaseStateMachine.Mode.NATIVE
-                    && route.phase() == UsbRoutePhaseStateMachine.Phase.CLOSED, "terminal route reopened");
+                    && route.phase() == UsbRoutePhaseStateMachine.Phase.CLOSED && !route.trustedBaseline(),
+                    "terminal route reopened");
         }
     }
 
@@ -1833,9 +2456,12 @@ public final class ArchitectureInvariantChecks {
                 DacIdentity.of(0x1234, 0x5678, "DAC-B", "Acme", "Model B"),
                 DacIdentity.of(0x1234, 0x5678, null, "Acme", "Model C+")
         };
+        static final int[] SCALES = {15, 25, 30};
         UsbDacVolumeSyncStateMachine sync = new UsbDacVolumeSyncStateMachine();
         Map<String, RememberedVolume> disk = new java.util.LinkedHashMap<>();
+        Map<String, UsbDacVolumeSyncStateMachine.PendingIntent> expectedUnverified = new java.util.LinkedHashMap<>();
         boolean diskFileExists;
+        boolean rememberEnabled = true;
         long nowMs = 1_000L;
 
         VolumeSyncTrace() {
@@ -1846,32 +2472,37 @@ public final class ArchitectureInvariantChecks {
             nowMs += 10L;
             int idx = a % dacs.length;
             DacIdentity dac = dacs[idx];
-            switch ((a / 3) % 8) {
+            int scale = SCALES[(a / 7) % SCALES.length];
+            switch ((a / 3) % 9) {
                 case 0, 1, 2 -> {
-                    // User commit (mute, low, or high), with random write/read/delete faults.
-                    int val = (a / 24) % 3 == 0 ? 0 : (a / 24) % 3 == 1 ? 2 : 12;
+                    int val = (a / 24) % 4 == 0 ? 0 : (a / 24) % 4 == 1 ? 2 : (a / 24) % 4 == 2 ? (scale / 3) : (scale - 2);
                     boolean muted = val == 0;
                     boolean diskUnreadable = (a & 0x40) != 0;
                     boolean writeFails = (a & 0x20) != 0;
                     boolean deleteFails = (a & 0x80) != 0;
-                    CommitPlan plan = sync.stageCommit(dac, CommitSource.EXPLICIT_SLIDER, true, true, val, 15, muted, nowMs);
+                    CommitPlan plan = sync.stageCommit(dac, CommitSource.EXPLICIT_SLIDER, rememberEnabled, true, val, scale, muted, nowMs);
+                    if (!rememberEnabled) {
+                        check(plan.refused() && !plan.needsDiskReload() && plan.snapshotToSave() == null,
+                                "rememberEnabled=false must refuse commit cleanly");
+                        return;
+                    }
                     if (plan.needsDiskReload()) {
                         if (diskUnreadable) {
-                            sync.onSaveFailed(dac, val, 15, muted);
+                            sync.onSaveFailed(dac, val, scale, muted);
+                            expectedUnverified.put(dac.storageKey(), new UsbDacVolumeSyncStateMachine.PendingIntent(val, scale, muted));
                             return;
                         }
                         sync.onDiskLoaded(diskFileExists ? LoadStatus.LOADED : LoadStatus.MISSING, disk);
-                        plan = sync.stageCommit(dac, CommitSource.EXPLICIT_SLIDER, true, true, val, 15, muted, nowMs);
+                        expectedUnverified.clear();
+                        plan = sync.stageCommit(dac, CommitSource.EXPLICIT_SLIDER, true, true, val, scale, muted, nowMs);
                     }
                     check(!plan.refused() && plan.snapshotToSave() != null, "synced valid commit must produce plan");
-                    // Invariant (#3): No tombstoned key may be written back to disk by another DAC's save.
                     for (String tomb : sync.tombstonesSnapshot()) {
                         if (!tomb.equals(dac.storageKey())) {
                             check(!plan.snapshotToSave().containsKey(tomb),
                                     "tombstoned DAC resurrected during another DAC's save");
                         }
                     }
-                    // Invariant (#7): When disk was previously unread and reloaded, existing unrelated disk keys survive.
                     for (String diskKey : disk.keySet()) {
                         if (!diskKey.equals(dac.storageKey()) && !sync.tombstonesSnapshot().contains(diskKey)) {
                             check(plan.snapshotToSave().containsKey(diskKey),
@@ -1884,7 +2515,7 @@ public final class ArchitectureInvariantChecks {
                         sync.onSaveSucceeded(plan.snapshotToSave());
                     } else {
                         int otherDiskEntries = (int) disk.keySet().stream().filter(k -> !k.equals(dac.storageKey())).count();
-                        boolean allowPurge = sync.onSaveFailed(dac, val, 15, muted);
+                        boolean allowPurge = sync.onSaveFailed(dac, val, scale, muted);
                         if (otherDiskEntries > 0) {
                             check(!allowPurge, "Issue #2: write failure for one DAC must never allow purging other DACs");
                         }
@@ -1896,24 +2527,36 @@ public final class ArchitectureInvariantChecks {
                     }
                 }
                 case 3 -> {
-                    // Simulate restart with temporary startup read failure!
                     sync = new UsbDacVolumeSyncStateMachine();
                     sync.onDiskReadFailed();
+                    expectedUnverified.clear();
                     check(!sync.diskSynced(), "startup read failure leaves diskSynced false");
-                    // While unreadable, stageCommit MUST request disk reload rather than blindly overwriting disk.
                     CommitPlan blocked = sync.stageCommit(dac, CommitSource.EXPLICIT_SLIDER, true, true, 5, 15, false, nowMs);
                     check(blocked.needsDiskReload() && blocked.snapshotToSave() == null,
                             "Issue #7: unreadable store must refuse blind overwrite");
                 }
                 case 4 -> {
-                    // Simulate clean restart from persisted disk.
-                    sync = new UsbDacVolumeSyncStateMachine();
-                    sync.onDiskLoaded(diskFileExists ? LoadStatus.LOADED : LoadStatus.MISSING, disk);
+                    // Disk recovers in-process (reconciles pending unverified intents by normalized ratio!)
+                    if (!sync.diskSynced()) {
+                        sync.onDiskLoaded(diskFileExists ? LoadStatus.LOADED : LoadStatus.MISSING, disk);
+                        for (var entry : expectedUnverified.entrySet()) {
+                            RememberedVolume loaded = disk.get(entry.getKey());
+                            var intent = entry.getValue();
+                            if (loaded != null && UsbDacVolumeMemoryStateMachine.isStrictlyLower(
+                                    intent.value(), intent.max(), intent.muted(), loaded)) {
+                                check(sync.tombstonesSnapshot().contains(entry.getKey()),
+                                        "P2-4: louder disk entry MUST be tombstoned after unreadable-store low intent");
+                            }
+                        }
+                        expectedUnverified.clear();
+                    } else {
+                        sync = new UsbDacVolumeSyncStateMachine();
+                        sync.onDiskLoaded(diskFileExists ? LoadStatus.LOADED : LoadStatus.MISSING, disk);
+                    }
                 }
                 case 5 -> {
-                    // Opportunistic tombstone flush once disk is writable.
                     Map<String, RememberedVolume> flush = sync.stageTombstoneFlush();
-                    if (flush != null) {
+                    if (flush != null && (a & 0x10) == 0) {
                         for (String tomb : sync.tombstonesSnapshot()) {
                             check(!flush.containsKey(tomb), "tombstone flush must strip tombstoned key");
                         }
@@ -1923,16 +2566,16 @@ public final class ArchitectureInvariantChecks {
                     }
                 }
                 case 6 -> {
-                    // Clear all succeeds.
                     disk.clear();
                     diskFileExists = false;
+                    expectedUnverified.clear();
                     sync.onClearSucceeded();
                 }
+                case 7 -> rememberEnabled = !rememberEnabled;
                 default -> {
-                    // Resolve initial level: tombstoned keys must never auto-restore > 1.
-                    RestoreDecision d = sync.resolveInitialLevel(dac, 15, true, false, true, false);
-                    if (sync.tombstonesSnapshot().contains(dac.storageKey())) {
-                        check(d.level() == 1 && !d.restoredFromMemory(), "tombstoned DAC must stay unseen 1/15");
+                    RestoreDecision d = sync.resolveInitialLevel(dac, scale, true, false, rememberEnabled, false);
+                    if (!rememberEnabled || sync.tombstonesSnapshot().contains(dac.storageKey())) {
+                        check(d.level() == 1 && !d.restoredFromMemory(), "tombstoned or disabled DAC must stay unseen 1/max");
                     }
                 }
             }
@@ -1948,9 +2591,9 @@ public final class ArchitectureInvariantChecks {
         }
 
         public void settle() {
-            // Once disk is readable and writable, tombstones flush cleanly and disk == memory.
             if (!sync.diskSynced()) {
                 sync.onDiskLoaded(diskFileExists ? LoadStatus.LOADED : LoadStatus.MISSING, disk);
+                expectedUnverified.clear();
             }
             Map<String, RememberedVolume> flush = sync.stageTombstoneFlush();
             if (flush != null) {
@@ -1958,7 +2601,142 @@ public final class ArchitectureInvariantChecks {
                 diskFileExists = true;
                 sync.onSaveSucceeded(flush);
             }
-            check(!sync.hasPendingTombstones() && sync.diskSynced(), "sync failed to converge");
+            check(!sync.hasPendingTombstones() && sync.pendingIntentsSnapshot().isEmpty() && sync.diskSynced(),
+                    "sync failed to converge");
+        }
+    }
+
+    private static final class VolumeEchoTrace implements Trace {
+        final UsbVolumeEchoStateMachine echo = new UsbVolumeEchoStateMachine();
+        long lease = 1L;
+        Object route = "usb-1";
+        int max = 15;
+        int dacValue = 9;
+        int systemBaseline = 8;
+        boolean explicitUserAction;
+
+        public void step(int a) {
+            switch (a % 10) {
+                case 0, 1 -> {
+                    // Plugin automatic restore write (up or down) with delayed readback
+                    int target = (a % 2 == 0) ? 9 : 1;
+                    int before = systemBaseline;
+                    boolean immediate = (a & 0x20) != 0;
+                    int after = immediate ? target : before;
+                    echo.onWriteAttempt(lease, route, 0, max, before, target, true, after, false, true);
+                    dacValue = target;
+                    systemBaseline = after;
+                    explicitUserAction = false;
+                }
+                case 2 -> {
+                    // Delayed echo arriving at target -> MUST be ABSORB_BASELINE_ONLY and clear writeSuppressed
+                    var pending = echo.pendingWrite();
+                    if (pending != null) {
+                        int target = pending.targetLevel();
+                        int prev = systemBaseline;
+                        var dec = echo.observeSameRoute(lease, route, 0, max, prev, target, false);
+                        if (prev != target) {
+                            check(dec.kind() == ObservationKind.ABSORB_BASELINE_ONLY && dec.writeSuppressedCleared(),
+                                    "P1-3: exact delayed echo must be absorbed baseline-only and clear writeSuppressed");
+                            check(!echo.writeSuppressed() && echo.pendingWrite() == null,
+                                    "P1-3: target arrival clears pending write");
+                        }
+                        systemBaseline = target;
+                    }
+                }
+                case 3 -> {
+                    // Partial upward progress toward target -> MUST be absorbed without raising dacValue
+                    var pending = echo.pendingWrite();
+                    if (pending != null && pending.lastObservedLevel() + 1 < pending.targetLevel()) {
+                        int mid = pending.lastObservedLevel() + 1;
+                        var dec = echo.observeSameRoute(lease, route, 0, max, systemBaseline, mid, false);
+                        check(dec.kind() == ObservationKind.ABSORB_BASELINE_ONLY && !dec.writeSuppressedCleared(),
+                                "P1-3: intermediate upward step toward target must be absorbed");
+                        systemBaseline = mid;
+                    }
+                }
+                case 4 -> {
+                    // Real user Volume DOWN before upward echo (moves away from target -> NORMAL!)
+                    if (systemBaseline > 0) {
+                        int next = systemBaseline - 1;
+                        var pending = echo.pendingWrite();
+                        var dec = echo.observeSameRoute(lease, route, 0, max, systemBaseline, next, next == 0);
+                        boolean couldBeDownEcho = pending != null && pending.lastObservedLevel() > pending.targetLevel()
+                                && next == pending.targetLevel() && !(next == 0 && pending.targetLevel() > 0);
+                        check((dec.kind() == ObservationKind.ABSORB_BASELINE_ONLY) == couldBeDownEcho,
+                                "P1-3: real user Volume DOWN classification mismatch");
+                        if (dec.kind() == ObservationKind.NORMAL) {
+                            dacValue = Math.max(0, dacValue - 1);
+                            explicitUserAction = true;
+                        }
+                        systemBaseline = next;
+                    }
+                }
+                case 5 -> {
+                    // Real user Volume UP (exceeds 60% cap ONLY when not absorbed as pending echo!)
+                    if (systemBaseline < max) {
+                        int next = systemBaseline + 1;
+                        var pending = echo.pendingWrite();
+                        var dec = echo.observeSameRoute(lease, route, 0, max, systemBaseline, next, false);
+                        boolean couldBeUpEcho = pending != null && pending.lastObservedLevel() < pending.targetLevel()
+                                && next <= pending.targetLevel();
+                        check((dec.kind() == ObservationKind.ABSORB_BASELINE_ONLY) == couldBeUpEcho,
+                                "P1-3: Volume UP echo vs real step mismatch");
+                        if (dec.kind() == ObservationKind.NORMAL) {
+                            dacValue = Math.min(max, dacValue + 1);
+                            explicitUserAction = true;
+                        }
+                        systemBaseline = next;
+                    }
+                }
+                case 6 -> {
+                    // Duplicate broadcast at unchanged baseline -> NORMAL no-op, pending preserved
+                    var before = echo.pendingWrite();
+                    var dec = echo.observeSameRoute(lease, route, 0, max, systemBaseline, systemBaseline, false);
+                    check(dec.kind() == ObservationKind.NORMAL && java.util.Objects.equals(before, echo.pendingWrite()),
+                            "unchanged duplicate poll must not clear pending write");
+                }
+                case 7 -> {
+                    // Explicit mute while positive write pending -> never absorbed as echo!
+                    var dec = echo.observeSameRoute(lease, route, 0, max, systemBaseline, 0, true);
+                    if (echo.pendingWrite() == null) {
+                        check(dec.kind() == ObservationKind.NORMAL, "mute with positive target must be NORMAL");
+                    }
+                    systemBaseline = 0;
+                    dacValue = 0;
+                }
+                case 8 -> {
+                    // Route swap invalidates pending write
+                    route = "usb-" + ((a % 3) + 1);
+                    echo.clear();
+                }
+                default -> {
+                    // Lease change clears pending write
+                    lease++;
+                    echo.clear();
+                }
+            }
+        }
+
+        public void verify() {
+            if (!explicitUserAction && echo.pendingWrite() != null && echo.pendingWrite().automatic()) {
+                check(dacValue <= echo.pendingWrite().targetLevel(),
+                        "P1-3: automatic sync raised DAC above target without user action");
+            }
+            if (!echo.writeSuppressed()) {
+                check(echo.pendingWrite() == null, "cleared writeSuppressed cannot retain pending write");
+            }
+        }
+
+        public void settle() {
+            echo.clear();
+            echo.onWriteAttempt(lease, route, 0, 15, 8, 9, true, 8, false, true);
+            check(echo.writeSuppressed() && echo.pendingWrite() != null, "delayed 8->9 write tracked");
+            var absorbed = echo.observeSameRoute(lease, route, 0, 15, 8, 9, false);
+            check(absorbed.kind() == ObservationKind.ABSORB_BASELINE_ONLY && absorbed.writeSuppressedCleared()
+                    && !echo.writeSuppressed(), "8->9 delayed echo absorbed and aligned");
+            var realUp = echo.observeSameRoute(lease, route, 0, 15, 9, 10, false);
+            check(realUp.kind() == ObservationKind.NORMAL, "9->10 real user step after echo allowed");
         }
     }
 
@@ -2118,14 +2896,25 @@ public final class ArchitectureInvariantChecks {
         check(legacyCheck.resolveInitialLevel(dacPlain, 15, true, false, true, false).level() == 1,
                 "unseen DAC never inherits volume from DAC+ or legacy id: entry");
 
+        // U1: Incomplete or placeholder serial-less descriptors return null and cannot be stored/loaded
+        check(DacIdentity.of(0x1234, 0x5678, null, null, null) == null
+                        && DacIdentity.of(0x1234, 0x5678, null, "Acme", "") == null
+                        && DacIdentity.of(0x1234, 0x5678, null, "", "DAC Pro") == null
+                        && DacIdentity.of(0x1234, 0x5678, null, "unknown", "DAC Pro") == null
+                        && DacIdentity.of(0x1234, 0x5678, null, "Acme", "null") == null,
+                "U1: incomplete or placeholder serial-less descriptors must return null");
+        check(!UsbDacVolumeMemoryStateMachine.isValidStorageKey("id2:1234:5678::")
+                        && !UsbDacVolumeMemoryStateMachine.isValidStorageKey("id2:1234:5678:Acme:")
+                        && !UsbDacVolumeMemoryStateMachine.isValidStorageKey("id2:1234:5678::DAC")
+                        && !UsbDacVolumeMemoryStateMachine.isValidStorageKey("id2:1234:5678:unknown:DAC"),
+                "U1: ambiguous/incomplete id2 storage keys rejected");
         // Monotonic persistence identity refinement: upgrades null/fallback -> serial, never downgrades
-        DacIdentity emptyProd = DacIdentity.of(0x1234, 0x5678, null, "Acme", "");
         DacIdentity fullProd = DacIdentity.of(0x1234, 0x5678, null, "Acme", "DAC Pro");
         DacIdentity serialSame = DacIdentity.of(0x1234, 0x5678, "SER-9", "Acme", "DAC Pro");
         DacIdentity otherVid = DacIdentity.of(0x9999, 0x5678, "OTHER", "Other", "Other");
         check(DacIdentity.refine(null, serialSame).equals(serialSame), "null refines to recovered serial");
-        check(DacIdentity.refine(emptyProd, fullProd).equals(fullProd), "empty product refines to full product");
-        check(DacIdentity.refine(fullProd, emptyProd).equals(fullProd), "transient missing product never downgrades");
+        check(DacIdentity.refine(null, fullProd).equals(fullProd), "null refines to recovered complete model");
+        check(DacIdentity.refine(fullProd, null).equals(fullProd), "transient missing descriptors never downgrade");
         check(DacIdentity.refine(fullProd, serialSame).equals(serialSame), "fallback id2 refines to verified serial");
         check(DacIdentity.refine(serialSame, fullProd).equals(serialSame), "verified serial never downgrades to fallback");
         check(DacIdentity.refine(serialSame, null).equals(serialSame), "null observation never erases identity");
@@ -2348,6 +3137,173 @@ public final class ArchitectureInvariantChecks {
                             }
                         }
                     }
-                });
+                },
+                UsbDacVolumeMemoryStateMachine.class);
+    }
+
+    private record SignalPathState(InputFacts facts, SignalPathSnapshot snap, boolean outputPending) {}
+
+    private static void testUsbSignalPathPolicyInvariants() {
+        List<Integer> encodings = List.of(
+                UsbSignalPathPolicy.PCM_16BIT, UsbSignalPathPolicy.PCM_24BIT_PACKED,
+                UsbSignalPathPolicy.PCM_32BIT, UsbSignalPathPolicy.PCM_FLOAT);
+        List<Integer> rates = List.of(44100, 48000, 88200, 96000, 176400, 192000);
+        List<String> rateControls = List.of(
+                "active_alt_get_cur_verified", "set_cur_verified",
+                "fixed_descriptor_no_control", "fixed_descriptor_set_cur_unsupported:epipe", "");
+        List<String> names = List.of(
+                "CX31993 DAC", "FiiO KA13 /dev/bus/usb/001/042", "USB DAC Serial=SN998877", "");
+
+        checks += InvariantFuzzRunner.runSequences(
+                "usb-signal-path-policy",
+                0x51A19A1L,
+                2400,
+                12,
+                new InvariantFuzzRunner.ModelSpec<SignalPathState, InputFacts>() {
+                    @Override
+                    public SignalPathState initialState(DeterministicRng rng) {
+                        InputFacts init = InputFacts.nonLive(true, true, false, false, false, false, false, null,
+                                false, false, false, null, false, null, null, 0, false, false);
+                        return new SignalPathState(init, UsbSignalPathPolicy.evaluate(init), false);
+                    }
+
+                    @Override
+                    public InputFacts randomAction(SignalPathState s, DeterministicRng rng) {
+                        int enc = rng.pick(encodings);
+                        int rate = rng.pick(rates);
+                        int uac = rng.nextInt(3); // 0, 1, 2
+                        int targetBits = rng.pick(List.of(16, 24, 32));
+                        int subslot = targetBits == 16 ? rng.pick(List.of(2, 4)) : rng.pick(List.of(3, 4));
+                        boolean hasLive = rng.nextInt(3) != 0;
+                        boolean ready = hasLive && rng.nextInt(5) != 0;
+                        boolean spatial = rng.nextInt(5) == 0;
+                        float sysGain = rng.pick(List.of(0f, 0.25f, 0.7f, 1f, 1f, 1f));
+                        float trkGain = rng.pick(List.of(0.5f, 1f, 1f, 1f));
+                        boolean volPresent = rng.nextInt(6) != 0;
+                        boolean muted = rng.nextInt(7) == 0;
+                        int volVal = muted ? 0 : rng.nextIntRange(0, 15);
+                        boolean perfect = enc != UsbSignalPathPolicy.PCM_FLOAT && sysGain == 1f && trkGain == 1f
+                                && (!volPresent || (!muted && volVal > 0)) && rng.nextInt(5) != 0;
+                        boolean processed = !perfect || rng.nextInt(3) == 0;
+                        String err = rng.nextInt(4) == 0 ? "DAC 候选时钟不支持 " + rate + " Hz SERIAL=X1 /DEV/BUS/USB/002/009" : null;
+                        String closeNotice = rng.nextInt(4) == 0 ? "正在等待关闭 /dev/bus/usb/001/005" : null;
+                        return new InputFacts(
+                                rng.nextInt(12) != 0, rng.nextInt(12) != 0, rng.nextInt(6) != 0, rng.nextInt(8) == 0,
+                                rng.nextInt(14) == 0, rng.nextInt(14) == 0, rng.nextInt(10) == 0, closeNotice,
+                                rng.nextInt(8) != 0, rng.nextBoolean(), rng.nextInt(6) != 0, rng.pick(names),
+                                rng.nextInt(10) == 0, "原生杜比旁路说明", spatial,
+                                err, err != null ? rate : 0, err != null && rng.nextBoolean(), err != null && rng.nextBoolean(),
+                                hasLive, rng.nextInt(8) == 0, ready, rng.nextInt(4) != 0,
+                                rng.nextInt(4) != 0, rng.nextInt(4) != 0, rng.nextInt(7) == 0, rng.nextInt(7) == 0,
+                                rate, 2, enc, rate, targetBits, subslot, uac, rng.pick(rateControls),
+                                perfect, processed, rng.nextBoolean(), volPresent, muted, volVal,
+                                sysGain, trkGain, rng.nextInt(5), rng.pick(List.of(120, 2500)), 120);
+                    }
+
+                    @Override
+                    public SignalPathState step(SignalPathState prev, InputFacts f) {
+                        SignalPathSnapshot a = UsbSignalPathPolicy.evaluate(f);
+                        SignalPathSnapshot b = UsbSignalPathPolicy.evaluate(f);
+                        if (!a.equals(b) || a.hashCode() != b.hashCode()) {
+                            throw new AssertionError("UsbSignalPathPolicy must be deterministic");
+                        }
+                        var pres = UsbSignalPathPolicy.evaluatePresentation(f, !prev.outputPending);
+                        if (!a.equals(pres.signalPath())) {
+                            throw new AssertionError("evaluatePresentation diverged from evaluate");
+                        }
+                        assertTextRedacted(pres.message());
+                        return new SignalPathState(f, a, !prev.outputPending);
+                    }
+
+                    private void assertTextRedacted(String s) {
+                        if (s == null) throw new AssertionError("SignalPath string must not be null");
+                        String lower = s.toLowerCase(java.util.Locale.ROOT);
+                        if (lower.contains("/dev/bus/usb/") || lower.contains("serial=")) {
+                            throw new AssertionError("Leaked USB bus path or serial: " + s);
+                        }
+                    }
+
+                    private void assertNoLeakedSecrets(SignalPathSnapshot sp) {
+                        for (String s : new String[]{
+                                sp.headerBadge(), sp.deviceLine(), sp.inputPcmLine(), sp.dacNegotiationLine(),
+                                sp.processingLine(), sp.volumePathLine(), sp.transportLine(), sp.detailNote()}) {
+                            assertTextRedacted(s);
+                        }
+                    }
+
+                    @Override
+                    public void checkInvariants(SignalPathState st, List<InputFacts> history) {
+                        InputFacts f = st.facts();
+                        SignalPathSnapshot sp = st.snap();
+                        assertNoLeakedSecrets(sp);
+
+                        boolean liveStage = sp.stage() == Stage.PREPARING || sp.stage() == Stage.WAITING_INPUT
+                                || sp.stage() == Stage.PAUSED || sp.stage() == Stage.DRAINING
+                                || sp.stage() == Stage.TRANSFERRING;
+                        if (sp.liveTransfer() != (sp.stage() == Stage.TRANSFERRING)) {
+                            throw new AssertionError("liveTransfer must match TRANSFERRING stage: " + sp);
+                        }
+                        if (!liveStage) {
+                            if (sp.bitExactSegment() || sp.liveTransfer()
+                                    || !UsbSignalPathPolicy.UNCONFIRMED.equals(sp.dacNegotiationLine())
+                                    || !UsbSignalPathPolicy.UNCONFIRMED.equals(sp.processingLine())
+                                    || !UsbSignalPathPolicy.UNCONFIRMED.equals(sp.volumePathLine())
+                                    || !UsbSignalPathPolicy.UNCONFIRMED.equals(sp.transportLine())) {
+                                throw new AssertionError("Non-live stage retained stale stream fields: " + sp);
+                            }
+                        }
+                        if (sp.bitExactSegment()) {
+                            if (!sp.liveTransfer() || f.spatialRendering()
+                                    || f.inputEncoding() == UsbSignalPathPolicy.PCM_FLOAT
+                                    || !f.perfect() || f.processed()
+                                    || f.systemGain() < 1f || f.trackGain() < 1f
+                                    || (f.volumePresent() && (f.volumeMuted() || f.volumeValue() <= 0))) {
+                                throw new AssertionError("False bitExactSegment claim for facts=" + f + " snap=" + sp);
+                            }
+                        }
+                        if (liveStage && f.streamReady() && f.inputEncoding() == UsbSignalPathPolicy.PCM_FLOAT
+                                && !f.spatialRendering()
+                                && (!sp.processingLine().contains("Float → 整数") || !sp.processingLine().contains("非逐比特"))) {
+                            throw new AssertionError("Float PCM must be explicitly labeled non-bit-exact: " + sp);
+                        }
+                        if (liveStage && f.streamReady() && f.uacVersion() == 1
+                                && f.rateControl().startsWith("fixed_descriptor")
+                                && (sp.dacNegotiationLine().contains("GET_CUR") || !sp.dacNegotiationLine().contains("固定描述符档位"))) {
+                            throw new AssertionError("UAC1 fixed descriptor mislabeled: " + sp);
+                        }
+                        SignalPathSnapshot handoff = UsbSignalPathPolicy.withRouteNotice(
+                                sp, "等待旧会话关闭 /dev/bus/usb/001/002 serial=Z", false);
+                        assertNoLeakedSecrets(handoff);
+                        if (handoff.liveTransfer() || handoff.bitExactSegment()
+                                || !UsbSignalPathPolicy.UNCONFIRMED.equals(handoff.dacNegotiationLine())
+                                || !UsbSignalPathPolicy.UNCONFIRMED.equals(handoff.inputPcmLine())) {
+                            throw new AssertionError("Route override retained stale stream claims: " + handoff);
+                        }
+                    }
+
+                    @Override
+                    public void checkLiveness(SignalPathState finalState, List<InputFacts> history) {
+                        InputFacts exactLive = new InputFacts(
+                                true, true, true, false, false, false, false, null,
+                                true, true, true, "CX31993 DAC", false, null, false, null, 0, false, false,
+                                true, false, true, true, true, true, false, false,
+                                96000, 2, UsbSignalPathPolicy.PCM_24BIT_PACKED,
+                                96000, 24, 4, 2, "active_alt_get_cur_verified",
+                                true, false, true, true, false, 10, 1f, 1f, 0, 120, 120);
+                        SignalPathSnapshot live = UsbSignalPathPolicy.evaluate(exactLive);
+                        if (live.stage() != Stage.TRANSFERRING || !live.liveTransfer() || !live.bitExactSegment()) {
+                            throw new AssertionError("Valid exact live stream failed to reach TRANSFERRING/bitExact: " + live);
+                        }
+                        InputFacts detached = InputFacts.nonLive(
+                                true, true, true, false, false, false, false, null,
+                                false, false, false, null, false, null, null, 0, false, false);
+                        SignalPathSnapshot empty = UsbSignalPathPolicy.evaluate(detached);
+                        if (empty.stage() != Stage.NO_DEVICE || empty.liveTransfer()
+                                || !UsbSignalPathPolicy.UNCONFIRMED.equals(empty.dacNegotiationLine())) {
+                            throw new AssertionError("Detached state failed to clear stale path: " + empty);
+                        }
+                    }
+                },
+                UsbSignalPathPolicy.class);
     }
 }

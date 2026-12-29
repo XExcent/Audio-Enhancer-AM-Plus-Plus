@@ -11,10 +11,13 @@
  */
 package com.excent.audioenhancer.host
 
+import java.lang.ref.WeakReference
 import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 import java.nio.ByteBuffer
+import java.util.Collections
+import java.util.WeakHashMap
 
 /** Reflection boundary for Sing. Processing and hook lifetimes remain with the adapter. */
 internal object SingExoHostSupport {
@@ -34,6 +37,18 @@ internal object SingExoHostSupport {
     const val VOCAL_CONTROL_STATE_ENUM = "com.apple.android.music.common.views.VocalAttenuationControl\$d"
     const val LYRICS_FRAGMENT = "com.apple.android.music.player.fragment.PlayerLyricsViewFragment"
     const val HOST_BADGE_ANIM_HELPER = "q8.X2"
+
+    /** Public view IDs used by the lyrics slider; never replace a mask, drawable, or listener. */
+    fun bindVocalGlyph(control: android.view.View, pkg: String,
+                       bind: (android.view.View, android.view.View?, android.widget.ImageView?) -> Unit) {
+        val res = control.resources
+        val onId = res.getIdentifier("vocal_on", "id", pkg)
+        val on = if (onId != 0) control.findViewById<android.view.View>(onId) else null
+        if (on == null || on === control) { bind(control, null, null); return }
+        val offId = res.getIdentifier("vocal_off", "id", pkg)
+        val off = if (offId != 0) control.findViewById<android.view.View>(offId) else null
+        bind(control, on, off as? android.widget.ImageView)
+    }
 
     @JvmStatic
     fun hasHostVocalsProcessor(
@@ -247,4 +262,102 @@ internal object SingExoHostSupport {
 
     fun getField(target: Any, name: String): Any? =
         findField(target.javaClass, name)?.get(target)
+
+    fun readFadeControl(player: Any): Any? = runCatching { getField(player, "fadeControl") }.getOrNull()
+
+    fun collectPlayerAudioSinks(player: Any): List<Any> {
+        val sinks = ArrayList<Any>(2)
+        fun collectFromRenderer(renderer: Any) {
+            val sink = runCatching { getField(renderer, "audioSink") }.getOrNull()
+            if (sink != null && sinks.none { it === sink }) sinks.add(sink)
+        }
+        var c: Class<*>? = player.javaClass
+        while (c != null && c != Any::class.java) {
+            for (f in c.declaredFields) {
+                if (Modifier.isStatic(f.modifiers)) continue
+                val ft = f.type
+                if (ft.isArray && ft.componentType?.isPrimitive != true) {
+                    val arr = runCatching { f.isAccessible = true; f.get(player) as? Array<*> }.getOrNull() ?: continue
+                    for (elem in arr) {
+                        if (elem != null && elem.javaClass.name.contains("SVAudioRenderer")) collectFromRenderer(elem)
+                    }
+                } else if (ft.name.contains("SVAudioRenderer")) {
+                    val elem = runCatching { f.isAccessible = true; f.get(player) }.getOrNull()
+                    if (elem != null) collectFromRenderer(elem)
+                }
+            }
+            c = c.superclass
+        }
+        return sinks
+    }
+
+    fun findPlayerOnController(controller: Any, exoClass: Class<*>): Any? {
+        var c: Class<*>? = controller.javaClass
+        while (c != null && c != Any::class.java) {
+            for (f in c.declaredFields) {
+                if (Modifier.isStatic(f.modifiers)) continue
+                val value = runCatching { f.isAccessible = true; f.get(controller) }.getOrNull() ?: continue
+                if (exoClass.isInstance(value)) return value
+            }
+            c = c.superclass
+        }
+        return null
+    }
+
+    /**
+     * Associates active Sing playback sinks &amp; players with their exact {@code fadeControl}
+     * instance so priority suppression never blocks unrelated host players. Fails closed when
+     * ownership cannot be proven.
+     */
+    class SingFadeOwnerTracker {
+        private val observedPlayers = Collections.synchronizedMap(WeakHashMap<Any, Boolean>())
+        @Volatile private var activeSingPlayer: WeakReference<Any>? = null
+        @Volatile private var exoPlayerClass: Class<*>? = null
+
+        fun setExoPlayerClass(cls: Class<*>?) { exoPlayerClass = cls }
+
+        fun observePlayer(player: Any?) {
+            if (player != null) observedPlayers[player] = java.lang.Boolean.TRUE
+        }
+
+        fun markSingPlayer(player: Any?) {
+            if (player == null) return
+            observedPlayers[player] = java.lang.Boolean.TRUE
+            activeSingPlayer = WeakReference(player)
+        }
+
+        fun clear() {
+            observedPlayers.clear()
+            activeSingPlayer = null
+            exoPlayerClass = null
+        }
+
+        fun isOwnedByActiveSing(fadeControl: Any, activeSink: Any?, controller: Any?): Boolean {
+            val players = ArrayList<Any>()
+            synchronized(observedPlayers) { players.addAll(observedPlayers.keys) }
+            val controllerPlayer = controller?.let { ctrl ->
+                exoPlayerClass?.let { findPlayerOnController(ctrl, it) }
+            }
+            if (controllerPlayer != null && players.none { it === controllerPlayer }) {
+                players.add(controllerPlayer)
+            }
+            if (activeSink != null) {
+                var sinkOwner: Any? = null
+                for (p in players) {
+                    val sinks = collectPlayerAudioSinks(p)
+                    if (sinks.any { it === activeSink }) {
+                        sinkOwner = p
+                        break
+                    }
+                }
+                if (sinkOwner != null) return readFadeControl(sinkOwner) === fadeControl
+            }
+            val preferred = activeSingPlayer?.get() ?: controllerPlayer ?: return false
+            if (activeSink != null) {
+                val sinks = collectPlayerAudioSinks(preferred)
+                if (sinks.isNotEmpty() && sinks.none { it === activeSink }) return false
+            }
+            return readFadeControl(preferred) === fadeControl
+        }
+    }
 }

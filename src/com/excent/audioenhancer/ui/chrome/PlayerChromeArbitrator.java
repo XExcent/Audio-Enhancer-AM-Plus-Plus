@@ -2,7 +2,7 @@ package com.excent.audioenhancer.ui.chrome;
 
 /**
  * Single pure arbitrator for the shared Apple Music player quality / karaoke badge slot and Sing
- * sound-wave motion indicator.
+ * lyrics-slider motion indicator.
  *
  * <p>Evaluates a total deterministic priority order across competing badge owners:
  * {@code SING_AVOIDANCE (GLOW / DIM) > EXTERNAL_SPATIAL_ATMOS > EXTENDED_BADGE > NATIVE_UNMODIFIED}.
@@ -102,7 +102,7 @@ public final class PlayerChromeArbitrator {
     }
 
     /**
-     * Pure state machine governing whether the low-brightness Sing sound-wave bars animate.
+     * Pure state machine governing whether the Sing slider emblem animates.
      * Animates only within [0, 320] ms of confirmed forward separated-frame progress while system
      * animations are enabled.
      */
@@ -111,6 +111,8 @@ public final class PlayerChromeArbitrator {
 
         private long observedFrames = -1L;
         private long lastAdvanceMs = -1L;
+
+        public void clear() { observedFrames = lastAdvanceMs = -1L; }
 
         public boolean step(long separatedFrames, long nowMs, boolean systemAnimationsEnabled) {
             if (separatedFrames != observedFrames) {

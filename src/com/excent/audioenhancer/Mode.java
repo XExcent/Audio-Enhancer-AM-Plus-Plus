@@ -15,7 +15,7 @@ public enum Mode {
         this.quality = quality;
     }
 
-    boolean matches(boolean aac, boolean alac, boolean joc, int rate, int bitrate) {
+    public boolean matches(boolean aac, boolean alac, boolean joc, int rate, int bitrate) {
         switch (this) {
             case EFFICIENT: return aac && bitrate > 0 && bitrate < 256000;
             case HIGH: return aac && bitrate >= 256000;

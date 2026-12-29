@@ -4,6 +4,7 @@ import com.excent.audioenhancer.host.AudioTrackHostTargets;
 import com.excent.audioenhancer.host.UsbExoHostHooks;
 import com.excent.audioenhancer.usb.model.UsbPcmTrackGuardStateMachine;
 import com.excent.audioenhancer.usb.model.UsbPcmTrackGuardStateMachine.Write;
+import com.excent.audioenhancer.usb.model.UsbSignalPathPolicy;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioDeviceInfo;
@@ -27,6 +28,7 @@ import android.os.Build;
 import java.util.Collections;
 import java.util.Map;
 import java.util.WeakHashMap;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 /**
@@ -124,12 +126,8 @@ final class UsbExclusiveOutput implements UsbOutput {
             int bytes = Math.min(prefill.remaining(), requested);
             bytes -= bytes % frameBytes;
             int limit = src.limit();
-            try {
-                src.limit(src.position() + bytes);
-                prefill.put(src);
-            } finally {
-                src.limit(limit);
-            }
+            try { src.limit(src.position() + bytes); prefill.put(src); }
+            finally { src.limit(limit); }
             return bytes;
         }
 
@@ -591,8 +589,7 @@ final class UsbExclusiveOutput implements UsbOutput {
     }
 
     static String fidelityLabel(boolean spatial, boolean perfect) {
-        if (spatial) return " · SpatialEnhancer 空间渲染 PCM（非原始音轨逐比特）";
-        return perfect ? " · USB 段逐比特" : " · USB 段非逐比特";
+        return UsbSignalPathPolicy.fidelityLabel(spatial, perfect);
     }
 
     UsbExclusiveOutput(PluginContext runtime, UsbExclusiveConfig.Store configStore) {
@@ -673,9 +670,8 @@ final class UsbExclusiveOutput implements UsbOutput {
                     if (cleanup != error) error.addSuppressed(cleanup);
                 }
                 try {
-                    observers.publish(new UsbOutput.Status(true,
-                            "USB 独占监听未能启用，详情见插件日志",
-                            null, devices.outputPending()));
+                    observers.publish(new UsbOutput.Status(true, "USB 独占监听未能启用，详情见插件日志",
+                            null, devices.outputPending(), UsbSignalPathPolicy.hookFailedSnapshot()));
                 } catch (RuntimeException | LinkageError reporting) {
                     if (reporting != error) error.addSuppressed(reporting);
                 }
@@ -713,11 +709,17 @@ final class UsbExclusiveOutput implements UsbOutput {
         return sessions.containsKey(track) || systemTracks.containsKey(track);
     }
 
-    void resumeDeferredPlay(AudioTrack track) {
+    void resumeDeferredPlay(AudioTrack track, BooleanSupplier authorize) {
         VirtualSession s = activeSession(track);
-        if (s != null) { playSession(s); refresh(); return; }
+        if (s != null) {
+            if (playSession(s, authorize)) refresh();
+            return;
+        }
         SystemTrack state = systemTracks.get(track);
-        if (state != null) state.pendingPlay = true;
+        if (state != null) synchronized (state) {
+            if (!state.guard.released() && !state.guard.admissionDenied()
+                    && (authorize == null || authorize.getAsBoolean())) state.pendingPlay = true;
+        }
     }
 
     // Commands on a track born behind the central write gate. No samples,
@@ -1154,10 +1156,7 @@ final class UsbExclusiveOutput implements UsbOutput {
                     VirtualSession s = activeSession(chain.getThisObject());
                     if (s == null) {
                         SystemTrack state = systemTracks.get(chain.getThisObject());
-                        if (state != null) {
-                            state.pendingPlay = false;
-                            state.resetWait();
-                        }
+                        if (state != null) synchronized (state) { state.pendingPlay = false; state.resetWait(); }
                         return chain.proceed();
                     }
                     pauseSession(s);
@@ -1179,13 +1178,8 @@ final class UsbExclusiveOutput implements UsbOutput {
                     VirtualSession s = activeSession(chain.getThisObject());
                     if (s == null) {
                         SystemTrack state = systemTracks.get(chain.getThisObject());
-                        if (state != null) {
-                            state.pendingPlay = false;
-                            synchronized (state) { state.guard.stop(); }
-                        }
-                        // stop() may drain queued AudioTrack audio. It never
-                        // certifies a discarded queue; retain guard on success
-                        // or exception until explicit flush/release.
+                        if (state != null) synchronized (state) { state.pendingPlay = false; state.guard.stop(); }
+                        // stop() may drain queued AudioTrack audio; retain guard until flush/release.
                         return chain.proceed();
                     }
                     endTrack(chain.getThisObject(), s, false);
@@ -1197,7 +1191,7 @@ final class UsbExclusiveOutput implements UsbOutput {
                 prio, false, chain -> {
                     Object recv = chain.getThisObject();
                     SystemTrack state = systemTracks.get(recv);
-                    if (state != null) synchronized (state) { state.guard.beginRelease(); }
+                    if (state != null) synchronized (state) { state.pendingPlay = false; state.guard.beginRelease(); }
                     VirtualSession s = recv instanceof AudioTrack ? sessions.get(recv) : null;
                     if (s != null) releaseSession(s, true);
                     Object result = chain.proceed(); // no certificate on exception
@@ -1404,14 +1398,16 @@ final class UsbExclusiveOutput implements UsbOutput {
         return s;
     }
 
-    void playSession(VirtualSession s) {
+    void playSession(VirtualSession s) { playSession(s, null); }
+
+    private boolean playSession(VirtualSession s, BooleanSupplier authorize) {
         synchronized (s) {
-            if (s.retired || s.fallbackToAndroid) return;
-            // A busy reservation consumes nothing. The next write retries after the
-            // other AudioTrack's asynchronous pause reaches the controller.
+            if (s.retired || s.fallbackToAndroid || (authorize != null && !authorize.getAsBoolean())) return false;
+            // A busy reservation consumes nothing; the next write retries after async pause.
             s.playState = AudioTrack.PLAYSTATE_PLAYING;
             UsbAudioDeviceController.ActiveStream stream = ensureStreamOpen(s);
             if (stream != null && !stream.playing) devices.play(stream);
+            return true;
         }
     }
 
@@ -1504,85 +1500,55 @@ final class UsbExclusiveOutput implements UsbOutput {
         if (flags.closed) return;
         if (draining && !devices.outputPending()) finishDrainIfIdle();
         if (flags.closed) return;
-        if (!devices.isUsbHostAvailable()) {
-            observers.publish(new UsbOutput.Status(false, "系统不支持 USB Host 模式"));
-            return;
-        }
+        boolean hostAvailable = devices.isUsbHostAvailable();
         String closeNotice = devices.closeWaitStatus();
-        if (devices.routeQuarantined()) {
-            observers.publish(new UsbOutput.Status(false, closeNotice == null
-                    ? "USB 关闭未确认，已隔离输出；请彻底退出并重新启动 Apple Music" : closeNotice, null, true));
-            return;
-        }
-        UsbAudioDeviceController.DeviceSnapshot snap = devices.snapshot();
-        UsbAudioDeviceController.ActiveStream stream = snap.stream;
-        boolean tail = snap.tail;
-        if ((enabled || draining) && !flags.hookFailed && stream != null && !stream.released.get() && !stream.failed
-                && (tail || !stream.retiring) && !stream.detached && snap.authorized && NeriSession.USB.ensureLoaded()) {
-            UsbVolume.View volume = stream.volume;
-            String volNote = volume == null ? "" : volume.muted || volume.value == 0
-                    ? " · 静音" : !stream.hardwareVolumeActive ? " · 软件音量"
-                    : stream.systemGain < 1f ? " · 硬件音量 + 软件衰减" : " · 硬件音量";
-            String underrunNote = stream.underruns() > 0 ? " · 欠载 " + stream.underruns() : "";
-            boolean active = stream.ready && stream.started && stream.transferred && stream.playing;
-            String prefix = tail ? "正在播放曲尾 · " : stream.paused ? "独占已暂停 · "
-                    : stream.health.waitingForInput() ? "等待播放器提供音频 · "
-                    : active ? "独占直出中 · " : "正在准备 USB 独占 · ";
-            String path = !active ? "" : " · 已绕过 Android SRC"
-                    + fidelityLabel(flags.spatialRendering, stream.perfect && !stream.processed);
-            String format = stream.ready ? " (UAC " + stream.uacVersion + ".0) · "
-                    + stream.sampleRate + " Hz / " + stream.targetBits + "-bit" : "";
-            if (draining) prefix = "当前音轨停止后退出独占 · " + prefix;
-            observers.publish(new UsbOutput.Status(true, prefix + stream.deviceName + format + path
-                    + volNote + underrunNote + (stream.queueTargetMs > stream.durationMs
-                    ? " · 后台缓冲 " + stream.queueTargetMs + " ms" : ""), volume, true));
-            return;
-        }
+        boolean quarantined = devices.routeQuarantined();
+        UsbAudioDeviceController.DeviceSnapshot snap = hostAvailable && !quarantined ? devices.snapshot() : null;
+        UsbAudioDeviceController.ActiveStream stream = snap == null ? null : snap.stream;
+        boolean tail = snap != null && snap.tail;
+        boolean nativeLoaded = hostAvailable && !quarantined && NeriSession.USB.ensureLoaded();
+        boolean liveStream = snap != null && (enabled || draining) && !flags.hookFailed && stream != null
+                && !stream.released.get() && !stream.failed && (tail || !stream.retiring)
+                && !stream.detached && snap.authorized && nativeLoaded;
+        String dolbyNote = "原生杜比仅在可确认 DAC 关联时由 Android 输出；无法确认时请关闭独占并重新播放普通轨"
+                + (Build.VERSION.SDK_INT < 28 ? "（系统版本无法确认音频端口）"
+                    : Build.VERSION.SDK_INT < 36 ? "（系统只能检查当前路由，无法确认镜像输出）" : "");
+        UsbAudioDeviceController.OpenError err = snap == null ? null : devices.openError(snap);
+        UsbSignalPathPolicy.InputFacts facts = buildSignalFacts(
+                hostAvailable, nativeLoaded, quarantined, closeNotice, snap, stream, tail, liveStream, dolbyNote, err);
+        UsbSignalPathPolicy.StatusPresentation p =
+                UsbSignalPathPolicy.evaluatePresentation(facts, devices.outputPending());
+        observers.publish(new UsbOutput.Status(
+                p.supported(), p.message(), liveStream ? stream.volume : null, p.active(), p.signalPath()));
+    }
 
-        if (devices.closeInProgress()) {
-            observers.publish(new UsbOutput.Status(true, closeNotice == null
-                    ? "等待旧 USB 会话确认关闭，音频交接暂未完成" : closeNotice, null, true));
-            return;
+    private UsbSignalPathPolicy.InputFacts buildSignalFacts(
+            boolean hostAvailable, boolean nativeLoaded, boolean quarantined, String closeNotice,
+            UsbAudioDeviceController.DeviceSnapshot snap, UsbAudioDeviceController.ActiveStream stream,
+            boolean tail, boolean liveStream, String dolbyNote, UsbAudioDeviceController.OpenError err) {
+        if (liveStream) {
+            UsbVolume.View vol = stream.volume;
+            boolean ready = stream.ready;
+            UsbAudioDeviceController.NegotiatedFormat neg = ready ? stream.negotiated.get() : null;
+            int subslot = neg != null ? neg.subslot() : (stream.channels > 0 && stream.outputFrameBytes > 0 ? stream.outputFrameBytes / stream.channels : 0);
+            return new UsbSignalPathPolicy.InputFacts(true, true, enabled, draining, false, false, false, null,
+                    true, true, true, stream.deviceName, false, null, flags.spatialRendering,
+                    null, 0, false, false, true, tail, ready, stream.started, stream.transferred,
+                    stream.playing, stream.paused, stream.health.waitingForInput(), stream.sampleRate, stream.channels,
+                    stream.sourceEncoding, neg != null ? neg.rate() : (ready ? stream.sampleRate : 0),
+                    neg != null ? neg.bits() : stream.targetBits, subslot, neg != null ? neg.uac() : stream.uacVersion,
+                    neg != null ? neg.rateControl() : "", stream.perfect, stream.processed, stream.hardwareVolumeActive,
+                    vol != null, vol != null && vol.muted, vol != null ? vol.value : 0, stream.systemGain,
+                    stream.currentTrackGain(), stream.underruns(), stream.queueTargetMs, stream.durationMs);
         }
-        if (!snap.hasDevice) {
-            observers.publish(new UsbOutput.Status(false, devices.hasTargetOrLease()
-                    ? "USB 设备身份或授权不明确；请检查权限并仅连接目标 DAC"
-                    : "未检测到 USB 音频设备，请插入小尾巴或 DAC"));
-            return;
-        }
-        if (!enabled) {
-            observers.publish(new UsbOutput.Status(true,
-                    "已检测到 " + snap.productName + "，开启 USB 独占直出后可绕过 Android SRC"));
-            return;
-        }
-        if (flags.hookFailed) {
-            observers.publish(new UsbOutput.Status(true, "USB 独占监听未能启用，详情见插件日志",
-                    null, devices.outputPending()));
-            return;
-        }
-        if (!NeriSession.USB.ensureLoaded()) {
-            observers.publish(new UsbOutput.Status(false, "原生 USB 驱动库加载失败"));
-            return;
-        }
-        if (!snap.authorized) {
-            observers.publish(new UsbOutput.Status(true,
-                    "已检测到 " + snap.productName + "（未授权），播放时或点击下方设备项申请 USB 权限"));
-            return;
-        }
-
-        if (flags.bypassUsbForNativeDolby) {
-            observers.publish(new UsbOutput.Status(true, "原生杜比仅在可确认 DAC 关联时由 Android 输出；无法确认时请关闭独占并重新播放普通轨"
-                    + (Build.VERSION.SDK_INT < 28 ? "（系统版本无法确认音频端口）"
-                        : Build.VERSION.SDK_INT < 36 ? "（系统只能检查当前路由，无法确认镜像输出）" : ""), null, true));
-            return;
-        }
-        String failure = devices.lastOpenError(snap);
-        if (failure != null) {
-            observers.publish(new UsbOutput.Status(true, failure));
-            return;
-        }
-        observers.publish(new UsbOutput.Status(true,
-                "已就绪 · " + snap.productName + "，下次播放或切歌时进入 USB 独占直出", null, true));
+        return UsbSignalPathPolicy.InputFacts.nonLive(
+                hostAvailable, nativeLoaded, enabled, draining, flags.hookFailed, quarantined,
+                devices.closeInProgress(), closeNotice,
+                snap != null && snap.hasDevice, devices.hasTargetOrLease(),
+                snap != null && snap.authorized, snap != null ? snap.productName : null,
+                flags.bypassUsbForNativeDolby, dolbyNote,
+                err != null ? err.message() : null, err != null ? err.sampleRate() : 0,
+                err != null && err.waitingSystemUsb(), err != null && err.negotiationFailure());
     }
 
     @Override public void close() {

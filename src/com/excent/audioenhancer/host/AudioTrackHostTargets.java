@@ -2,6 +2,7 @@ package com.excent.audioenhancer.host;
 
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
+import android.media.AudioPlaybackConfiguration;
 import android.media.AudioTimestamp;
 import android.media.AudioTrack;
 import java.lang.reflect.Constructor;
@@ -84,6 +85,41 @@ public final class AudioTrackHostTargets {
 
     public static Constructor<AudioTrack> attributesConstructor() throws NoSuchMethodException {
         return constructor(AudioAttributes.class, AudioFormat.class, int.class, int.class, int.class);
+    }
+
+    public static int classifyPlaybackConfigs(List<AudioPlaybackConfiguration> configs) {
+        if (configs == null) return -1;
+        for (AudioPlaybackConfiguration config : configs) {
+            if (config == null || config.getAudioAttributes() == null) return -1;
+            int usage = config.getAudioAttributes().getUsage();
+            if (usage == AudioAttributes.USAGE_MEDIA || usage == AudioAttributes.USAGE_UNKNOWN) return 1;
+        }
+        return 0;
+    }
+
+    public static boolean isInitialized(AudioTrack track) {
+        if (track == null) return false;
+        try {
+            int state = track.getState();
+            return state == AudioTrack.STATE_INITIALIZED || state == AudioTrack.STATE_NO_STATIC_DATA;
+        } catch (RuntimeException | LinkageError unavailable) { return false; }
+    }
+
+    public static boolean isMedia(AudioTrack track) {
+        if (track == null) return false;
+        try { return track.getAudioAttributes().getUsage() == AudioAttributes.USAGE_MEDIA; }
+        catch (RuntimeException | LinkageError error) { return true; }
+    }
+
+    public static boolean alreadyStarted(AudioTrack track) {
+        try { return track.getPlayState() != AudioTrack.PLAYSTATE_STOPPED; }
+        catch (RuntimeException | LinkageError unavailable) { return true; }
+    }
+
+    public static boolean isReleased(AudioTrack track) {
+        if (track == null) return false;
+        try { return track.getState() == AudioTrack.STATE_UNINITIALIZED; }
+        catch (RuntimeException | LinkageError unavailable) { return false; }
     }
 
     public static ExclusiveMethodTargets resolveExclusiveMethodTargets() throws NoSuchMethodException {

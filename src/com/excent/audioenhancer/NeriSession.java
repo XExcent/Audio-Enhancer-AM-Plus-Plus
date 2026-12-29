@@ -125,14 +125,17 @@ class NeriSession {
     boolean playerGain(float gain) {
         writer.lock();
         try {
-            boolean wasProcessed = processed;
+            boolean wasProcessed = processed, wasPerfect = perfect, wasTrackAtten = trackGain < 1f;
             trackGain = clampGain(gain);
             if (ready && handle != 0 && !retiring && !failed && !released.get()) applyLocked();
-            return failed || wasProcessed != processed;
+            return failed || wasProcessed != processed || wasPerfect != perfect
+                    || (systemGain >= 1f && wasTrackAtten != (trackGain < 1f));
         } finally {
             writer.unlock();
         }
     }
+
+    float currentTrackGain() { return trackGain; }
 
     boolean suspendWrites() {
         gate.close();

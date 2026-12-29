@@ -1,5 +1,37 @@
 # 更新日志
 
+## 1.7.2 · 2026-12-29
+
+### USB 独占安全与「当前输出链路」信息面板
+
+- **可折叠「当前输出链路」诊断面板**：新增纯 JVM 电平触发策略 `UsbSignalPathPolicy` 与可折叠 Compose 卡片 `UsbSignalPathCard`（默认折叠，复用既有 ~350 ms 健康采样与观察者合并机制，取代设置页中重复的状态长文案）。按「USB 设备 / 输入 PCM / DAC 协商 / 数字处理 / 音量路径 / 传输状态」分层展示，明确区分同格式整数直通、无损容器扩宽、Float 转整数、数字衰减与空间渲染，区分 UAC 2 `GET_CUR` 实测回读与 UAC 1 固定描述符档位，区分格式协商拒绝与运行期停止，非活动或交接状态下清除旧音轨与旧 DAC 信息，并脱敏序列号与 USB 总线路径。
+- **音量安全与身份修复**：
+  - 修正 DAC 身份细化（如序列号延迟可读）后读回旧音量记录的问题，动态同步持久化身份与按设备存储索引；
+  - 新增 `UsbVolumeEchoStateMachine`，屏蔽延迟系统广播导致的自动恢复突破 60% 上限并污染记忆；
+  - 完善存储故障期间降音的挂起意图记录（`UsbDacVolumeSyncStateMachine`）及 `UsbDacVolumeStore` 三态严格读取（仅 `NoSuchFileException` 视为无文件，空文件/未知版本/目录异常绝不覆盖既有记录）；
+  - 拒绝缺少有效厂商名/产品名或占位描述符的无序列号 DAC 碰撞复用音量记录。
+- **路由与延迟播放竞态修复**：为延迟播放恢复增加单调控制代次（`controlSeq`）与会话锁复核，防止已完成暂停后旧写入线程重新打开 DAC；`UsbRoutePhaseStateMachine` 改用正向可信基线证明（`trustedBaseline`），避免冷启动建立基线后无关应用的 `USAGE_MEDIA` 阻塞独占切换。
+
+### Sing 人声分离与交互界面
+
+- **歌词滑块星芒装饰与静态低亮徽标**：合入 Sing UI 更新——音质标识槽低亮态简化为静态居中文字（移除槽位轮询动画），改在歌词页激活滑块图标 `ViewOverlay` 上叠加局部三点星芒装饰（`SingSliderMotion` / `SingSliderGlints`），仅在分离输出推进 320 ms 内绘制，支持关闭系统动画、失焦、隐藏、`View.GONE` 及离窗时立即清理。
+- **过渡归属与多控制器隔离**：新增纯状态机 `SingFadeGateStateMachine` 与宿主归属追踪器 `SingFadeOwnerTracker`，只拦截当前活跃 Sing 播放器的全新过渡计划（不误拦无关播放器），并按弱引用集合追踪多控制器重叠过渡，避免一条过渡结束提前解锁麦克风。
+- **MDX 多轮推理进度看门狗与退场连续性**：`SingProcessorFallbackStateMachine.Deadline` 按推理代次记录每轮进度（兼顾 2×/4× 多轮推理与单轮 4 秒快速止损及总上限）；关麦淡出期间延迟杜比恢复重载至退场排空结束；修复 `stopForUser()` 在已进入 `bypass` 时提前停用引擎导致丢弃剩余未播缓冲的问题，并收紧歌词滑块轻触手势判定。
+
+### 音质选轨与架构门禁
+
+- **选轨竞态、双轨交接与迟到元数据修复**：
+  - 新增 `SelectionPeriodCache` 与 `HostReloadWatchdogStateMachine`，修复单曲循环预加载抢占手动切轨确认，以及旧切轨请求取消新请求 15 秒超时保护的问题；
+  - 补齐 `PluginPolicyReducer` 电平触发 USB 空间音频预加载重选，以及“开麦前预加载杜比下一首 → 开麦后切入自动切回立体声”的对称过期判定与离线曲目/失败回退 stale 清理；
+  - 修复 `commitTargetedFormat` 在 `subscriptionStoreId` 尚未就绪或非数字时因 `parseLong` 异常跳过 `onSelectionCompleted` 的问题。
+- **架构门禁与基线收紧**：`InvariantFuzzRunner` 接入运行时覆盖账本，门禁核验每个纯状态机/策略/仲裁器均实际执行 `>= 2,000` 序列随机模糊测试；`pre-commit` 与 `arch_checks.py` 支持编译字节码校验；11 个遗留文件行数及 2 个类可变字段严格向下收紧，`AudioRouteAuthority` 反射清零。
+
+### 安装与验证
+
+下载 `AudioEnhancer-1.7.2.zip`，在 AM++ 中覆盖导入并重启 Apple Music。首次连接或切换 DAC 试用时请先断开耳机或调低功放音量。
+
+1,275,535 项本地自动化检查通过（含 2,010 项源码/字节码/全模型模糊覆盖门禁、1,220,159 项随机状态机不变式、48,931 项 Sing 集成与单调 PCM 退场连续性校验、33 项 Sing UI 模拟宿主视图检查、508 项 USB 输出与信号链路 5 步验收、481 项选轨与双轨/迟到元数据回归、485 项 USB 连接回执检查、352 项路由权威检查，以及 Apple Music 1635 实包合约与双架构 R8 发布包校验）。实体手机与物理 USB DAC 的播放、链路面板实时刷新、歌词滑块视觉表现及音量行为仍待真机验收。
+
 ## 1.7.1 · 2026-12-29
 
 ### USB 独占直出与按设备音量记忆

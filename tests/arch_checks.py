@@ -277,8 +277,11 @@ def check_guardrail_docs(repo: Path, errors: list[str]) -> int:
     if run_py.is_file():
         checks += 1
         run_text = run_py.read_text(encoding="utf-8")
-        if "arch_checks.py" not in run_text or "--classes" not in run_text:
-            errors.append("tests/run.py must invoke tests/arch_checks.py with --classes so bytecode guardrails cannot be skipped.")
+        if "arch_checks.py" not in run_text or "--classes" not in run_text or "--fuzz-report" not in run_text:
+            errors.append(
+                "tests/run.py must invoke tests/arch_checks.py with both --classes and --fuzz-report "
+                "so bytecode guardrails and >=2,000-sequence runtime fuzz coverage cannot be skipped."
+            )
     return checks
 
 
@@ -444,7 +447,16 @@ def check_sources(repo: Path, baseline: dict, src_scan: dict, errors: list[str])
     return checks
 
 
-def check_bytecode(repo: Path, baseline: dict, parsed: dict[str, dict], errors: list[str]) -> int:
+MIN_FUZZ_SEQUENCES = 2000
+
+
+def check_bytecode(
+    repo: Path,
+    baseline: dict,
+    parsed: dict[str, dict],
+    errors: list[str],
+    fuzz_report: dict | None = None,
+) -> int:
     checks = 0
     default_max_fields = int(baseline["default_max_mutable_fields"])
     legacy_fields: dict[str, int] = baseline["legacy_class_max_mutable_fields"]
@@ -528,7 +540,7 @@ def check_bytecode(repo: Path, baseline: dict, parsed: dict[str, dict], errors: 
                     )
             simple_top = top.rsplit("/", 1)[-1]
             if sub and simple_top.endswith(("StateMachine", "Reducer", "Arbitrator")):
-                pure_top_classes_requiring_fuzz.add(simple_top)
+                pure_top_classes_requiring_fuzz.add(top)
 
     # 5. Mandatory InvariantFuzzRunner coverage for new subpackage StateMachines / Reducers / Arbitrators
     fuzz_runner = repo / "tests/InvariantFuzzRunner.java"
@@ -543,13 +555,28 @@ def check_bytecode(repo: Path, baseline: dict, parsed: dict[str, dict], errors: 
             txt = tf.read_text(encoding="utf-8")
             if "InvariantFuzzRunner" in txt:
                 fuzz_suites.append(txt)
-        for req_cls in sorted(pure_top_classes_requiring_fuzz):
+        for req_internal in sorted(pure_top_classes_requiring_fuzz):
+            req_cls = req_internal.rsplit("/", 1)[-1]
             checks += 1
             if not any(req_cls in suite_txt for suite_txt in fuzz_suites):
                 errors.append(
                     f"MISSING INVARIANT FUZZ TEST: Pure state machine '{req_cls}' must be verified by an "
                     f"InvariantFuzzRunner randomized property test suite under tests/."
                 )
+
+    if fuzz_report is not None:
+        executed = fuzz_report.get("executed_sequences", {})
+        if not isinstance(executed, dict):
+            errors.append("INSUFFICIENT INVARIANT FUZZ COVERAGE: malformed fuzz report (missing executed_sequences map).")
+        else:
+            for req_internal in sorted(pure_top_classes_requiring_fuzz):
+                checks += 1
+                count = executed.get(req_internal, 0)
+                if not isinstance(count, int) or count < MIN_FUZZ_SEQUENCES:
+                    errors.append(
+                        f"INSUFFICIENT INVARIANT FUZZ COVERAGE: Pure state machine '{req_internal}' executed "
+                        f"{count} verified InvariantFuzzRunner sequence(s) (minimum required: {MIN_FUZZ_SEQUENCES})."
+                    )
 
     return checks
 
@@ -688,6 +715,60 @@ def compile_workspace_to_temp(repo: Path, sdk: Path, gradle_cache: Path, jdk_bin
     return classes
 
 
+def discover_local_toolchain(
+    sdk_arg: Path | None, gradle_arg: Path | None, jdk_arg: Path | None
+) -> tuple[Path | None, Path | None, Path | None]:
+    """Auto-discover local Android 37 SDK, Gradle files-2.1 cache, and JDK 21 bin for pre-commit bytecode checks."""
+    import os
+    import shutil
+
+    home = Path.home()
+    sdk_candidates: list[Path] = []
+    if sdk_arg is not None:
+        sdk_candidates.append(sdk_arg)
+    for env_key in ("AE_ANDROID_SDK", "ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        if os.environ.get(env_key):
+            sdk_candidates.append(Path(os.environ[env_key]))
+    sdk_candidates.extend([
+        home / ".local/share/audioenhancer-toolchain/sdk",
+        home / "AppData/Local/Android/Sdk",
+        home / "Android/Sdk",
+    ])
+    sdk = next((p for p in sdk_candidates if (p / "platforms/android-37.0/android.jar").is_file()), None)
+
+    cache_candidates: list[Path] = []
+    if gradle_arg is not None:
+        cache_candidates.append(gradle_arg)
+    if os.environ.get("AE_GRADLE_CACHE"):
+        cache_candidates.append(Path(os.environ["AE_GRADLE_CACHE"]))
+    cache_candidates.extend([
+        home / ".local/share/audioenhancer-toolchain/gradle-cache/files-2.1",
+        home / ".gradle/caches/modules-2/files-2.1",
+    ])
+    gradle_cache = next(
+        (p for p in cache_candidates if (p / "org.jetbrains.kotlin/kotlin-compiler-embeddable").is_dir()),
+        None,
+    )
+
+    javac_name = "javac.exe" if os.name == "nt" else "javac"
+    jdk_candidates: list[Path] = []
+    if jdk_arg is not None:
+        jdk_candidates.append(jdk_arg)
+    if os.environ.get("AE_JDK_BIN"):
+        jdk_candidates.append(Path(os.environ["AE_JDK_BIN"]))
+    if os.environ.get("JAVA_HOME"):
+        jdk_candidates.append(Path(os.environ["JAVA_HOME"]) / "bin")
+    rea_jdk = home / ".local/share/rea/jdk-21"
+    if rea_jdk.is_dir():
+        for child in sorted(rea_jdk.iterdir(), reverse=True):
+            jdk_candidates.append(child / "bin")
+    which_javac = shutil.which("javac")
+    if which_javac:
+        jdk_candidates.append(Path(which_javac).parent)
+    jdk_bin = next((p for p in jdk_candidates if (p / javac_name).is_file()), None)
+    return sdk, gradle_cache, jdk_bin
+
+
 def main() -> int:
     import shutil
     import tempfile
@@ -696,14 +777,25 @@ def main() -> int:
     parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--classes", type=Path, default=None, help="Compiled classes directory for bytecode checks")
     parser.add_argument("--compile", action="store_true", help="Compile src/ into a temporary directory for bytecode checks")
+    parser.add_argument(
+        "--compile-if-available",
+        action="store_true",
+        help="Auto-discover local SDK/JDK/Gradle cache and run full JVM bytecode checks when available",
+    )
     parser.add_argument("--sdk", type=Path, default=None, help="Android SDK path (required with --compile)")
     parser.add_argument(
         "--gradle-cache",
         type=Path,
-        default=Path.home() / ".gradle/caches/modules-2/files-2.1",
+        default=None,
         help="Gradle modules-2 files-2.1 cache path",
     )
     parser.add_argument("--jdk-bin", type=Path, default=None, help="JDK 21 bin directory (for --compile)")
+    parser.add_argument(
+        "--fuzz-report",
+        type=Path,
+        default=None,
+        help="Verified runtime JSON fuzz coverage report emitted by InvariantFuzzRunner",
+    )
     parser.add_argument("--generate-baseline", action="store_true", help="Bootstrap initial arch_baseline.json")
     parser.add_argument("--tighten", action="store_true", help="Tighten arch_baseline.json downward after refactoring")
     parser.add_argument("--allow-ratchet-increase", action="store_true", help="Override HEAD monotonicity check")
@@ -715,18 +807,26 @@ def main() -> int:
     temp_compile_ctx = None
     try:
         classes_dir = args.classes.resolve() if args.classes else None
-        if args.compile and classes_dir is None:
-            if args.sdk is None:
-                print("ERROR: --compile requires --sdk", file=sys.stderr)
-                return 1
-            jdk_bin = args.jdk_bin or (Path(shutil.which("javac")).parent if shutil.which("javac") else None)
-            if jdk_bin is None:
-                print("ERROR: Missing javac; pass --jdk-bin", file=sys.stderr)
-                return 1
-            temp_compile_ctx = tempfile.TemporaryDirectory(prefix="ae-arch-compile-")
-            classes_dir = compile_workspace_to_temp(
-                repo, args.sdk.resolve(), args.gradle_cache.resolve(), jdk_bin.resolve(), Path(temp_compile_ctx.name)
-            )
+        if (args.compile or args.compile_if_available) and classes_dir is None:
+            sdk, gradle_cache, jdk_bin = discover_local_toolchain(args.sdk, args.gradle_cache, args.jdk_bin)
+            if sdk is None or gradle_cache is None or jdk_bin is None:
+                if args.compile:
+                    print(
+                        "ERROR: --compile requires Android 37 SDK, Gradle files-2.1 cache, and JDK 21 "
+                        "(pass --sdk, --gradle-cache, --jdk-bin).",
+                        file=sys.stderr,
+                    )
+                    return 1
+                print(
+                    "WARNING: Local Android SDK / JDK 21 / Gradle cache not found; pre-commit ran source-only "
+                    "checks. Run tests/run.py before merge for JVM bytecode & fuzz-coverage verification.",
+                    file=sys.stderr,
+                )
+            else:
+                temp_compile_ctx = tempfile.TemporaryDirectory(prefix="ae-arch-compile-")
+                classes_dir = compile_workspace_to_temp(
+                    repo, sdk.resolve(), gradle_cache.resolve(), jdk_bin.resolve(), Path(temp_compile_ctx.name)
+                )
         parsed = scan_bytecode(classes_dir) if classes_dir else None
     finally:
         if temp_compile_ctx is not None:
@@ -744,6 +844,13 @@ def main() -> int:
         return 1
 
     baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+    fuzz_report = None
+    if args.fuzz_report is not None:
+        if not args.fuzz_report.is_file():
+            print(f"ERROR: Missing fuzz coverage report: {args.fuzz_report}", file=sys.stderr)
+            return 1
+        fuzz_report = json.loads(args.fuzz_report.read_text(encoding="utf-8"))
+
     errors: list[str] = []
     total_checks = 0
     total_checks += check_guardrail_docs(repo, errors)
@@ -751,7 +858,7 @@ def main() -> int:
         total_checks += check_ratchet_monotonicity(repo, baseline, errors)
     total_checks += check_sources(repo, baseline, src_scan, errors)
     if parsed is not None:
-        total_checks += check_bytecode(repo, baseline, parsed, errors)
+        total_checks += check_bytecode(repo, baseline, parsed, errors, fuzz_report=fuzz_report)
 
     if errors:
         print(f"\nARCHITECTURE GATE FAILED ({len(errors)} violation(s)):", file=sys.stderr)
@@ -764,7 +871,13 @@ def main() -> int:
         )
         return 1
 
-    mode_label = "source + JVM bytecode" if parsed is not None else "source-only"
+    mode_label = (
+        "source + JVM bytecode + verified fuzz coverage"
+        if parsed is not None and fuzz_report is not None
+        else "source + JVM bytecode"
+        if parsed is not None
+        else "source-only"
+    )
     print(f"{total_checks} architecture guardrail checks passed ({mode_label}).")
     return 0
 

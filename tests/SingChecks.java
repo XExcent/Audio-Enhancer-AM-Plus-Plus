@@ -1,5 +1,6 @@
 package com.excent.audioenhancer;
 
+import com.excent.audioenhancer.ui.chrome.SingSliderMotion;
 import org.francasio.sing.audio.PcmOutput;
 import org.francasio.sing.audio.VrChunking;
 import org.francasio.sing.audio.backend.MnnInferenceBackend;
@@ -81,7 +82,9 @@ public final class SingChecks {
         testFrameEnvelope();
         testMdxQuality();
         testPerformanceAndTail();
+        testExitFadeMonotonicContinuityAndShortTailNoPull();
         testSingPriority();
+        testSingDeliveryRegressions();
         testLyricsSlider();
         testSliderTouchOwnership();
         testLyricsControls();
@@ -251,10 +254,131 @@ public final class SingChecks {
         } finally { core.release(); }
     }
 
+    private static void testExitFadeMonotonicContinuityAndShortTailNoPull() throws Exception {
+        // 1. Issue #3 borrowed continuity check: monotonically-tagged PCM across exit-fade tail
+        //    and immediate dry continuation (including single 3,765-frame request spanning fade end
+        //    + dry) must deliver every frame exactly once, in exact index order, with zero gaps or replays.
+        var core = new SingAudioProcessor();
+        core.attachBackend(new TestBackend(false));
+        core.setMicFade(true);
+        core.setStemGains(0f, 1f);
+        core.setEnabled(true);
+        var holder = new SingProxyAudioProcessor(core, FakeExoAudioProcessor.class, FakeAudioFormat.class, () -> false);
+        var proxy = (FakeExoAudioProcessor) holder.getProxyInstance();
+        proxy.configure(new FakeAudioFormat(44100, 2, PcmOutput.ENCODING_PCM_16BIT));
+        try {
+            int totalFrames = 44000;
+            short[] expectedL = new short[totalFrames];
+            short[] expectedR = new short[totalFrames];
+            for (int i = 0; i < totalFrames; i++) {
+                expectedL[i] = (short) (2000 + (i % 15000));
+                expectedR[i] = (short) (-2000 - (i % 15000));
+            }
+            java.util.function.BiFunction<Integer, Integer, ByteBuffer> slicePcm = (start, count) -> {
+                ByteBuffer buf = ByteBuffer.allocateDirect(count * 4).order(ByteOrder.LITTLE_ENDIAN);
+                for (int i = 0; i < count; i++) {
+                    buf.putShort(expectedL[start + i]);
+                    buf.putShort(expectedR[start + i]);
+                }
+                buf.flip();
+                return buf;
+            };
+
+            short[] actualL = new short[totalFrames];
+            short[] actualR = new short[totalFrames];
+            int[] outIndex = {0};
+            Runnable drainOnce = () -> {
+                ByteBuffer out = proxy.getOutput().order(ByteOrder.LITTLE_ENDIAN);
+                while (out.hasRemaining()) {
+                    check(outIndex[0] < totalFrames, "Issue #3 continuity: no extra/double-buffered frames emitted");
+                    actualL[outIndex[0]] = out.getShort();
+                    actualR[outIndex[0]] = out.getShort();
+                    outIndex[0]++;
+                }
+            };
+
+            // Feed ExoPlayer-sized 2,048-frame blocks past Vi-NNet's 16,384-frame lookahead until separated output flows.
+            int queued = 0;
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(6);
+            while (outIndex[0] == 0 && queued < 32768 && System.nanoTime() < deadline) {
+                int step = Math.min(2048, 32768 - queued);
+                ByteBuffer chunk = slicePcm.apply(queued, step);
+                queued += step;
+                while (chunk.hasRemaining() && System.nanoTime() < deadline) {
+                    proxy.queueInput(chunk);
+                    drainOnce.run();
+                    if (chunk.hasRemaining()) Thread.sleep(1);
+                }
+                if (outIndex[0] == 0) {
+                    Thread.sleep(2);
+                    drainOnce.run();
+                }
+            }
+            check(outIndex[0] > 0, "Issue #3 continuity: separated output started before mic-off");
+
+            // Request user mic-off exit fade, then submit a 3,765-frame chunk spanning fade-end + dry,
+            // followed by the remaining dry frames and EOS (draining every partial buffer like DefaultAudioSink).
+            long sepBeforeFade = core.getSeparatedFrames();
+            check(core.fadeOutForUser(), "Issue #3 continuity: fadeOutForUser started exit fade");
+            int[] tailChunks = {3765, totalFrames - queued - 3765};
+            for (int len : tailChunks) {
+                if (len <= 0) continue;
+                ByteBuffer chunk = slicePcm.apply(queued, len);
+                queued += len;
+                deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(6);
+                while (chunk.hasRemaining() && System.nanoTime() < deadline) {
+                    proxy.queueInput(chunk);
+                    drainOnce.run();
+                    if (chunk.hasRemaining()) Thread.sleep(1);
+                }
+                check(!chunk.hasRemaining(), "Issue #3 continuity: chunk of " + len + " frames fully consumed");
+            }
+            proxy.queueEndOfStream();
+            deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(6);
+            while (!proxy.isEnded() && System.nanoTime() < deadline) {
+                drainOnce.run();
+                if (!proxy.isEnded()) Thread.sleep(1);
+            }
+            check(proxy.isEnded() && outIndex[0] == totalFrames,
+                    "Issue #3 continuity: exact 1:1 frame count (" + outIndex[0] + "/" + totalFrames + ")");
+            check(core.getSeparatedFrames() > sepBeforeFade,
+                    "Issue #3 continuity: exit-fade frames counted in separatedFrames");
+            // Once exit fade completes, every remaining dry frame MUST match the exact original
+            // monotonic tag at that exact frame index (0 skipped, 0 shifted, 0 replayed).
+            int dryCheckStart = totalFrames - 4000;
+            for (int i = dryCheckStart; i < totalFrames; i++) {
+                check(actualL[i] == expectedL[i] && actualR[i] == expectedR[i],
+                        "Issue #3 continuity: dry continuation mismatch at frame " + i
+                                + " got=(" + actualL[i] + "," + actualR[i] + ") expected=("
+                                + expectedL[i] + "," + expectedR[i] + ")");
+            }
+
+            // 2. Short-tail EOS no-pull contract: AE NEVER skips unheard tail frames when host pauses pulls!
+            proxy.flush();
+            core.setEnabled(false);
+            core.setEnabled(true);
+            int tailFrames = 1053;
+            proxy.queueInput(slicePcm.apply(0, tailFrames));
+            proxy.queueEndOfStream();
+            Thread.sleep(150);
+            check(!proxy.isEnded(), "Issue #3 no-pull contract: short-tail EOS must NOT end before host drains frames");
+            int drainedTail = 0;
+            deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
+            while (!proxy.isEnded() && System.nanoTime() < deadline) {
+                ByteBuffer out = proxy.getOutput().order(ByteOrder.LITTLE_ENDIAN);
+                if (!out.hasRemaining()) { Thread.sleep(1); continue; }
+                drainedTail += out.remaining() / 4;
+            }
+            check(proxy.isEnded() && drainedTail == tailFrames,
+                    "Issue #3 no-pull contract: resuming pulls delivers all " + tailFrames + " tail frames (got " + drainedTail + ")");
+        } finally { core.release(); }
+    }
+
     private static void testSingPriority() throws Exception {
         boolean[] enabled = {false};
         var observer = new SingFadeObserver(Fade.class, active -> {});
-        var control = new Fade();
+        var ownedControl = new Fade();
+        var unrelatedControl = new Fade();
         PluginHook[] hook = {null};
         var target = Fade.class.getDeclaredMethod("canFadeBetweenPeriods", Object.class, Object.class);
         try (var group = new HookGroup()) {
@@ -267,19 +391,173 @@ public final class SingChecks {
                     hook[0] = callback;
                     return () -> hook[0] = null;
                 }
-            }, group, Object.class, () -> enabled[0]);
+            }, group, Object.class, control -> enabled[0] && control == ownedControl);
             for (int i = 0; i < 5; i++) {
                 enabled[0] = i != 0;
-                control.fadePhase = i == 2 ? Phase.FADE_IN : Phase.IDLE;
-                control.transitionDataAvailable = i == 3;
-                control.isComputeTransitionJobExecuted = i == 4;
-                var call = new PluginCall(target, control, new Object[]{new Object(), new Object()}, null, null);
+                ownedControl.fadePhase = i == 2 ? Phase.FADE_IN : Phase.IDLE;
+                ownedControl.transitionDataAvailable = i == 3;
+                ownedControl.isComputeTransitionJobExecuted = i == 4;
+                var call = new PluginCall(target, ownedControl, new Object[]{new Object(), new Object()}, null, null);
                 hook[0].before(call);
                 check(i == 1 ? Boolean.FALSE.equals(call.getResult()) : !call.isOutcomeChanged(),
                     "priority leaves existing fades, jobs, and default preference untouched");
             }
+            // Issue #3-A: unrelated second FadeControl B is NEVER suppressed even when ownedControl A has priority ON!
+            enabled[0] = true;
+            unrelatedControl.fadePhase = Phase.IDLE;
+            unrelatedControl.transitionDataAvailable = false;
+            unrelatedControl.isComputeTransitionJobExecuted = false;
+            var foreignCall = new PluginCall(target, unrelatedControl, new Object[]{new Object(), new Object()}, null, null);
+            hook[0].before(foreignCall);
+            check(!foreignCall.isOutcomeChanged(),
+                    "Issue #3-A: unrelated FadeControl B must remain untouched when Sing owns A");
         }
         check(hook[0] == null, "priority gate unregistered");
+    }
+
+    static final class FakeFadeSVAudioRendererV2 {
+        final Object audioSink;
+        FakeFadeSVAudioRendererV2(Object sink) { this.audioSink = sink; }
+    }
+    static final class FakeExoPlayerWithFade {
+        final Object fadeControl;
+        final Object[] renderers;
+        FakeExoPlayerWithFade(Object fadeControl, Object sink) {
+            this.fadeControl = fadeControl;
+            this.renderers = new Object[]{new FakeFadeSVAudioRendererV2(sink)};
+        }
+    }
+    static final class FakeControllerWithPlayer {
+        final FakeExoPlayerWithFade player;
+        FakeControllerWithPlayer(FakeExoPlayerWithFade player) { this.player = player; }
+    }
+
+    private static void testSingDeliveryRegressions() throws Exception {
+        // 1. Issue #3-A: Host SingFadeOwnerTracker binds exact player/sink to its fadeControl, never suppressing B or unknown C.
+        var tracker = new com.excent.audioenhancer.host.SingExoHostSupport.SingFadeOwnerTracker();
+        tracker.setExoPlayerClass(FakeExoPlayerWithFade.class);
+        Object sinkA = new Object(), sinkB = new Object();
+        Fade fadeA = new Fade(), fadeB = new Fade(), fadeC = new Fade();
+        var playerA = new FakeExoPlayerWithFade(fadeA, sinkA);
+        var playerB = new FakeExoPlayerWithFade(fadeB, sinkB);
+        var controllerA = new FakeControllerWithPlayer(playerA);
+        tracker.observePlayer(playerA);
+        tracker.observePlayer(playerB);
+        tracker.markSingPlayer(playerA);
+        check(tracker.isOwnedByActiveSing(fadeA, sinkA, controllerA), "Issue #3-A: active Sing sink owner matches fadeA");
+        check(!tracker.isOwnedByActiveSing(fadeB, sinkA, controllerA), "Issue #3-A: foreign player fadeB never suppressed");
+        check(!tracker.isOwnedByActiveSing(fadeC, sinkA, controllerA), "Issue #3-A: unproven fadeC fails closed");
+        // Even if activeSink is null (just toggled mic ON before first PCM), only controller/sing player A matches:
+        check(tracker.isOwnedByActiveSing(fadeA, null, controllerA)
+                        && !tracker.isOwnedByActiveSing(fadeB, null, controllerA),
+                "Issue #3-A: pre-PCM active player matches fadeA only");
+        // When sink ownership switches to playerB's sink, active sink beats stale markSingPlayer(playerA):
+        check(tracker.isOwnedByActiveSing(fadeB, sinkB, controllerA)
+                        && !tracker.isOwnedByActiveSing(fadeA, sinkB, controllerA),
+                "Issue #3-A: live active audio sink authoritatively resolves owning player");
+        tracker.clear();
+        check(!tracker.isOwnedByActiveSing(fadeA, sinkA, null), "Issue #3-A: cleared tracker fails closed");
+
+        // 2. Sing-3: Multi-pass MDX Deadline allows bounded per-pass progress (4x 4.2s < 4.92s hop)
+        //    while still failing fast on pass-1 stall (4s) and enforcing hard total watchdog (8s)!
+        var dl = new com.excent.audioenhancer.sing.model.SingProcessorFallbackStateMachine.Deadline();
+        int window = 261120;
+        dl.beginWork(7L, 4);
+        check(!dl.expired(0L, true, 0L, 0L, window, false, window, 4, 7L), "MDX 4x starts at t=0");
+        check(dl.recordPassProgress(1050L, 7L, 1, 4), "MDX 4x pass 1 progress");
+        check(dl.recordPassProgress(2100L, 7L, 2, 4), "MDX 4x pass 2 progress");
+        check(dl.recordPassProgress(3150L, 7L, 3, 4), "MDX 4x pass 3 progress");
+        check(!dl.expired(4000L, true, 0L, 0L, window, false, window, 4, 7L),
+                "Sing-3: MDX 4x making pass progress does NOT falsely expire at 4000ms");
+        check(!dl.expired(4200L, true, 0L, 0L, window, false, window, 4, 7L),
+                "Sing-3: MDX 4x 4200ms within bounded total watchdog");
+        check(!dl.recordPassProgress(4500L, 6L, 1, 4), "stale generation pass progress rejected");
+        check(dl.expired(7150L, true, 0L, 0L, window, false, window, 4, 7L),
+                "Sing-3: MDX 4x stalled >4000ms after pass 3 expires promptly");
+        // Pass-1 hang on 4x MUST fail fast at 4000ms (does NOT wait 8000ms)
+        dl.reset();
+        dl.beginWork(8L, 4);
+        check(!dl.expired(0L, true, 0L, 0L, window, false, window, 4, 8L), "MDX 4x hang starts");
+        check(!dl.expired(3999L, true, 0L, 0L, window, false, window, 4, 8L), "MDX 4x hang <4000ms");
+        check(dl.expired(4000L, true, 0L, 0L, window, false, window, 4, 8L),
+                "Sing-3: MDX 4x stalled pass 1 fails fast at 4000ms");
+        // Slow device (2200ms/pass -> 8800ms total): hard total watchdog kills at 8000ms!
+        dl.reset();
+        dl.beginWork(9L, 4);
+        check(!dl.expired(0L, true, 0L, 0L, window, false, window, 4, 9L), "slow 4x start");
+        check(dl.recordPassProgress(2200L, 9L, 1, 4), "slow 4x pass 1");
+        check(dl.recordPassProgress(4400L, 9L, 2, 4), "slow 4x pass 2");
+        check(dl.recordPassProgress(6600L, 9L, 3, 4), "slow 4x pass 3");
+        check(!dl.expired(7999L, true, 0L, 0L, window, false, window, 4, 9L), "slow 4x before 8000ms cap");
+        check(dl.expired(8000L, true, 0L, 0L, window, false, window, 4, 9L),
+                "Sing-3: slow 4x caught by hard 8000ms total watchdog");
+        // Short EOS 4x: stall at 1000ms, total cap at 3500ms; 1x remains 1000ms unchanged!
+        dl.reset();
+        dl.beginWork(10L, 4);
+        check(!dl.expired(0L, true, 0L, 0L, 1000L, true, window, 4, 10L), "short EOS 4x start");
+        check(dl.recordPassProgress(700L, 10L, 1, 4), "short EOS 4x pass 1");
+        check(!dl.expired(1000L, true, 0L, 0L, 1000L, true, window, 4, 10L), "short EOS 4x pass 1 alive at 1000ms");
+        check(dl.recordPassProgress(1400L, 10L, 2, 4), "short EOS 4x pass 2");
+        check(dl.recordPassProgress(2100L, 10L, 3, 4), "short EOS 4x pass 3");
+        check(dl.expired(3500L, true, 0L, 0L, 1000L, true, window, 4, 10L) && dl.getShortTailBypass(),
+                "Sing-3: short EOS 4x capped at 3500ms");
+
+        // 3. Sing-4 & Sing-5a: Exit fade counts blended frames in separatedFrames and triggers onExitFadeComplete!
+        var core = new SingAudioProcessor();
+        core.attachBackend(new TestBackend(false));
+        core.setMicFade(true);
+        core.setSmoothRamp(false);
+        core.setStemGains(0f, 1f);
+        core.setEnabled(true);
+        var holder = new SingProxyAudioProcessor(core, FakeExoAudioProcessor.class, FakeAudioFormat.class, () -> false);
+        var proxy = (FakeExoAudioProcessor) holder.getProxyInstance();
+        proxy.configure(new FakeAudioFormat(44100, 2, PcmOutput.ENCODING_PCM_16BIT));
+        try {
+            // Prime enough separated frames (> 0.6s) so exit fade is active
+            for (int i = 0; i < 14; i++) {
+                proxy.queueInput(ByteBuffer.allocateDirect(4096 * 4));
+            }
+            long deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
+            while (core.getSeparatedFrames() == 0 && System.nanoTime() < deadlineNs) {
+                proxy.getOutput();
+                Thread.sleep(2);
+            }
+            check(core.getSeparatedFrames() > 0, "Sing-5a: primed separated frames");
+            int[] fadeCompleted = {0};
+            core.setOnExitFadeComplete(() -> fadeCompleted[0]++);
+            check(core.fadeOutForUser() && core.isExitFading(), "Sing-4: fadeOutForUser enters active exit fade");
+            long sepBeforeFade = core.getSeparatedFrames();
+            proxy.queueEndOfStream();
+            long drainEnd = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
+            while (!proxy.isEnded() && System.nanoTime() < drainEnd) {
+                ByteBuffer out = proxy.getOutput();
+                if (!out.hasRemaining()) Thread.sleep(1);
+            }
+            check(proxy.isEnded() && !core.isExitFading(), "Sing-4: exit fade drained cleanly");
+            check(core.getSeparatedFrames() > sepBeforeFade,
+                    "Sing-5a: exit-fade blended frames counted in separatedFrames");
+            check(fadeCompleted[0] == 1,
+                    "Sing-4: onExitFadeComplete fired exactly once when exit fade finished");
+        } finally { core.release(); }
+
+        // 4. Sing-4: SingSessionStateMachine deferred Atmos restore token lifecycle
+        var sm = new com.excent.audioenhancer.sing.model.SingSessionStateMachine();
+        sm.enable();
+        sm.runtimeChecked(true);
+        sm.setSeparationActive(false);
+        long seq1 = sm.deferAtmosRestore();
+        check(sm.getAtmosRestorePending() && sm.consumeDeferredAtmosRestore(seq1)
+                        && !sm.getAtmosRestorePending() && !sm.consumeDeferredAtmosRestore(seq1),
+                "Sing-4: deferred Atmos restore consumed exactly once");
+        long seq2 = sm.deferAtmosRestore();
+        sm.setSeparationActive(true); // user turned mic back ON before fade finished
+        check(!sm.getAtmosRestorePending() && !sm.consumeDeferredAtmosRestore(seq2),
+                "Sing-4: re-enabling Sing cancels pending Atmos restore");
+        sm.setSeparationActive(false);
+        long seq3 = sm.deferAtmosRestore();
+        sm.setTransitioning(true);
+        check(!sm.getAtmosRestorePending() && !sm.consumeDeferredAtmosRestore(seq3),
+                "Sing-4: AutoMix transition cancels pending Atmos restore");
     }
 
     private static void testStemMixerMath() {
@@ -476,7 +754,7 @@ public final class SingChecks {
         check(SingSlotContent.resolve(true, false, true) == SingSlotContent.DIM, "only enabled Sing keeps a dim indicator");
         check(SingSlotContent.resolve(true, false, false) == SingSlotContent.EMPTY &&
                 SingSlotContent.resolve(false, true, true) == SingSlotContent.EMPTY, "no indicator on hidden tablet or mic off");
-        var motion = new SingBadgeMotion();
+        var motion = new SingSliderMotion();
         check(!motion.active(800, 100, true) && motion.active(1024, 180, true), "icon starts with advancing separation");
         check(!motion.active(1024, 600, true) && !motion.active(1300, 700, false), "pause and disabled animations stay still");
         check(motion.active(1500, 710, true) && !motion.active(0, 730, true), "icon resumes and resets on a new counter");
@@ -918,6 +1196,7 @@ public final class SingChecks {
         check(session.isSingStereoOnly(), "singStereoOnly active");
 
         // During reload, planSelection must exclude Atmos and prefer LOSSLESS stereo
+        check(session.markReloadSourceReplaced(startReq), "mark Sing stereo reload source replaced");
         PlaybackSession.SelectionPlan planReload = session.planSelection(songA, 101L, 2L);
         check(planReload.excludeAtmos, "reload plan excludes Atmos");
         check(planReload.singPreferredStereo == Mode.LOSSLESS, "reload plan targets LOSSLESS stereo");
@@ -933,6 +1212,7 @@ public final class SingChecks {
         check(stopReq.needsHostReload, "stopping Sing restores Atmos via host reload");
         check(stopReq.result.status == PlaybackSession.SwitchResult.Status.APPLIED, "restore Atmos accepted");
         check(!session.isSingStereoOnly(), "singStereoOnly cleared on stop");
+        check(session.markReloadSourceReplaced(stopReq), "mark Sing stop reload source replaced");
         PlaybackSession.SelectionPlan planRestored = session.planSelection(songA, 101L, 3L);
         check(!planRestored.excludeAtmos, "restored plan allows Atmos again");
         session.onSelectionCompleted(planRestored, songA, 101L, 3L,
@@ -968,7 +1248,8 @@ public final class SingChecks {
                 "unchanged refusal cannot recursively trigger preloaded Dolby switch");
         remove.run();
         session.setHostSwitchAvailability(true, null);
-        session.requestSingStereoMode(true, null);
+        var singOnAgain = session.requestSingStereoMode(true, null);
+        check(session.markReloadSourceReplaced(singOnAgain), "mark second Sing reload source replaced");
         session.onSelectionCompleted(session.planSelection(songA, 101L, 4L), songA, 101L, 4L,
                 List.of(Mode.LOSSLESS, Mode.ATMOS), bothFormats,
                 PlaybackSession.ControlMode.NATIVE, false, null, losslessFmt, null);
@@ -1636,6 +1917,28 @@ public final class SingChecks {
         observer.cancel();
         observer.cancel();
         check(!observer.active() && changes.size() == 8, "skip or seek cancels once");
+        // Issue #3-B: Dual-controller overlap (A FADE_OUT, B FADE_IN, B reset) MUST keep active() == true!
+        changes.clear();
+        Fade ctrlA = new Fade(), ctrlB = new Fade();
+        ctrlA.fadePhase = Phase.FADE_OUT;
+        observer.after(new PluginObservation(methods.get("maybeDoFadeOut"), ctrlA, args, null, null));
+        check(observer.active() && observer.owns(ctrlA) && changes.equals(List.of(true)),
+                "Issue #3-B: ctrlA FADE_OUT locks Sing");
+        ctrlB.fadePhase = Phase.FADE_IN;
+        observer.after(new PluginObservation(methods.get("maybeDoFadeOut"), ctrlB, args, null, null));
+        check(observer.active() && observer.owns(ctrlA) && observer.owns(ctrlB) && changes.equals(List.of(true)),
+                "Issue #3-B: ctrlB FADE_IN joins active set without duplicate edge");
+        ctrlB.fadePhase = Phase.IDLE;
+        observer.after(new PluginObservation(methods.get("reset"), ctrlB, args, null, null));
+        check(observer.active() && observer.owns(ctrlA) && !observer.owns(ctrlB) && changes.equals(List.of(true)),
+                "Issue #3-B: ctrlB reset MUST NOT release lock while ctrlA is still in FADE_OUT");
+        // cancelControl(ctrlB) also leaves ctrlA locked; completing ctrlA cleanly unlocks!
+        observer.cancelControl(ctrlB);
+        check(observer.active() && observer.owns(ctrlA), "Issue #3-B: cancelControl(B) keeps A locked");
+        ctrlA.fadePhase = Phase.COMPLETED;
+        observer.after(new PluginObservation(methods.get("doCrossFade"), ctrlA, args, null, null));
+        check(!observer.active() && !observer.owns(ctrlA) && changes.equals(List.of(true, false)),
+                "Issue #3-B: lock releases cleanly only when all overlapping controllers finish");
         group.close();
         check(methods.isEmpty(), "all fade observers unregistered");
     }
@@ -2729,6 +3032,7 @@ public final class SingChecks {
         var correction = session.requestPolicyCorrection(session.snapshot().sessionId, 902L);
         check(correction != null && correction.needsHostReload,
                 "Issue #4R2: policy correction issues host reload for song 2");
+        check(session.markReloadSourceReplaced(correction), "mark policy correction source replaced");
         var correctedPlan = session.planSelection(song2, 902L, 3L);
         check(correctedPlan.activeSession && !correctedPlan.excludeAtmos
                         && correctedPlan.decision == PlaybackSession.ControlMode.AUTOMATIC,
@@ -2804,6 +3108,7 @@ public final class SingChecks {
             var singOn = session.requestSingStereoMode(true, null);
             check(singOn.needsHostReload && session.snapshot().singStereoOnly, "Sing enabled and forced stereo");
             if (completedBeforeDisable) {
+                check(session.markReloadSourceReplaced(singOn), "mark Sing source replaced before disable");
                 var p1 = session.planSelection(item, 801L, 2L);
                 session.onSelectionCompleted(p1, item, 801L, 2L,
                         List.of(Mode.ATMOS, Mode.LOSSLESS),

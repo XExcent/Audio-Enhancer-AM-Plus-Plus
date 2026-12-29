@@ -59,6 +59,7 @@ public final class StreamSelectionChecks {
         s.noteStaleHostMutation(old,7,1);
         var repair=s.requestPolicyCorrection(s.snapshot().sessionId,7);
         check(repair!=null,"first correction budget");
+        check(s.markReloadSourceReplaced(repair),"first correction source replaced");
         s.onSelectionCompleted(s.planSelection(item,7,2),item,7,2,modes,fmts,PlaybackSession.ControlMode.MANUAL,false,null,a,"repair");
         s.onPlayerStateChanged(true,3);
         s.onAudioInputFormatChanged(7,b);
@@ -324,6 +325,8 @@ public final class StreamSelectionChecks {
             r.testLibraryStaleDownloadLocationNotMisclassified(loader);
             r.testRendererFamilyAndCrossFadeGating(loader);
             r.testZeroPeriodIdAndMissingCodecMetadataFallback(loader);
+            r.testReviewSelectionAndWatchdogRegressions(loader);
+            r.testDualTrackAndLateMetadataRegressions(loader);
             return r.count;
         }
 
@@ -965,7 +968,7 @@ public final class StreamSelectionChecks {
                         var se = mgr.externalSpatial();
                         mgr.updateUsb(true, system);
                         ss.onSpatialChanged(se);
-                        ss.onUsbPathChanged(false);
+                        ss.onUsbPathChanged();
                         w.drainEventHandler();
                         var after = MenuIntegration.adaptSessionSnapshot(ss.snapshot(), mgr.currentSnapshot(), se, Settings.TIERS);
                         ok(after.orderedCandidates.stream().anyMatch(x -> x.id.equals("ATMOS") && x.available),
@@ -1041,18 +1044,18 @@ public final class StreamSelectionChecks {
                     }
                 }
                 int count = world.reloadPrepareCount();
-                ss.onUsbPathChanged(false);
+                ss.onUsbPathChanged();
                 world.drainEventHandler();
                 ok(world.reloadPrepareCount() == count + 1 && ss.bypassUsbForNativeDolby(ss.snapshot()),
                         "live switch to native Dolby reselects active song");
                 mgr.updateUsb(true, UsbExclusiveConfig.SpatialAudioPolicy.BLOCK_SPATIAL);
-                ss.onUsbPathChanged(true);
+                ss.onUsbPathChanged();
                 world.drainEventHandler();
                 ok(ss.snapshot().actualFormat.mode == Mode.LOSSLESS && !ss.bypassUsbForNativeDolby(ss.snapshot()),
                         "live block restores stereo USB");
                 packet.put("se_usb_spatial_enabled", true);
                 mgr.updateSpatial(SpatialBadgeBridge.ExternalSpatialState.read(packet, 56));
-                ss.onUsbPathChanged(false);
+                ss.onUsbPathChanged();
                 world.drainEventHandler();
                 ok(world.reloadPrepareCount() == count + 2 && "AUTO_PREFER".equals(ss.spatialPolicy(ss.snapshot())),
                         "SE on existing stereo path does not reload");
@@ -1466,6 +1469,320 @@ public final class StreamSelectionChecks {
             ok(!ss.snapshot().hasItem() && !ss.snapshot().switchable, "stop clears active session");
 
             ss.close();
+        }
+
+        private void testReviewSelectionAndWatchdogRegressions(ClassLoader loader) throws Throwable {
+            // Regression #5: Repeat-one preload BEFORE reload executes, DURING replacement, and AFTER confirm.
+            FakeRuntime rt = new FakeRuntime(loader);
+            HostWorld world = new HostWorld(loader, rt);
+            world.setNativePrefs("HIGH_QUALITY", "OFF", false);
+            world.setDeviceCapabilities(true, true);
+            world.setWifi(true);
+            Settings base = Settings.defaults()
+                    .withSwitch(Settings.Feature.QUALITY, true)
+                    .withSwitch(Settings.Feature.MENU, true)
+                    .withSwitch(Settings.Feature.QUICK_MENU, true);
+            Settings.Route wifi = base.stored(Settings.Scene.WIFI)
+                    .toggle(Mode.HI_RES, true).toggle(Mode.LOSSLESS, true);
+            Settings cfg = base.withRoute(Settings.Scene.WIFI, wifi);
+            try (StreamSelection ss = new StreamSelection(rt.contextProxy(), () -> cfg)) {
+                ss.start();
+                Object song1 = world.newSongItem("9501", "Repeat Song", "Artist", false);
+                world.playSong(9501L, song1, world.allFiveFormats());
+                long sid = ss.snapshot().sessionId;
+                ok(ss.snapshot().automaticMode == Mode.HI_RES, "R5: initial auto HI_RES");
+
+                // (a) Preload repeat-one BEFORE reload handler runs -> must NOT inherit ATMOS or steal confirm!
+                int preparesBefore = world.reloadPrepareCount();
+                PlaybackSession.SwitchResult req = ss.selectMode(sid, Mode.ATMOS);
+                ok(req.isAccepted() && ss.snapshot().switching, "R5a: manual ATMOS queued");
+                Mode preBefore = world.preloadPeriod(9501L, 9901L, song1, world.allFiveFormats());
+                ok(preBefore == Mode.HI_RES, "R5a: repeat preload before prepare keeps AUTOMATIC HI_RES, got " + preBefore);
+                ok(ss.snapshot().switching, "R5a: queued reload stays pending after repeat preload");
+                world.drainEventHandler();
+                ok(world.reloadPrepareCount() == preparesBefore + 1, "R5a: real host prepare executed once");
+                ok(ss.snapshot().manualMode == Mode.ATMOS && ss.snapshot().actualFormat != null
+                        && ss.snapshot().actualFormat.mode == Mode.ATMOS && !ss.snapshot().switching,
+                        "R5a: current song switched to ATMOS");
+
+                // (b) Preload repeat-one AFTER confirm (even while awaiting decoder format) -> isolated!
+                world.deferAudioFormatCallback = true;
+                int preparesB = world.reloadPrepareCount();
+                ss.selectMode(sid, Mode.LOSSLESS);
+                world.drainEventHandler();
+                ok(world.reloadPrepareCount() == preparesB + 1, "R5b: lossless prepare ran");
+                Mode preAfter = world.preloadPeriod(9501L, 9902L, song1, world.allFiveFormats());
+                ok(preAfter == Mode.HI_RES, "R5b: post-confirm repeat preload stays isolated at HI_RES");
+                ok(ss.snapshot().manualMode == Mode.LOSSLESS && ss.snapshot().selectedFormat.mode == Mode.LOSSLESS,
+                        "R5b: active selection preserved as LOSSLESS");
+                world.deferAudioFormatCallback = false;
+                world.fireAudioInputFormatChanged(9501L, world.fmtLossless());
+
+                // (c) Timeout path when repeat preload happens before prepare and host NEVER executes prepare!
+                ss.selectMode(sid, Mode.HIGH);
+                Mode preHung = world.preloadPeriod(9501L, 9903L, song1, world.allFiveFormats());
+                ok(preHung == Mode.HI_RES && ss.snapshot().switching, "R5c: hung reload still awaiting after preload");
+                Field timerField = StreamSelection.class.getDeclaredField("hostReloadWatchdog");
+                timerField.setAccessible(true);
+                Object watchdogHandler = timerField.get(ss);
+                watchdogHandler.getClass().getMethod("drain").invoke(watchdogHandler);
+                ok(!ss.snapshot().switching && ss.snapshot().manualMode == null,
+                        "R5c: watchdog still armed and expires hung reload cleanly");
+                world.drainEventHandler();
+
+                // (d) Regression #7: Reentrant nested reload MUST NOT have its 15s watchdog cancelled by outer!
+                java.util.concurrent.atomic.AtomicBoolean once = new java.util.concurrent.atomic.AtomicBoolean();
+                var sub = ss.addListener(x -> {
+                    if (x.switching && once.compareAndSet(false, true)) ss.selectMode(sid, Mode.LOSSLESS);
+                });
+                ss.selectMode(sid, Mode.HIGH);
+                sub.close();
+                Field watchedField = StreamSelection.class.getDeclaredField("watchedReload");
+                watchedField.setAccessible(true);
+                ok(ss.snapshot().manualMode == Mode.LOSSLESS && ss.snapshot().switching
+                        && watchedField.get(ss) != null,
+                        "R7: outer stale request preserved inner LOSSLESS watchdog");
+                // Drain watchdog to prove inner LOSSLESS expires cleanly if host never responds
+                watchdogHandler.getClass().getMethod("drain").invoke(watchdogHandler);
+                ok(!ss.snapshot().switching && watchedField.get(ss) == null,
+                        "R7: inner watchdog fires and clears switching on host hang");
+                // Delayed handler task from superseded/expired requests cannot resurrect switching
+                world.drainEventHandler();
+                ok(!ss.snapshot().switching, "R7: delayed handler after expiration stays settled");
+
+                // Also verify normal host completion after nested reentrant reload lands on latest LOSSLESS
+                once.set(false);
+                var sub2 = ss.addListener(x -> {
+                    if (x.switching && once.compareAndSet(false, true)) ss.selectMode(sid, Mode.LOSSLESS);
+                });
+                ss.selectMode(sid, Mode.HIGH);
+                sub2.close();
+                ok(watchedField.get(ss) != null, "R7b: inner watchdog armed");
+                world.drainEventHandler();
+                ok(!ss.snapshot().switching && ss.snapshot().actualFormat.mode == Mode.LOSSLESS
+                        && watchedField.get(ss) == null,
+                        "R7b: normal host completion lands on LOSSLESS and disarms watchdog");
+
+                // Verify repeat-one loop transition promotes isolated AUTOMATIC HI_RES (no manual leak)
+                world.preloadPeriod(9501L, 9999L, song1, world.allFiveFormats());
+                world.firePositionDiscontinuity(0);
+                ok(ss.snapshot().sessionId != sid && ss.snapshot().manualMode == null
+                        && ss.snapshot().selectedFormat.mode == Mode.HI_RES,
+                        "R5: next repeat-one iteration isolated from prior manual override");
+            }
+
+            // Regression #6: Preloaded Atmos next track must be reselected when USB switches to BLOCK_SPATIAL,
+            // and preloaded stereo next track must upgrade when USB switches to SYSTEM_FALLBACK, while manual pins stay intact.
+            FakeRuntime rt6 = new FakeRuntime(loader);
+            HostWorld w6 = new HostWorld(loader, rt6);
+            w6.setNativePrefs("HIGH_RES_LOSSLESS", "ALWAYS_ON", true);
+            w6.setDeviceCapabilities(true, true);
+            w6.setWifi(true);
+            Settings.Route atmosFirst = Settings.defaults().stored(Settings.Scene.WIFI)
+                    .toggle(Mode.ATMOS, true).toggle(Mode.LOSSLESS, true).toggle(Mode.HIGH, true);
+            Settings cfg6 = Settings.defaults()
+                    .withSwitch(Settings.Feature.QUALITY, true)
+                    .withSwitch(Settings.Feature.MENU, true)
+                    .withSwitch(Settings.Feature.QUICK_MENU, true)
+                    .withRoute(Settings.Scene.WIFI, atmosFirst);
+            Map<String, Object> pkt = new HashMap<>(Map.of("se_version", 2, "se_pid", 56, "se_ready", true,
+                    "se_can_takeover", true, "se_native_dolby", "SUPPORTED", "se_usb_spatial_enabled", false,
+                    "se_probe_track_id", "9601", "se_probe_status", "AVAILABLE"));
+            try (DolbyCapabilityManager mgr = DolbyCapabilityManager.forTesting(new DolbyCapabilityManager.ReflectiveHostProbe(loader));
+                 StreamSelection ss = new StreamSelection(rt6.contextProxy(), () -> cfg6, mgr)) {
+                mgr.updateUsb(true, UsbExclusiveConfig.SpatialAudioPolicy.SYSTEM_FALLBACK);
+                mgr.updateSpatial(SpatialBadgeBridge.ExternalSpatialState.read(pkt, 56));
+                ss.start();
+                Object curSong = w6.newSongItem("9601", "Current", "Singer", false);
+                Object nextSong = w6.newSongItem("9602", "Next", "Singer", false);
+                w6.playSong(9601L, curSong, w6.allFiveFormats());
+                ok(ss.snapshot().actualFormat.mode == Mode.ATMOS && ss.bypassUsbForNativeDolby(ss.snapshot()),
+                        "R6: current song starts on native Atmos under SYSTEM_FALLBACK");
+                Mode preloadedNext = w6.preloadPeriod(9602L, 9100L, nextSong, w6.allFiveFormats());
+                ok(preloadedNext == Mode.ATMOS, "R6: next song preloaded Atmos under SYSTEM_FALLBACK");
+
+                // Switch USB policy to BLOCK_SPATIAL -> current song switches to stereo
+                mgr.updateUsb(true, UsbExclusiveConfig.SpatialAudioPolicy.BLOCK_SPATIAL);
+                ss.onUsbPathChanged();
+                w6.drainEventHandler();
+                ok(ss.snapshot().actualFormat.mode == Mode.LOSSLESS && !ss.bypassUsbForNativeDolby(ss.snapshot()),
+                        "R6: current song moved to stereo on BLOCK_SPATIAL");
+
+                // Advance to preloaded Atmos nextSong without host reselect -> bounded 1-shot reload fixes it!
+                int reloadsBefore = w6.reloadPrepareCount();
+                w6.switchCurrentItemWithoutReselect(9602L, nextSong, 0);
+                w6.drainEventHandler();
+                ok(w6.reloadPrepareCount() == reloadsBefore + 1,
+                        "R6: promoted preloaded Atmos triggered exactly 1 bounded corrective reload");
+                ok(ss.snapshot().selectedFormat.mode == Mode.LOSSLESS
+                        && ss.snapshot().actualFormat.mode == Mode.LOSSLESS
+                        && !ss.bypassUsbForNativeDolby(ss.snapshot())
+                        && !ss.snapshot().switching,
+                        "R6: promoted next song switched from blocked Atmos to LOSSLESS stereo");
+                // Extra drain/timeline refresh must NOT loop reloads!
+                w6.fireTimelineChanged();
+                w6.drainEventHandler();
+                ok(w6.reloadPrepareCount() == reloadsBefore + 1, "R6: bounded correction does not loop");
+
+                // Reverse: preload third song as stereo under BLOCK_SPATIAL, unblock to SYSTEM_FALLBACK, promote!
+                Object thirdSong = w6.newSongItem("9603", "Third", "Singer", false);
+                Mode preThird = w6.preloadPeriod(9603L, 9101L, thirdSong, w6.allFiveFormats());
+                ok(preThird == Mode.LOSSLESS, "R6b: third song preloaded stereo under BLOCK_SPATIAL");
+                mgr.updateUsb(true, UsbExclusiveConfig.SpatialAudioPolicy.SYSTEM_FALLBACK);
+                ss.onUsbPathChanged();
+                w6.drainEventHandler();
+                int beforeThird = w6.reloadPrepareCount();
+                w6.switchCurrentItemWithoutReselect(9603L, thirdSong, 0);
+                w6.drainEventHandler();
+                ok(w6.reloadPrepareCount() == beforeThird + 1
+                        && ss.snapshot().actualFormat.mode == Mode.ATMOS
+                        && ss.bypassUsbForNativeDolby(ss.snapshot()),
+                        "R6b: promoted preloaded stereo upgrades to Atmos once under SYSTEM_FALLBACK");
+
+                // Manual stereo pin MUST NOT be overridden by USB policy reconciliation!
+                long sid3 = ss.snapshot().sessionId;
+                ss.selectMode(sid3, Mode.HIGH);
+                w6.drainEventHandler();
+                ok(ss.snapshot().manualMode == Mode.HIGH && ss.snapshot().actualFormat.mode == Mode.HIGH,
+                        "R6c: manual stereo pin active");
+                int beforePinCheck = w6.reloadPrepareCount();
+                ss.onUsbPathChanged();
+                w6.fireTimelineChanged();
+                w6.drainEventHandler();
+                ok(w6.reloadPrepareCount() == beforePinCheck && ss.snapshot().manualMode == Mode.HIGH,
+                        "R6c: manual stereo pin preserved with zero reloads");
+
+                // Policy change while switching: BLOCK_SPATIAL arrives mid-reload to ATMOS -> settles to stereo!
+                ss.selectMode(sid3, Mode.ATMOS);
+                mgr.updateUsb(true, UsbExclusiveConfig.SpatialAudioPolicy.BLOCK_SPATIAL);
+                ss.onUsbPathChanged(); // switching=true -> does not interrupt in-flight reload
+                w6.drainEventHandler();
+                ok(!ss.snapshot().switching && ss.snapshot().actualFormat.mode != Mode.ATMOS
+                        && !ss.bypassUsbForNativeDolby(ss.snapshot()),
+                        "R6d: mid-switch BLOCK_SPATIAL converges cleanly to stereo without Atmos leak");
+            }
+        }
+
+        private void testDualTrackAndLateMetadataRegressions(ClassLoader loader) throws Throwable {
+            // Borrowed scenario checklist (zero third-party code): dual-track handoff, same-song
+            // wrapper replacement, duplicate repeat-queue entries with identical storeId, late
+            // metadata arrival ("unknown" != "unavailable"), and Sing toggle during handoff.
+            FakeRuntime rt = new FakeRuntime(loader);
+            HostWorld world = new HostWorld(loader, rt);
+            world.setNativePrefs("HIGH_RES_LOSSLESS", "ALWAYS_ON", true);
+            world.setDeviceCapabilities(true, true);
+            world.setWifi(true);
+            Settings base = Settings.defaults()
+                    .withSwitch(Settings.Feature.QUALITY, true)
+                    .withSwitch(Settings.Feature.MENU, true)
+                    .withSwitch(Settings.Feature.QUICK_MENU, true);
+            Settings.Route wifi = base.stored(Settings.Scene.WIFI)
+                    .toggle(Mode.ATMOS, true).toggle(Mode.HI_RES, true).toggle(Mode.LOSSLESS, true);
+            Settings cfg = base.withRoute(Settings.Scene.WIFI, wifi);
+
+            try (StreamSelection ss = new StreamSelection(rt.contextProxy(), () -> cfg)) {
+                ss.start();
+                ss.configure(true, true, true);
+
+                // 1. Duplicate song queued back-to-back with fresh host wrapper object & identical storeId:
+                //    storeId must NEVER alias playback-instance ownership or leak manual override!
+                Object songWrap1 = world.newSongItem("4201", "Duplicate Song", "Artist", false);
+                Object songWrap2 = world.newSongItem("4201", "Duplicate Song", "Artist", false);
+                ok(songWrap1 != songWrap2, "And-Mix scenario 1: distinct host wrapper objects for same storeId");
+                world.playSong(4201L, songWrap1, world.allFiveFormats());
+                long sid1 = ss.snapshot().sessionId;
+                ok(ss.selectMode(sid1, Mode.LOSSLESS).isAccepted(), "scenario 1: pin queue 4201 to LOSSLESS");
+                world.drainEventHandler();
+                ok(ss.snapshot().manualMode == Mode.LOSSLESS && ss.snapshot().actualFormat.mode == Mode.LOSSLESS,
+                        "scenario 1: queue 4201 active on manual LOSSLESS");
+
+                // Preload duplicate queue item 4202 (same storeId="4201", different queueItemId)
+                Mode dupPreload = world.preloadPeriod(4202L, 9202L, songWrap2, world.allFiveFormats());
+                ok(dupPreload == Mode.ATMOS, "scenario 1: duplicate song next queue item stays AUTOMATIC ATMOS");
+                // Promote 4202 -> new sessionId, no leaked manual LOSSLESS, no stuck switching!
+                world.switchCurrentItemWithoutReselect(4202L, songWrap2, 0);
+                world.drainEventHandler();
+                long sid2 = ss.snapshot().sessionId;
+                ok(sid2 != sid1 && ss.snapshot().manualMode == null && !ss.snapshot().switching
+                        && ss.snapshot().selectedFormat != null && ss.snapshot().selectedFormat.mode == Mode.ATMOS,
+                        "scenario 1: promoted duplicate queue item starts fresh session on ATMOS");
+                // Stale decoder format from outgoing 4201 MUST NOT populate or corrupt 4202!
+                world.fireAudioInputFormatChanged(4201L, world.fmtHigh());
+                ok(ss.snapshot().actualFormat == null && ss.snapshot().sessionId == sid2,
+                        "scenario 1: stale outgoing format before incoming decoder cannot leak into 4202");
+                world.fireAudioInputFormatChanged(4202L, world.fmtAtmos());
+                world.fireAudioInputFormatChanged(4201L, world.fmtHigh());
+                ok(ss.snapshot().actualFormat != null && ss.snapshot().actualFormat.mode == Mode.ATMOS
+                        && ss.snapshot().sessionId == sid2,
+                        "scenario 1: stale outgoing format after incoming decoder cannot corrupt 4202");
+                ok(ss.selectMode(sid1, Mode.HIGH).status == PlaybackSession.SwitchResult.Status.STALE_SESSION,
+                        "scenario 1: stale sessionId switch rejected cleanly");
+
+                // 2. Late metadata arrival ("unknown" / blank metadata != "unavailable"):
+                //    Item starts with blank storeId/title and deferred decoder format; settles cleanly when metadata arrives.
+                world.deferAudioFormatCallback = true;
+                Object lateBlank = world.newSongItem("", "", "", false);
+                world.playSong(4301L, lateBlank, world.allFiveFormats());
+                long sidLate = ss.snapshot().sessionId;
+                ok(sidLate != sid2 && ss.snapshot().hasItem() && ss.snapshot().selectedFormat.mode == Mode.ATMOS
+                        && !ss.snapshot().switching,
+                        "scenario 2: blank/late metadata establishes valid session without stalling");
+                world.deferAudioFormatCallback = false;
+                world.fireAudioInputFormatChanged(4301L, world.fmtAtmos());
+                world.fireTimelineChanged();
+                ok(ss.snapshot().sessionId == sidLate && ss.snapshot().actualFormat != null
+                        && ss.snapshot().actualFormat.mode == Mode.ATMOS,
+                        "scenario 2: late format + timeline update settle cleanly on same session");
+
+                // 3. Outgoing track tail -> incoming track promotion while toggling Sing ON and OFF mid-handoff:
+                Object outTrack = world.newSongItem("6101", "Outgoing", "Artist", false);
+                Object inTrack = world.newSongItem("6102", "Incoming", "Artist", false);
+                world.playSong(6101L, outTrack, world.allFiveFormats());
+                long outSid = ss.snapshot().sessionId;
+                Mode preIn = world.preloadPeriod(6102L, 9612L, inTrack, world.allFiveFormats());
+                ok(preIn == Mode.ATMOS, "scenario 3: incoming preloaded Atmos before Sing");
+
+                // Toggle Sing ON while outgoing is finishing and incoming is preloaded Atmos
+                ss.setSingStereoOnly(true);
+                world.drainEventHandler();
+                ok(ss.snapshot().actualFormat.mode != Mode.ATMOS && !ss.snapshot().switching,
+                        "scenario 3: outgoing switched cleanly to stereo on Sing ON");
+
+                // Promote incoming 6102 while Sing is ON -> bounded reselection moves it off preloaded Atmos to stereo!
+                world.switchCurrentItemWithoutReselect(6102L, inTrack, 0);
+                world.drainEventHandler();
+                long inSid = ss.snapshot().sessionId;
+                ok(inSid != outSid && !ss.snapshot().switching
+                        && ss.snapshot().actualFormat != null && ss.snapshot().actualFormat.mode != Mode.ATMOS,
+                        "scenario 3: promoted incoming track under Sing ON converges to stereo without freezing");
+
+                // Stale outgoing events after handoff cannot corrupt incoming
+                world.fireAudioInputFormatChanged(6101L, world.fmtAtmos());
+                ok(ss.snapshot().actualFormat.mode != Mode.ATMOS && ss.snapshot().sessionId == inSid,
+                        "scenario 3: stale outgoing Atmos event cannot mutate incoming stereo Sing track");
+
+                // Toggle Sing OFF -> incoming restores Atmos cleanly
+                ss.setSingStereoOnly(false);
+                world.drainEventHandler();
+                ok(ss.snapshot().sessionId == inSid && !ss.snapshot().switching
+                        && ss.snapshot().actualFormat != null && ss.snapshot().actualFormat.mode == Mode.ATMOS,
+                        "scenario 3: Sing OFF cleanly restores incoming track to Atmos");
+
+                // 4. Downloaded Atmos song promoted while Sing is ON must not leave stale policy looping!
+                Object dlTrack = world.newSongItem("6201", "Downloaded Atmos", "Artist", true);
+                world.preloadPeriod(6201L, 9621L, dlTrack, world.allFiveFormats());
+                ss.setSingStereoOnly(true);
+                world.drainEventHandler();
+                int preparesBeforeDl = world.reloadPrepareCount();
+                world.switchCurrentItemWithoutReselect(6201L, dlTrack, 0);
+                world.drainEventHandler();
+                world.fireTimelineChanged();
+                world.drainEventHandler();
+                ok(world.reloadPrepareCount() == preparesBeforeDl,
+                        "scenario 4: downloaded song does not loop no-op stale policy corrections");
+                ss.setSingStereoOnly(false);
+                world.drainEventHandler();
+            }
         }
 
         private void testMissingHostReloadInterface(ClassLoader loader) throws Exception {

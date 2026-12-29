@@ -2,19 +2,37 @@ package com.excent.audioenhancer.selection.model;
 
 import com.excent.audioenhancer.Mode;
 import com.excent.audioenhancer.selection.model.SpatialTakeoverStateMachine.Choice;
+import java.util.Set;
 
 /** Per-play host decisions. All calls are serialized by the session lock. */
 public final class SelectionOverrideStateMachine implements SelectionTypes {
-    private record Reload(long token, boolean switching, OverrideSnapshot rollback) {}
+    public enum ReloadStage {
+        NONE,
+        QUEUED,
+        SOURCE_REPLACED
+    }
+
+    private record Reload(
+            long token,
+            boolean switching,
+            OverrideSnapshot rollback,
+            ReloadStage stage,
+            Set<Long> excludedWindowSeqs,
+            long claimedWindowSeq) {}
+
     private record Guard(boolean enabled, boolean forced, Mode target, long token, Pin prior) {}
     private record Correction(long session, long epoch) {}
+    private record UsbCorrection(long session, long windowSeq, long policyEpoch) {}
 
     private static final Pin NATIVE = new Pin(ControlMode.NATIVE, null, 0);
+    private static final long UNSET_WINDOW = Long.MIN_VALUE;
+
     private Pin pin = NATIVE;
     private Observed observed = new Observed(ControlMode.NATIVE, false, null);
-    private Reload reload = new Reload(0, false, null);
+    private Reload reload = new Reload(0, false, null, ReloadStage.NONE, Set.of(), UNSET_WINDOW);
     private Guard guard = new Guard(false, false, null, -1, null);
     private Correction correction = new Correction(0, -1);
+    private UsbCorrection usbCorrection = new UsbCorrection(0, UNSET_WINDOW, -1);
     private long decisionGeneration;
 
     public ControlMode overrideState() { return pin.kind(); }
@@ -25,6 +43,10 @@ public final class SelectionOverrideStateMachine implements SelectionTypes {
     public Mode automaticMode() { return observed.mode(); }
     public boolean switching() { return reload.switching(); }
     public boolean awaiting() { return reload.rollback() != null; }
+    public ReloadStage reloadStage() { return reload.stage(); }
+    public boolean awaitingSourceReplacement() {
+        return reload.rollback() != null && reload.stage() == ReloadStage.SOURCE_REPLACED;
+    }
     public long token() { return reload.token(); }
     public boolean current(long token) { return awaiting() && token == token(); }
     public boolean sing() { return guard.enabled(); }
@@ -37,9 +59,20 @@ public final class SelectionOverrideStateMachine implements SelectionTypes {
         return correction.session() == session && correction.epoch() == decisionGeneration;
     }
 
+    public boolean usbCorrected(long session, long windowSeq, long policyEpoch) {
+        return usbCorrection.session() == session
+                && usbCorrection.windowSeq() == windowSeq
+                && usbCorrection.policyEpoch() == policyEpoch;
+    }
+
     public void correct(long session, OverrideSnapshot rollback) {
         correction = new Correction(session, decisionGeneration);
         begin(rollback);
+    }
+
+    public long beginUsbCorrection(long session, long windowSeq, long policyEpoch, OverrideSnapshot rollback) {
+        usbCorrection = new UsbCorrection(session, windowSeq, policyEpoch);
+        return begin(rollback);
     }
 
     public OverrideSnapshot snapshot(Choice spatial) { return new OverrideSnapshot(pin, observed, spatial); }
@@ -59,8 +92,76 @@ public final class SelectionOverrideStateMachine implements SelectionTypes {
         if (control != ControlMode.MANUAL && pin.kind() == ControlMode.MANUAL) pin = NATIVE;
     }
 
-    public void confirm() { reload = new Reload(token(), switching(), null); }
-    public void settled() { reload = new Reload(token(), false, reload.rollback()); }
+    /**
+     * Marks a queued host reload as having actually replaced the host MediaSource, locking out
+     * any pre-existing window sequences from hijacking reload confirmation.
+     */
+    public boolean markSourceReplaced(long token, Set<Long> priorWindowSeqs) {
+        if (!current(token) || reload.stage() != ReloadStage.QUEUED) return false;
+        Set<Long> excluded = priorWindowSeqs == null || priorWindowSeqs.isEmpty()
+                ? Set.of()
+                : Set.copyOf(priorWindowSeqs);
+        reload = new Reload(
+                reload.token(),
+                reload.switching(),
+                reload.rollback(),
+                ReloadStage.SOURCE_REPLACED,
+                excluded,
+                UNSET_WINDOW);
+        return true;
+    }
+
+    public boolean canAdmitReplacementPeriod(long windowSeq, boolean fromPreReplacementTimeline) {
+        return awaitingSourceReplacement()
+                && !fromPreReplacementTimeline
+                && !reload.excludedWindowSeqs().contains(windowSeq)
+                && (reload.claimedWindowSeq() == UNSET_WINDOW || reload.claimedWindowSeq() == windowSeq);
+    }
+
+    public void claimReplacementWindow(long windowSeq) {
+        if (!awaitingSourceReplacement() || reload.claimedWindowSeq() != UNSET_WINDOW) return;
+        reload = new Reload(
+                reload.token(),
+                reload.switching(),
+                reload.rollback(),
+                reload.stage(),
+                reload.excludedWindowSeqs(),
+                windowSeq);
+    }
+
+    public void releaseReplacementWindow(long token, long windowSeq) {
+        if (!current(token) || reload.stage() != ReloadStage.SOURCE_REPLACED) return;
+        if (reload.claimedWindowSeq() == windowSeq) {
+            reload = new Reload(
+                    reload.token(),
+                    reload.switching(),
+                    reload.rollback(),
+                    reload.stage(),
+                    reload.excludedWindowSeqs(),
+                    UNSET_WINDOW);
+        }
+    }
+
+    public boolean canConfirm(long token, long windowSeq) {
+        return current(token)
+                && reload.stage() == ReloadStage.SOURCE_REPLACED
+                && !reload.excludedWindowSeqs().contains(windowSeq)
+                && (reload.claimedWindowSeq() == UNSET_WINDOW || reload.claimedWindowSeq() == windowSeq);
+    }
+
+    public void confirm() {
+        reload = new Reload(token(), switching(), null, ReloadStage.NONE, Set.of(), UNSET_WINDOW);
+    }
+
+    public void settled() {
+        reload = new Reload(
+                token(),
+                false,
+                reload.rollback(),
+                reload.stage(),
+                reload.excludedWindowSeqs(),
+                reload.claimedWindowSeq());
+    }
 
     private static boolean allowedPin(Pin p, boolean automatic, boolean interactive) {
         if (p == null || p.kind() == ControlMode.NATIVE) return true;
@@ -87,7 +188,13 @@ public final class SelectionOverrideStateMachine implements SelectionTypes {
         if (reload.rollback() != null && !allowedPin(reload.rollback().pin(), automatic, interactive)) {
             OverrideSnapshot rb = reload.rollback();
             Observed cleanObs = new Observed(ControlMode.NATIVE, rb.observed().automatic(), rb.observed().mode());
-            reload = new Reload(reload.token(), reload.switching(), new OverrideSnapshot(NATIVE, cleanObs, rb.spatial()));
+            reload = new Reload(
+                    reload.token(),
+                    reload.switching(),
+                    new OverrideSnapshot(NATIVE, cleanObs, rb.spatial()),
+                    reload.stage(),
+                    reload.excludedWindowSeqs(),
+                    reload.claimedWindowSeq());
             changed = true;
         }
         return changed;
@@ -101,7 +208,13 @@ public final class SelectionOverrideStateMachine implements SelectionTypes {
 
     // Every issuance, even an immediate pin, supersedes the previous token.
     public long begin(OverrideSnapshot rollback) {
-        reload = new Reload(token() + 1, rollback != null, rollback);
+        reload = new Reload(
+                token() + 1,
+                rollback != null,
+                rollback,
+                rollback != null ? ReloadStage.QUEUED : ReloadStage.NONE,
+                Set.of(),
+                UNSET_WINDOW);
         return token();
     }
 
@@ -141,14 +254,14 @@ public final class SelectionOverrideStateMachine implements SelectionTypes {
     public void reset() {
         pin = NATIVE;
         observe(ControlMode.NATIVE, false, null);
-        reload = new Reload(token(), false, null);
+        reload = new Reload(token(), false, null, ReloadStage.NONE, Set.of(), UNSET_WINDOW);
         clearTarget();
     }
 
     public void rollback(OverrideSnapshot previous) {
         pin = previous.pin();
         observed = previous.observed();
-        reload = new Reload(token(), false, null);
+        reload = new Reload(token(), false, null, ReloadStage.NONE, Set.of(), UNSET_WINDOW);
     }
 
     private void supersede() {

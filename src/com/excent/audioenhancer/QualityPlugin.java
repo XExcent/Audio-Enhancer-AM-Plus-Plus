@@ -78,7 +78,7 @@ public final class QualityPlugin extends AmppPlugin {
         spatialBadgeBridge = new SpatialBadgeBridge(context, this::onExternalSpatialBadgeChanged);
         for (Settings.Feature module : new Settings.Feature[]{QUALITY, MENU, TOAST, SING, KEEP_LYRICS_CONTROLS})
             startSavedModule(module);
-        spatialBadgeBridge.start(outbound(spatialBadgeBridge));
+        spatialBadgeBridge.start(captureOutbound(spatialBadgeBridge));
         publishSpatial();
     }
 
@@ -87,7 +87,7 @@ public final class QualityPlugin extends AmppPlugin {
         // Observe from the earliest active plugin lifecycle. Pre-start tracks
         // have no USB grant. Their play/write calls are guarded individually.
         routeAuthority = new AudioRouteAuthority(runtime);
-        try { routeAuthority.install(); }
+        try { routeAuthority.installAndProbe(); }
         catch (RuntimeException | LinkageError failure) {
             runtime.log("USB 音轨生命周期监听未就绪", failure);
         }
@@ -143,33 +143,37 @@ public final class QualityPlugin extends AmppPlugin {
         if (menu != null) menu.refresh();
     }
 
-    private EffectivePolicy currentEffectivePolicy(StreamSelection sel, PlaybackSession.Snapshot snap) {
-        TrackPolicyFacts track = (sel != null && snap != null) ? sel.toTrackFacts(snap) : TrackPolicyFacts.empty();
-        CapabilityPolicyFacts cap = sel != null ? sel.toCapabilityFacts() : new CapabilityPolicyFacts(
+    private CapabilityPolicyFacts currentCapabilityFacts(StreamSelection sel) {
+        if (sel != null) return sel.toCapabilityFacts();
+        DolbyCapabilityManager.Snapshot dSnap = dolbyCapability != null ? dolbyCapability.currentSnapshot() : null;
+        return new CapabilityPolicyFacts(
                 quality != null, exclusiveActive,
-                dolbyCapability != null && dolbyCapability.currentSnapshot().systemFallback(),
-                dolbyCapability != null && dolbyCapability.deferSpatialForUsb(),
-                dolbyCapability != null && dolbyCapability.isSoftwareDolbySupported(),
+                dSnap != null && dSnap.systemFallback(),
+                dSnap != null && dSnap.deferSpatialForUsb(),
+                dSnap != null && dSnap.isSoftwareDolbySupported(),
                 config.effective(Settings.Scene.WIFI));
-        return PluginPolicyReducer.derive(track, cap);
     }
 
-    private SpatialBadgeBridge.AeOutboundState outbound(SpatialBadgeBridge bridge) {
-        long command = bridge.commands.get();
-        StreamSelection sel = selection;
-        PlaybackSession.Snapshot snap = sel == null ? null : sel.snapshot();
+    private SpatialBadgeBridge.AeOutboundState buildOutbound(
+            PlaybackSession.Snapshot snap, EffectivePolicy effective, long command) {
         MenuIntegration currentMenu = menu;
         MenuConfig effectiveMenu = currentMenu == null ? null : currentMenu.getConfig();
-        String policy = currentEffectivePolicy(sel, snap).spatialPolicy();
         return new SpatialBadgeBridge.AeOutboundState(quality != null,
                 effectiveMenu != null && (effectiveMenu.shortPressMenuEnabled || effectiveMenu.longPressMenuEnabled),
                 snap != null && snap.singStereoOnly, exclusiveActive, notifications != null,
                 snap == null ? 0 : snap.sessionId, snap == null ? null : snap.item,
-                policy, command);
+                effective.spatialPolicy(), command);
     }
 
-    // Session listeners may run on the player thread during synchronous plugin teardown.
-    // Do not acquire the plugin lifecycle monitor here.
+    private SpatialBadgeBridge.AeOutboundState captureOutbound(SpatialBadgeBridge bridge) {
+        StreamSelection current = selection;
+        PlaybackSession.Snapshot snap = current == null ? null : current.snapshot();
+        TrackPolicyFacts track = current != null && snap != null ? current.toTrackFacts(snap) : TrackPolicyFacts.empty();
+        return buildOutbound(snap, PluginPolicyReducer.derive(track, currentCapabilityFacts(current)), bridge.commands.get());
+    }
+
+    // Session listeners may run on the player thread during teardown; avoid plugin lock.
+    // Publish USB, notifications, and SE from one snapshot and single Reducer evaluation.
     private void publishSpatial() {
         SpatialBadgeBridge bridge = spatialBadgeBridge;
         if (closed || bridge == null) return;
@@ -177,13 +181,13 @@ public final class QualityPlugin extends AmppPlugin {
             if (closed || bridge != spatialBadgeBridge) return;
             AudioOutputController output = usb;
             StreamSelection current = selection;
+            long command = bridge.commands.get();
             PlaybackSession.Snapshot snap = current == null ? null : current.snapshot();
-            EffectivePolicy effective = currentEffectivePolicy(current, snap);
-            if (output != null) {
-                output.setBypassUsbForNativeDolby(
-                        effective.usbNativeDolbyAllowed(), effective.bypassUsbForNativeDolby());
-            }
-            SpatialBadgeBridge.AeOutboundState state = outbound(bridge);
+            TrackPolicyFacts track = current != null && snap != null ? current.toTrackFacts(snap) : TrackPolicyFacts.empty();
+            EffectivePolicy effective = PluginPolicyReducer.derive(track, currentCapabilityFacts(current));
+            if (output != null) output.setBypassUsbForNativeDolby(
+                    effective.usbNativeDolbyAllowed(), effective.bypassUsbForNativeDolby());
+            SpatialBadgeBridge.AeOutboundState state = buildOutbound(snap, effective, command);
             PlaybackNotifications observer = notifications;
             if (observer != null) observer.updateSpatial(state, externalSpatialBadge);
             bridge.publishAeState(state);
@@ -195,28 +199,23 @@ public final class QualityPlugin extends AmppPlugin {
         StreamSelection old = selection;
         spatialSelectionListener = null;
         selection = null;
-        try {
-            if (listener != null) listener.close();
-        } finally {
-            if (old != null) old.close();
-        }
+        try { if (listener != null) listener.close(); }
+        finally { if (old != null) old.close(); }
     }
 
     private synchronized void updateUsbRoute(boolean active) {
         AudioOutputController output = usb;
         if (closed || output == null) return;
-        boolean previouslySystem = exclusiveActive && dolbyCapability.currentSnapshot().systemFallback();
         exclusiveActive = active;
         if (!dolbyCapability.updateUsb(active, output.exclusiveConfig().spatialAudioPolicy)) return;
         try {
-            // USB alone needs to recognize native playback, without enabling
-            // quality preferences, menu gestures or the microphone.
+            // USB alone needs to recognize native playback without enabling other modules.
             if (selection == null || (quality == null && !interactive(config) && sing == null)) {
                 configureSelection(quality != null, interactive(config), sing != null);
             }
             if (selection != null) {
                 selection.onSpatialChanged(externalSpatialBadge);
-                selection.onUsbPathChanged(previouslySystem);
+                selection.onUsbPathChanged();
             }
             if (menu != null || externalSpatialBadge.active) configureMenu(config, true);
         } catch (Exception | LinkageError failure) {
@@ -300,9 +299,8 @@ public final class QualityPlugin extends AmppPlugin {
         if (closed) return "设置页面已关闭";
         if (usb != null) return UsbDacVolumeStore.clearToast(usb.clearRememberedDacVolumes());
         if (runtime == null) return "设置尚未就绪";
-        try {
-            return UsbDacVolumeStore.clearToast(new UsbDacVolumeStore(runtime.getDataDirectory()).clear());
-        } catch (IOException | RuntimeException error) {
+        try { return UsbDacVolumeStore.clearToast(new UsbDacVolumeStore(runtime.getDataDirectory()).clear()); }
+        catch (IOException | RuntimeException error) {
             runtime.log("清除 USB DAC 音量记忆失败", error);
             return "清除失败，请重试";
         }
@@ -545,12 +543,11 @@ public final class QualityPlugin extends AmppPlugin {
         boolean usbPathChanged = PluginPolicyReducer.didUsbSpatialInputsChange(
                 exclusiveActive, externalSpatialBadge.usbSpatialEnabled, externalSpatialBadge.ready,
                 externalSpatialBadge.nativeDolby, next.usbSpatialEnabled, next.ready, next.nativeDolby);
-        boolean previouslySystem = usbPathChanged && dolbyCapability.currentSnapshot().systemFallback();
         externalSpatialBadge = next;
         if (dolbyCapability != null) dolbyCapability.updateSpatial(next);
         if (selection != null) {
             selection.onSpatialChanged(next);
-            if (usbPathChanged) selection.onUsbPathChanged(previouslySystem);
+            if (usbPathChanged) selection.onUsbPathChanged();
         }
         watchNetwork();
         if (usb != null) usb.setSpatialRendering(next.active);

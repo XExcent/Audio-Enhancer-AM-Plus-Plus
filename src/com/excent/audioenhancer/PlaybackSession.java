@@ -2,6 +2,8 @@ package com.excent.audioenhancer;
 
 import com.excent.audioenhancer.selection.model.SelectionTypes;
 import com.excent.audioenhancer.selection.model.SelectionOverrideStateMachine;
+import com.excent.audioenhancer.selection.model.SelectionPeriodCache;
+import com.excent.audioenhancer.selection.model.SelectionPeriodCache.PeriodKey;
 import com.excent.audioenhancer.selection.model.SpatialTakeoverStateMachine.Receipt;
 import com.excent.audioenhancer.selection.model.SpatialTakeoverStateMachine;
 
@@ -154,10 +156,9 @@ final class PlaybackSession implements SelectionTypes {
                  Mode manualMode, boolean nativeBypassed, boolean switching,
                  FormatInfo actualFormat, FormatInfo selectedFormat,
                  boolean switchable, String switchUnavailableReason, String lastSelectionRecord) {
-            this(sessionId, revision, item, availableModes, candidateFormats, controlMode,
-                    automaticApplied, automaticMode, manualMode, nativeBypassed, switching,
-                    actualFormat, selectedFormat, switchable, switchUnavailableReason,
-                    lastSelectionRecord, false, Collections.emptyMap());
+            this(sessionId, revision, item, availableModes, candidateFormats, controlMode, automaticApplied,
+                    automaticMode, manualMode, nativeBypassed, switching, actualFormat, selectedFormat,
+                    switchable, switchUnavailableReason, lastSelectionRecord, false, Collections.emptyMap());
         }
 
         Snapshot(long sessionId, long revision, Item item,
@@ -167,10 +168,9 @@ final class PlaybackSession implements SelectionTypes {
                  FormatInfo actualFormat, FormatInfo selectedFormat,
                  boolean switchable, String switchUnavailableReason, String lastSelectionRecord,
                  boolean singStereoOnly) {
-            this(sessionId, revision, item, availableModes, candidateFormats, controlMode,
-                    automaticApplied, automaticMode, manualMode, nativeBypassed, switching,
-                    actualFormat, selectedFormat, switchable, switchUnavailableReason,
-                    lastSelectionRecord, singStereoOnly, Collections.emptyMap());
+            this(sessionId, revision, item, availableModes, candidateFormats, controlMode, automaticApplied,
+                    automaticMode, manualMode, nativeBypassed, switching, actualFormat, selectedFormat,
+                    switchable, switchUnavailableReason, lastSelectionRecord, singStereoOnly, Collections.emptyMap());
         }
 
         Snapshot(long sessionId, long revision, Item item,
@@ -311,8 +311,6 @@ final class PlaybackSession implements SelectionTypes {
         }
     }
 
-    private record PeriodKey(long queueId, long windowSeq) {}
-
     private record PreparedPeriod(
             PeriodKey key, Item item, List<Mode> availableModes,
             Map<Mode, FormatInfo> candidateFormats, Map<Mode, List<FormatInfo>> rateFormats,
@@ -395,8 +393,8 @@ final class PlaybackSession implements SelectionTypes {
     }
 
     private final List<Consumer<Snapshot>> listeners = new ArrayList<>();
-    private final LinkedHashMap<PeriodKey, PreparedPeriod> preparedPeriods = new LinkedHashMap<>();
-    private final LinkedHashMap<Long, FormatInfo> recentFormats = new LinkedHashMap<>();
+    private final SelectionPeriodCache<PreparedPeriod, FormatInfo> periodCache =
+            new SelectionPeriodCache<>(MAX_PREPARED_PERIODS, MAX_RECENT_FORMATS);
 
     private boolean active;
     private boolean automaticEnabled;
@@ -407,8 +405,6 @@ final class PlaybackSession implements SelectionTypes {
     private long sessionSequence = 0L;
     private long revision = 0L;
     private long configurationEpoch;
-    // A definitions/renderer mutation is not undone merely by discarding its UI snapshot.
-    private final LinkedHashSet<PeriodKey> staleHostPeriods = new LinkedHashSet<>();
 
     private long sessionId = NO_SESSION;
     private long activeQueueId = -1L;
@@ -440,9 +436,7 @@ final class PlaybackSession implements SelectionTypes {
                 resetSessionLocked(false);
                 changeSingLocked(false);
                 selection.clearTarget();
-                preparedPeriods.clear();
-                staleHostPeriods.clear();
-                recentFormats.clear();
+                periodCache.clearAll();
                 hostSwitchAvailable = false;
                 hostSwitchUnavailableReason = "音质切换未开启";
                 lastSelectionRecord = DEFAULT_RECORD;
@@ -495,22 +489,16 @@ final class PlaybackSession implements SelectionTypes {
                     || (windowSeq != activeWindowSeq && plan.windowAtPlan != activeWindowSeq))) return;
             // A canceled explicit reload may have created a new window not yet published
             // to the session. Correct only the same active period it was created to replace.
-            markStalePeriodLocked(new PeriodKey(queueId, plan.activeSession ? activeWindowSeq : windowSeq));
+            periodCache.markStale(new PeriodKey(queueId, plan.activeSession ? activeWindowSeq : windowSeq));
         }
-    }
-
-    private void markStalePeriodLocked(PeriodKey key) {
-        staleHostPeriods.add(key);
-        while (staleHostPeriods.size() > MAX_PREPARED_PERIODS)
-            staleHostPeriods.remove(staleHostPeriods.iterator().next());
     }
 
     boolean hasStaleActivePolicy() {
         synchronized (lock) {
-            return active && staleHostPeriods.contains(new PeriodKey(activeQueueId, activeWindowSeq))
-                    && !selection.corrected(sessionId)
+            return active && currentItem != null && currentItem.isStreamingAutoEligible()
+                    && periodCache.isStale(new PeriodKey(activeQueueId, activeWindowSeq)) && !selection.corrected(sessionId)
                     && !selection.awaiting() && !selection.switching() && hostSwitchAvailable
-                    && !selection.sing() && !spatial.manual() && !spatial.pending();
+                    && (!selection.sing() || isPlayingDolbyLocked()) && !spatial.manual() && !spatial.pending();
         }
     }
 
@@ -521,11 +509,10 @@ final class PlaybackSession implements SelectionTypes {
         synchronized (lock) {
             PeriodKey key = new PeriodKey(activeQueueId, activeWindowSeq);
             if (!active || sessionId != expectedSession || activeQueueId != queueId || !hostSwitchAvailable
-                    || currentItem == null || !currentItem.isStreamingAutoEligible() || selection.sing()
+                    || currentItem == null || !currentItem.isStreamingAutoEligible() || (selection.sing() && !isPlayingDolbyLocked())
                     || spatial.manual() || spatial.pending() || selection.awaiting() || selection.switching()
-                    || !staleHostPeriods.contains(key)
-                    || selection.corrected(sessionId)) return null;
-            staleHostPeriods.remove(key);
+                    || !periodCache.isStale(key) || selection.corrected(sessionId)) return null;
+            periodCache.removeStale(key);
             OverrideSnapshot rollback = currentOverrideLocked();
             selection.correct(sessionId, rollback);
             revision++;
@@ -566,6 +553,20 @@ final class PlaybackSession implements SelectionTypes {
         if (notify != null) dispatch(notify);
     }
 
+    boolean markReloadSourceReplaced(ReloadRequest req) {
+        synchronized (lock) {
+            if (!active || req == null || req.sessionId != sessionId || req.queueId != activeQueueId) return false;
+            return selection.markSourceReplaced(
+                    req.reloadToken, periodCache.windowSeqsForQueue(activeQueueId, activeWindowSeq, UNSET_WINDOW_SEQ));
+        }
+    }
+
+    void releaseReplacementWindow(long expectedSessionId, long reloadToken, long windowSeq) {
+        synchronized (lock) {
+            if (active && sessionId == expectedSessionId) selection.releaseReplacementWindow(reloadToken, windowSeq);
+        }
+    }
+
     boolean isReloadIdentityCurrent(ReloadRequest req) {
         synchronized (lock) {
             return active && req != null && req.sessionId == sessionId && req.reloadToken == selection.token()
@@ -577,8 +578,7 @@ final class PlaybackSession implements SelectionTypes {
         synchronized (lock) {
             if (!active || req == null || req.sessionId != sessionId || req.queueId != activeQueueId
                     || req.reloadToken == selection.token()) return;
-            PeriodKey key = new PeriodKey(activeQueueId, activeWindowSeq);
-            markStalePeriodLocked(key);
+            periodCache.markStale(new PeriodKey(activeQueueId, activeWindowSeq));
         }
     }
 
@@ -633,33 +633,31 @@ final class PlaybackSession implements SelectionTypes {
         };
     }
 
-    /**
-     * Decide how a given MediaPeriodId should be selected when MappingTrackSelector.selectTracks starts.
-     */
     SelectionPlan planSelection(Item item, long queueId, long windowSeq) {
+        return planSelection(item, queueId, windowSeq, false);
+    }
+
+    SelectionPlan planSelection(Item item, long queueId, long windowSeq, boolean fromPreReplacementTimeline) {
         synchronized (lock) {
             boolean isActive;
             if (queueId < 0) {
                 isActive = false;
             } else if (activeQueueId == -1L) {
-                // First period prepared before ExoMediaPlayer updated playbackQueueId: adopt it.
                 startNewSessionLocked(queueId, item, windowSeq);
                 isActive = true;
             } else if (queueId == activeQueueId) {
-                if (selection.awaiting()) {
-                    // This is the reload we explicitly requested for the current session: keep sessionId & override!
+                if (selection.canAdmitReplacementPeriod(windowSeq, fromPreReplacementTimeline)) {
+                    selection.claimReplacementWindow(windowSeq);
                     isActive = true;
-                } else if (activeWindowSeq == UNSET_WINDOW_SEQ || activeWindowSeq == windowSeq) {
+                } else if (!selection.awaiting()
+                        && (activeWindowSeq == UNSET_WINDOW_SEQ || activeWindowSeq == windowSeq)) {
                     activeWindowSeq = windowSeq;
                     if (item != null) currentItem = item;
                     isActive = true;
                 } else {
-                    // Same queueId, different windowSequenceNumber, and NOT our reload:
-                    // ExoPlayer is preloading the next repeat-one iteration! Never leak override.
                     isActive = false;
                 }
             } else {
-                // Different queueId: preloading another song in the queue. Never leak override.
                 isActive = false;
             }
 
@@ -724,11 +722,10 @@ final class PlaybackSession implements SelectionTypes {
             }
             Map<Mode, List<FormatInfo>> cleanRates = Collections.unmodifiableMap(rates);
             PeriodKey key = new PeriodKey(queueId, windowSeq);
-            staleHostPeriods.remove(key);
             PreparedPeriod prepared = new PreparedPeriod(key, item, cleanModes, cleanFormats, cleanRates,
                     effectiveControl, effectiveAutomatic, effectiveAutomaticMode, chosenFormat,
                     configurationEpoch, plan != null && plan.excludeAtmos);
-            putPreparedLocked(prepared);
+            periodCache.putPrepared(key, prepared);
 
             if (matchesActive) {
                 this.activeWindowSeq = windowSeq;
@@ -738,7 +735,7 @@ final class PlaybackSession implements SelectionTypes {
                 this.rateFormats = cleanRates;
                 selection.selected(effectiveControl, effectiveAutomatic, effectiveAutomaticMode);
                 this.selectedFormat = chosenFormat;
-                if (selection.current(plan.reloadToken)) {
+                if (selection.canConfirm(plan.reloadToken, windowSeq)) {
                     if (this.actualFormat != null && !Objects.equals(this.actualFormat, chosenFormat)) {
                         this.actualFormat = null;
                     }
@@ -780,7 +777,7 @@ final class PlaybackSession implements SelectionTypes {
             if (queueId == activeQueueId) {
                 effective = normalizeIncomingFormatLocked(format);
             }
-            putRecentFormatLocked(queueId, effective);
+            periodCache.putRecentFormat(queueId, effective);
             if (queueId == activeQueueId) {
                 boolean changed = !Objects.equals(this.actualFormat, effective) || selection.switching();
                 this.actualFormat = effective;
@@ -840,13 +837,13 @@ final class PlaybackSession implements SelectionTypes {
                 }
             } else if (activeQueueId != queueId) {
                 long prevQueue = activeQueueId;
-                PreparedPeriod prepared = findPreparedLocked(queueId, UNSET_WINDOW_SEQ);
+                PreparedPeriod prepared = periodCache.findPrepared(queueId, UNSET_WINDOW_SEQ, UNSET_WINDOW_SEQ);
                 startNewSessionLocked(queueId, item != null ? item : (prepared != null ? prepared.item() : null),
                         prepared != null ? prepared.key().windowSeq() : UNSET_WINDOW_SEQ);
                 if (prepared != null) {
                     hydrateFromPreparedLocked(prepared);
                 }
-                FormatInfo cachedFmt = recentFormats.get(queueId);
+                FormatInfo cachedFmt = periodCache.recentFormat(queueId);
                 if (cachedFmt != null && prevQueue != queueId) {
                     actualFormat = cachedFmt;
                 }
@@ -856,9 +853,9 @@ final class PlaybackSession implements SelectionTypes {
                 // Same queueId with DISCONTINUITY_REASON_PERIOD_TRANSITION: repeat-one next play!
                 // Clear per-play override, bump sessionId, and promote the preloaded next iteration if available.
                 long previousWindowSeq = activeWindowSeq;
-                PreparedPeriod nextIteration = findPreparedExcludingLocked(queueId, previousWindowSeq);
+                PreparedPeriod nextIteration = periodCache.findPreparedExcluding(queueId, previousWindowSeq, UNSET_WINDOW_SEQ);
                 if (nextIteration == null) {
-                    nextIteration = findPreparedLocked(queueId, UNSET_WINDOW_SEQ);
+                    nextIteration = periodCache.findPrepared(queueId, UNSET_WINDOW_SEQ, UNSET_WINDOW_SEQ);
                 }
                 Item effectiveItem = item != null ? item : (nextIteration != null ? nextIteration.item() : currentItem);
                 startNewSessionLocked(queueId, effectiveItem,
@@ -890,9 +887,7 @@ final class PlaybackSession implements SelectionTypes {
         synchronized (lock) {
             // Bump sessionId and clear override & active binding so re-tapping the same song starts fresh.
             resetSessionLocked(true);
-            preparedPeriods.clear();
-            staleHostPeriods.clear();
-            recentFormats.clear();
+            periodCache.clearAll();
             revision++;
             notify = buildSnapshotLocked();
         }
@@ -908,9 +903,7 @@ final class PlaybackSession implements SelectionTypes {
             if (activeQueueId != -1L || currentItem != null || selection.overrideState() != ControlMode.NATIVE || selection.switching()) {
                 resetSessionLocked(true);
                 if (released) {
-                    preparedPeriods.clear();
-                staleHostPeriods.clear();
-                    recentFormats.clear();
+                    periodCache.clearAll();
                     hostSwitchAvailable = false;
                     hostSwitchUnavailableReason = "播放器已释放";
                 }
@@ -938,24 +931,38 @@ final class PlaybackSession implements SelectionTypes {
         if (notify != null) dispatch(notify);
     }
 
+    boolean canRequestUsbReselection(long expectedSessionId, boolean nativePath, long policyEpoch) {
+        synchronized (lock) {
+            return active && sessionId == expectedSessionId && activeQueueId >= 0
+                    && currentItem != null && currentItem.isStreamingAutoEligible()
+                    && (!nativePath || !selection.sing())
+                    && !selection.awaiting() && !selection.switching() && !spatial.pending()
+                    && !selection.usbCorrected(sessionId, activeWindowSeq, policyEpoch);
+        }
+    }
+
     /** Re-evaluate an online period after a USB path change, without issuing a menu command. */
     ReloadRequest requestUsbReselection(long expectedSessionId, boolean nativePath) {
+        return requestUsbReselection(expectedSessionId, nativePath, 0L);
+    }
+
+    ReloadRequest requestUsbReselection(long expectedSessionId, boolean nativePath, long policyEpoch) {
         Snapshot next;
         ReloadRequest req;
         synchronized (lock) {
             if (!active || sessionId != expectedSessionId || !hostSwitchAvailable || activeQueueId < 0
-                    || currentItem == null || !currentItem.isStreamingAutoEligible() || selection.sing()
-                    || selection.awaiting() || selection.switching() || spatial.pending()) return null;
+                    || currentItem == null || !currentItem.isStreamingAutoEligible()
+                    || (nativePath && selection.sing())
+                    || selection.awaiting() || selection.switching() || spatial.pending()
+                    || selection.usbCorrected(sessionId, activeWindowSeq, policyEpoch)) return null;
             selection.newDecision();
             OverrideSnapshot rollback = currentOverrideLocked();
-            if (!nativePath && selection.manualMode() == Mode.ATMOS) {
-                selection.dropPin();
-            }
+            if (!nativePath && selection.manualMode() == Mode.ATMOS) selection.dropPin();
             spatial.forgetExit();
-            selection.begin(rollback);
+            long token = selection.beginUsbCorrection(sessionId, activeWindowSeq, policyEpoch, rollback);
             revision++;
             next = buildSnapshotLocked();
-            req = new ReloadRequest(sessionId, selection.token(), activeQueueId, true,
+            req = new ReloadRequest(sessionId, token, activeQueueId, true,
                     new SwitchResult(SwitchResult.Status.APPLIED, sessionId, next, "正在更新 USB 音频路径"), rollback);
         }
         dispatch(next);
@@ -1018,21 +1025,18 @@ final class PlaybackSession implements SelectionTypes {
             // Make the first explicit rate request a fixed selection, even when the badge matches.
             boolean firstPin = !leavingSpatial && rateHz > 0 && selection.manualRateHz() != rateHz;
             if (alreadyPlaying && !resetToDefault && !firstPin) {
+                periodCache.removeStale(new PeriodKey(activeQueueId, activeWindowSeq));
                 selection.select(mode, rateHz, null);
                 revision++;
-                Snapshot snap = buildSnapshotLocked();
-                notify = snap;
+                notify = buildSnapshotLocked();
                 req = new ReloadRequest(sessionId, selection.token(), activeQueueId, false,
-                        new SwitchResult(SwitchResult.Status.APPLIED, sessionId, snap, "本次播放使用" + mode.label),
-                        rollback);
+                        new SwitchResult(SwitchResult.Status.APPLIED, sessionId, notify, "本次播放使用" + mode.label), rollback);
             } else {
                 long token = selection.select(mode, rateHz, rollback);
                 revision++;
-                Snapshot snap = buildSnapshotLocked();
-                notify = snap;
+                notify = buildSnapshotLocked();
                 req = new ReloadRequest(sessionId, token, activeQueueId, true,
-                        new SwitchResult(SwitchResult.Status.APPLIED, sessionId, snap, "正在切换至" + mode.label),
-                        rollback);
+                        new SwitchResult(SwitchResult.Status.APPLIED, sessionId, notify, "正在切换至" + mode.label), rollback);
             }
         }
         if (notify != null) dispatch(notify);
@@ -1072,6 +1076,7 @@ final class PlaybackSession implements SelectionTypes {
             selection.newDecision();
             OverrideSnapshot rollback = captureOverrideLocked();
             spatial.exit(commands.incrementAndGet());
+            if (keepClock) periodCache.removeStale(new PeriodKey(activeQueueId, activeWindowSeq));
             long token = selection.select(null, 0, keepClock ? null : rollback);
             revision++;
             Snapshot snap = buildSnapshotLocked();
@@ -1143,6 +1148,7 @@ final class PlaybackSession implements SelectionTypes {
                                 : rejected(SwitchResult.Status.HOST_UNAVAILABLE,
                                         "无法切换杜比音轨（" + (hostSwitchUnavailableReason != null ? hostSwitchUnavailableReason : "宿主不可用") + "）");
                     } else {
+                        periodCache.removeStale(new PeriodKey(activeQueueId, activeWindowSeq));
                         OverrideSnapshot rollback = captureOverrideLocked();
                         changeSingLocked(true);
                         long token = selection.forceStereo(bestStereo, rollback);
@@ -1293,33 +1299,19 @@ final class PlaybackSession implements SelectionTypes {
     private void startNewSessionLocked(long queueId, Item item, long windowSeq) {
         spatial.clear();
         this.sessionId = ++sessionSequence;
-        this.activeQueueId = queueId;
-        this.activeWindowSeq = windowSeq;
-        this.currentItem = item;
+        this.activeQueueId = queueId; this.activeWindowSeq = windowSeq; this.currentItem = item;
         this.availableModes = Collections.emptyList();
-        this.candidateFormats = Collections.emptyMap();
-        this.rateFormats = Collections.emptyMap();
-        selection.reset();
-        this.selectedFormat = null;
-        this.actualFormat = null;
+        this.candidateFormats = Collections.emptyMap(); this.rateFormats = Collections.emptyMap();
+        selection.reset(); this.selectedFormat = null; this.actualFormat = null;
     }
 
     private void resetSessionLocked(boolean bumpSessionId) {
         spatial.clear();
-        if (bumpSessionId) {
-            this.sessionId = ++sessionSequence;
-        } else {
-            this.sessionId = NO_SESSION;
-        }
-        this.activeQueueId = -1L;
-        this.activeWindowSeq = UNSET_WINDOW_SEQ;
-        this.currentItem = null;
+        this.sessionId = bumpSessionId ? ++sessionSequence : NO_SESSION;
+        this.activeQueueId = -1L; this.activeWindowSeq = UNSET_WINDOW_SEQ; this.currentItem = null;
         this.availableModes = Collections.emptyList();
-        this.candidateFormats = Collections.emptyMap();
-        this.rateFormats = Collections.emptyMap();
-        selection.reset();
-        this.selectedFormat = null;
-        this.actualFormat = null;
+        this.candidateFormats = Collections.emptyMap(); this.rateFormats = Collections.emptyMap();
+        selection.reset(); this.selectedFormat = null; this.actualFormat = null;
     }
 
     private void hydrateFromPreparedLocked(PreparedPeriod prepared) {
@@ -1328,13 +1320,12 @@ final class PlaybackSession implements SelectionTypes {
         this.availableModes = prepared.availableModes();
         this.candidateFormats = prepared.candidateFormats();
         this.rateFormats = prepared.rateFormats();
-        boolean singStale = prepared.singStereoOnly() && !selection.sing()
-                && prepared.availableModes().contains(Mode.ATMOS)
-                && (prepared.selectedFormat() == null || !prepared.selectedFormat().isDolby());
+        boolean singStale = (prepared.singStereoOnly() && !selection.sing() && prepared.availableModes().contains(Mode.ATMOS)
+                && (prepared.selectedFormat() == null || !prepared.selectedFormat().isDolby()))
+                || (selection.sing() && prepared.selectedFormat() != null && prepared.selectedFormat().isDolby());
         boolean currentPolicy = prepared.configurationEpoch() == configurationEpoch && !singStale;
-        if (!currentPolicy && prepared.automaticApplied() || singStale) {
-            markStalePeriodLocked(prepared.key());
-        }
+        if (currentItem != null && currentItem.isStreamingAutoEligible()
+                && (!currentPolicy && prepared.automaticApplied() || singStale)) periodCache.markStale(prepared.key());
         selection.observe(currentPolicy ? prepared.controlMode() : ControlMode.NATIVE,
                 currentPolicy && prepared.automaticApplied() && automaticEnabled, prepared.automaticMode());
         this.selectedFormat = prepared.selectedFormat();
@@ -1342,45 +1333,6 @@ final class PlaybackSession implements SelectionTypes {
                 && prepared.selectedFormat() != null && !prepared.selectedFormat().isDolby()) {
             selection.markForced();
         }
-    }
-
-    private void putPreparedLocked(PreparedPeriod prepared) {
-        preparedPeriods.remove(prepared.key());
-        preparedPeriods.put(prepared.key(), prepared);
-        while (preparedPeriods.size() > MAX_PREPARED_PERIODS) {
-            preparedPeriods.remove(preparedPeriods.keySet().iterator().next());
-        }
-    }
-
-    private void putRecentFormatLocked(long queueId, FormatInfo format) {
-        recentFormats.remove(queueId);
-        recentFormats.put(queueId, format);
-        while (recentFormats.size() > MAX_RECENT_FORMATS) {
-            recentFormats.remove(recentFormats.keySet().iterator().next());
-        }
-    }
-
-    private PreparedPeriod findPreparedLocked(long queueId, long preferredWindowSeq) {
-        PreparedPeriod latest = null;
-        for (PreparedPeriod entry : preparedPeriods.values()) {
-            if (entry.key().queueId() != queueId) continue;
-            if (preferredWindowSeq != UNSET_WINDOW_SEQ && entry.key().windowSeq() == preferredWindowSeq) {
-                return entry;
-            }
-            latest = entry;
-        }
-        return latest;
-    }
-
-    private PreparedPeriod findPreparedExcludingLocked(long queueId, long excludedWindowSeq) {
-        if (excludedWindowSeq == UNSET_WINDOW_SEQ) return null;
-        PreparedPeriod latest = null;
-        for (PreparedPeriod entry : preparedPeriods.values()) {
-            if (entry.key().queueId() == queueId && entry.key().windowSeq() != excludedWindowSeq) {
-                latest = entry;
-            }
-        }
-        return latest;
     }
 
     private Snapshot buildSnapshotLocked() {

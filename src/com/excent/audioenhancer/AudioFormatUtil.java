@@ -1,7 +1,7 @@
 package com.excent.audioenhancer;
 
 /** Shared audio codec constants, format classification, and display formatting helpers. */
-final class AudioFormatUtil {
+public final class AudioFormatUtil {
     static final class AudioCodecs {
         final String alac;
         final String aacLc;
@@ -40,7 +40,7 @@ final class AudioFormatUtil {
 
     private AudioFormatUtil() {}
 
-    static boolean isDolby(String mime, String codecs) {
+    public static boolean isDolby(String mime, String codecs) {
         return "audio/eac3-joc".equals(mime)
                 || "audio/eac3".equals(mime)
                 || "audio/ac3".equals(mime)
@@ -48,13 +48,13 @@ final class AudioFormatUtil {
                 || "ac-3".equals(codecs);
     }
 
-    static boolean isAlac(String mime, String codecs, String alacCodec) {
+    public static boolean isAlac(String mime, String codecs, String alacCodec) {
         return "audio/alac".equals(mime)
                 || "alac".equals(codecs)
                 || (alacCodec != null && alacCodec.equals(codecs));
     }
 
-    static boolean isAac(String mime, String codecs) {
+    public static boolean isAac(String mime, String codecs) {
         return "audio/mp4a-latm".equals(mime)
                 || "audio/mp4a".equals(mime)
                 || "audio/aac".equals(mime)

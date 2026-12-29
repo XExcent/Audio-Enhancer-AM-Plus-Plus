@@ -208,10 +208,13 @@ class SingSeparationEngine @JvmOverloads constructor(
         val frames = minOf(availableVocalFrames, modelSampleRate * 3L / 5).toInt()
         exitEnd = vocalReadFrames + frames
         envelope.exit(frames)
-        // Freeze the ready range before waking any worker. Remaining input is dry.
         bypassRemaining()
         true
     }
+
+    val remainingExitFadeFrames: Long
+        get() = lock.withLock { if (active && bypass && vocalReadFrames < exitEnd) exitEnd - vocalReadFrames else 0L }
+    val isExitFading: Boolean get() = remainingExitFadeFrames > 0L
 
     private val deadline = SingProcessorFallbackStateMachine.Deadline()
     val shortTailBypass get() = deadline.shortTailBypass
@@ -334,7 +337,7 @@ class SingSeparationEngine @JvmOverloads constructor(
 
     fun checkStall(nowMs: Long = clockMs.asLong) = lock.withLock {
         if (deadline.expired(nowMs, active && !bypass, vocalWriteFrames, vocalReadFrames,
-                inWriteFrames, endOfStreamSignaled, firstOutputFrames())) {
+                inWriteFrames, endOfStreamSignaled, firstOutputFrames(), generation = seekGeneration.get())) {
             bypassRemaining()
             Log.w(TAG, "Sing stalled, draining original PCM")
         }
@@ -660,17 +663,14 @@ class SingSeparationEngine @JvmOverloads constructor(
                 else (inWriteFrames - inProcessedFrames) < currentBackend.modelSpec.blockSize.coerceAtLeast(1)
             ))) {
                 val genBefore = seekGeneration.get()
-                try {
-                    workCond.await()
-                } catch (_: InterruptedException) {
-                    return
-                }
+                try { workCond.await() } catch (_: InterruptedException) { return }
                 if (seekGeneration.get() != genBefore || pendingPipelineReset || !isTimeDomain) return@withLock
             }
             if (!running || !active || pendingPipelineReset || !isTimeDomain) return@withLock
             localBackend = currentBackend
             blockSize = currentBackend.modelSpec.blockSize.coerceAtLeast(1)
             myGen = seekGeneration.get()
+            deadline.beginWork(myGen, 1)
             startFrame = inProcessedFrames
             val available = inWriteFrames - startFrame
 
@@ -796,11 +796,7 @@ class SingSeparationEngine @JvmOverloads constructor(
                 else (inWriteFrames - inProcessedFrames) < minInputNeeded
             ))) {
                 val genBefore = seekGeneration.get()
-                try {
-                    workCond.await()
-                } catch (_: InterruptedException) {
-                    return
-                }
+                try { workCond.await() } catch (_: InterruptedException) { return }
                 if (seekGeneration.get() != genBefore || pendingPipelineReset || !isVr3Band) return@withLock
             }
             if (!running || !active || pendingPipelineReset || !isVr3Band) return@withLock
@@ -808,6 +804,7 @@ class SingSeparationEngine @JvmOverloads constructor(
 
             localBackend = currentBackend
             myGen = seekGeneration.get()
+            deadline.beginWork(myGen, 1)
             destFrame = inProcessedFrames
             val chunkStartFrame = destFrame - offsetSamples
 
@@ -870,6 +867,7 @@ class SingSeparationEngine @JvmOverloads constructor(
         var localBackend: InferenceBackend? = null
         var myGen = 0L
         var startFrame = 0L
+        var effectivePasses = 1
 
         lock.withLock {
             while (running && !pendingPipelineReset && (!active || bypass || (
@@ -877,17 +875,15 @@ class SingSeparationEngine @JvmOverloads constructor(
                 else (inWriteFrames - inProcessedFrames) < CHUNK_SAMPLES
             ))) {
                 val genBefore = seekGeneration.get()
-                try {
-                    workCond.await()
-                } catch (_: InterruptedException) {
-                    return
-                }
+                try { workCond.await() } catch (_: InterruptedException) { return }
                 if (seekGeneration.get() != genBefore || pendingPipelineReset || isTimeDomain || isVr3Band) return@withLock
             }
             if (!running || !active || pendingPipelineReset || isTimeDomain || isVr3Band) return@withLock
 
             localBackend = currentBackend
             myGen = seekGeneration.get()
+            effectivePasses = mdxPasses
+            deadline.beginWork(myGen, effectivePasses)
             startFrame = inProcessedFrames
             val available = inWriteFrames - startFrame
 
@@ -921,7 +917,14 @@ class SingSeparationEngine @JvmOverloads constructor(
             if (myGen != seekGeneration.get()) return
             val inferenceStart = System.nanoTime()
             val plane = bins * StftEngine.N_FRAMES
-            if (!mdx.infer(backend, chunkStftTensor, chunkVocalTensor, 4 * plane, mdxPasses) {
+            val passProgress: ((Int, Int) -> Unit)? = if (effectivePasses > 1) { done, total ->
+                lock.withLock {
+                    if (running && active && !bypass && myGen == seekGeneration.get()) {
+                        deadline.recordPassProgress(clockMs.asLong, myGen, done, total)
+                    }
+                }
+            } else null
+            if (!mdx.infer(backend, chunkStftTensor, chunkVocalTensor, 4 * plane, effectivePasses, passProgress) {
                     !running || myGen != seekGeneration.get()
                 }) return
             val inferenceNs = System.nanoTime() - inferenceStart
@@ -962,11 +965,7 @@ class SingSeparationEngine @JvmOverloads constructor(
                 generation == seekGeneration.get() &&
                 vocalWriteFrames - vocalReadFrames > target
             ) {
-                try {
-                    pacingCond.await(200L, TimeUnit.MILLISECONDS)
-                } catch (_: InterruptedException) {
-                    return
-                }
+                try { pacingCond.await(200L, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) { return }
             }
         }
     }

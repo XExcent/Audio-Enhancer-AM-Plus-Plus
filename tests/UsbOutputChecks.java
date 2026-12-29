@@ -6,6 +6,10 @@ import com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine;
 import com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine.CommitSource;
 import com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine.DacIdentity;
 import com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine.RememberedVolume;
+import com.excent.audioenhancer.usb.model.UsbSignalPathPolicy;
+import com.excent.audioenhancer.usb.model.UsbSignalPathPolicy.InputFacts;
+import com.excent.audioenhancer.usb.model.UsbSignalPathPolicy.SignalPathSnapshot;
+import com.excent.audioenhancer.usb.model.UsbSignalPathPolicy.Stage;
 import dev.amenhancer.plugin.api.PluginChain;
 
 import java.io.IOException;
@@ -317,6 +321,7 @@ public final class UsbOutputChecks {
         checkLiveVolume();
         checkExclusiveConfig();
         checkDacVolumeStore();
+        checkSignalPathPolicy();
         checkExclusiveTransport();
 
         System.out.println(count + " USB output checks passed");
@@ -692,6 +697,90 @@ public final class UsbOutputChecks {
         media.readError = true;
         view = volume.update(media, view, 99, () -> true);
         check(view.ratio() <= .01f, "failed current route read invalidates prior slider");
+
+        // P1-3: Delayed echo tests on UsbVolume (upward echo, downward echo, unseen 2->1 echo,
+        // real key press before echo, local slider before echo, route change, explicit >60% after echo).
+        // 1. Upward capped restore 8 -> 9 delayed echo + real 9 -> 10 after echo
+        media = new MediaVolume();
+        media.value = 8;
+        media.ignore = true;
+        UsbVolume echoVol = new UsbVolume(time::get,
+                (m, known, muted) -> new com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine.RestoreDecision(
+                        9, m, false, true, false, true));
+        echoVol.beginTrack(50);
+        view = echoVol.update(media, null, 0, () -> true);
+        check(view.value == 9 && !view.verified && media.value == 8, "P1-3 unit: restore 9 with delayed readback 8");
+        time.addAndGet(200_000_000L);
+        media.value = 9;
+        var echoStep = new UsbVolume.Step(view, 8, 9, time.get());
+        view = echoVol.update(media, null, 0, () -> true, echoStep);
+        check(view.value == 9 && view.verified && !echoStep.confirmed,
+                "P1-3 unit: delayed 8->9 echo absorbed baseline-only, step NOT confirmed");
+        time.addAndGet(200_000_000L);
+        media.value = 10;
+        var realUp = new UsbVolume.Step(view, 9, 10, time.get());
+        view = echoVol.update(media, null, 0, () -> true, realUp);
+        check(view.value == 10 && realUp.confirmed,
+                "P1-3 unit: real user 9->10 after echo exceeds 60% cap and confirms");
+
+        // 2. Downward restore 10 -> 9 delayed echo must NOT double-subtract to 8 or confirm
+        media = new MediaVolume();
+        media.value = 10;
+        media.ignore = true;
+        echoVol.beginTrack(51);
+        view = echoVol.update(media, null, 0, () -> true);
+        check(view.value == 9 && !view.verified && media.value == 10, "P1-3 unit: downward restore 10->9 delayed");
+        time.addAndGet(200_000_000L);
+        media.value = 9;
+        var downEcho = new UsbVolume.Step(view, 10, 9, time.get());
+        view = echoVol.update(media, null, 0, () -> true, downEcho);
+        check(view.value == 9 && view.verified && !downEcho.confirmed,
+                "P1-3 unit: downward 10->9 echo does not drop DAC to 8 or confirm");
+        time.addAndGet(200_000_000L);
+        media.value = 8;
+        var realDown = new UsbVolume.Step(view, 9, 8, time.get());
+        view = echoVol.update(media, null, 0, () -> true, realDown);
+        check(view.value == 8 && realDown.confirmed, "P1-3 unit: real 9->8 after downward echo attenuates & confirms");
+
+        // 3. Unseen DAC 2 -> 1 delayed echo must NOT mute DAC to 0
+        media = new MediaVolume();
+        media.value = 2;
+        media.ignore = true;
+        UsbVolume unseenEcho = new UsbVolume(time::get);
+        unseenEcho.beginTrack(52);
+        view = unseenEcho.update(media, null, 0, () -> true);
+        check(view.value == 1 && !view.verified, "P1-3 unit: unseen 2->1 delayed");
+        time.addAndGet(200_000_000L);
+        media.value = 1;
+        var unseenStep = new UsbVolume.Step(view, 2, 1, time.get());
+        view = unseenEcho.update(media, null, 0, () -> true, unseenStep);
+        check(view.value == 1 && !view.muted && view.verified && !unseenStep.confirmed,
+                "P1-3 unit: unseen 2->1 delayed echo keeps 1/15 without muting or committing");
+
+        // 4. Real user Volume DOWN before upward echo arrives (8 -> 7) attenuates & confirms;
+        //    and local slider 9 -> 2 before 8 -> 9 echo keeps 2!
+        media = new MediaVolume();
+        media.value = 8;
+        media.ignore = true;
+        echoVol.beginTrack(53);
+        view = echoVol.update(media, null, 0, () -> true);
+        view = echoVol.update(media, view, 2, () -> true);
+        check(view.value == 2, "P1-3 unit: local slider lowered to 2 while writeSuppressed");
+        time.addAndGet(200_000_000L);
+        media.value = 9;
+        var lateAfterSlider = new UsbVolume.Step(view, 8, 9, time.get());
+        view = echoVol.update(media, null, 0, () -> true, lateAfterSlider);
+        check(view.value == 2 && !lateAfterSlider.confirmed,
+                "P1-3 unit: delayed 8->9 echo after local slider 2 keeps DAC at 2");
+        echoVol.beginTrack(54);
+        media.value = 8;
+        view = echoVol.update(media, null, 0, () -> true);
+        time.addAndGet(200_000_000L);
+        media.value = 7;
+        var downBeforeEcho = new UsbVolume.Step(view, 8, 7, time.get());
+        view = echoVol.update(media, null, 0, () -> true, downBeforeEcho);
+        check(view.value == 8 && downBeforeEcho.confirmed,
+                "P1-3 unit: real Volume DOWN 8->7 before upward echo attenuates 9->8 and confirms");
 
         // Tail only decreases even if read-only route no longer permits writes.
         media = new MediaVolume();
@@ -1170,6 +1259,106 @@ public final class UsbOutputChecks {
                             && restartAfterRecovery.resolveInitialLevel(b, 15, true, false).level() == 5,
                     "Issue #7: after restart A's mute is preserved alongside B=5/15");
 
+            // Review P2-4: Unreadable store during cold start -> manual non-zero low (2/15) must block
+            // restoring louder disk record (12/15 -> 9/15), preserve lower/muted disk values, handle
+            // cross-scale, multi-device, clearAll, rememberEnabled=false, and re-write failure on flush!
+            check(restartAfterRecovery.clearAll(null) >= 0, "P2-4: clean store");
+            DacIdentity c = DacIdentity.of(0x5555, 0x6666, "SN-C", "Vendor", "DAC C");
+            DacIdentity d = DacIdentity.of(0x7777, 0x8888, "SN-D", "Vendor", "DAC D");
+            check(restartAfterRecovery.recordCommittedVolume(a, CommitSource.EXPLICIT_SLIDER, restartAfterRecovery.epoch(), 12, 15, false, null)
+                            && restartAfterRecovery.recordCommittedVolume(b, CommitSource.EXPLICIT_SLIDER, restartAfterRecovery.epoch(), 1, 15, false, null)
+                            && restartAfterRecovery.recordCommittedVolume(c, CommitSource.EXPLICIT_SLIDER, restartAfterRecovery.epoch(), 0, 15, true, null)
+                            && restartAfterRecovery.recordCommittedVolume(d, CommitSource.EXPLICIT_SLIDER, restartAfterRecovery.epoch(), 10, 15, false, null),
+                    "P2-4: seed A=12/15, B=1/15, C=muted, D=10/15");
+            byte[] p24Bytes = java.nio.file.Files.readAllBytes(storeFile);
+            java.nio.file.Files.delete(storeFile);
+            java.nio.file.Files.createDirectory(storeFile); // Unreadable!
+            var coldP24 = new com.excent.audioenhancer.usb.UsbDacVolumeCoordinator(dir.toFile(), true, true, () -> 1300L);
+            check(!coldP24.recordCommittedVolume(a, CommitSource.EXPLICIT_SLIDER, coldP24.epoch(), 2, 15, false, null),
+                    "P2-4: A=2/15 fails during unreadable store");
+            check(!coldP24.recordCommittedVolume(b, CommitSource.EXPLICIT_SLIDER, coldP24.epoch(), 5, 15, false, null),
+                    "P2-4: B=5/15 fails during unreadable store (disk actually has lower 1/15)");
+            check(!coldP24.recordCommittedVolume(c, CommitSource.EXPLICIT_SLIDER, coldP24.epoch(), 3, 15, false, null),
+                    "P2-4: C=3/15 fails during unreadable store (disk actually has muted 0/15)");
+            // Recover disk readable, BUT block temp file so flush re-write ALSO fails!
+            java.nio.file.Files.delete(storeFile);
+            java.nio.file.Files.write(storeFile, p24Bytes);
+            java.nio.file.Files.createDirectory(blocker);
+            check(coldP24.resolveInitialLevel(a, 15, true, false).level() == 1,
+                    "P2-4: A blocked at 1/15 (never 9/15) even when flush re-write fails");
+            check(coldP24.resolveInitialLevel(b, 15, true, false).level() == 1
+                            && coldP24.resolveInitialLevel(b, 15, true, false).restoredFromMemory(),
+                    "P2-4: lower disk B=1/15 preserved");
+            check(coldP24.resolveInitialLevel(c, 15, true, false).level() == 0
+                            && coldP24.resolveInitialLevel(c, 15, true, false).restoredMuted(),
+                    "P2-4: muted disk C=0/15 preserved");
+            check(coldP24.resolveInitialLevel(d, 15, true, false).level() == 9,
+                    "P2-4: unrelated D=10/15 (capped 9/15) untouched");
+            // Unblock flush -> next resolve flushes stale A from disk permanently!
+            java.nio.file.Files.deleteIfExists(blocker);
+            check(coldP24.resolveInitialLevel(a, 15, true, false).level() == 1,
+                    "P2-4: flush succeeds and A stays 1/15");
+            var afterFlushRestart = new com.excent.audioenhancer.usb.UsbDacVolumeCoordinator(dir.toFile(), true, true, () -> 1400L);
+            check(afterFlushRestart.resolveInitialLevel(a, 15, true, false).level() == 1
+                            && afterFlushRestart.resolveInitialLevel(b, 15, true, false).level() == 1
+                            && afterFlushRestart.resolveInitialLevel(c, 15, true, false).restoredMuted()
+                            && afterFlushRestart.resolveInitialLevel(d, 15, true, false).level() == 9,
+                    "P2-4: after restart stale A=12/15 is gone while B, C, D remain intact");
+            // Cross-scale check: disk has A=12/15 (0.80), unreadable outage sets A=3/25 (0.12) -> blocked on 25-step scale!
+            java.nio.file.Files.write(storeFile, p24Bytes);
+            java.nio.file.Files.delete(storeFile);
+            java.nio.file.Files.createDirectory(storeFile);
+            var crossP24 = new com.excent.audioenhancer.usb.UsbDacVolumeCoordinator(dir.toFile(), true, true, () -> 1500L);
+            check(!crossP24.recordCommittedVolume(a, CommitSource.EXPLICIT_SLIDER, crossP24.epoch(), 3, 25, false, null),
+                    "P2-4 cross-scale: A=3/25 fails during outage");
+            java.nio.file.Files.delete(storeFile);
+            java.nio.file.Files.write(storeFile, p24Bytes);
+            check(crossP24.resolveInitialLevel(a, 25, true, false).level() == 1,
+                    "P2-4 cross-scale: normalized 3/25 < 12/15 blocks restoring 15/25");
+            // Disable rememberEnabled -> returns 1/15; clearAll -> clears everything cleanly
+            crossP24.updatePolicy(false, true);
+            check(crossP24.resolveInitialLevel(d, 15, true, false).level() == 1,
+                    "P2-4: rememberEnabled=false never restores");
+            crossP24.updatePolicy(true, true);
+            check(crossP24.clearAll(null) >= 0 && crossP24.rememberedCount() == 0,
+                    "P2-4: clearAll cleans store");
+
+            // U1: serial-less DAC with missing/blank/placeholder manufacturer or product must NOT alias!
+            check(DacIdentity.of(0x1234, 0x5678, null, null, null) == null
+                            && DacIdentity.of(0x1234, 0x5678, null, "Acme", null) == null
+                            && DacIdentity.of(0x1234, 0x5678, null, null, "DAC") == null
+                            && DacIdentity.of(0x1234, 0x5678, null, "unknown", "DAC") == null
+                            && DacIdentity.of(0x1234, 0x5678, null, "Acme", "N/A") == null,
+                    "U1: incomplete or placeholder serial-less descriptors return null DacIdentity");
+            // Legacy ambiguous id2:: / half-empty id2 records already on disk are quarantined on decode!
+            var ambigProps = new java.util.Properties();
+            ambigProps.setProperty("version", "1");
+            ambigProps.setProperty("count", "4");
+            ambigProps.setProperty("dac.0.key", "id2:1234:5678::");
+            ambigProps.setProperty("dac.0.value", "12"); ambigProps.setProperty("dac.0.max", "15"); ambigProps.setProperty("dac.0.muted", "false");
+            ambigProps.setProperty("dac.1.key", "id2:1234:5678:Acme:");
+            ambigProps.setProperty("dac.1.value", "12"); ambigProps.setProperty("dac.1.max", "15"); ambigProps.setProperty("dac.1.muted", "false");
+            ambigProps.setProperty("dac.2.key", "id2:1234:5678:unknown:DAC");
+            ambigProps.setProperty("dac.2.value", "12"); ambigProps.setProperty("dac.2.max", "15"); ambigProps.setProperty("dac.2.muted", "false");
+            ambigProps.setProperty("dac.3.key", a.storageKey());
+            ambigProps.setProperty("dac.3.value", "7"); ambigProps.setProperty("dac.3.max", "15"); ambigProps.setProperty("dac.3.muted", "false");
+            var ambigOut = new java.io.ByteArrayOutputStream();
+            ambigProps.store(ambigOut, null);
+            var ambigDecoded = UsbDacVolumeStore.decode(ambigOut.toByteArray());
+            check(ambigDecoded.size() == 1 && ambigDecoded.containsKey(a.storageKey()),
+                    "U1: ambiguous/incomplete id2 keys on disk are rejected while valid sn key survives");
+
+            // U4: loadResult() distinguishes MISSING (NoSuchFileException only) from FAILED (dir/empty/unknown version)
+            check(store.loadResult().status() == com.excent.audioenhancer.usb.model.UsbDacVolumeSyncStateMachine.LoadStatus.MISSING,
+                    "U4: genuinely absent store file reports MISSING");
+            java.nio.file.Files.write(storeFile, new byte[0]);
+            check(store.loadResult().status() == com.excent.audioenhancer.usb.model.UsbDacVolumeSyncStateMachine.LoadStatus.FAILED,
+                    "U4: empty/truncated store file reports FAILED");
+            java.nio.file.Files.writeString(storeFile, "version=2\ncount=1\n");
+            check(store.loadResult().status() == com.excent.audioenhancer.usb.model.UsbDacVolumeSyncStateMachine.LoadStatus.FAILED,
+                    "U4: unknown store format version reports FAILED so older plugin refuses overwrite");
+            java.nio.file.Files.deleteIfExists(storeFile);
+
             UsbDacVolumeStore nullStore = new UsbDacVolumeStore(null);
             nullStore.save(mem.snapshot());
             check(nullStore.load().isEmpty() && nullStore.clear() == 0, "null directory store is safe no-op");
@@ -1178,5 +1367,181 @@ public final class UsbOutputChecks {
             java.nio.file.Files.deleteIfExists(dir.resolve(UsbDacVolumeStore.FILENAME + ".tmp"));
             java.nio.file.Files.deleteIfExists(dir);
         }
+    }
+
+    private static void checkSignalPathPolicy() {
+        // 1. Same-format integer copy vs. lossless integer container widening + UAC2 GET_CUR vs UAC1 fixed descriptor
+        SignalPathSnapshot exact16 = UsbSignalPathPolicy.evaluate(new InputFacts(
+                true, true, true, false, false, false, false, null,
+                true, true, true, "CX31993 DAC", false, null, false, null, 0, false, false,
+                true, false, true, true, true, true, false, false,
+                44100, 2, UsbSignalPathPolicy.PCM_16BIT,
+                44100, 16, 2, 2, "active_alt_get_cur_verified",
+                true, false, true, true, false, 8, 1f, 1f, 0, 120, 120));
+        check(exact16.stage() == Stage.TRANSFERRING && exact16.liveTransfer() && exact16.bitExactSegment(),
+                "SignalPath 1a: 44.1/16 same-format integer exact");
+        check(exact16.headerBadge().equals("已在传输 · 44.1 kHz")
+                        && exact16.inputPcmLine().contains("宿主 AudioTrack")
+                        && exact16.dacNegotiationLine().contains("UAC 2（GET_CUR 已核实）")
+                        && exact16.processingLine().contains("USB 段整数直通")
+                        && exact16.processingLine().contains("接管前未核实"),
+                "SignalPath 1a wording: " + exact16);
+
+        SignalPathSnapshot widened24 = UsbSignalPathPolicy.evaluate(new InputFacts(
+                true, true, true, false, false, false, false, null,
+                true, true, true, "FiiO KA13", false, null, false, null, 0, false, false,
+                true, false, true, true, true, true, false, false,
+                96000, 2, UsbSignalPathPolicy.PCM_24BIT_PACKED,
+                96000, 24, 4, 2, "active_alt_get_cur_verified",
+                true, false, true, true, false, 8, 1f, 1f, 0, 120, 120));
+        check(widened24.bitExactSegment()
+                        && widened24.dacNegotiationLine().contains("24 位有效 / 32 位容器")
+                        && widened24.processingLine().contains("样本值保留，容器改变（24 位 → 32 位容器）")
+                        && !widened24.processingLine().contains("逐字节一样"),
+                "SignalPath 1b: lossless integer container widening distinguished from byte-identical copy");
+
+        SignalPathSnapshot uac1Fixed = UsbSignalPathPolicy.evaluate(new InputFacts(
+                true, true, true, false, false, false, false, null,
+                true, true, true, "UAC1 Dongle", false, null, false, null, 0, false, false,
+                true, false, true, true, true, true, false, false,
+                48000, 2, UsbSignalPathPolicy.PCM_16BIT,
+                48000, 16, 2, 1, "fixed_descriptor_no_control",
+                true, false, true, true, false, 8, 1f, 1f, 0, 120, 120));
+        check(uac1Fixed.dacNegotiationLine().contains("UAC 1（固定描述符档位）")
+                        && !uac1Fixed.dacNegotiationLine().contains("GET_CUR")
+                        && !uac1Fixed.dacNegotiationLine().contains("设备回读"),
+                "SignalPath 1c: UAC1 fixed descriptor never mislabeled as clock readback");
+
+        // 2. Float -> integer at same sample rate must NEVER light bitExactSegment
+        SignalPathSnapshot floatStream = UsbSignalPathPolicy.evaluate(new InputFacts(
+                true, true, true, false, false, false, false, null,
+                true, true, true, "CX31993 DAC", false, null, false, null, 0, false, false,
+                true, false, true, true, true, true, false, false,
+                96000, 2, UsbSignalPathPolicy.PCM_FLOAT,
+                96000, 24, 4, 2, "active_alt_get_cur_verified",
+                false, true, true, true, false, 8, 1f, 1f, 0, 120, 120));
+        check(floatStream.liveTransfer() && !floatStream.bitExactSegment()
+                        && floatStream.inputPcmLine().contains("Float（宿主 AudioTrack）")
+                        && floatStream.processingLine().contains("Float → 整数，USB 段非逐比特"),
+                "SignalPath 2: Float -> int never claims bit-exact");
+
+        // 3. Volume paths & historical processing preservation
+        SignalPathSnapshot swAtten = UsbSignalPathPolicy.evaluate(new InputFacts(
+                true, true, true, false, false, false, false, null,
+                true, true, true, "DAC", false, null, false, null, 0, false, false,
+                true, false, true, true, true, true, false, false,
+                48000, 2, UsbSignalPathPolicy.PCM_16BIT,
+                48000, 16, 2, 2, "active_alt_get_cur_verified",
+                false, true, false, true, false, 8, 0.5f, 1f, 0, 120, 120));
+        check(!swAtten.bitExactSegment() && swAtten.volumePathLine().equals("软件音量（已衰减）"),
+                "SignalPath 3a: software attenuation marked non-exact");
+
+        SignalPathSnapshot swUnityAfterHist = UsbSignalPathPolicy.evaluate(new InputFacts(
+                true, true, true, false, false, false, false, null,
+                true, true, true, "DAC", false, null, false, null, 0, false, false,
+                true, false, true, true, true, true, false, false,
+                48000, 2, UsbSignalPathPolicy.PCM_16BIT,
+                48000, 16, 2, 2, "active_alt_get_cur_verified",
+                true, true, false, true, false, 15, 1f, 1f, 0, 120, 120));
+        check(!swUnityAfterHist.bitExactSegment()
+                        && swUnityAfterHist.volumePathLine().equals("软件音量（100%，未衰减）")
+                        && swUnityAfterHist.processingLine().contains("本会话曾有数字处理"),
+                "SignalPath 3b: returning to 100% does not erase prior session digital processing");
+
+        SignalPathSnapshot hwPlusSw = UsbSignalPathPolicy.evaluate(new InputFacts(
+                true, true, true, false, false, false, false, null,
+                true, true, true, "DAC", false, null, false, null, 0, false, false,
+                true, false, true, true, true, true, false, false,
+                48000, 2, UsbSignalPathPolicy.PCM_16BIT,
+                48000, 16, 2, 2, "active_alt_get_cur_verified",
+                false, true, true, true, false, 2, 0.7f, 0.8f, 3, 2500, 120));
+        check(!hwPlusSw.bitExactSegment()
+                        && hwPlusSw.volumePathLine().contains("硬件音量 + 软件衰减")
+                        && hwPlusSw.volumePathLine().contains("含宿主音轨衰减")
+                        && hwPlusSw.transportLine().contains("本会话欠载 3 次")
+                        && hwPlusSw.transportLine().contains("后台缓冲目标 2500 ms"),
+                "SignalPath 3c: hybrid hardware+software+track attenuation + underrun/buffer target");
+
+        SignalPathSnapshot spatial = UsbSignalPathPolicy.evaluate(new InputFacts(
+                true, true, true, false, false, false, false, null,
+                true, true, true, "DAC", false, null, true, null, 0, false, false,
+                true, false, true, true, true, true, false, false,
+                48000, 2, UsbSignalPathPolicy.PCM_16BIT,
+                48000, 16, 2, 2, "active_alt_get_cur_verified",
+                true, false, true, true, false, 10, 1f, 1f, 0, 120, 120));
+        check(!spatial.bitExactSegment() && spatial.processingLine().contains("SpatialEnhancer 空间渲染 PCM"),
+                "SignalPath 3d: spatial rendering never claims bit-exact");
+
+        SignalPathSnapshot intConvertNoAtten = UsbSignalPathPolicy.evaluate(new InputFacts(
+                true, true, true, false, false, false, false, null,
+                true, true, true, "DAC", false, null, false, null, 0, false, false,
+                true, false, true, true, true, true, false, false,
+                48000, 2, UsbSignalPathPolicy.PCM_32BIT,
+                48000, 24, 3, 2, "active_alt_get_cur_verified",
+                false, true, true, true, false, 10, 1f, 1f, 0, 120, 120));
+        check(!intConvertNoAtten.bitExactSegment()
+                        && intConvertNoAtten.processingLine().contains("整数格式转换")
+                        && !intConvertNoAtten.processingLine().contains("数字增益衰减"),
+                "SignalPath 3e: non-attenuated integer narrowing does not falsely blame digital gain attenuation");
+
+        // 4. 176.4 kHz explicit range rejection vs. unknown negotiation failure vs. post-open runtime stop
+        SignalPathSnapshot rejected176 = UsbSignalPathPolicy.evaluate(InputFacts.nonLive(
+                true, true, true, false, false, false, false, null,
+                true, true, true, "CX31993", false, null,
+                "DAC 候选时钟不支持 176400 Hz（上报范围不含此档），等待确认系统 USB 路由", 176400, true, true));
+        check(rejected176.stage() == Stage.FALLBACK
+                        && rejected176.headerBadge().equals("未启用 · 等待确认系统 USB 路由")
+                        && rejected176.inputPcmLine().contains("176.4 kHz")
+                        && rejected176.dacNegotiationLine().equals(UsbSignalPathPolicy.UNCONFIRMED)
+                        && rejected176.detailNote().contains("上报范围不含此档"),
+                "SignalPath 4a: 176.4 kHz rejected shows request/evidence and leaves DAC output unconfirmed");
+
+        SignalPathSnapshot unknownFail = UsbSignalPathPolicy.evaluate(InputFacts.nonLive(
+                true, true, true, false, false, false, false, null,
+                true, true, true, "CX31993", false, null,
+                "USB 独占未能确认 DAC 的 176400 Hz 格式", 176400, false, true));
+        check(unknownFail.stage() == Stage.FALLBACK
+                        && unknownFail.headerBadge().equals("格式协商未通过")
+                        && !unknownFail.headerBadge().equals(rejected176.headerBadge())
+                        && unknownFail.dacNegotiationLine().equals(UsbSignalPathPolicy.UNCONFIRMED),
+                "SignalPath 4b: unverified negotiation failure distinguished from waiting-for-system-USB fallback");
+
+        SignalPathSnapshot runtimeStop = UsbSignalPathPolicy.evaluate(InputFacts.nonLive(
+                true, true, true, false, false, false, false, null,
+                true, true, true, "CX31993", false, null,
+                "USB 写入或增益控制失败，已停止", 96000, false, false));
+        check(runtimeStop.stage() == Stage.FALLBACK
+                        && runtimeStop.headerBadge().equals("输出已停止")
+                        && runtimeStop.inputPcmLine().equals(UsbSignalPathPolicy.UNCONFIRMED)
+                        && runtimeStop.dacNegotiationLine().equals(UsbSignalPathPolicy.UNCONFIRMED)
+                        && runtimeStop.detailNote().contains("USB 写入或增益控制失败"),
+                "SignalPath 4c: post-open runtime stop never mislabeled as format negotiation failure");
+
+        // 5. Pause / unplug / route handoff never carry stale state; case-insensitive privacy redaction; Status.equals coalescing
+        SignalPathSnapshot handoff = UsbSignalPathPolicy.withRouteNotice(exact16, "正在等待原 USB 独占会话结束", false);
+        check(handoff.stage() == Stage.HANDOFF && !handoff.liveTransfer() && !handoff.bitExactSegment()
+                        && handoff.dacNegotiationLine().equals(UsbSignalPathPolicy.UNCONFIRMED)
+                        && handoff.inputPcmLine().equals(UsbSignalPathPolicy.UNCONFIRMED),
+                "SignalPath 5a: route handoff override clears stale live stream data");
+
+        var presRedacted = UsbSignalPathPolicy.evaluatePresentation(InputFacts.nonLive(
+                true, true, true, false, false, false, false, null,
+                true, true, true, "CX31993 /DEV/BUS/USB/001/042 Serial=ABC123", false, null,
+                null, 0, false, false), false);
+        SignalPathSnapshot redacted = presRedacted.signalPath();
+        check(!redacted.deviceLine().toLowerCase(java.util.Locale.ROOT).contains("/dev/bus/usb/")
+                        && !redacted.deviceLine().toLowerCase(java.util.Locale.ROOT).contains("serial=")
+                        && !presRedacted.message().toLowerCase(java.util.Locale.ROOT).contains("/dev/bus/usb/")
+                        && !presRedacted.message().toLowerCase(java.util.Locale.ROOT).contains("serial="),
+                "SignalPath 5b: bus path and serial stripped case-insensitively from snapshot and status message");
+
+        check(UsbSignalPathPolicy.hookFailedSnapshot().stage() == Stage.HOOK_FAILED
+                        && UsbSignalPathPolicy.hookFailedSnapshot().headerBadge().equals("监听未启用"),
+                "SignalPath 5c: hookFailedSnapshot produces truthful HOOK_FAILED badge");
+
+        var stA = new UsbOutput.Status(true, "same", null, true, exact16);
+        var stB = new UsbOutput.Status(true, "same", null, true, floatStream);
+        check(!stA.equals(stB) && stA.equals(new UsbOutput.Status(true, "same", null, true, exact16)),
+                "SignalPath 5d: UsbOutput.Status equality tracks SignalPathSnapshot changes");
     }
 }

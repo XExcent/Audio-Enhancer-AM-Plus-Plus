@@ -1,5 +1,6 @@
 package com.excent.audioenhancer;
 
+import com.excent.audioenhancer.usb.model.UsbSignalPathPolicy;
 import android.os.Handler;
 import android.os.Looper;
 import dev.amenhancer.plugin.api.PluginContext;
@@ -217,22 +218,24 @@ final class AudioOutputController implements AutoCloseable {
                 || exclusive.isDraining();
     }
 
-    private UsbOutput.Status routeStatus(UsbOutput.Status underlying, boolean requested) {
+    private UsbOutput.Status routeStatus(UsbOutput.Status underlying, boolean requested, boolean isExclusive) {
         String notice = authority.notice();
         if (notice == null || !requested && authority.phase() == AudioRouteAuthority.Phase.STABLE
                 && !authority.hasUnconfirmedHooks()) return underlying;
         String receipt = physical.closeWaitStatus();
         if (receipt == null && engineWait != null && authority.phase() == AudioRouteAuthority.Phase.QUIESCING)
             receipt = engineWait;
-        return new UsbOutput.Status(underlying.supported, receipt == null ? notice : receipt,
-                underlying.volume, underlying.active);
+        String effective = receipt == null ? notice : receipt;
+        UsbSignalPathPolicy.SignalPathSnapshot overridden = !isExclusive ? underlying.signalPath
+                : UsbSignalPathPolicy.withRouteNotice(underlying.signalPath, effective, physical.routeQuarantined());
+        return new UsbOutput.Status(underlying.supported, effective, underlying.volume, underlying.active, overridden);
     }
 
     private void publish() {
         if (closed) return;
         AudioRouteAuthority.Mode requested = authority.desired();
-        exclusiveObservers.publish(routeStatus(exclusive.status(), requested == AudioRouteAuthority.Mode.EXCLUSIVE));
-        mixerObservers.publish(routeStatus(bitPerfect.status(), requested == AudioRouteAuthority.Mode.SYSTEM_MIXER));
+        exclusiveObservers.publish(routeStatus(exclusive.status(), requested == AudioRouteAuthority.Mode.EXCLUSIVE, true));
+        mixerObservers.publish(routeStatus(bitPerfect.status(), requested == AudioRouteAuthority.Mode.SYSTEM_MIXER, false));
     }
 
     void setBypassUsbForNativeDolby(boolean allowed, boolean bypass) {

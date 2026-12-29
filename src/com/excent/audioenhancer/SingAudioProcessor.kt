@@ -21,10 +21,7 @@ import java.nio.ByteBuffer
 class SingAudioProcessor(
     private val clockMs: java.util.function.LongSupplier = java.util.function.LongSupplier { System.nanoTime() / 1_000_000L }
 ) {
-    companion object {
-        private const val TAG = "AM++_Sing_Processor"
-    }
-
+    companion object { private const val TAG = "AM++_Sing_Processor" }
     private val mix = java.util.concurrent.atomic.AtomicReference(
         SingStemMixer.DualGains(SingConfig.DEFAULT_VOCAL_VOLUME, SingConfig.DEFAULT_ACCOMPANIMENT_VOLUME)
     )
@@ -34,38 +31,21 @@ class SingAudioProcessor(
     var accompanimentVolume: Float
         get() = mix.get().accompanimentGain
         set(value) { mix.updateAndGet { it.copy(accompanimentGain = SingConfig.clampGain(value)) } }
-
-    fun setStemGains(vocal: Float, accompaniment: Float) {
+    fun setStemGains(vocal: Float, accompaniment: Float) =
         mix.set(SingStemMixer.DualGains(SingConfig.clampGain(vocal), SingConfig.clampGain(accompaniment)))
-    }
-
     @Volatile var micFade = false
     private var pendingIntro = false
     @Volatile private var mdxPasses = 1
     @Volatile private var cleanVocals = false
-
     fun configureMdx(passes: Int, clean: Boolean) {
-        mdxPasses = SingConfig.validPasses(passes)
-        cleanVocals = clean
-        aiEngine?.let(::applyMdx)
+        mdxPasses = SingConfig.validPasses(passes); cleanVocals = clean; aiEngine?.let(::applyMdx)
     }
-
-    private fun applyMdx(engine: SingSeparationEngine) {
-        engine.mdxPasses = mdxPasses
-        engine.cleanVocals = cleanVocals
-    }
-
+    private fun applyMdx(engine: SingSeparationEngine) { engine.mdxPasses = mdxPasses; engine.cleanVocals = cleanVocals }
     @Volatile var smoothRamp: Boolean = true
     @Volatile var preserveSide: Boolean = false
-        set(value) {
-            field = value
-            aiEngine?.preserveSide = value
-        }
+        set(value) { field = value; aiEngine?.preserveSide = value }
     @Volatile var ecoMode: Boolean = true
-        set(value) {
-            field = value
-            aiEngine?.ecoMode = value
-        }
+        set(value) { field = value; aiEngine?.ecoMode = value }
 
     @Volatile
     @set:Synchronized
@@ -85,20 +65,20 @@ class SingAudioProcessor(
             }
         }
 
-    @Volatile
-    var isEngineReady: Boolean = false
+    @Volatile var isEngineReady: Boolean = false
         private set
-
-    @Volatile
-    private var aiEngine: SingSeparationEngine? = null
-
-    @Volatile
-    private var released = false
+    @Volatile private var aiEngine: SingSeparationEngine? = null
+    @Volatile private var released = false
 
     private val pcm = SingPcmBuffers()
     private val fallback = SingProcessorFallbackStateMachine()
     private var resumeAfterDrain = false
     private val owners = SingStreamOwner()
+    private val exitFadeCompleteRef = java.util.concurrent.atomic.AtomicReference<Runnable?>()
+
+    fun setOnExitFadeComplete(callback: Runnable?) { exitFadeCompleteRef.set(callback) }
+    val isExitFading: Boolean @Synchronized get() = resumeAfterDrain && aiEngine?.isExitFading == true
+    private fun notifyExitFadeFinished() { exitFadeCompleteRef.getAndSet(null)?.run() }
 
     val burstEngine: SingSeparationEngine?
         get() = if (isEnabled && isEngineReady) aiEngine?.takeIf { it.needsBurst } else null
@@ -117,12 +97,18 @@ class SingAudioProcessor(
     fun stopForUser(): Long {
         if (!isEnabled) return 0L
         val engine = aiEngine
-        val ms = if (engine == null || engine.bypass) 0L
-            else engine.cushionFrames * 1000L / engine.modelSampleRate
+        if (engine != null && engine.bypass) {
+            isEnabled = false
+            resumeAfterDrain = true
+            notifyExitFadeFinished()
+            return 0L
+        }
+        val ms = if (engine == null) 0L else engine.cushionFrames * 1000L / engine.modelSampleRate
         engine?.deactivate()
         isEnabled = false
         resetResampling()
         owners.clear()
+        notifyExitFadeFinished()
         return ms
     }
 
@@ -244,6 +230,7 @@ class SingAudioProcessor(
         framesModel: Int
     ): Int {
         val targetRate = engine.modelSampleRate
+        val exitBefore = engine.remainingExitFadeFrames
         val outputCapacity = ((framesModel * sampleRate.toLong() + targetRate - 1) / targetRate + 2).toInt()
         pcm.ensureCapacity(maxOf(65536, maxOf(framesModel, outputCapacity) * 2))
         val gains = mix.get()
@@ -256,10 +243,14 @@ class SingAudioProcessor(
         }
         val written = writePcmOutput(allocator, produced, encoding)
         if (!engine.bypass && !resumeAfterDrain && written > 0) {
-            // A seek resets stream state but must not replay the microphone intro.
             pendingIntro = false
             separatedFrames += written
+        } else if (exitBefore > 0L && written > 0) {
+            val exitBlended = if (sampleRate == targetRate) minOf(written.toLong(), exitBefore)
+            else minOf(written.toLong(), (exitBefore * sampleRate + targetRate - 1) / targetRate)
+            separatedFrames += exitBlended
         }
+        if (exitBefore > 0L && !engine.isExitFading) notifyExitFadeFinished()
         return written
     }
 
@@ -460,6 +451,7 @@ class SingAudioProcessor(
         aiEngine?.reset()
         resetResampling()
         pcm.clear()
+        notifyExitFadeFinished()
     }
 
     @Synchronized
@@ -494,5 +486,6 @@ class SingAudioProcessor(
         aiEngine?.release()
         aiEngine = null
         resetResampling()
+        notifyExitFadeFinished()
     }
 }

@@ -7,12 +7,17 @@ internal class SingMdx {
     private var scratch = FloatArray(0)
 
     fun infer(backend: InferenceBackend, input: FloatArray, output: FloatArray, count: Int,
-              passes: Int, cancelled: () -> Boolean): Boolean {
+              passes: Int, cancelled: () -> Boolean): Boolean =
+        infer(backend, input, output, count, passes, null, cancelled)
+
+    fun infer(backend: InferenceBackend, input: FloatArray, output: FloatArray, count: Int,
+              passes: Int, onPassDone: ((Int, Int) -> Unit)?, cancelled: () -> Boolean): Boolean {
         require(count > 0 && count % 4 == 0 && input.size >= count && output.size >= count)
         require(passes == 1 || passes == 2 || passes == 4)
         backend.run(input, output)
         if (cancelled()) return false
         if (passes == 1) return true
+        onPassDone?.invoke(1, passes)
         if (scratch.size < count) scratch = FloatArray(count)
         // Four planes: L real/imaginary, R real/imaginary. Restore the original
         // tensor even on cancellation. Undo the same transform before averaging.
@@ -29,6 +34,7 @@ internal class SingMdx {
             if (cancelled()) return false
             transform(scratch, count, swap, invert)
             for (i in 0 until count) output[i] += (scratch[i] - output[i]) / (pass + 1)
+            if (pass + 1 < passes) onPassDone?.invoke(pass + 1, passes)
         }
         return true
     }
