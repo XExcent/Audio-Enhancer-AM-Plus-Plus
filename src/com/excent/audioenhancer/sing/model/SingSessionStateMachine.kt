@@ -2,13 +2,17 @@ package com.excent.audioenhancer.sing.model
 
 /** Serialized by SingController. Immutable snapshots also serve lock-free UI reads. */
 class SingSessionStateMachine {
+    companion object {
+        const val MAX_STEREO_RETRIES = 1
+    }
     private data class Session(val enabled: Boolean = false, val closed: Boolean = false,
                                val active: Boolean = false, val transitioning: Boolean = false)
     private data class Runtime(val ready: Boolean = false, val checking: Boolean = true)
     private data class Backend(val loading: Boolean = false, val deferred: Boolean = false,
                                val checks: Int = 0, val token: Long = 0)
     private data class Track(val dolby: Boolean = false, val guarded: Boolean = false,
-                             val switching: Boolean = false)
+                             val switching: Boolean = false, val stereoSessionId: Long = -1L,
+                             val stereoAttempts: Int = 0)
     @Volatile private var session = Session()
     @Volatile private var runtime = Runtime()
     @Volatile private var backend = Backend()
@@ -24,10 +28,16 @@ class SingSessionStateMachine {
     val backendDeferred get() = backend.deferred
     var separationActive: Boolean
         get() = session.active
-        set(value) { session = session.copy(active = value) }
+        set(value) {
+            session = session.copy(active = value)
+            if (!value) track = track.copy(stereoSessionId = -1L, stereoAttempts = 0)
+        }
     var transitioning: Boolean
         get() = session.transitioning
-        set(value) { session = session.copy(transitioning = value) }
+        set(value) {
+            session = session.copy(transitioning = value)
+            if (value) track = track.copy(stereoSessionId = -1L, stereoAttempts = 0)
+        }
     var switchingForSing: Boolean
         get() = track.switching
         set(value) { track = track.copy(switching = value) }
@@ -57,8 +67,9 @@ class SingSessionStateMachine {
         return false
     }
 
+    @JvmOverloads
     fun acceptStereo(hasSelection: Boolean, accepted: Boolean, applied: Boolean,
-                     guarded: Boolean, reason: String?): Boolean {
+                     guarded: Boolean, reason: String?, sessionId: Long = 0L): Boolean {
         if (!hasSelection && currentTrackIsDolby) {
             lastError = "当前正在播放杜比全景声且无法切换至立体声，已中止人声分离"
             return false
@@ -68,6 +79,9 @@ class SingSessionStateMachine {
             if (!accepted) {
                 lastError = reason ?: "无法从杜比全景声切换至立体声，已中止人声分离"
                 return false
+            }
+            if (applied) {
+                track = track.copy(stereoSessionId = sessionId, stereoAttempts = MAX_STEREO_RETRIES)
             }
         }
         lastMessage = if (applied) reason ?: "已从杜比全景声切换至立体声音轨" else "已开启人声分离"
@@ -86,11 +100,23 @@ class SingSessionStateMachine {
     }
 
     enum class Playback { NONE, PUBLISH, STOP, REQUIRE_STEREO }
-    fun playback(dolby: Boolean, guarded: Boolean, switching: Boolean): Playback {
+    @JvmOverloads
+    fun playback(dolby: Boolean, guarded: Boolean, switching: Boolean, sessionId: Long = 0L): Playback {
         val prior = track
-        track = prior.copy(dolby = dolby, guarded = guarded)
-        if (!transitioning && separationActive && dolby && !switching && !prior.switching)
-            return if (prior.guarded && !guarded) Playback.STOP else Playback.REQUIRE_STEREO
+        val resetBudget = !dolby || !separationActive || transitioning
+                || (sessionId != 0L && prior.stereoSessionId > 0L && prior.stereoSessionId != sessionId)
+        val attempts = if (resetBudget) 0 else prior.stereoAttempts
+        val trackedSession = if (!dolby || !separationActive || transitioning) -1L
+                else if (sessionId != 0L) sessionId else prior.stereoSessionId
+        track = prior.copy(dolby = dolby, guarded = guarded, stereoSessionId = trackedSession, stereoAttempts = attempts)
+        if (!transitioning && separationActive && dolby && !switching && !prior.switching) {
+            if ((prior.guarded && !guarded) || attempts >= MAX_STEREO_RETRIES) {
+                track = track.copy(stereoSessionId = -1L, stereoAttempts = 0)
+                return Playback.STOP
+            }
+            track = track.copy(stereoSessionId = trackedSession, stereoAttempts = attempts + 1)
+            return Playback.REQUIRE_STEREO
+        }
         return if (prior.dolby != dolby) Playback.PUBLISH else Playback.NONE
     }
 

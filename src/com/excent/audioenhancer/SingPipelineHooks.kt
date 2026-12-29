@@ -79,11 +79,15 @@ internal class SingPipelineHooks(
         }
     }
 
-    private class TrackedBadgeViews(
-        val withText: View?,
-        val noText: View?,
-        val karaoke: View?
-    ) {
+    private class TrackedBadgeViews(withText: View?, noText: View?, karaoke: View?) {
+        // WeakHashMap values must never hold strong references back to their View keys or sibling hierarchy.
+        private val withTextRef = withText?.let(::WeakReference)
+        private val noTextRef = noText?.let(::WeakReference)
+        private var karaokeRef = karaoke?.let(::WeakReference)
+        val withText: View? get() = withTextRef?.get()
+        val noText: View? get() = noTextRef?.get()
+        val karaoke: View? get() = karaokeRef?.get()
+        fun updateKaraoke(view: View?) { if (view != null && karaokeRef?.get() !== view) karaokeRef = WeakReference(view) }
         var savedWithTextVis: Int? = null
         var savedNoTextVis: Int? = null
         var savedKaraokeVis: Int? = null
@@ -934,24 +938,16 @@ internal class SingPipelineHooks(
                 ?: noText?.let { trackedBadges[it] }
                 ?: withText?.let { trackedBadges[it] }
             val entry = if (existing != null && existing.withText === withText && existing.noText === noText) {
-                existing
-            } else {
-                TrackedBadgeViews(withText, noText, karaoke)
-            }
+                existing.updateKaraoke(karaoke); existing
+            } else TrackedBadgeViews(withText, noText, karaoke)
             if (withText != null) trackedBadges[withText] = entry
             if (noText != null) trackedBadges[noText] = entry
             if (refreshSavedVisibility) {
                 val wtVis = withText?.visibility
                 val ntVis = noText?.visibility
-                if (!entry.suppressed || wtVis != View.INVISIBLE) {
-                    entry.savedWithTextVis = wtVis
-                }
-                if (!entry.suppressed || ntVis != View.INVISIBLE) {
-                    entry.savedNoTextVis = ntVis
-                }
-                if (!SingBadgeState.isSingBadgeAvoidanceActive) {
-                    entry.suppressed = false
-                }
+                if (!entry.suppressed || wtVis != View.INVISIBLE) entry.savedWithTextVis = wtVis
+                if (!entry.suppressed || ntVis != View.INVISIBLE) entry.savedNoTextVis = ntVis
+                if (!SingBadgeState.isSingBadgeAvoidanceActive) entry.suppressed = false
             }
             entry
         }
@@ -1112,7 +1108,7 @@ internal class SingPipelineHooks(
             val seen = java.util.IdentityHashMap<TrackedBadgeViews, Boolean>()
             val list = ArrayList<TrackedBadgeViews>()
             for (e in trackedBadges.values) {
-                if (seen.put(e, true) == null) list.add(e)
+                if ((e.withText != null || e.noText != null) && seen.put(e, true) == null) list.add(e)
             }
             list
         }

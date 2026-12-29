@@ -1128,6 +1128,31 @@ public final class StreamSelectionChecks {
                 world.playSong(208L, world.newSongItem("2080", "Atmos", "Artist", false), world.allFiveFormats());
                 ok(ss.snapshot().automaticMode == Mode.ATMOS, "supported Atmos-only still selects Atmos");
 
+                // End-to-end Issue #5R2 (native Atmos blocked during Sing, zero reloads) &
+                // Issue #4R2 (preloaded stereo next track restores Atmos after Sing turns off).
+                ss.configure(true, true, true);
+                ss.setSingStereoOnly(true);
+                world.drainEventHandler();
+                int preparesBeforeBlocked = world.reloadPrepareCount();
+                PlaybackSession.SwitchResult blockedAtmos = ss.selectMode(ss.snapshot().sessionId, Mode.ATMOS);
+                world.drainEventHandler();
+                ok(!blockedAtmos.isAccepted()
+                        && blockedAtmos.status == PlaybackSession.SwitchResult.Status.MODE_UNAVAILABLE
+                        && world.reloadPrepareCount() == preparesBeforeBlocked
+                        && ss.snapshot().manualMode == null
+                        && ss.snapshot().actualFormat.mode != Mode.ATMOS,
+                        "Issue #5R2 host e2e: manual native Atmos rejected during Sing with zero reloads");
+                Object nextAtmosSong = world.newSongItem("2081", "Next Atmos", "Artist", false);
+                Mode preloadedMode = world.preloadPeriod(2081L, 9001L, nextAtmosSong, world.allFiveFormats());
+                ok(preloadedMode != Mode.ATMOS, "next song preloaded stereo while Sing is ON");
+                ss.setSingStereoOnly(false);
+                world.drainEventHandler();
+                world.switchCurrentItemWithoutReselect(2081L, nextAtmosSong, 0);
+                world.drainEventHandler();
+                ok(ss.snapshot().actualFormat != null && ss.snapshot().actualFormat.mode == Mode.ATMOS,
+                        "Issue #4R2 host e2e: preloaded stereo song re-selects Dolby Atmos after Sing turned off");
+                ss.configure(true, false, false);
+
                 world.setDeviceCapabilities(false, true);
                 ok("HIGH_RES_LOSSLESS".equals(world.callGetAudioQualitySetting())
                         && "AUTOMATIC".equals(world.callGetDolbyAtmosState()) && !world.callIsLosslessEnabled()

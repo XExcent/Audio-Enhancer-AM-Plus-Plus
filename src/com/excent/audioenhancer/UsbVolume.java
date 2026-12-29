@@ -4,6 +4,7 @@ import com.excent.audioenhancer.usb.UsbDacVolumeCoordinator;
 import com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine;
 import com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine.DacIdentity;
 import com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine.RestoreDecision;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 
@@ -119,7 +120,10 @@ final class UsbVolume {
     private static final int LOCAL_MAX = 100;
     private static final long MAX_STEP_AGE_NS = 350_000_000L;
     private static final long MIN_UP_STEP_NS = 100_000_000L;
-    final DacIdentity identity;
+    // Persistence identity is decoupled from live playback volume state: once a serial or
+    // descriptor recovers during the same physical attachment, future user commits save under
+    // the refined identity without ever reinitializing or raising the live output volume.
+    private final AtomicReference<DacIdentity> persistenceIdentity;
     private final LongSupplier clock;
     private final InitialLevelResolver initialLevelResolver;
     private long lease = Long.MIN_VALUE;
@@ -136,13 +140,30 @@ final class UsbVolume {
     UsbVolume(LongSupplier clock, InitialLevelResolver initialLevelResolver) {
         this(clock, initialLevelResolver, null);
     }
-    UsbVolume(UsbDacVolumeCoordinator memory, DacIdentity identity) {
-        this(System::nanoTime, (max, known, muted) -> memory.resolveInitialLevel(identity, max, known, muted), identity);
+    UsbVolume(UsbDacVolumeCoordinator memory, DacIdentity initialIdentity) {
+        this(System::nanoTime,
+                (max, known, muted) -> memory.resolveInitialLevel(initialIdentity, max, known, muted),
+                initialIdentity);
     }
     private UsbVolume(LongSupplier clock, InitialLevelResolver initialLevelResolver, DacIdentity identity) {
-        this.identity = identity;
+        this.persistenceIdentity = new AtomicReference<>(identity);
         this.clock = clock;
         this.initialLevelResolver = initialLevelResolver;
+    }
+
+    DacIdentity persistenceIdentity() { return persistenceIdentity.get(); }
+
+    void refinePersistenceIdentity(DacIdentity observed) {
+        persistenceIdentity.updateAndGet(current -> DacIdentity.refine(current, observed));
+    }
+
+    DacIdentity resolvePersistenceIdentity(java.util.function.Supplier<DacIdentity> probe) {
+        DacIdentity current = persistenceIdentity.get();
+        if (current == null || current.serialNumber() == null) {
+            refinePersistenceIdentity(probe.get());
+            current = persistenceIdentity.get();
+        }
+        return current;
     }
 
     /** New AudioTrack ticket, not necessarily a new physical output lease. */
@@ -361,15 +382,17 @@ final class UsbVolume {
         if (step != null) step.confirmed = false;
         Reading now = read(system);
         if (!current.getAsBoolean()) return null;
-        // A current explicit zero wins over the first unmuted route
-        // observation. Keep its exact local scale/token for the real commit;
-        // the next observation reconciles the route without lifting this zero.
-        // observeMediaEpoch already invalidates any cross-epoch gesture.
-        if (pendingFirstProof && gesture != null && gesture.token == token
-                && gesture.max == max && index == 0) {
+        // Any current explicit user gesture (zero or non-zero) on the provisional
+        // unknown-route token takes precedence over deferred automatic restore,
+        // unless Android already reports an explicit mute on a non-zero drag.
+        // Keep its exact local scale/token for the commit receipt; the next
+        // observation reconciles the route without lifting the user's level.
+        if (pendingFirstProof && !mediaRouteInvalidated && gesture != null
+                && gesture.token == token && gesture.max == max
+                && index >= 0 && index <= max && (index == 0 || now == null || !now.mute)) {
             pendingFirstProof = mediaRouteInvalidated = false;
-            value = 0;
-            muteIntent = true;
+            value = index;
+            muteIntent = value == 0;
             return current.getAsBoolean() ? view() : null;
         }
         if (!initialized || pendingFirstProof && (knownMuteAndRoute(now) || now != null && now.mute)) {
@@ -387,16 +410,7 @@ final class UsbVolume {
             return current.getAsBoolean() ? view() : null;
         }
         if (pendingFirstProof) {
-            // Still unknown: a valid explicit USB-only gesture may unlock
-            // (or mute) this output and ends the deferred automatic start.
-            // Observation-epoch invalidation already rotated the token.
             mediaRouteInvalidated = false;
-            if (gesture != null && gesture.token == token && gesture.max == max
-                    && index >= 0 && index <= max && current.getAsBoolean()) {
-                pendingFirstProof = false;
-                value = index;
-                muteIntent = value == 0;
-            }
             return current.getAsBoolean() ? view() : null;
         }
 

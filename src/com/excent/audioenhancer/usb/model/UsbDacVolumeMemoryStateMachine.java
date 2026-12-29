@@ -1,5 +1,6 @@
 package com.excent.audioenhancer.usb.model;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -27,6 +28,8 @@ public final class UsbDacVolumeMemoryStateMachine {
         AUTOMATIC_OR_SYSTEM
     }
 
+    private static final char[] HEX = "0123456789ABCDEF".toCharArray();
+
     public record DacIdentity(
             String storageKey,
             int vendorId,
@@ -48,11 +51,15 @@ public final class UsbDacVolumeMemoryStateMachine {
             int vid = vendorId;
             int pid = productId;
             String validSerial = sanitizeSerial(serialNumber);
-            String cleanMfg = cleanToken(manufacturerName);
-            String cleanProduct = cleanToken(productName);
             String key = validSerial != null
                     ? String.format(Locale.ROOT, "sn:%04x:%04x:%s", vid, pid, validSerial)
-                    : String.format(Locale.ROOT, "id:%04x:%04x:%s:%s", vid, pid, cleanMfg, cleanProduct);
+                    : String.format(
+                            Locale.ROOT,
+                            "id2:%04x:%04x:%s:%s",
+                            vid,
+                            pid,
+                            encodeLosslessToken(manufacturerName),
+                            encodeLosslessToken(productName));
             String display = buildDisplayName(vid, pid, manufacturerName, productName);
             return new DacIdentity(
                     key,
@@ -62,6 +69,39 @@ public final class UsbDacVolumeMemoryStateMachine {
                     trimOrEmpty(manufacturerName),
                     trimOrEmpty(productName),
                     display);
+        }
+
+        /**
+         * Monotonically refines a live connection's persistence identity when previously
+         * unreadable serial or descriptor fields become available, without ever downgrading
+         * a valid identity during transient descriptor read glitches.
+         */
+        public static DacIdentity refine(DacIdentity current, DacIdentity observed) {
+            if (observed == null) {
+                return current;
+            }
+            if (current == null) {
+                return observed;
+            }
+            if (current.vendorId != observed.vendorId || current.productId != observed.productId) {
+                return current;
+            }
+            // Upgrade serial-less fallback -> verified serial on the same physical attachment.
+            if (current.serialNumber == null && observed.serialNumber != null) {
+                return observed;
+            }
+            // Never downgrade a verified serial or drop non-empty descriptor fields.
+            if (current.serialNumber != null) {
+                return current;
+            }
+            boolean fillsMfg = current.manufacturerName.isEmpty() && !observed.manufacturerName.isEmpty();
+            boolean fillsProd = current.productName.isEmpty() && !observed.productName.isEmpty();
+            boolean dropsMfg = !current.manufacturerName.isEmpty() && observed.manufacturerName.isEmpty();
+            boolean dropsProd = !current.productName.isEmpty() && observed.productName.isEmpty();
+            if ((fillsMfg || fillsProd) && !dropsMfg && !dropsProd) {
+                return observed;
+            }
+            return current;
         }
     }
 
@@ -205,6 +245,68 @@ public final class UsbDacVolumeMemoryStateMachine {
         return Collections.unmodifiableMap(new LinkedHashMap<>(entries));
     }
 
+    public UsbDacVolumeMemoryStateMachine copy() {
+        UsbDacVolumeMemoryStateMachine clone = new UsbDacVolumeMemoryStateMachine();
+        clone.entries.putAll(this.entries);
+        return clone;
+    }
+
+    public static boolean isStrictlyLower(int value, int max, boolean muted, RememberedVolume previous) {
+        if (previous == null || previous.muted() || previous.value() <= 0 || max < MIN_SCALE_MAX) {
+            return false;
+        }
+        if (muted || value <= 0) {
+            return true;
+        }
+        return (long) value * previous.max() < (long) previous.value() * max;
+    }
+
+    public static boolean hasValidSerial(String raw) {
+        return sanitizeSerial(raw) != null;
+    }
+
+    /**
+     * Accepts only lossless canonical keys: {@code sn:<4hex>:<4hex>:<serial>} and
+     * {@code id2:<4hex>:<4hex>:<encMfg>:<encProduct>}. Legacy lossy {@code id:...} keys
+     * from v1.7.0 are rejected so ambiguous records can never auto-restore onto another DAC.
+     */
+    public static boolean isValidStorageKey(String key) {
+        if (key == null) {
+            return false;
+        }
+        if (key.startsWith("sn:")) {
+            if (key.length() < 14 || key.charAt(7) != ':' || key.charAt(12) != ':') {
+                return false;
+            }
+            if (!isLowerHex4(key, 3) || !isLowerHex4(key, 8)) {
+                return false;
+            }
+            if ("0000".equals(key.substring(3, 7))) {
+                return false;
+            }
+            String serial = key.substring(13);
+            String sanitized = sanitizeSerial(serial);
+            return sanitized != null && sanitized.equals(serial);
+        }
+        if (key.startsWith("id2:")) {
+            if (key.length() < 15 || key.charAt(8) != ':' || key.charAt(13) != ':') {
+                return false;
+            }
+            if (!isLowerHex4(key, 4) || !isLowerHex4(key, 9)) {
+                return false;
+            }
+            if ("0000".equals(key.substring(4, 8))) {
+                return false;
+            }
+            int sep = key.indexOf(':', 14);
+            if (sep < 0 || key.indexOf(':', sep + 1) >= 0) {
+                return false;
+            }
+            return isValidEncodedToken(key, 14, sep) && isValidEncodedToken(key, sep + 1, key.length());
+        }
+        return false;
+    }
+
     public void loadEntries(Map<String, RememberedVolume> loaded) {
         entries.clear();
         if (loaded == null || loaded.isEmpty()) {
@@ -214,7 +316,7 @@ public final class UsbDacVolumeMemoryStateMachine {
         for (Map.Entry<String, RememberedVolume> entry : loaded.entrySet()) {
             String key = entry.getKey();
             RememberedVolume vol = entry.getValue();
-            if (key == null || key.trim().isEmpty() || vol == null) {
+            if (!isValidStorageKey(key) || vol == null) {
                 continue;
             }
             valid.add(entry);
@@ -267,7 +369,11 @@ public final class UsbDacVolumeMemoryStateMachine {
         return trimmed;
     }
 
-    static String cleanToken(String raw) {
+    /**
+     * Lossless, injective UTF-8 percent-encoding preserving full length, trailing underscores,
+     * and every distinct character so two serial-less DAC models can never collide.
+     */
+    static String encodeLosslessToken(String raw) {
         if (raw == null) {
             return "";
         }
@@ -275,26 +381,56 @@ public final class UsbDacVolumeMemoryStateMachine {
         if (trimmed.isEmpty()) {
             return "";
         }
-        StringBuilder out = new StringBuilder(Math.min(trimmed.length(), 64));
-        boolean prevUnderscore = false;
-        for (int i = 0; i < trimmed.length() && out.length() < 64; i++) {
-            char c = trimmed.charAt(i);
-            if (c < 0x20 || c == 0x7F || Character.isISOControl(c)) {
-                continue;
-            }
-            if (Character.isLetterOrDigit(c) || c == '.' || c == '-' || c == '_') {
-                out.append(c);
-                prevUnderscore = (c == '_');
-            } else if (!prevUnderscore && out.length() > 0) {
-                out.append('_');
-                prevUnderscore = true;
+        byte[] utf8 = trimmed.getBytes(StandardCharsets.UTF_8);
+        StringBuilder out = new StringBuilder(utf8.length);
+        for (byte b : utf8) {
+            int u = b & 0xFF;
+            if (isUnreservedByte(u)) {
+                out.append((char) u);
+            } else {
+                out.append('%')
+                        .append(HEX[(u >>> 4) & 0x0F])
+                        .append(HEX[u & 0x0F]);
             }
         }
-        int end = out.length();
-        while (end > 0 && out.charAt(end - 1) == '_') {
-            end--;
+        return out.toString();
+    }
+
+    private static boolean isUnreservedByte(int u) {
+        return (u >= 'A' && u <= 'Z')
+                || (u >= 'a' && u <= 'z')
+                || (u >= '0' && u <= '9')
+                || u == '.' || u == '-' || u == '_';
+    }
+
+    private static boolean isLowerHex4(String s, int offset) {
+        for (int i = 0; i < 4; i++) {
+            char c = s.charAt(offset + i);
+            boolean ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+            if (!ok) {
+                return false;
+            }
         }
-        return out.substring(0, end);
+        return true;
+    }
+
+    private static boolean isUpperHex(char c) {
+        return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F');
+    }
+
+    private static boolean isValidEncodedToken(String s, int start, int end) {
+        for (int i = start; i < end; i++) {
+            char c = s.charAt(i);
+            if (c == '%') {
+                if (i + 2 >= end || !isUpperHex(s.charAt(i + 1)) || !isUpperHex(s.charAt(i + 2))) {
+                    return false;
+                }
+                i += 2;
+            } else if (!isUnreservedByte(c)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static boolean isAllZeros(String value) {

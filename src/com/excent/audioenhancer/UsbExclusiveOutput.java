@@ -713,6 +713,13 @@ final class UsbExclusiveOutput implements UsbOutput {
         return sessions.containsKey(track) || systemTracks.containsKey(track);
     }
 
+    void resumeDeferredPlay(AudioTrack track) {
+        VirtualSession s = activeSession(track);
+        if (s != null) { playSession(s); refresh(); return; }
+        SystemTrack state = systemTracks.get(track);
+        if (state != null) state.pendingPlay = true;
+    }
+
     // Commands on a track born behind the central write gate. No samples,
     // device handles or entitlement to a future generation are stored here.
     static final class PendingTrack {
@@ -1415,7 +1422,6 @@ final class UsbExclusiveOutput implements UsbOutput {
             s.headFrames();
         }
     }
-
     void flushSession(VirtualSession s) {
         synchronized (s) {
             s.takePrefill();
@@ -1425,11 +1431,7 @@ final class UsbExclusiveOutput implements UsbOutput {
             s.clearClock();
         }
     }
-
-    void releaseSession(VirtualSession s, boolean retire) {
-        releaseSession(s, retire, !retire);
-    }
-
+    void releaseSession(VirtualSession s, boolean retire) { releaseSession(s, retire, !retire); }
     private void releaseSession(VirtualSession s, boolean retire, boolean stop) {
         synchronized (s) {
             s.retired |= retire;
@@ -1438,9 +1440,7 @@ final class UsbExclusiveOutput implements UsbOutput {
             s.takePrefill();
             UsbAudioDeviceController.ActiveStream stream = s.stream;
             s.stream = null;
-            if (stream != null) {
-                devices.releaseStream(stream, stop);
-            }
+            if (stream != null) devices.releaseStream(stream, stop);
         }
     }
 

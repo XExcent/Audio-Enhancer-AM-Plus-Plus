@@ -1124,9 +1124,8 @@ final class UsbAudioDeviceController implements AutoCloseable {
             }
             dacVolumeMemory.configureStream(config.rememberDacVolume, config.capRememberedDacVolume);
             long lease = volumeSafety.lease(attachment.deviceId, attachment.path, attachment.epoch);
-            // Never share a resolver or parked handle across differing hardware identities.
-            UsbVolume volume = levels.compute(attachment, (key, old) ->
-                    old != null && java.util.Objects.equals(old.identity, dacId) ? old : new UsbVolume(dacVolumeMemory, dacId));
+            UsbVolume volume = levels.computeIfAbsent(attachment, key -> new UsbVolume(dacVolumeMemory, dacId));
+            volume.refinePersistenceIdentity(dacId);
             int duration = config.bufferDurationMs == UsbExclusiveConfig.DEFAULT_BUFFER_MS
                     ? NeriPolicy.FOREGROUND_MS : Math.max(100, config.bufferDurationMs);
             ActiveStream stream = new ActiveStream(attachment, lease, rate, channels, encoding, volume, duration);
@@ -1908,18 +1907,9 @@ final class UsbAudioDeviceController implements AutoCloseable {
         return true;
     }
 
-    static boolean emptyEpoch(long accepted, long base, long completed, long queued) {
-        return UsbVolumeSafetyStateMachine.emptyEpoch(accepted, base, completed, queued);
-    }
-
-    static float hardwareResidual(float ratio, float floor) {
-        return UsbVolumeSafetyStateMachine.hardwareResidual(ratio, floor);
-    }
-
-    static boolean needsVolumePause(boolean started, boolean wasHardware, boolean wantHardware,
-                                    boolean dirty, float ratio) {
-        return UsbVolumeSafetyStateMachine.needsVolumePause(started, wasHardware, wantHardware, dirty, ratio);
-    }
+    static boolean emptyEpoch(long accepted, long base, long completed, long queued) { return UsbVolumeSafetyStateMachine.emptyEpoch(accepted, base, completed, queued); }
+    static float hardwareResidual(float ratio, float floor) { return UsbVolumeSafetyStateMachine.hardwareResidual(ratio, floor); }
+    static boolean needsVolumePause(boolean started, boolean wasHardware, boolean wantHardware, boolean dirty, float ratio) { return UsbVolumeSafetyStateMachine.needsVolumePause(started, wasHardware, wantHardware, dirty, ratio); }
 
     private boolean level(ActiveStream s, UsbVolume.View origin, int index, boolean initial) {
         return level(s, origin, index, initial, null);
@@ -1950,9 +1940,13 @@ final class UsbAudioDeviceController implements AutoCloseable {
             volumeSafety.commitMuteIntent(true, epoch, mediaVolumeEpoch(), levelFact(prior),
                     levelFact(next), levelFact(gesture), requested, raw, stepToken, s.systemGain);
         }
-        return dacVolumeMemory.recordLiveCommit(s.volumeState.identity, true, levelFact(prior), levelFact(next),
+        return dacVolumeMemory.recordLiveCommit(persistId(s), true, levelFact(prior), levelFact(next),
                 levelFact(gesture), requested, raw, stepToken, command.commandEpoch, s.systemGain,
                 e -> runtime.log("保存 USB DAC 音量记忆失败", e));
+    }
+
+    private DacIdentity persistId(ActiveStream s) {
+        return s.volumeState.resolvePersistenceIdentity(() -> UsbDacVolumeCoordinator.identify(s.device));
     }
 
     private boolean volumeAuthority(ActiveStream s) {
@@ -2141,7 +2135,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
             if (!volumeSafety.commitTailMuteIntent(tail.gain, verified, epoch, levelFact(view), tail.systemGain)) return;
             memoryEpoch = tail.gain.requestedMemoryEpoch();
         }
-        dacVolumeMemory.recordCommittedVolume(tail.volumeState.identity, CommitSource.EXPLICIT_TAIL_MUTE,
+        dacVolumeMemory.recordCommittedVolume(persistId(tail), CommitSource.EXPLICIT_TAIL_MUTE,
                 memoryEpoch, 0, view.max, true, e -> runtime.log("保存 USB DAC 音量记忆失败", e));
     }
 

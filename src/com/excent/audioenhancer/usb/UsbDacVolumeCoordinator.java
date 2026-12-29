@@ -4,11 +4,15 @@ import android.hardware.usb.UsbConstants;
 import android.hardware.usb.UsbDevice;
 import android.hardware.usb.UsbEndpoint;
 import android.hardware.usb.UsbInterface;
+import com.excent.audioenhancer.usb.UsbDacVolumeStore.LoadResult;
 import com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine;
 import com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine.CommitSource;
 import com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine.DacIdentity;
 import com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine.RememberedVolume;
 import com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine.RestoreDecision;
+import com.excent.audioenhancer.usb.model.UsbDacVolumeSyncStateMachine;
+import com.excent.audioenhancer.usb.model.UsbDacVolumeSyncStateMachine.CommitPlan;
+import com.excent.audioenhancer.usb.model.UsbDacVolumeSyncStateMachine.LoadStatus;
 import com.excent.audioenhancer.usb.model.UsbVolumeSafetyStateMachine.Level;
 import java.io.File;
 import java.io.IOException;
@@ -19,11 +23,11 @@ import java.util.function.LongSupplier;
 
 /**
  * Thread-safe adapter bridging Android {@link UsbDevice} identification,
- * {@link UsbDacVolumeMemoryStateMachine}, and {@link UsbDacVolumeStore}.
+ * {@link UsbDacVolumeSyncStateMachine}, and {@link UsbDacVolumeStore}.
  */
 public final class UsbDacVolumeCoordinator {
     private final Object lock = new Object();
-    private final UsbDacVolumeMemoryStateMachine memory = new UsbDacVolumeMemoryStateMachine();
+    private final UsbDacVolumeSyncStateMachine sync = new UsbDacVolumeSyncStateMachine();
     private final UsbDacVolumeStore store;
     private final LongSupplier clockMs;
     private boolean rememberEnabled;
@@ -57,7 +61,29 @@ public final class UsbDacVolumeCoordinator {
         this.clockMs = clockMs;
         this.rememberEnabled = rememberEnabled;
         this.capAt60Percent = capAt60Percent;
-        this.memory.loadEntries(this.store.load());
+        LoadResult initial = this.store.loadResult();
+        this.sync.onDiskLoaded(initial.status(), initial.entries());
+    }
+
+    private boolean ensureDiskSyncedLocked() {
+        if (sync.diskSynced()) {
+            return true;
+        }
+        LoadResult loaded = store.loadResult();
+        return sync.onDiskLoaded(loaded.status(), loaded.entries());
+    }
+
+    private void tryFlushTombstonesLocked() {
+        Map<String, RememberedVolume> flush = sync.stageTombstoneFlush();
+        if (flush == null) {
+            return;
+        }
+        try {
+            store.save(flush);
+            sync.onSaveSucceeded(flush);
+        } catch (IOException | RuntimeException ignored) {
+            // Storage still unwritable; tombstones stay active for the next writable attempt.
+        }
     }
 
     public void updatePolicy(boolean rememberEnabled, boolean capAt60Percent) {
@@ -70,7 +96,10 @@ public final class UsbDacVolumeCoordinator {
     public RestoreDecision resolveInitialLevel(
             DacIdentity identity, int currentMax, boolean routeAndMuteKnown, boolean userOrSystemMuted) {
         synchronized (lock) {
-            return memory.resolveInitialLevel(
+            if (ensureDiskSyncedLocked() && sync.hasPendingTombstones()) {
+                tryFlushTombstonesLocked();
+            }
+            return sync.resolveInitialLevel(
                     identity, currentMax, routeAndMuteKnown, userOrSystemMuted, rememberEnabled, capAt60Percent);
         }
     }
@@ -120,38 +149,74 @@ public final class UsbDacVolumeCoordinator {
             boolean muted,
             Consumer<Throwable> onError) {
         synchronized (lock) {
-            boolean updated = memory.recordUserCommittedVolume(
-                    identity, source, rememberEnabled, commandEpoch == epoch, value, max, muted, clockMs.getAsLong());
-            if (!updated) {
+            if (!rememberEnabled || identity == null || commandEpoch != epoch) {
                 return false;
             }
-            Map<String, RememberedVolume> snap = memory.snapshot();
+            long nowMs = clockMs.getAsLong();
+            CommitPlan plan = sync.stageCommit(identity, source, true, true, value, max, muted, nowMs);
+            if (plan.needsDiskReload()) {
+                if (!ensureDiskSyncedLocked()) {
+                    sync.onSaveFailed(identity, value, max, muted);
+                    if (onError != null) {
+                        onError.accept(new IOException("Existing USB DAC volume store is unreadable; refusing overwrite"));
+                    }
+                    return false;
+                }
+                plan = sync.stageCommit(identity, source, true, true, value, max, muted, nowMs);
+            }
+            if (plan.refused() || plan.snapshotToSave() == null) {
+                return false;
+            }
             try {
-                store.save(snap);
+                store.save(plan.snapshotToSave());
+                sync.onSaveSucceeded(plan.snapshotToSave());
+                return true;
             } catch (IOException | RuntimeException error) {
                 if (onError != null) {
                     onError.accept(error);
                 }
+                boolean allowPurgeSoleEntry = sync.onSaveFailed(identity, value, max, muted);
+                if (allowPurgeSoleEntry && store.deleteMainFileQuietly()) {
+                    // Only purge the file when this DAC was the sole persisted entry;
+                    // never delete other DACs' valid records.
+                    sync.onWholeFilePurged();
+                } else {
+                    LoadResult actual = store.loadResult();
+                    if (actual.status() == LoadStatus.FAILED) {
+                        sync.onDiskReadFailed();
+                    } else {
+                        sync.onDiskLoaded(actual.status(), actual.entries());
+                    }
+                }
+                return false;
             }
-            return true;
         }
     }
 
     public int rememberedCount() {
         synchronized (lock) {
-            return memory.count();
+            ensureDiskSyncedLocked();
+            return sync.rememberedCount();
         }
     }
 
     public int clearAll(Consumer<Throwable> onError) {
         synchronized (lock) {
-            epoch++; // Queued gestures may still affect playback, but cannot recreate cleared entries.
-            int inMemory = memory.clear();
             try {
-                return Math.max(inMemory, store.clear());
+                int diskCleared = store.clear();
+                epoch++; // Queued gestures may still affect playback, but cannot recreate cleared entries.
+                int inMemory = sync.onClearSucceeded();
+                return Math.max(inMemory, diskCleared);
             } catch (IOException | RuntimeException error) {
                 if (onError != null) {
                     onError.accept(error);
+                }
+                // Resync in-memory state with disk so UI count and retry button stay accurate.
+                LoadResult actual = store.loadResult();
+                if (actual.status() == LoadStatus.FAILED) {
+                    sync.onDiskReadFailed();
+                } else {
+                    sync.onDiskLoaded(actual.status(), actual.entries());
                 }
                 return -1;
             }
@@ -177,17 +242,22 @@ public final class UsbDacVolumeCoordinator {
             // A denied serial query cannot prove this is the serial-less model.
             return null;
         }
+        boolean hasSerial = UsbDacVolumeMemoryStateMachine.hasValidSerial(serial);
         String manufacturer = null;
         try {
             manufacturer = device.getManufacturerName();
         } catch (RuntimeException ignored) {
-            manufacturer = null;
+            if (!hasSerial) {
+                return null;
+            }
         }
         String product = null;
         try {
             product = device.getProductName();
         } catch (RuntimeException ignored) {
-            product = null;
+            if (!hasSerial) {
+                return null;
+            }
         }
         return DacIdentity.of(vid, pid, serial, manufacturer, product);
     }

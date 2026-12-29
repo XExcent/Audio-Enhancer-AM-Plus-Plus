@@ -434,14 +434,13 @@ public final class MenuIntegration implements AutoCloseable {
         List<MenuTrackCandidate> candidates = new ArrayList<>();
         if (s.availableModes != null) {
             for (Mode mode : s.availableModes) {
-                if (!allowDolbyCandidate && mode == Mode.ATMOS) {
-                    continue;
-                }
+                if (!allowDolbyCandidate && mode == Mode.ATMOS) continue;
+                boolean singBlocked = s.singStereoOnly && mode == Mode.ATMOS;
                 PlaybackSession.FormatInfo cf = s.candidateFormats != null ? s.candidateFormats.get(mode) : null;
-                boolean isSelected = !spatialSelected && (s.manualMode != null && !manualAtmos
+                boolean isSelected = !singBlocked && !spatialSelected && (s.manualMode != null && !manualAtmos
                         ? s.manualMode == mode : currentMode == mode);
                 String subtitle = cf != null ? formatCandidateSubtitle(cf) : modeSubtitleFallback(mode);
-                List<PlaybackSession.FormatInfo> rates = s.rateFormats.get(mode);
+                List<PlaybackSession.FormatInfo> rates = singBlocked ? null : s.rateFormats.get(mode);
                 List<MenuTrackCandidate> options = Collections.emptyList();
                 if (rates != null && rates.size() > 1) {
                     options = new ArrayList<>(rates.size());
@@ -460,12 +459,9 @@ public final class MenuIntegration implements AutoCloseable {
                     }
                     subtitle = "多采样率 · " + String.join(" / ", labels) + " kHz";
                 }
-                String tag = null;
-                if (isSelected && s.controlMode == PlaybackSession.ControlMode.MANUAL && s.manualMode == mode) {
-                    tag = s.switching ? "切换中" : "本次手动";
-                } else if (isSelected) {
-                    tag = "当前";
-                }
+                String tag = singBlocked ? "人声分离中"
+                        : isSelected && s.controlMode == PlaybackSession.ControlMode.MANUAL && s.manualMode == mode
+                        ? (s.switching ? "切换中" : "本次手动") : isSelected ? "当前" : null;
                 candidates.add(new MenuTrackCandidate(
                         mode.name(),
                         AudioFormatUtil.adaptMode(mode, cf != null ? cf.mimeType : null, cf != null ? cf.codecs : null,
@@ -477,7 +473,7 @@ public final class MenuIntegration implements AutoCloseable {
                         cf != null ? cf.bitrate : 0,
                         cf != null ? AudioFormatUtil.displayCodec(cf.mimeType, cf.codecs, "alac") : null,
                         isSelected,
-                        !inject || s.switchable || currentMode == mode,
+                        !singBlocked && (!inject || s.switchable || currentMode == mode),
                         tag, options));
             }
         }

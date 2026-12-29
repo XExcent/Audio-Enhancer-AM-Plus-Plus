@@ -204,14 +204,20 @@ internal class SingController(
         handlePlaybackSnapshot(sel.snapshot())
     }
 
+    private fun stopForStereoFailure(reason: String, toast: Boolean = false) {
+        session.lastError = reason
+        deactivateSeparationInternal(reason, restoreSelection = true)
+        pipelineHooks?.notifyHostSeparationState(false)
+        if (toast) showToast(reason)
+    }
+
     @Synchronized
     private fun handlePlaybackSnapshot(snap: PlaybackSession.Snapshot) {
         if (session.closed) return
-        val action = session.playback(snap.isPlayingDolby(), snap.singStereoOnly, snap.switching)
+        val action = session.playback(snap.isPlayingDolby(), snap.singStereoOnly, snap.switching, snap.sessionId)
         if (action == Playback.REQUIRE_STEREO || action == Playback.STOP) {
             if (action == Playback.STOP) {
-                deactivateSeparationInternal("无法恢复立体声，已停止人声分离", restoreSelection = true)
-                pipelineHooks?.notifyHostSeparationState(false)
+                stopForStereoFailure("无法切换至立体声，已自动停止人声分离", toast = true)
                 return
             }
             val hasStereo = snap.availableModes.any { it != Mode.ATMOS }
@@ -221,11 +227,7 @@ internal class SingController(
                 session.switchingForSing = true
                 val res = try { sel.setSingStereoOnly(true) } finally { session.switchingForSing = false }
                 if (!res.isAccepted()) {
-                    deactivateSeparationInternal(
-                        reason = res.reason ?: "无法从预加载的杜比全景声切换至立体声，已自动停止人声分离",
-                        restoreSelection = true
-                    )
-                    pipelineHooks?.notifyHostSeparationState(false)
+                    stopForStereoFailure(res.reason ?: "无法从预加载的杜比全景声切换至立体声，已自动停止人声分离")
                     return
                 }
                 session.dolbyOverrideActive = res.snapshot.singStereoOnly
@@ -233,16 +235,10 @@ internal class SingController(
                 return
             }
             runtime.log("检测到无立体声音轨的杜比曲目，已自动停止人声分离以保持正常播放", null)
-            deactivateSeparationInternal(
-                reason = "当前曲目仅提供杜比全景声且无立体声备用轨，已自动停止人声分离",
-                restoreSelection = true
-            )
-            pipelineHooks?.notifyHostSeparationState(false)
+            stopForStereoFailure("当前曲目仅提供杜比全景声且无立体声备用轨，已自动停止人声分离")
             return
         }
-        if (action == Playback.PUBLISH) {
-            publishState()
-        }
+        if (action == Playback.PUBLISH) publishState()
     }
 
     fun performanceSnapshot() = audioProcessor.performanceSnapshot()
@@ -447,7 +443,7 @@ internal class SingController(
         val result = selectionSupplier()?.setSingStereoOnly(true)
         val applied = result?.status == PlaybackSession.SwitchResult.Status.APPLIED
         if (!session.acceptStereo(result != null, result?.isAccepted() == true, applied,
-                result?.snapshot?.singStereoOnly == true, result?.reason)) {
+                result?.snapshot?.singStereoOnly == true, result?.reason, result?.sessionId ?: 0L)) {
             showToast(session.lastError)
             publishState()
             return false

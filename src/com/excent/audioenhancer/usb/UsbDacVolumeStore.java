@@ -2,12 +2,14 @@ package com.excent.audioenhancer.usb;
 
 import com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine;
 import com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine.RememberedVolume;
+import com.excent.audioenhancer.usb.model.UsbDacVolumeSyncStateMachine.LoadStatus;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.StandardCopyOption;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -69,7 +71,11 @@ public final class UsbDacVolumeStore {
         for (int i = 0; i < bounded; i++) {
             String prefix = "dac." + i + ".";
             String key = props.getProperty(prefix + "key");
-            if (key == null || key.trim().isEmpty()) {
+            if (key == null) {
+                continue;
+            }
+            String trimmedKey = key.trim();
+            if (!UsbDacVolumeMemoryStateMachine.isValidStorageKey(trimmedKey)) {
                 continue;
             }
             int value = parseInt(props.getProperty(prefix + "value"), -1);
@@ -83,7 +89,7 @@ public final class UsbDacVolumeStore {
             String displayName = props.getProperty(prefix + "displayName", "");
             RememberedVolume vol = RememberedVolume.ofOrNull(value, max, muted, updatedAtMs, displayName);
             if (vol != null) {
-                result.put(key.trim(), vol);
+                result.put(trimmedKey, vol);
             }
         }
         UsbDacVolumeMemoryStateMachine normalizer = new UsbDacVolumeMemoryStateMachine();
@@ -91,15 +97,30 @@ public final class UsbDacVolumeStore {
         return new LinkedHashMap<>(normalizer.snapshot());
     }
 
-    public synchronized Map<String, RememberedVolume> load() {
-        if (file == null || !file.isFile()) {
-            return new LinkedHashMap<>();
+    public record LoadResult(LoadStatus status, Map<String, RememberedVolume> entries) {}
+
+    public synchronized LoadResult loadResult() {
+        if (file == null) {
+            return new LoadResult(LoadStatus.MISSING, new LinkedHashMap<>());
         }
         try {
-            return decode(Files.readAllBytes(file.toPath()));
-        } catch (IOException | RuntimeException ignored) {
-            return new LinkedHashMap<>();
+            if (!Files.exists(file.toPath())) {
+                return new LoadResult(LoadStatus.MISSING, new LinkedHashMap<>());
+            }
+            if (!Files.isRegularFile(file.toPath())) {
+                return new LoadResult(LoadStatus.FAILED, new LinkedHashMap<>());
+            }
+            byte[] bytes = Files.readAllBytes(file.toPath());
+            return new LoadResult(LoadStatus.LOADED, decode(bytes));
+        } catch (NoSuchFileException missing) {
+            return new LoadResult(LoadStatus.MISSING, new LinkedHashMap<>());
+        } catch (IOException | RuntimeException error) {
+            return new LoadResult(LoadStatus.FAILED, new LinkedHashMap<>());
         }
+    }
+
+    public synchronized Map<String, RememberedVolume> load() {
+        return loadResult().entries();
     }
 
     public synchronized void save(Map<String, RememberedVolume> entries) throws IOException {
@@ -111,15 +132,38 @@ public final class UsbDacVolumeStore {
             throw new IOException("Cannot create DAC volume store directory: " + parent);
         }
         File temp = new File(parent, FILENAME + ".tmp");
-        Files.write(temp.toPath(), encode(entries));
+        boolean wroteTemp = false;
         try {
-            Files.move(
-                    temp.toPath(),
-                    file.toPath(),
-                    StandardCopyOption.ATOMIC_MOVE,
-                    StandardCopyOption.REPLACE_EXISTING);
-        } catch (AtomicMoveNotSupportedException fallback) {
-            Files.move(temp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            Files.write(temp.toPath(), encode(entries));
+            wroteTemp = true;
+            try {
+                Files.move(
+                        temp.toPath(),
+                        file.toPath(),
+                        StandardCopyOption.ATOMIC_MOVE,
+                        StandardCopyOption.REPLACE_EXISTING);
+            } catch (AtomicMoveNotSupportedException fallback) {
+                Files.move(temp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (IOException | RuntimeException error) {
+            if (wroteTemp) {
+                try {
+                    Files.deleteIfExists(temp.toPath());
+                } catch (IOException | RuntimeException ignored) {}
+            }
+            throw error;
+        }
+    }
+
+    public synchronized boolean deleteMainFileQuietly() {
+        if (file == null) {
+            return true;
+        }
+        try {
+            Files.deleteIfExists(file.toPath());
+            return !file.exists();
+        } catch (IOException | RuntimeException ignored) {
+            return false;
         }
     }
 
@@ -133,7 +177,11 @@ public final class UsbDacVolumeStore {
             Files.deleteIfExists(file.toPath());
             File parent = file.getParentFile();
             if (parent != null) {
-                Files.deleteIfExists(new File(parent, FILENAME + ".tmp").toPath());
+                try {
+                    Files.deleteIfExists(new File(parent, FILENAME + ".tmp").toPath());
+                } catch (IOException ignored) {
+                    // Main file is already removed; leftover temp cleanup is best-effort.
+                }
             }
         }
         return existing;

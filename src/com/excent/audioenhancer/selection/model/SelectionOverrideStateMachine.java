@@ -62,9 +62,41 @@ public final class SelectionOverrideStateMachine implements SelectionTypes {
     public void confirm() { reload = new Reload(token(), switching(), null); }
     public void settled() { reload = new Reload(token(), false, reload.rollback()); }
 
+    private static boolean allowedPin(Pin p, boolean automatic, boolean interactive) {
+        if (p == null || p.kind() == ControlMode.NATIVE) return true;
+        if (!interactive) return false;
+        return p.kind() != ControlMode.NATIVE_BYPASS || automatic;
+    }
+
+    /**
+     * Level-triggered configuration reconciliation: clears the active pin, any Sing-saved
+     * prior pin, and any in-flight reload rollback pin no longer permitted by configuration.
+     */
+    public boolean reconcilePolicy(boolean automatic, boolean interactive) {
+        boolean changed = false;
+        if (!allowedPin(pin, automatic, interactive)) {
+            pin = NATIVE;
+            observed = new Observed(ControlMode.NATIVE, automaticApplied(), automaticMode());
+            begin(null);
+            changed = true;
+        }
+        if (guard.prior() != null && !allowedPin(guard.prior(), automatic, interactive)) {
+            guard = new Guard(sing(), forced(), target(), guard.token(), null);
+            changed = true;
+        }
+        if (reload.rollback() != null && !allowedPin(reload.rollback().pin(), automatic, interactive)) {
+            OverrideSnapshot rb = reload.rollback();
+            Observed cleanObs = new Observed(ControlMode.NATIVE, rb.observed().automatic(), rb.observed().mode());
+            reload = new Reload(reload.token(), reload.switching(), new OverrideSnapshot(NATIVE, cleanObs, rb.spatial()));
+            changed = true;
+        }
+        return changed;
+    }
+
     public void dropPin() {
         pin = NATIVE;
         observed = new Observed(ControlMode.NATIVE, automaticApplied(), automaticMode());
+        guard = new Guard(sing(), forced(), target(), guard.token(), null);
     }
 
     // Every issuance, even an immediate pin, supersedes the previous token.
@@ -76,6 +108,7 @@ public final class SelectionOverrideStateMachine implements SelectionTypes {
     public long select(Mode mode, int rate, OverrideSnapshot rollback) {
         pin = new Pin(mode == null ? ControlMode.NATIVE_BYPASS : ControlMode.MANUAL, mode, rate);
         observe(pin.kind(), false, null);
+        guard = new Guard(sing(), forced(), target(), guard.token(), null);
         return begin(rollback);
     }
 
@@ -96,8 +129,12 @@ public final class SelectionOverrideStateMachine implements SelectionTypes {
         if (singReload(token()) && awaiting()) begin(null);
     }
 
-    public void restorePin() {
-        if (guard.prior() != null) pin = guard.prior();
+    public void restorePin() { restorePin(true, true); }
+
+    public void restorePin(boolean automatic, boolean interactive) {
+        if (guard.prior() != null && allowedPin(guard.prior(), automatic, interactive)) {
+            pin = guard.prior();
+        }
         clearTarget();
     }
 
@@ -130,5 +167,25 @@ public final class SelectionOverrideStateMachine implements SelectionTypes {
         supersede();
         pin = NATIVE;
         observe(ControlMode.NATIVE, false, null);
+        guard = new Guard(sing(), forced(), target(), -1, null);
+    }
+
+    /**
+     * Expires an unconfirmed reload. When a Sing stereo switch times out, rollback matches
+     * explicit reload failure: restore the pre-Sing pin/observed policy (subject to current
+     * configuration) so the user's manual selection on the still-playing Dolby track is preserved.
+     *
+     * @return {@code true} if the expired reload belonged to a Sing stereo switch.
+     */
+    public boolean expire(long token, boolean automatic, boolean interactive) {
+        boolean wasSing = singReload(token);
+        if (wasSing && reload.rollback() != null) {
+            rollback(reload.rollback());
+            reconcilePolicy(automatic, interactive);
+            guard = new Guard(sing(), false, null, -1, null);
+            return true;
+        }
+        expire();
+        return wasSing;
     }
 }

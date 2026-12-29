@@ -801,6 +801,136 @@ public final class UsbRouteAuthorityChecks {
         check(!AudioRouteAuthority.flushReceipt(100,0,false,3,3,true),"playing flush cannot certify");
         check(AudioRouteAuthority.flushReceipt(0,0,true,2,2,true),"already proven empty boundary");
     }
+    private static void coldStartLateOwnerPreservesPlayIntent() throws Throwable {
+        android.os.Handler.deferPosts = true;
+        INSTANCE.forcedCloseStatus = 2;
+        Build.VERSION.SDK_INT = 34;
+        Method play = AudioTrack.class.getDeclaredMethod("play"),
+                pause = AudioTrack.class.getDeclaredMethod("pause"),
+                stop = AudioTrack.class.getDeclaredMethod("stop"),
+                release = AudioTrack.class.getDeclaredMethod("release"),
+                write = AudioTrack.class.getDeclaredMethod("write", ByteBuffer.class, int.class, int.class);
+        try {
+        for (int variant = 0; variant < 4; variant++) {
+            // 0 = normal release -> write resumes play
+            // 1 = missed release hook (reconcile via retry) -> write resumes play
+            // 2 = pause while blocked -> write stays paused (does NOT open DAC)
+            // 3 = stop while blocked -> write stays stopped (does NOT open DAC)
+            var path = java.nio.file.Files.createTempDirectory("ae-cold-late-play");
+            java.nio.file.Files.write(path.resolve("modules-v2"), DIRECT.encode());
+            Application app = new Application();
+            app.routeManager = new AudioManager() {
+                final Set<AudioDeviceCallback> callbacks = Collections.newSetFromMap(new IdentityHashMap<>());
+                @Override public void registerAudioDeviceCallback(AudioDeviceCallback cb, android.os.Handler h) {
+                    if (!callbacks.add(cb)) throw new AssertionError("duplicated observer");
+                }
+                @Override public void unregisterAudioDeviceCallback(AudioDeviceCallback cb) {
+                    if (!callbacks.remove(cb)) throw new AssertionError("unknown observer");
+                }
+            };
+            app.routeManager.outputs = new AudioDeviceInfo[]{new AudioDeviceInfo(11, 101)};
+            Hooks hooks = new Hooks();
+            PluginContext runtime = (PluginContext) Proxy.newProxyInstance(PluginContext.class.getClassLoader(),
+                    new Class<?>[]{PluginContext.class}, (o, m, a) -> switch (m.getName()) {
+                        case "getApplication" -> app;
+                        case "getHooks" -> hooks.api;
+                        case "getHostPackageName" -> "com.apple.android.music";
+                        case "getHostVersionCode" -> 1631L;
+                        case "getHostVersionName" -> "7.1";
+                        case "getDataDirectory", "getCacheDirectory" -> path.toFile();
+                        case "getHostClassLoader" -> UsbRouteAuthorityChecks.class.getClassLoader();
+                        default -> null;
+                    });
+            QualityPlugin plugin = new QualityPlugin();
+            try {
+                plugin.onLoad(runtime);
+                plugin.onStart();
+                AudioRouteAuthority auth = (AudioRouteAuthority) field(plugin, "routeAuthority");
+                AudioOutputController ctl = (AudioOutputController) field(plugin, "usb");
+                UsbExclusiveOutput direct = (UsbExclusiveOutput) field(ctl, "exclusive");
+                UsbAudioDeviceController physical = direct.deviceAuthority();
+                var lane = (ScheduledThreadPoolExecutor) field(physical, "lane");
+                check(auth.mode() == AudioRouteAuthority.Mode.EXCLUSIVE
+                        && auth.phase() == AudioRouteAuthority.Phase.STABLE, "cold start ready v=" + variant);
+
+                // 1. Pre-start legacy track appears FIRST (before new track calls play()).
+                AudioTrack early = new AudioTrack();
+                early.play();
+                check(gateWrite(hooks, write, early) == AudioTrack.ERROR_DEAD_OBJECT
+                        && auth.awaitingLateRelease(), "late legacy track discovered v=" + variant);
+                android.os.Handler.drainPosted();
+
+                // 2. New eligible stereo track is created and calls play() while early is still alive.
+                AudioTrack fresh = make(auth);
+                var session = direct.createEligibleSession(new AudioAttributes(), new AudioFormat(), 1, false, 8192);
+                Method register = UsbExclusiveOutput.class.getDeclaredMethod(
+                        "registerSession", AudioTrack.class, UsbExclusiveOutput.VirtualSession.class);
+                register.setAccessible(true);
+                register.invoke(direct, fresh, session);
+                call(hooks.interceptor(play, true), play, fresh, new Object[0],
+                        () -> call(hooks.interceptor(play, false), play, fresh, new Object[0], () -> { fresh.play(); return null; }));
+                lane.submit(() -> {}).get(3, TimeUnit.SECONDS);
+                check(physical.owner() == null && session.playState == 1,
+                        "blocked play() never opens DAC while legacy owner lives v=" + variant);
+
+                if (variant == 2) {
+                    call(hooks.interceptor(pause, true), pause, fresh, new Object[0],
+                            () -> call(hooks.interceptor(pause, false), pause, fresh, new Object[0], () -> { fresh.pause(); return null; }));
+                } else if (variant == 3) {
+                    call(hooks.interceptor(stop, true), stop, fresh, new Object[0],
+                            () -> call(hooks.interceptor(stop, false), stop, fresh, new Object[0], () -> { fresh.stop(); return null; }));
+                }
+
+                // 3. Legacy track releases (variant 0/2/3 via release hook; variant 1 via missed hook + retry tick).
+                if (variant == 1) {
+                    check(android.os.Handler.delayedCount() >= 1, "delayed reconcile armed v=1");
+                    early.release();
+                    android.os.Handler.tickDelayed();
+                } else {
+                    call(hooks.interceptor(release, true), release, early, new Object[0], () -> { early.release(); return null; });
+                }
+                await(() -> !auth.awaitingLateRelease() && auth.notice() == null, "legacy released v=" + variant);
+
+                // 4. Host writes PCM without calling play() a second time!
+                ByteBuffer pcm = ByteBuffer.allocateDirect(8192);
+                int w1 = (int) call(hooks.interceptor(write, true), write, fresh, new Object[]{pcm, 8192, 1},
+                        () -> call(hooks.interceptor(write, false), write, fresh, new Object[]{pcm, 8192, 1}, () -> 8192));
+                lane.submit(() -> {}).get(3, TimeUnit.SECONDS);
+                android.os.Handler.drainPosted();
+
+                if (variant == 0 || variant == 1) {
+                    check(physical.owner() != null && session.playState == 3,
+                            "Issue #3: first post-release write restores deferred play and opens DAC v=" + variant);
+                    // Wait for stream ready and verify subsequent writes flow instead of returning 0 forever.
+                    await(() -> physical.owner() != null && physical.owner().ready, "DAC stream ready v=" + variant);
+                    int streamed = Math.max(0, w1);
+                    for (int i = 0; i < 10; i++) {
+                        ByteBuffer more = ByteBuffer.allocateDirect(4096);
+                        int n = (int) call(hooks.interceptor(write, true), write, fresh, new Object[]{more, 4096, 1},
+                                () -> call(hooks.interceptor(write, false), write, fresh, new Object[]{more, 4096, 1}, () -> 4096));
+                        if (n > 0) streamed += n;
+                    }
+                    check(streamed > 8192, "Issue #3: PCM streams past initial 8192 prefill without second play() v=" + variant);
+                } else {
+                    check(physical.owner() == null && session.playState != 3,
+                            "Issue #3: pause/stop during wait cancels deferred play v=" + variant);
+                }
+                call(hooks.interceptor(release, true), release, fresh, new Object[0],
+                        () -> call(hooks.interceptor(release, false), release, fresh, new Object[0], () -> { fresh.release(); return null; }));
+                lane.submit(() -> {}).get(3, TimeUnit.SECONDS);
+                await(() -> INSTANCE.handle == 0 && !physical.outputPending(), "handle closed cleanly v=" + variant);
+            } finally {
+                plugin.onStop();
+                android.os.Handler.drainPosted();
+                java.nio.file.Files.deleteIfExists(path.resolve("modules-v2"));
+                java.nio.file.Files.deleteIfExists(path);
+            }
+        }
+        } finally {
+            android.os.Handler.deferPosts = false;
+        }
+    }
+
     public static void main(String[] args) throws Throwable{
         Thread watchdog = new Thread(() -> {
             try { Thread.sleep(20000); } catch (InterruptedException e) { return; }
@@ -810,6 +940,7 @@ public final class UsbRouteAuthorityChecks {
         watchdog.setDaemon(true);
         watchdog.start();
         hostStartup();
+        coldStartLateOwnerPreservesPlayIntent();
         combined();rawPlatformOwnership();intentPermutations();nestedOwnerWithoutReceipt();releaseDuringOwnedOperation();uncertainGateRetirement();staleFormatOwner();flushProof();
         System.out.println("USB route authority checks: "+checks);
     }

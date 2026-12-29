@@ -311,53 +311,13 @@ final class PlaybackSession implements SelectionTypes {
         }
     }
 
-    private static final class PeriodKey {
-        final long queueId;
-        final long windowSeq;
+    private record PeriodKey(long queueId, long windowSeq) {}
 
-        PeriodKey(long queueId, long windowSeq) {
-            this.queueId = queueId;
-            this.windowSeq = windowSeq;
-        }
-
-        @Override public boolean equals(Object o) {
-            if (this == o) return true;
-            if (!(o instanceof PeriodKey)) return false;
-            PeriodKey other = (PeriodKey) o;
-            return queueId == other.queueId && windowSeq == other.windowSeq;
-        }
-
-        @Override public int hashCode() { return Objects.hash(queueId, windowSeq); }
-    }
-
-    private static final class PreparedPeriod {
-        final PeriodKey key;
-        final Item item;
-        final List<Mode> availableModes;
-        final Map<Mode, FormatInfo> candidateFormats;
-        final Map<Mode, List<FormatInfo>> rateFormats;
-        final ControlMode controlMode;
-        final boolean automaticApplied;
-        final Mode automaticMode;
-        final FormatInfo selectedFormat;
-        final long configurationEpoch;
-
-        PreparedPeriod(PeriodKey key, Item item, List<Mode> availableModes,
-                       Map<Mode, FormatInfo> candidateFormats, Map<Mode, List<FormatInfo>> rateFormats,
-                       ControlMode controlMode,
-                       boolean automaticApplied, Mode automaticMode, FormatInfo selectedFormat, long configurationEpoch) {
-            this.configurationEpoch = configurationEpoch;
-            this.key = key;
-            this.item = item;
-            this.availableModes = availableModes;
-            this.candidateFormats = candidateFormats;
-            this.rateFormats = rateFormats;
-            this.controlMode = controlMode;
-            this.automaticApplied = automaticApplied;
-            this.automaticMode = automaticMode;
-            this.selectedFormat = selectedFormat;
-        }
-    }
+    private record PreparedPeriod(
+            PeriodKey key, Item item, List<Mode> availableModes,
+            Map<Mode, FormatInfo> candidateFormats, Map<Mode, List<FormatInfo>> rateFormats,
+            ControlMode controlMode, boolean automaticApplied, Mode automaticMode,
+            FormatInfo selectedFormat, long configurationEpoch, boolean singStereoOnly) {}
 
     private final Object lock = new Object();
     // The companion override is layered over the real host clock. Decoder callbacks and
@@ -487,10 +447,7 @@ final class PlaybackSession implements SelectionTypes {
                 hostSwitchUnavailableReason = "音质切换未开启";
                 lastSelectionRecord = DEFAULT_RECORD;
                 changed = true;
-            } else if ((!interactive && selection.overrideState() != ControlMode.NATIVE)
-                    || (!automatic && selection.overrideState() == ControlMode.NATIVE_BYPASS)) {
-                selection.dropPin();
-                selection.begin(null);
+            } else if (selection.reconcilePolicy(automatic, interactive)) {
                 changed = true;
             }
             if (!automatic && selection.controlMode() == ControlMode.AUTOMATIC) {
@@ -769,7 +726,8 @@ final class PlaybackSession implements SelectionTypes {
             PeriodKey key = new PeriodKey(queueId, windowSeq);
             staleHostPeriods.remove(key);
             PreparedPeriod prepared = new PreparedPeriod(key, item, cleanModes, cleanFormats, cleanRates,
-                    effectiveControl, effectiveAutomatic, effectiveAutomaticMode, chosenFormat, configurationEpoch);
+                    effectiveControl, effectiveAutomatic, effectiveAutomaticMode, chosenFormat,
+                    configurationEpoch, plan != null && plan.excludeAtmos);
             putPreparedLocked(prepared);
 
             if (matchesActive) {
@@ -883,8 +841,8 @@ final class PlaybackSession implements SelectionTypes {
             } else if (activeQueueId != queueId) {
                 long prevQueue = activeQueueId;
                 PreparedPeriod prepared = findPreparedLocked(queueId, UNSET_WINDOW_SEQ);
-                startNewSessionLocked(queueId, item != null ? item : (prepared != null ? prepared.item : null),
-                        prepared != null ? prepared.key.windowSeq : UNSET_WINDOW_SEQ);
+                startNewSessionLocked(queueId, item != null ? item : (prepared != null ? prepared.item() : null),
+                        prepared != null ? prepared.key().windowSeq() : UNSET_WINDOW_SEQ);
                 if (prepared != null) {
                     hydrateFromPreparedLocked(prepared);
                 }
@@ -902,9 +860,9 @@ final class PlaybackSession implements SelectionTypes {
                 if (nextIteration == null) {
                     nextIteration = findPreparedLocked(queueId, UNSET_WINDOW_SEQ);
                 }
-                Item effectiveItem = item != null ? item : (nextIteration != null ? nextIteration.item : currentItem);
+                Item effectiveItem = item != null ? item : (nextIteration != null ? nextIteration.item() : currentItem);
                 startNewSessionLocked(queueId, effectiveItem,
-                        nextIteration != null ? nextIteration.key.windowSeq : UNSET_WINDOW_SEQ);
+                        nextIteration != null ? nextIteration.key().windowSeq() : UNSET_WINDOW_SEQ);
                 if (nextIteration != null) {
                     hydrateFromPreparedLocked(nextIteration);
                 }
@@ -1024,6 +982,9 @@ final class PlaybackSession implements SelectionTypes {
             }
             if (currentItem == null || !currentItem.isSong() || activeQueueId < 0) {
                 return rejected(SwitchResult.Status.UNSUPPORTED_ITEM, "当前没有可切换音质的歌曲");
+            }
+            if (mode == Mode.ATMOS && selection.sing()) {
+                return rejected(SwitchResult.Status.MODE_UNAVAILABLE, "人声分离开启中，请先关闭人声分离再切换杜比全景声");
             }
             FormatInfo playing = actualFormat != null ? actualFormat : selectedFormat;
             boolean leavingSpatial = spatial.manual() || spatialPlaying;
@@ -1207,7 +1168,7 @@ final class PlaybackSession implements SelectionTypes {
                         && hostSwitchAvailable
                         && (availableModes.isEmpty() || availableModes.contains(Mode.ATMOS));
                 changeSingLocked(false);
-                selection.restorePin();
+                selection.restorePin(automaticEnabled, interactiveEnabled);
                 if (shouldRestoreAtmos) {
                     // Rolling back a host reload must never turn the microphone back on.
                     OverrideSnapshot rollback = currentOverrideLocked();
@@ -1270,8 +1231,9 @@ final class PlaybackSession implements SelectionTypes {
         Snapshot notify;
         synchronized (lock) {
             if (req == null || !isReloadCurrent(req.sessionId, req.reloadToken, req.queueId)) return false;
-            selection.expire();
-            lastSelectionRecord = "宿主未确认音轨切换，保留实际播放状态";
+            boolean wasSing = selection.expire(req.reloadToken, automaticEnabled, interactiveEnabled);
+            if (wasSing) { changeSingLocked(false); selection.clearTarget(); }
+            lastSelectionRecord = wasSing ? "杜比全景声切换立体声超时，已保留原音轨" : "宿主未确认音轨切换，保留实际播放状态";
             revision++;
             notify = buildSnapshotLocked();
         }
@@ -1293,6 +1255,7 @@ final class PlaybackSession implements SelectionTypes {
                     && req.queueId == activeQueueId && req.needsHostReload) {
                 OverrideSnapshot prev = req.rollbackState;
                 selection.rollback(prev);
+                selection.reconcilePolicy(automaticEnabled, interactiveEnabled);
                 // Never resurrect an older pending task. Only the Sing activation itself
                 // can undo its guard on failure, independent of later microphone changes.
                 if (selection.singReload(req.reloadToken)) {
@@ -1360,27 +1323,30 @@ final class PlaybackSession implements SelectionTypes {
     }
 
     private void hydrateFromPreparedLocked(PreparedPeriod prepared) {
-        this.activeWindowSeq = prepared.key.windowSeq;
-        if (prepared.item != null) this.currentItem = prepared.item;
-        this.availableModes = prepared.availableModes;
-        this.candidateFormats = prepared.candidateFormats;
-        this.rateFormats = prepared.rateFormats;
-        boolean currentPolicy = prepared.configurationEpoch == configurationEpoch;
-        if (!currentPolicy && prepared.automaticApplied) {
-            markStalePeriodLocked(prepared.key);
+        this.activeWindowSeq = prepared.key().windowSeq();
+        if (prepared.item() != null) this.currentItem = prepared.item();
+        this.availableModes = prepared.availableModes();
+        this.candidateFormats = prepared.candidateFormats();
+        this.rateFormats = prepared.rateFormats();
+        boolean singStale = prepared.singStereoOnly() && !selection.sing()
+                && prepared.availableModes().contains(Mode.ATMOS)
+                && (prepared.selectedFormat() == null || !prepared.selectedFormat().isDolby());
+        boolean currentPolicy = prepared.configurationEpoch() == configurationEpoch && !singStale;
+        if (!currentPolicy && prepared.automaticApplied() || singStale) {
+            markStalePeriodLocked(prepared.key());
         }
-        selection.observe(currentPolicy ? prepared.controlMode : ControlMode.NATIVE,
-                currentPolicy && prepared.automaticApplied && automaticEnabled, prepared.automaticMode);
-        this.selectedFormat = prepared.selectedFormat;
-        if (selection.sing() && prepared.availableModes.contains(Mode.ATMOS)
-                && prepared.selectedFormat != null && !prepared.selectedFormat.isDolby()) {
+        selection.observe(currentPolicy ? prepared.controlMode() : ControlMode.NATIVE,
+                currentPolicy && prepared.automaticApplied() && automaticEnabled, prepared.automaticMode());
+        this.selectedFormat = prepared.selectedFormat();
+        if (selection.sing() && prepared.availableModes().contains(Mode.ATMOS)
+                && prepared.selectedFormat() != null && !prepared.selectedFormat().isDolby()) {
             selection.markForced();
         }
     }
 
     private void putPreparedLocked(PreparedPeriod prepared) {
-        preparedPeriods.remove(prepared.key);
-        preparedPeriods.put(prepared.key, prepared);
+        preparedPeriods.remove(prepared.key());
+        preparedPeriods.put(prepared.key(), prepared);
         while (preparedPeriods.size() > MAX_PREPARED_PERIODS) {
             preparedPeriods.remove(preparedPeriods.keySet().iterator().next());
         }
@@ -1397,8 +1363,8 @@ final class PlaybackSession implements SelectionTypes {
     private PreparedPeriod findPreparedLocked(long queueId, long preferredWindowSeq) {
         PreparedPeriod latest = null;
         for (PreparedPeriod entry : preparedPeriods.values()) {
-            if (entry.key.queueId != queueId) continue;
-            if (preferredWindowSeq != UNSET_WINDOW_SEQ && entry.key.windowSeq == preferredWindowSeq) {
+            if (entry.key().queueId() != queueId) continue;
+            if (preferredWindowSeq != UNSET_WINDOW_SEQ && entry.key().windowSeq() == preferredWindowSeq) {
                 return entry;
             }
             latest = entry;
@@ -1410,7 +1376,7 @@ final class PlaybackSession implements SelectionTypes {
         if (excludedWindowSeq == UNSET_WINDOW_SEQ) return null;
         PreparedPeriod latest = null;
         for (PreparedPeriod entry : preparedPeriods.values()) {
-            if (entry.key.queueId == queueId && entry.key.windowSeq != excludedWindowSeq) {
+            if (entry.key().queueId() == queueId && entry.key().windowSeq() != excludedWindowSeq) {
                 latest = entry;
             }
         }

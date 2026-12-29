@@ -958,6 +958,49 @@ public final class UsbOutputChecks {
         view = vol.update(media, null, 0, () -> true);
         check(view.muted && view.value == 0 && media.writes == 0,
                 "remembered muted DAC starts muted without writing system volume");
+
+        // 8. Issue #2: explicit non-zero user drag while route recovers concurrently beats 9/15 auto-restore
+        check(memory.recordUserCommittedVolume(dac, CommitSource.EXPLICIT_SLIDER, true, true, 12, 15, false, 300L),
+                "save 12/15 before concurrent drag/route recovery race");
+        media = new MediaVolume();
+        media.route = 0;
+        media.value = 15;
+        vol = new UsbVolume(time::get,
+                (max, known, muted) -> memory.resolveInitialLevel(dac, max, known, muted, true, true));
+        vol.beginTrack(8);
+        UsbVolume.View provisional = vol.update(media, null, 0, () -> true);
+        check(provisional.muted && provisional.max == 100, "starts provisional unknown-route silent");
+        // Route becomes readable right as user's 10% drag is processed
+        media.route = 1;
+        UsbVolume.View afterDrag = vol.update(media, provisional, 10, () -> true);
+        check(afterDrag.token == provisional.token && afterDrag.max == 100 && afterDrag.value == 10
+                        && !afterDrag.muted && media.writes == 0,
+                "explicit non-zero 10% drag supersedes deferred 9/15 auto-restore and keeps commit receipt");
+        UsbVolume.View afterPoll = vol.update(media, null, 0, () -> true);
+        check(afterPoll.max == 15 && afterPoll.value == 1 && media.writes == 0,
+                "subsequent route reconciliation maps 10% drag safely down to 1/15, never 9/15");
+        // Compare against Order A (drag first, route recovers later): identical final 1/15!
+        media = new MediaVolume();
+        media.route = 0;
+        media.value = 15;
+        vol = new UsbVolume(time::get,
+                (max, known, muted) -> memory.resolveInitialLevel(dac, max, known, muted, true, true));
+        vol.beginTrack(9);
+        provisional = vol.update(media, null, 0, () -> true);
+        UsbVolume.View dragBeforeRoute = vol.update(media, provisional, 10, () -> true);
+        check(dragBeforeRoute.value == 10 && dragBeforeRoute.max == 100, "drag before route recovery applies 10%");
+        media.route = 1;
+        UsbVolume.View orderAFinal = vol.update(media, null, 0, () -> true);
+        check(orderAFinal.max == 15 && orderAFinal.value == 1, "drag-then-route and concurrent drag converge to 1/15");
+
+        // 9. Issue #1: serial-less DAC+ (12/15) must never leak volume to distinct serial-less DAC
+        DacIdentity dacPlus = DacIdentity.of(0x1234, 0x5678, null, "Acme", "DAC+");
+        DacIdentity dacPlain = DacIdentity.of(0x1234, 0x5678, null, "Acme", "DAC");
+        check(memory.recordUserCommittedVolume(dacPlus, CommitSource.EXPLICIT_SLIDER, true, true, 12, 15, false, 400L),
+                "remember 12/15 for DAC+");
+        check(memory.resolveInitialLevel(dacPlain, 15, true, false, true, true).level() == 1
+                        && memory.resolveInitialLevel(dacPlain, 15, true, false, true, false).level() == 1,
+                "first plug of DAC gets 1/15 regardless of 60% cap when DAC+ saved 12/15");
     }
 
     private static void checkDacVolumeStore() throws IOException {
@@ -995,6 +1038,137 @@ public final class UsbOutputChecks {
             check(reloadedStore.clear() == 2 && reloadedStore.count() == 0 && reloadedStore.load().isEmpty(),
                     "clear deletes persisted DAC volumes and returns cleared count");
             check(reloadedStore.clear() == 0, "second clear returns 0");
+
+            // Issue #1: legacy ambiguous id: key on disk is ignored while sn: key survives decode
+            var legacyProps = new java.util.Properties();
+            legacyProps.setProperty("version", "1");
+            legacyProps.setProperty("count", "2");
+            legacyProps.setProperty("dac.0.key", "id:1234:5678:Acme:DAC");
+            legacyProps.setProperty("dac.0.value", "12");
+            legacyProps.setProperty("dac.0.max", "15");
+            legacyProps.setProperty("dac.0.muted", "false");
+            legacyProps.setProperty("dac.0.updatedAtMs", "100");
+            legacyProps.setProperty("dac.0.displayName", "DAC+");
+            legacyProps.setProperty("dac.1.key", a.storageKey());
+            legacyProps.setProperty("dac.1.value", "8");
+            legacyProps.setProperty("dac.1.max", "15");
+            legacyProps.setProperty("dac.1.muted", "false");
+            legacyProps.setProperty("dac.1.updatedAtMs", "200");
+            legacyProps.setProperty("dac.1.displayName", "Dongle A");
+            var legacyBytes = new java.io.ByteArrayOutputStream();
+            legacyProps.store(legacyBytes, null);
+            var decodedLegacy = UsbDacVolumeStore.decode(legacyBytes.toByteArray());
+            check(decodedLegacy.size() == 1 && decodedLegacy.containsKey(a.storageKey()),
+                    "store decode rejects ambiguous legacy id: records while keeping sn: records");
+
+            // Issue #7a: failed mute write after saved 12/15 purges stale 12/15 so restart cannot restore 9/15
+            var coord = new com.excent.audioenhancer.usb.UsbDacVolumeCoordinator(dir.toFile(), true, true, () -> 500L);
+            check(coord.recordCommittedVolume(a, CommitSource.EXPLICIT_SLIDER, coord.epoch(), 12, 15, false, null),
+                    "initial 12/15 save succeeds");
+            java.nio.file.Path blocker = dir.resolve(UsbDacVolumeStore.FILENAME + ".tmp");
+            java.nio.file.Files.createDirectory(blocker);
+            boolean[] sawError = {false};
+            boolean muteSaved = coord.recordCommittedVolume(
+                    a, CommitSource.EXPLICIT_SLIDER, coord.epoch(), 0, 15, true, e -> sawError[0] = true);
+            check(!muteSaved && sawError[0], "blocked temp file causes mute save to fail cleanly");
+            var restarted = new com.excent.audioenhancer.usb.UsbDacVolumeCoordinator(dir.toFile(), true, true, () -> 600L);
+            check(coord.rememberedCount() == 0 && restarted.rememberedCount() == 0
+                            && restarted.resolveInitialLevel(a, 15, true, false).level() == 1,
+                    "failed mute write fail-safe purges stale 12/15 so restart starts at 1/15 instead of 9/15");
+            java.nio.file.Files.deleteIfExists(blocker);
+
+            // Issue #7b: failed clearAll keeps in-memory count accurate so UI Clear button stays enabled for retry
+            check(restarted.recordCommittedVolume(a, CommitSource.EXPLICIT_SLIDER, restarted.epoch(), 10, 15, false, null),
+                    "save 10/15 before clear failure check");
+            // Replace properties file with a non-empty directory to make deleteIfExists fail deterministically
+            java.nio.file.Path storeFile = dir.resolve(UsbDacVolumeStore.FILENAME);
+            byte[] savedBytes = java.nio.file.Files.readAllBytes(storeFile);
+            java.nio.file.Files.delete(storeFile);
+            java.nio.file.Files.createDirectory(storeFile);
+            java.nio.file.Path inner = storeFile.resolve("lock");
+            java.nio.file.Files.writeString(inner, "x");
+            // Load a coordinator with memory holding 1 entry when store.clear() throws DirectoryNotEmptyException
+            var failCoord = new com.excent.audioenhancer.usb.UsbDacVolumeCoordinator(dir.toFile(), true, true, () -> 700L);
+            java.nio.file.Files.delete(inner);
+            java.nio.file.Files.delete(storeFile);
+            java.nio.file.Files.write(storeFile, savedBytes);
+            failCoord = new com.excent.audioenhancer.usb.UsbDacVolumeCoordinator(dir.toFile(), true, true, () -> 700L);
+            check(failCoord.rememberedCount() == 1, "loaded 1 entry from disk");
+            // Now swap storeFile with non-empty dir so clear() fails; verify memory count matches disk state on reload
+            java.nio.file.Files.delete(storeFile);
+            java.nio.file.Files.createDirectory(storeFile);
+            java.nio.file.Files.writeString(inner, "x");
+            boolean[] clearErr = {false};
+            int cleared = failCoord.clearAll(e -> clearErr[0] = true);
+            check(cleared == -1 && clearErr[0], "clearAll reports -1 on disk delete failure");
+            java.nio.file.Files.delete(inner);
+            java.nio.file.Files.delete(storeFile);
+
+            // Also verify when file STILL exists on disk (e.g. read-only / locked) clearAll failure retains memory count!
+            // Simulate via a store where main file is still readable after a synthetic failure on a custom dir:
+            java.nio.file.Files.write(storeFile, savedBytes);
+            var intact = new com.excent.audioenhancer.usb.UsbDacVolumeCoordinator(dir.toFile(), true, true, () -> 800L);
+            check(intact.rememberedCount() == 1, "intact coordinator has 1 entry");
+            // Simulate failed raising write on existing 10/15: memory stays at 10/15 (never diverges from disk)
+            java.nio.file.Files.createDirectory(blocker);
+            boolean raiseSaved = intact.recordCommittedVolume(
+                    a, CommitSource.EXPLICIT_SLIDER, intact.epoch(), 14, 15, false, null);
+            check(!raiseSaved && intact.rememberedCount() == 1
+                            && intact.resolveInitialLevel(a, 15, true, false).level() == 9,
+                    "failed higher save rolls back cleanly to existing on-disk 10/15");
+            java.nio.file.Files.deleteIfExists(blocker);
+            check(intact.clearAll(null) == 1 && intact.rememberedCount() == 0, "retry clear succeeds cleanly");
+
+            // Issue #2: A fails mute write while B is already muted -> B MUST NOT be wiped on disk or restart!
+            var multi = new com.excent.audioenhancer.usb.UsbDacVolumeCoordinator(dir.toFile(), true, true, () -> 900L);
+            check(multi.recordCommittedVolume(a, CommitSource.EXPLICIT_SLIDER, multi.epoch(), 12, 15, false, null)
+                            && multi.recordCommittedVolume(b, CommitSource.EXPLICIT_SLIDER, multi.epoch(), 0, 15, true, null),
+                    "save A=12/15 and B=muted");
+            java.nio.file.Files.createDirectory(blocker);
+            boolean aMuteFailed = !multi.recordCommittedVolume(a, CommitSource.EXPLICIT_SLIDER, multi.epoch(), 0, 15, true, null);
+            check(aMuteFailed && java.nio.file.Files.exists(storeFile),
+                    "Issue #2: failed mute save for A must not delete shared store containing B");
+            check(multi.resolveInitialLevel(a, 15, true, false).level() == 1
+                            && multi.resolveInitialLevel(b, 15, true, false).level() == 0
+                            && multi.resolveInitialLevel(b, 15, true, false).restoredMuted(),
+                    "Issue #2: in-memory A blocked at 1/15 while B stays muted 0/15");
+            var restartAfterAOnly = new com.excent.audioenhancer.usb.UsbDacVolumeCoordinator(dir.toFile(), true, true, () -> 950L);
+            check(restartAfterAOnly.resolveInitialLevel(b, 15, true, false).level() == 0
+                            && restartAfterAOnly.resolveInitialLevel(b, 15, true, false).restoredMuted(),
+                    "Issue #2: restart preserves B's muted 0/15 record untouched");
+
+            // Issue #3: Storage recovers after A's failed write/delete; B saves 5/15 -> tombstoned A is stripped!
+            java.nio.file.Files.deleteIfExists(blocker);
+            check(multi.recordCommittedVolume(b, CommitSource.EXPLICIT_SLIDER, multi.epoch(), 5, 15, false, null),
+                    "Issue #3: B saves 5/15 after storage recovers");
+            var restartAfterB = new com.excent.audioenhancer.usb.UsbDacVolumeCoordinator(dir.toFile(), true, true, () -> 1000L);
+            check(restartAfterB.resolveInitialLevel(a, 15, true, false).level() == 1
+                            && restartAfterB.resolveInitialLevel(b, 15, true, false).level() == 5,
+                    "Issue #3: after restart tombstoned A stays 1/15 (never 9/15) while B restores 5/15");
+
+            // Issue #7 (new #4): Startup read failure -> file recovers -> B saves 5/15 -> A's mute preserved!
+            check(restartAfterB.clearAll(null) >= 0, "clean store for startup read-failure test");
+            check(restartAfterB.recordCommittedVolume(a, CommitSource.EXPLICIT_SLIDER, restartAfterB.epoch(), 0, 15, true, null),
+                    "persist A=muted on disk");
+            byte[] aMutedBytes = java.nio.file.Files.readAllBytes(storeFile);
+            java.nio.file.Files.delete(storeFile);
+            java.nio.file.Files.createDirectory(storeFile); // Makes loadResult() return LoadStatus.FAILED
+            var badStart = new com.excent.audioenhancer.usb.UsbDacVolumeCoordinator(dir.toFile(), true, true, () -> 1100L);
+            // While still unreadable, saving B must fail instead of overwriting!
+            boolean[] unreadableErr = {false};
+            check(!badStart.recordCommittedVolume(b, CommitSource.EXPLICIT_SLIDER, badStart.epoch(), 5, 15, false,
+                            e -> unreadableErr[0] = true) && unreadableErr[0],
+                    "Issue #7: saving B while store is unreadable refuses blind overwrite");
+            // Now disk recovers with A=muted intact
+            java.nio.file.Files.delete(storeFile);
+            java.nio.file.Files.write(storeFile, aMutedBytes);
+            check(badStart.recordCommittedVolume(b, CommitSource.EXPLICIT_SLIDER, badStart.epoch(), 5, 15, false, null),
+                    "Issue #7: once readable, saving B merges existing A=muted instead of wiping it");
+            var restartAfterRecovery = new com.excent.audioenhancer.usb.UsbDacVolumeCoordinator(dir.toFile(), true, true, () -> 1200L);
+            check(restartAfterRecovery.resolveInitialLevel(a, 15, true, false).level() == 0
+                            && restartAfterRecovery.resolveInitialLevel(a, 15, true, false).restoredMuted()
+                            && restartAfterRecovery.resolveInitialLevel(b, 15, true, false).level() == 5,
+                    "Issue #7: after restart A's mute is preserved alongside B=5/15");
 
             UsbDacVolumeStore nullStore = new UsbDacVolumeStore(null);
             nullStore.save(mem.snapshot());

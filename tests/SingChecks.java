@@ -113,6 +113,11 @@ public final class SingChecks {
         testMultiDeckOwnerIsolation();
         testMnnPrecisionFlagResolution();
         testConfigureAndCreateAudioProcessorsHooks();
+        testTrackedBadgeViewsWeakGc();
+        testSingStereoTimeoutStopsWithoutInfiniteRetry();
+        testDisableMenuDuringSingDoesNotResurrectManualPin();
+        testPreloadedNextSongRestoresDolbyAfterSingOff();
+        testNativeDolbyBlockedWhileSingActive();
         System.out.println(checks + " Sing integration checks passed");
     }
 
@@ -2538,6 +2543,287 @@ public final class SingChecks {
                     "no decoder work after mic-off");
         } finally {
             capture.set(null, null);
+        }
+    }
+
+    private static void testTrackedBadgeViewsWeakGc() throws Exception {
+        // Issue #4: WeakHashMap<View, TrackedBadgeViews> must NOT strongly pin its View keys/siblings.
+        PluginContext ctx = (PluginContext) Proxy.newProxyInstance(
+                SingChecks.class.getClassLoader(),
+                new Class<?>[]{PluginContext.class},
+                (p, m, a) -> switch (m.getName()) {
+                    case "getHostPackageName" -> "com.apple.android.music";
+                    case "getHostClassLoader" -> SingChecks.class.getClassLoader();
+                    default -> null;
+                });
+        SingAudioProcessor proc = new SingAudioProcessor();
+        SingPipelineHooks hooks = new SingPipelineHooks(
+                ctx, new HostResolver(ctx), proc,
+                active -> kotlin.Unit.INSTANCE,
+                enable -> true,
+                level -> kotlin.Unit.INSTANCE,
+                v -> kotlin.Unit.INSTANCE,
+                () -> true,
+                () -> SingConfig.Companion.defaults());
+        Method track = SingPipelineHooks.class.getDeclaredMethod(
+                "trackBadgeViewsByIdentity",
+                android.view.View.class, android.view.View.class, android.view.View.class, boolean.class);
+        track.setAccessible(true);
+        java.lang.reflect.Field mapField = SingPipelineHooks.class.getDeclaredField("trackedBadges");
+        mapField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        Map<android.view.View, Object> tracked = (Map<android.view.View, Object>) mapField.get(hooks);
+        Class<?> unsafeClass = Class.forName("sun.misc.Unsafe");
+        java.lang.reflect.Field fUnsafe = unsafeClass.getDeclaredField("theUnsafe");
+        fUnsafe.setAccessible(true);
+        Object unsafe = fUnsafe.get(null);
+        Method alloc = unsafeClass.getMethod("allocateInstance", Class.class);
+        List<java.lang.ref.WeakReference<android.view.View>> refs = new ArrayList<>();
+        for (int i = 0; i < 64; i++) {
+            android.view.View withText = (android.view.View) alloc.invoke(unsafe, android.view.View.class);
+            android.view.View noText = (android.view.View) alloc.invoke(unsafe, android.view.View.class);
+            android.view.View karaoke = (android.view.View) alloc.invoke(unsafe, android.view.View.class);
+            track.invoke(hooks, withText, noText, karaoke, false);
+            refs.add(new java.lang.ref.WeakReference<>(withText));
+            refs.add(new java.lang.ref.WeakReference<>(noText));
+            refs.add(new java.lang.ref.WeakReference<>(karaoke));
+        }
+        check(tracked.size() == 128, "64 badge pairs initially tracked");
+        for (int attempt = 0; attempt < 25; attempt++) {
+            System.gc();
+            if (tracked.isEmpty() && refs.stream().allMatch(r -> r.get() == null)) break;
+            Thread.sleep(20);
+        }
+        long surviving = refs.stream().filter(r -> r.get() != null).count();
+        check(surviving == 0 && tracked.isEmpty(),
+                "Issue #4: TrackedBadgeViews must allow full GC reclamation (surviving=" + surviving + ", map=" + tracked.size() + ")");
+    }
+
+    private static void testSingStereoTimeoutStopsWithoutInfiniteRetry() {
+        // Issue #6: Host timeout on Sing Dolby->Stereo reload clears sing guard and stops Sing cleanly.
+        var session = new PlaybackSession();
+        session.setConfiguration(true, true, true);
+        session.setHostSwitchAvailability(true, null);
+        var item = new PlaybackSession.Item(701L, "701", "Atmos Song", "Artist", 1, 0, false);
+        var atmos = new PlaybackSession.FormatInfo(Mode.ATMOS, "audio/eac3-joc", "ec+3", 48000, 0, 768000, 6);
+        var lossless = new PlaybackSession.FormatInfo(Mode.LOSSLESS, "audio/alac", "alac", 44100, 16, 900000, 2);
+        var plan = session.planSelection(item, 701L, 1L);
+        session.onSelectionCompleted(plan, item, 701L, 1L,
+                List.of(Mode.ATMOS, Mode.LOSSLESS),
+                Map.of(Mode.ATMOS, atmos, Mode.LOSSLESS, lossless),
+                PlaybackSession.ControlMode.NATIVE, false, null, atmos, null);
+        session.onAudioInputFormatChanged(701L, atmos);
+
+        var singMachine = new com.excent.audioenhancer.sing.model.SingSessionStateMachine();
+        singMachine.enable();
+        singMachine.runtimeChecked(true);
+        int[] reloadCount = {0};
+        boolean[] stopped = {false};
+        session.addListener(snap -> {
+            var action = singMachine.playback(snap.isPlayingDolby(), snap.singStereoOnly, snap.switching, snap.sessionId);
+            if (action == com.excent.audioenhancer.sing.model.SingSessionStateMachine.Playback.REQUIRE_STEREO) {
+                reloadCount[0]++;
+                singMachine.setSwitchingForSing(true);
+                try { session.requestSingStereoMode(true, null); }
+                finally { singMachine.setSwitchingForSing(false); }
+            } else if (action == com.excent.audioenhancer.sing.model.SingSessionStateMachine.Playback.STOP) {
+                stopped[0] = true;
+                singMachine.setSeparationActive(false);
+                session.requestSingStereoMode(false, null);
+            }
+        });
+
+        var req = session.requestSingStereoMode(true, null);
+        check(req.needsHostReload && req.result.snapshot.singStereoOnly, "initial Sing stereo reload issued");
+        check(singMachine.acceptStereo(true, true, true, true, req.result.reason, req.sessionId),
+                "Sing session accepts initial stereo reload");
+        singMachine.setSeparationActive(true);
+
+        // Simulate 15s watchdog timeout: host never confirmed stereo switch!
+        check(session.expireHostReload(req), "first timeout expires Sing reload");
+        check(!session.snapshot().singStereoOnly && !session.snapshot().switching,
+                "Issue #6: expireHostReload clears singStereoOnly on Sing reload timeout");
+        check(stopped[0] && !singMachine.getSeparationActive() && reloadCount[0] == 0,
+                "Issue #6: timeout auto-stops Sing cleanly with zero infinite retries (reloads=" + reloadCount[0] + ")");
+
+        // Also test preloaded Dolby song arriving while Sing is already active: at most 1 retry, then STOP.
+        var item2 = new PlaybackSession.Item(702L, "702", "Atmos Song 2", "Artist", 1, 0, false);
+        var plan2 = session.planSelection(item2, 702L, 2L);
+        session.onSelectionCompleted(plan2, item2, 702L, 2L,
+                List.of(Mode.ATMOS, Mode.LOSSLESS),
+                Map.of(Mode.ATMOS, atmos, Mode.LOSSLESS, lossless),
+                PlaybackSession.ControlMode.NATIVE, false, null, atmos, null);
+        stopped[0] = false;
+        reloadCount[0] = 0;
+        singMachine.setSeparationActive(true);
+        session.onPlaybackPositionEvent(702L, item2, 0, false);
+        check(reloadCount[0] == 1 && session.snapshot().switching && session.snapshot().singStereoOnly,
+                "preloaded Dolby track triggers exactly one automatic stereo switch");
+        // Expire that reload; Sing must stop instead of retrying forever.
+        var activeSnap = session.snapshot();
+        // Trigger 5 consecutive unconfirmed snapshots if anything remained alive: none may retry!
+        for (int i = 0; i < 5; i++) {
+            var nextAction = singMachine.playback(true, true, false, activeSnap.sessionId);
+            check(nextAction != com.excent.audioenhancer.sing.model.SingSessionStateMachine.Playback.REQUIRE_STEREO,
+                    "Issue #6: repeated timeout #" + i + " must never re-issue stereo switch");
+            if (nextAction == com.excent.audioenhancer.sing.model.SingSessionStateMachine.Playback.STOP) {
+                singMachine.setSeparationActive(false);
+            }
+        }
+        // Issue #6 (round 2): Sing timeout on a MANUAL ATMOS track preserves MANUAL ATMOS just like failReload!
+        var manualSession = new PlaybackSession();
+        manualSession.setConfiguration(true, false, true);
+        manualSession.setHostSwitchAvailability(true, null);
+        var mPlan = manualSession.planSelection(item, 701L, 1L);
+        manualSession.onSelectionCompleted(mPlan, item, 701L, 1L,
+                List.of(Mode.ATMOS, Mode.LOSSLESS),
+                Map.of(Mode.ATMOS, atmos, Mode.LOSSLESS, lossless),
+                PlaybackSession.ControlMode.NATIVE, false, null, atmos, null);
+        manualSession.onAudioInputFormatChanged(701L, atmos);
+        var pinReq = manualSession.requestManualMode(manualSession.snapshot().sessionId, Mode.ATMOS);
+        check(pinReq.result.isAccepted() && manualSession.snapshot().manualMode == Mode.ATMOS,
+                "manual ATMOS pinned before Sing timeout test");
+        var singTimeoutReq = manualSession.requestSingStereoMode(true, null);
+        check(singTimeoutReq.needsHostReload && manualSession.snapshot().singStereoOnly,
+                "Sing stereo switch started over MANUAL ATMOS");
+        check(manualSession.expireHostReload(singTimeoutReq), "Sing stereo switch timed out");
+        check(!manualSession.snapshot().singStereoOnly && !manualSession.snapshot().switching
+                        && manualSession.snapshot().manualMode == Mode.ATMOS
+                        && manualSession.activePolicyOverride().mode == PlaybackSession.ControlMode.MANUAL,
+                "Issue #6R2: Sing timeout preserves prior MANUAL ATMOS consistently with explicit failReload");
+    }
+
+    private static void testPreloadedNextSongRestoresDolbyAfterSingOff() {
+        // Issue #4 (round 2): Preloaded stereo song while Sing ON must be marked stale once Sing turns OFF.
+        var session = new PlaybackSession();
+        session.setConfiguration(true, true, true);
+        session.setHostSwitchAvailability(true, null);
+        var atmos = new PlaybackSession.FormatInfo(Mode.ATMOS, "audio/eac3-joc", "ec+3", 48000, 0, 768000, 6);
+        var lossless = new PlaybackSession.FormatInfo(Mode.LOSSLESS, "audio/alac", "alac", 44100, 16, 900000, 2);
+        var song1 = new PlaybackSession.Item(901L, "901", "Song 1", "Artist", 1, 0, false);
+        var song2 = new PlaybackSession.Item(902L, "902", "Song 2", "Artist", 1, 0, false);
+
+        var p1 = session.planSelection(song1, 901L, 1L);
+        session.onSelectionCompleted(p1, song1, 901L, 1L,
+                List.of(Mode.ATMOS, Mode.LOSSLESS), Map.of(Mode.ATMOS, atmos, Mode.LOSSLESS, lossless),
+                PlaybackSession.ControlMode.AUTOMATIC, true, Mode.LOSSLESS, lossless, null);
+        session.onAudioInputFormatChanged(901L, lossless);
+        session.requestSingStereoMode(true, null);
+        check(session.isSingStereoOnly(), "Sing active while song 2 preloads");
+
+        // Song 2 preloads while Sing is ON -> excludes Atmos and selects Lossless.
+        var p2 = session.planSelection(song2, 902L, 2L);
+        check(!p2.activeSession && p2.excludeAtmos, "preloaded song 2 carries excludeAtmos=true");
+        session.onSelectionCompleted(p2, song2, 902L, 2L,
+                List.of(Mode.ATMOS, Mode.LOSSLESS), Map.of(Mode.ATMOS, atmos, Mode.LOSSLESS, lossless),
+                PlaybackSession.ControlMode.AUTOMATIC, true, Mode.LOSSLESS, lossless, null);
+
+        // User turns OFF Sing before song 2 starts.
+        session.requestSingStereoMode(false, null);
+        check(!session.isSingStereoOnly(), "Sing disabled before transition to song 2");
+
+        // Song 2 becomes active: stale policy MUST trigger correction so Atmos is restored!
+        session.onPlaybackPositionEvent(902L, song2, 0, false);
+        check(session.hasStaleActivePolicy(),
+                "Issue #4R2: preloaded stereo song 2 marked stale after Sing disabled");
+        var correction = session.requestPolicyCorrection(session.snapshot().sessionId, 902L);
+        check(correction != null && correction.needsHostReload,
+                "Issue #4R2: policy correction issues host reload for song 2");
+        var correctedPlan = session.planSelection(song2, 902L, 3L);
+        check(correctedPlan.activeSession && !correctedPlan.excludeAtmos
+                        && correctedPlan.decision == PlaybackSession.ControlMode.AUTOMATIC,
+                "Issue #4R2: corrected song 2 plan allows Dolby Atmos");
+
+        // Control: if Sing stayed OFF during preload (Atmos already chosen), no stale reload occurs.
+        var song3 = new PlaybackSession.Item(903L, "903", "Song 3", "Artist", 1, 0, false);
+        var p3 = session.planSelection(song3, 903L, 4L);
+        session.onSelectionCompleted(p3, song3, 903L, 4L,
+                List.of(Mode.ATMOS, Mode.LOSSLESS), Map.of(Mode.ATMOS, atmos, Mode.LOSSLESS, lossless),
+                PlaybackSession.ControlMode.AUTOMATIC, true, Mode.ATMOS, atmos, null);
+        session.onPlaybackPositionEvent(903L, song3, 0, false);
+        check(!session.hasStaleActivePolicy(), "control: non-Sing Atmos preload is not marked stale");
+    }
+
+    private static void testNativeDolbyBlockedWhileSingActive() {
+        // Issue #5 (round 2): Native Dolby Atmos must be unclickable in menu AND rejected by backend while Sing is ON.
+        var session = new PlaybackSession();
+        session.setConfiguration(true, true, true);
+        session.setHostSwitchAvailability(true, null);
+        var atmos = new PlaybackSession.FormatInfo(Mode.ATMOS, "audio/eac3-joc", "ec+3", 48000, 0, 768000, 6);
+        var lossless = new PlaybackSession.FormatInfo(Mode.LOSSLESS, "audio/alac", "alac", 44100, 16, 900000, 2);
+        var song = new PlaybackSession.Item(951L, "951", "Sing Song", "Artist", 1, 0, false);
+        var p = session.planSelection(song, 951L, 1L);
+        session.onSelectionCompleted(p, song, 951L, 1L,
+                List.of(Mode.ATMOS, Mode.LOSSLESS), Map.of(Mode.ATMOS, atmos, Mode.LOSSLESS, lossless),
+                PlaybackSession.ControlMode.AUTOMATIC, true, Mode.LOSSLESS, lossless, null);
+        session.onAudioInputFormatChanged(951L, lossless);
+        session.requestSingStereoMode(true, null);
+
+        // 1. Menu UI marks native Dolby Atmos disabled with "人声分离中" tag (parity with SE Atmos).
+        var menuSnap = MenuIntegration.adaptSessionSnapshot(session.snapshot(), true);
+        MenuTrackCandidate atmosCand = menuSnap.orderedCandidates.stream()
+                .filter(c -> Mode.ATMOS.name().equals(c.id)).findFirst().orElse(null);
+        MenuTrackCandidate losslessCand = menuSnap.orderedCandidates.stream()
+                .filter(c -> Mode.LOSSLESS.name().equals(c.id)).findFirst().orElse(null);
+        check(atmosCand != null && !atmosCand.available && !atmosCand.selected
+                        && "人声分离中".equals(atmosCand.badgeTag) && atmosCand.rateOptions.isEmpty(),
+                "Issue #5R2: native Atmos candidate disabled in menu while Sing is active");
+        check(losslessCand != null && losslessCand.available && losslessCand.selected,
+                "stereo candidate remains enabled and selected while Sing is active");
+
+        // 2. Backend rejects manual ATMOS request cleanly with zero reload and unchanged manualMode.
+        var req = session.requestManualMode(session.snapshot().sessionId, Mode.ATMOS);
+        check(!req.needsHostReload && !req.result.isAccepted()
+                        && req.result.status == PlaybackSession.SwitchResult.Status.MODE_UNAVAILABLE
+                        && session.snapshot().manualMode == null,
+                "Issue #5R2: backend rejects manual native Atmos during Sing with zero reload");
+    }
+
+    private static void testDisableMenuDuringSingDoesNotResurrectManualPin() {
+        // Issue #8: Disabling interactive menu while Sing holds prior MANUAL ATMOS must permanently cancel pin.
+        for (boolean completedBeforeDisable : new boolean[]{true, false}) {
+            var session = new PlaybackSession();
+            session.setConfiguration(true, false, true);
+            session.setHostSwitchAvailability(true, null);
+            var item = new PlaybackSession.Item(801L, "801", "Atmos Track", "Artist", 1, 0, false);
+            var atmos = new PlaybackSession.FormatInfo(Mode.ATMOS, "audio/eac3-joc", "ec+3", 48000, 0, 768000, 6);
+            var lossless = new PlaybackSession.FormatInfo(Mode.LOSSLESS, "audio/alac", "alac", 44100, 16, 900000, 2);
+            var p0 = session.planSelection(item, 801L, 1L);
+            session.onSelectionCompleted(p0, item, 801L, 1L,
+                    List.of(Mode.ATMOS, Mode.LOSSLESS),
+                    Map.of(Mode.ATMOS, atmos, Mode.LOSSLESS, lossless),
+                    PlaybackSession.ControlMode.NATIVE, false, null, atmos, null);
+            session.onAudioInputFormatChanged(801L, atmos);
+
+            // 1. Manually select Dolby Atmos
+            var manualReq = session.requestManualMode(session.snapshot().sessionId, Mode.ATMOS);
+            check(manualReq.result.isAccepted() && session.snapshot().manualMode == Mode.ATMOS,
+                    "manual ATMOS pinned");
+
+            // 2. Enable Sing (switches to stereo and stashes prior MANUAL ATMOS)
+            var singOn = session.requestSingStereoMode(true, null);
+            check(singOn.needsHostReload && session.snapshot().singStereoOnly, "Sing enabled and forced stereo");
+            if (completedBeforeDisable) {
+                var p1 = session.planSelection(item, 801L, 2L);
+                session.onSelectionCompleted(p1, item, 801L, 2L,
+                        List.of(Mode.ATMOS, Mode.LOSSLESS),
+                        Map.of(Mode.ATMOS, atmos, Mode.LOSSLESS, lossless),
+                        PlaybackSession.ControlMode.NATIVE, false, null, lossless, null);
+                session.onAudioInputFormatChanged(801L, lossless);
+            }
+
+            // 3. Disable interactive quality menu
+            session.setConfiguration(true, false, false);
+            check(session.snapshot().manualMode == null
+                            && session.activePolicyOverride().mode == PlaybackSession.ControlMode.NATIVE,
+                    "menu disabled -> NATIVE (completedBeforeDisable=" + completedBeforeDisable + ")");
+
+            // 4. Disable Sing -> MUST stay NATIVE, never resurrect cancelled MANUAL ATMOS!
+            session.requestSingStereoMode(false, null);
+            check(session.snapshot().manualMode == null
+                            && session.activePolicyOverride().mode == PlaybackSession.ControlMode.NATIVE,
+                    "Issue #8: Sing off keeps NATIVE instead of resurrecting MANUAL ATMOS (completedBeforeDisable="
+                            + completedBeforeDisable + ")");
         }
     }
 

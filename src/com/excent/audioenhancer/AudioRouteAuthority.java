@@ -2,6 +2,8 @@ package com.excent.audioenhancer;
 
 import com.excent.audioenhancer.usb.model.UsbRouteTypes;
 import com.excent.audioenhancer.usb.model.UsbRoutePhaseStateMachine;
+import com.excent.audioenhancer.usb.model.UsbRouteTicketStateMachine;
+import com.excent.audioenhancer.usb.model.UsbRouteTicketStateMachine.Kind;
 import android.content.Context;
 import android.media.AudioAttributes;
 import android.media.AudioManager;
@@ -34,34 +36,20 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * stopped, forgotten by GC, or getting a normal void return from a Hook.
  */
 final class AudioRouteAuthority implements AutoCloseable, UsbRouteTypes {
-    private enum Kind { UNDECIDED, PLATFORM, CONTROLLED }
-
     private static final class Ticket {
         final WeakReference<AudioTrack> track;
-        final long generation;
-        final Mode mode;
-        boolean blocked, released;
-        boolean initializedObserved; // monotonic observation across nested construction
-        boolean mayOwnPcm;
-        boolean lateOwner;
+        final UsbRouteTicketStateMachine state;
         volatile UsbExclusiveOutput.PendingTrack pending;
-        Kind kind = Kind.UNDECIDED;
         // The exact logical ticket also holds the atomic physical-platform
         // reservation when an EXCLUSIVE-generation track passes through.
         UsbAudioDeviceController rawPlatformLease;
-        int inFlight;
         Ticket(AudioTrack t, long generation, Mode mode, boolean blocked, boolean mayOwnPcm) {
-            this.track = new WeakReference<>(t); this.generation = generation;
-            this.mode = mode; this.blocked = blocked; this.mayOwnPcm = mayOwnPcm;
-            this.initializedObserved = platformInitialized(t);
+            this.track = new WeakReference<>(t);
+            this.state = new UsbRouteTicketStateMachine(generation, mode, blocked, mayOwnPcm, platformInitialized(t));
         }
-        // Revocation protects future operations; it is not a release receipt.
-        // In-flight operations and physical reservations keep their ownership
-        // independently of the logical grant's eligibility.
-        boolean ownsResources() {
-            return inFlight != 0 || !released && (mayOwnPcm || rawPlatformLease != null);
-        }
+        boolean ownsResources() { return state.ownsResources(rawPlatformLease != null); }
     }
+    private record Entry(Ticket ticket, boolean resumeDeferredPlay) {}
     private record Creation(long generation, Mode mode, boolean admissible, boolean pendingDirect) {}
 
     private final PluginContext runtime;
@@ -156,6 +144,7 @@ final class AudioRouteAuthority implements AutoCloseable, UsbRouteTypes {
                             UsbExclusiveOutput.PendingTrack pending;
                             synchronized (AudioRouteAuthority.this) {
                                 Ticket t = find((AudioTrack) chain.getThisObject());
+                                if (t != null) t.state.onControl(name);
                                 pending = t != null ? t.pending : null;
                             }
                             if (pending != null && pending.control(name, chain)) return null;
@@ -203,8 +192,8 @@ final class AudioRouteAuthority implements AutoCloseable, UsbRouteTypes {
         // play escaped observation, conservatively retain the actual owner.
         if (route.actual() == Mode.NATIVE) for (Ticket t : tickets) {
             AudioTrack track = t.track.get();
-            if (t.mode == Mode.NATIVE && !t.mayOwnPcm && !t.blocked && !t.released
-                    && track != null && alreadyStarted(track)) t.mayOwnPcm = true;
+            if (t.state.mode() == Mode.NATIVE && !t.state.mayOwnPcm() && !t.state.blocked()
+                    && !t.state.released() && track != null && alreadyStarted(track)) t.state.markMayOwnPcm();
         }
         return route.request(target);
     }
@@ -233,10 +222,10 @@ final class AudioRouteAuthority implements AutoCloseable, UsbRouteTypes {
         if (!gateInstalled || route.generation() != token || route.phase() != Phase.QUIESCING) return java.util.Collections.emptyList();
         List<AudioTrack> sealed = new ArrayList<>();
         for (Ticket ticket : tickets) {
-            if (ticket.mode != Mode.EXCLUSIVE || ticket.released || ticket.ownsResources()) continue;
+            if (ticket.state.mode() != Mode.EXCLUSIVE || ticket.state.released() || ticket.ownsResources()) continue;
             AudioTrack track = ticket.track.get();
             if (track == null) continue;
-            ticket.blocked = true;
+            ticket.state.revokeAdmission();
             sealed.add(track);
         }
         return sealed;
@@ -249,7 +238,7 @@ final class AudioRouteAuthority implements AutoCloseable, UsbRouteTypes {
         // never a new grant based on their earlier creation. A cancelled enable
         // returning to native may keep genuinely original native owners.
         if (!route.nativeOnly())
-            for (Ticket t : tickets) if (!t.mayOwnPcm && !t.released) t.blocked = true;
+            for (Ticket t : tickets) if (!t.state.mayOwnPcm() && !t.state.released()) t.state.revokeAdmission();
         return route.start(token);
     }
 
@@ -297,8 +286,7 @@ final class AudioRouteAuthority implements AutoCloseable, UsbRouteTypes {
             if (!canPrepare(token) || route.phase() != Phase.STARTING || route.desired() != target) return false;
             if (!route.commit(token)) return false;
             if (target == Mode.EXCLUSIVE) for (Ticket t : tickets) {
-                if (t.pending != null && t.generation == token && !t.ownsResources() && !t.released)
-                    t.blocked = false;
+                if (t.pending != null) t.state.unblockCommittedPending(token, t.rawPlatformLease != null);
             }
             detachGateIfIdle();
             return true;
@@ -311,7 +299,7 @@ final class AudioRouteAuthority implements AutoCloseable, UsbRouteTypes {
         // the independent proof required for a mode that claims USB.
         for (int i = tickets.size() - 1; i >= 0; i--) {
             Ticket t = tickets.get(i);
-            if (t.track.get() == null && t.inFlight == 0) {
+            if (t.track.get() == null && t.state.inFlight() == 0) {
                 // Never discard a physical lease just because a weak Java
                 // reference disappeared. Native-only lost observations have
                 // the independent platform-idle + admission gate boundary.
@@ -363,30 +351,23 @@ final class AudioRouteAuthority implements AutoCloseable, UsbRouteTypes {
                     if (!gateInstalled) {
                         tickets.removeIf(t -> {
                             if (t.track.get() != null) return false;
-                            if (t.rawPlatformLease != null || t.inFlight != 0) return false;
+                            if (t.rawPlatformLease != null || t.state.inFlight() != 0) return false;
                             if (t.ownsResources()) route.observationLost();
                             return true;
                         });
                     }
-                    // A newly constructed track has no playback authority until
-                    // play (or an observed write). Never reopen its old buffer
-                    // under a later USB generation.
                     Ticket ticket = new Ticket(track, creation.generation(), creation.mode(), !eligible,
                             eligible && creation.mode() == Mode.NATIVE && alreadyStarted(track));
-                    if (pending && ticket.initializedObserved && !alreadyStarted(track))
+                    if (pending && ticket.state.initializedObserved() && !alreadyStarted(track))
                         ticket.pending = new UsbExclusiveOutput.PendingTrack();
-                    if (creation.mode() == Mode.NATIVE) ticket.kind = Kind.PLATFORM;
+                    if (creation.mode() == Mode.NATIVE) ticket.state.setKind(Kind.PLATFORM);
                     tickets.add(ticket);
                     if (gateInstalled) guarded.put(track, ticket);
                 } else {
-                    existing.initializedObserved |= platformInitialized(track);
-                    // Outer Builder observation may finish after a mode change,
-                    // but it refers to the nested constructor's exact ticket.
-                    // Revoke admission only; never overwrite owner/in-flight/
-                    // release facts (including an already reserved raw lease).
+                    existing.state.observeInitialized(platformInitialized(track));
                     if (!eligible) {
-                        existing.blocked = true;
-                        if (!pending || existing.generation != creation.generation()) existing.pending = null;
+                        existing.state.revokeAdmission();
+                        if (!pending || existing.state.generation() != creation.generation()) existing.pending = null;
                     }
                 }
             }
@@ -439,115 +420,109 @@ final class AudioRouteAuthority implements AutoCloseable, UsbRouteTypes {
         return emptyBefore || beforeHead != 0 && afterHead == 0;
     }
 
-    /** Non-null ticket reserves an operation; null means bypass (non-media); DENIED is explicit. */
+    /** Non-null entry reserves an operation; null means bypass (non-media); DENIED is explicit. */
     private static final Ticket DENIED = new Ticket(null, -1, Mode.NATIVE, true, false);
     private static final Ticket LATE_OWNER = new Ticket(null, -1, Mode.NATIVE, true, false);
+    private static final Entry DENIED_ENTRY = new Entry(DENIED, false);
+    private static final Entry LATE_OWNER_ENTRY = new Entry(LATE_OWNER, false);
 
-    private Ticket enter(AudioTrack track, boolean play) {
+    private Entry enter(AudioTrack track, boolean play) {
         // Resolve managed ownership before authority lock (child maps have own locks).
         boolean managed;
         UsbExclusiveOutput direct = exclusive;
         try { managed = direct != null && direct.managesTrack(track); }
-        catch (RuntimeException | LinkageError error) { return DENIED; }
+        catch (RuntimeException | LinkageError error) { return DENIED_ENTRY; }
         synchronized (this) {
             Ticket ticket = find(track);
             if (ticket == null) {
                 if (!isMedia(track)) return null;
-                // Unknown pre-load AudioTrack can be observed as a normal route
-                // only while normal native output is actually stable. Else deny
-                // its future writes/play; never pretend it belongs to a new grant.
                 boolean canObserve = route.phase() == Phase.STABLE && route.actual() == Mode.NATIVE;
-                // An invalid play after release must keep the platform's native
-                // error semantics, without manufacturing a new owner. Check
-                // again below in case release raced the state observation.
-                if (platformReleased(track)) return canObserve ? null : DENIED;
-                // A pre-install track seen playing is concrete local evidence,
-                // unlike the anonymous device list. Block it and retain its
-                // ownership until the exact release is observed.
+                if (platformReleased(track)) return canObserve ? null : DENIED_ENTRY;
                 boolean priorOwner = canObserve || alreadyStarted(track);
                 ticket = new Ticket(track, route.generation(), Mode.NATIVE, !canObserve, priorOwner);
-                if (!ticket.initializedObserved && platformReleased(track)) return canObserve ? null : DENIED;
-                ticket.kind = Kind.PLATFORM;
+                if (!ticket.state.initializedObserved() && platformReleased(track)) return canObserve ? null : DENIED_ENTRY;
+                ticket.state.setKind(Kind.PLATFORM);
                 tickets.add(ticket);
                 if (gateInstalled) guarded.put(track, ticket);
                 if (priorOwner && !canObserve && route.phase() == Phase.STABLE) {
-                    ticket.lateOwner = true;
+                    ticket.state.markLateOwner();
                     route.lateOwner();
-                    return LATE_OWNER;
+                    return LATE_OWNER_ENTRY;
                 }
             }
-            if (ticket.blocked || ticket.released || route.phase() == Phase.CLOSED) {
-                if (play && ticket.pending != null && ticket.generation == route.generation() && !ticket.released
+            if (ticket.state.blocked() || ticket.state.released() || route.phase() == Phase.CLOSED) {
+                if (play && ticket.pending != null && ticket.state.generation() == route.generation()
+                        && !ticket.state.released()
                         && (route.phase() == Phase.QUIESCING || route.phase() == Phase.STARTING))
                     ticket.pending.play = true;
-                return DENIED;
+                return DENIED_ENTRY;
             }
-            // Quiescing may finish a *previously owned* route, never admit
-            // a dormant preloaded USB ticket for the first time. Otherwise it
-            // starts a new owner while retirement is already pending.
-            if (route.phase() != Phase.STABLE && (!ticket.mayOwnPcm || ticket.generation >= route.generation())) return DENIED;
-            if (ticket.mode == Mode.EXCLUSIVE) {
-                if (ticket.pending != null && (ticket.inFlight != 0 || route.generation() != ticket.generation))
-                    return DENIED;
-                Kind next = managed || ticket.pending != null ? Kind.CONTROLLED : Kind.PLATFORM;
-                if (ticket.kind != Kind.UNDECIDED && ticket.kind != next) return DENIED;
+            if (route.phase() != Phase.STABLE
+                    && (!ticket.state.mayOwnPcm() || ticket.state.generation() >= route.generation()))
+                return DENIED_ENTRY;
+            Kind next;
+            if (ticket.state.mode() == Mode.EXCLUSIVE) {
+                if (ticket.pending != null
+                        && (ticket.state.inFlight() != 0 || route.generation() != ticket.state.generation()))
+                    return DENIED_ENTRY;
+                next = managed || ticket.pending != null ? Kind.CONTROLLED : Kind.PLATFORM;
+                if (ticket.state.kind() != Kind.UNDECIDED && ticket.state.kind() != next) return DENIED_ENTRY;
                 for (Ticket other : tickets) {
                     if (other == ticket || !other.ownsResources()) continue;
-                    if (other.kind != Kind.UNDECIDED && other.kind != next) return DENIED;
+                    if (other.state.kind() != Kind.UNDECIDED && other.state.kind() != next) {
+                        if (play && ticket.state.recordConflictingPlay(
+                                ticket.pending != null, managed, route.phase(), route.generation(), next)) {
+                            ticket.pending.play = true;
+                        }
+                        return DENIED_ENTRY;
+                    }
                 }
                 if (next == Kind.PLATFORM && ticket.rawPlatformLease == null) {
-                    // Lock order: route ticket -> physical ownership. No native
-                    // allocation/open, callback or Binder under this operation.
-                    // Native/parked/closing/unsafe ownership and this raw
-                    // platform reservation are mutually exclusive under the
-                    // same stateLock that reserves every direct lease.
-                    if (physical == null || !physical.reserveRawPlatform(ticket)) return DENIED;
+                    if (physical == null || !physical.reserveRawPlatform(ticket)) return DENIED_ENTRY;
                     ticket.rawPlatformLease = physical;
                 }
-                ticket.kind = next;
-            } else ticket.kind = Kind.PLATFORM;
-            // The grant belongs to this ticket, never to its contents or name.
-            if (ticket.pending == null) ticket.mayOwnPcm = true;
-            ticket.inFlight++;
+            } else next = Kind.PLATFORM;
+            boolean resumePlay = ticket.state.enter(next, play, ticket.pending != null, route.generation());
             route.enter();
-            return ticket;
+            return new Entry(ticket, resumePlay);
         }
     }
 
     private Object operate(PluginChain chain, boolean play) throws Throwable {
         AudioTrack track = (AudioTrack) chain.getThisObject();
-        Ticket ticket = enter(track, play);
+        Entry entry = enter(track, play);
+        if (entry == null) return chain.proceed();
+        Ticket ticket = entry.ticket();
         if (ticket == LATE_OWNER || ticket == DENIED) {
             if (ticket == LATE_OWNER) changed();
             if (play) return null;
             return AudioTrack.ERROR_DEAD_OBJECT;
         }
-        if (ticket == null) return chain.proceed();
         try {
             UsbExclusiveOutput.PendingTrack pending = ticket.pending;
             if (pending != null) {
-                // Reserve the operation first, then enter the child without
-                // holding the authority lock. Never fall through to Android
-                // if the original format or current DAC cannot be confirmed.
                 UsbExclusiveOutput direct = exclusive;
                 boolean attached = direct != null && direct.attachPendingTrack(track, pending);
                 synchronized (this) {
-                    if (!attached || ticket.pending != pending || ticket.released || ticket.blocked
-                            || route.phase() != Phase.STABLE || route.generation() != ticket.generation) {
+                    if (!attached || ticket.pending != pending || ticket.state.released() || ticket.state.blocked()
+                            || route.phase() != Phase.STABLE || route.generation() != ticket.state.generation()) {
                         if (play) return null;
                         return AudioTrack.ERROR_DEAD_OBJECT;
                     }
                     ticket.pending = null;
-                    ticket.mayOwnPcm = true;
+                    ticket.state.markMayOwnPcm();
                 }
+            } else if (entry.resumeDeferredPlay()) {
+                UsbExclusiveOutput direct = exclusive;
+                if (direct != null) direct.resumeDeferredPlay(track);
             }
             return chain.proceed();
         }
         finally {
             boolean wake;
             synchronized (this) {
-                ticket.inFlight--; route.leave();
-                if (ticket.inFlight == 0 && ticket.released) remove(ticket);
+                ticket.state.leave(); route.leave();
+                if (ticket.state.inFlight() == 0 && ticket.state.released()) remove(ticket);
                 wake = route.phase() != Phase.STABLE && !route.writing();
                 if (wake || closeRequested) detachGateIfIdle();
             }
@@ -560,25 +535,21 @@ final class AudioRouteAuthority implements AutoCloseable, UsbRouteTypes {
         synchronized (this) {
             if (!platformReleased(track)) return;
             Ticket ticket = find(track);
-            if (ticket == null || !ticket.initializedObserved) return;
-            late = ticket.lateOwner;
-            ticket.released = true;
-            if (ticket.inFlight == 0) remove(ticket);
+            if (ticket == null || !ticket.state.initializedObserved()) return;
+            late = ticket.state.lateOwner();
+            ticket.state.markReleased();
+            if (ticket.state.inFlight() == 0) remove(ticket);
             detachGateIfIdle();
         }
         changed(late);
     }
 
-    // An earlier Hook may have intercepted before our observer was entered.
-    // At actual transition events, re-read exact track state; only an observed
-    // initialized object now UNINITIALIZED with no operation outstanding is a
-    // recovered receipt. Do not scan from ordinary native writes.
     synchronized void reconcileReleased() {
         for (int i = tickets.size() - 1; i >= 0; i--) {
             Ticket t = tickets.get(i);
             AudioTrack track = t.track.get();
-            if (t.initializedObserved && t.inFlight == 0 && platformReleased(track)) {
-                t.released = true;
+            if (t.state.initializedObserved() && t.state.inFlight() == 0 && platformReleased(track)) {
+                t.state.markReleased();
                 remove(t);
             }
         }
@@ -593,10 +564,8 @@ final class AudioRouteAuthority implements AutoCloseable, UsbRouteTypes {
     }
 
     private void remove(Ticket ticket) {
-        if (ticket.lateOwner) route.releaseLateOwner();
+        if (ticket.state.lateOwner()) route.releaseLateOwner();
         if (ticket.rawPlatformLease != null) {
-            // Only called when the initialized platform track has a verified
-            // release AND its in-flight play/write reservations have completed.
             ticket.rawPlatformLease.releaseRawPlatform(ticket);
             ticket.rawPlatformLease = null;
         }
@@ -610,11 +579,8 @@ final class AudioRouteAuthority implements AutoCloseable, UsbRouteTypes {
             boolean remaining = false;
             for (int i = tickets.size() - 1; i >= 0; i--) {
                 Ticket t = tickets.get(i);
-                if (t.blocked && (!t.released || t.ownsResources())) {
+                if (t.state.blocked() && (!t.state.released() || t.ownsResources())) {
                     if (!t.ownsResources()) {
-                        // A dormant/revoked ticket never admitted play or PCM.
-                        // Keep it identifiable while live, but do not itself
-                        // prevent an abandoned host object from finalizing.
                         AudioTrack track = t.track.get();
                         if (track == null) { tickets.remove(i); continue; }
                         guarded.remove(track);

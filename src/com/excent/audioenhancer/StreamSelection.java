@@ -1400,7 +1400,7 @@ final class StreamSelection implements AutoCloseable {
             Mode targetManual = plan.manualTarget;
             if ((excludeAtmos || usbStereo) && targetManual == Mode.ATMOS) {
                 targetManual = pickBestStereoCandidateMode(candidates, plan.singPreferredStereo, null);
-                stereoEnforced = targetManual != null;
+                if ((stereoEnforced = targetManual != null)) effectiveDecision = PlaybackSession.ControlMode.NATIVE;
             }
             TrackCandidate manualCandidate = targetManual == null ? null : candidates.get(targetManual);
             if (manualCandidate != null && plan.manualRateHz > 0 && !stereoEnforced) {

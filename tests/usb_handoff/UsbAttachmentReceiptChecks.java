@@ -483,11 +483,15 @@ public final class UsbAttachmentReceiptChecks {
         app.routeManager = manager;
         var a = new UsbDevice(0x1234, 0x5678, "A001", "Mock DAC");
         var b = new UsbDevice(0x1234, 0x5678, "B002", "Mock DAC");
-        var denied = new UsbDevice(0x1234, 0x5678, "B002", "Mock DAC") {
-            @Override public String getSerialNumber() { throw new SecurityException(); }
-        };
-        check(com.excent.audioenhancer.usb.UsbDacVolumeCoordinator.identify(denied) == null,
-                "denied serial query must not inherit a serial-less DAC record");
+            var denied = new UsbDevice(0x1234, 0x5678, "B002", "Mock DAC") {
+                @Override public String getSerialNumber() { throw new SecurityException(); }
+            };
+            var deniedProduct = new UsbDevice(0x1234, 0x5678, null, "Mock DAC") {
+                @Override public String getProductName() { throw new SecurityException(); }
+            };
+            check(com.excent.audioenhancer.usb.UsbDacVolumeCoordinator.identify(denied) == null
+                            && com.excent.audioenhancer.usb.UsbDacVolumeCoordinator.identify(deniedProduct) == null,
+                    "denied serial or serial-less product query must not inherit another DAC record");
         app.usb.replacement = a;
         manager.outputs = new AudioDeviceInfo[]{new AudioDeviceInfo(11, 101)};
         var hooks = new UsbRouteAuthorityChecks.Hooks();
@@ -753,6 +757,134 @@ public final class UsbAttachmentReceiptChecks {
             check(s.volume.muted&&INSTANCE.level==0f&&manager.level==13&&manager.streamWrites==0,
                     "later proof poll cannot auto-unlock explicit zero");
         } finally {resume.countDown();c.close();lane.awaitTermination(5,TimeUnit.SECONDS);}
+    }
+
+    private static void trackChangeDescriptorGlitchDoesNotRaiseVolume() throws Exception {
+        Build.VERSION.SDK_INT = 33;
+        var dir = java.nio.file.Files.createTempDirectory("ae-track-glitch-vol");
+        try {
+            // Pre-populate 12/15 for both serial-based and serial-less DAC identities.
+            var store = new com.excent.audioenhancer.usb.UsbDacVolumeStore(dir.toFile());
+            var mem = new com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine();
+            var serialId = com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine.DacIdentity.of(
+                    0x1234, 0x5678, "S-GLITCH", "Fixture", "Glitch DAC");
+            var modelId = com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine.DacIdentity.of(
+                    0x1234, 0x5678, null, "Fixture", "Glitch DAC");
+            var emptyProductId = com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine.DacIdentity.of(
+                    0x1234, 0x5678, null, "Fixture", null);
+            mem.recordUserCommittedVolume(serialId,
+                    com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine.CommitSource.EXPLICIT_SLIDER,
+                    true, true, 12, 15, false, 100L);
+            mem.recordUserCommittedVolume(modelId,
+                    com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine.CommitSource.EXPLICIT_SLIDER,
+                    true, true, 12, 15, false, 200L);
+            mem.recordUserCommittedVolume(emptyProductId,
+                    com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine.CommitSource.EXPLICIT_SLIDER,
+                    true, true, 12, 15, false, 300L);
+            store.save(mem.snapshot());
+
+            // Case A: product name transiently returns null on song 2 while user is at 2/15.
+            boolean[] hideProduct = {false};
+            var flakyProductDac = new UsbDevice(0x1234, 0x5678, null, "Glitch DAC") {
+                @Override public String getProductName() { return hideProduct[0] ? null : super.getProductName(); }
+            };
+            Application appA = new Application();
+            var mgrA = new AudioManager();
+            mgrA.outputs = new AudioDeviceInfo[]{new AudioDeviceInfo(11, 101)};
+            mgrA.level = 15;
+            appA.routeManager = mgrA;
+            appA.usb.replacement = flakyProductDac;
+            PluginContext rtA = (PluginContext) Proxy.newProxyInstance(PluginContext.class.getClassLoader(),
+                    new Class<?>[]{PluginContext.class}, (o, m, args) -> switch (m.getName()) {
+                        case "getApplication" -> appA;
+                        case "getDataDirectory", "getCacheDirectory" -> dir.toFile();
+                        default -> null;
+                    });
+            var cA = new UsbAudioDeviceController(rtA, () -> {});
+            var laneA = (ScheduledThreadPoolExecutor) field(cA, "lane");
+            try {
+                check(cA.startListening(), "case A listener");
+                cA.acceptStreams(true);
+                var cfg = UsbExclusiveConfig.defaults();
+                var s1 = cA.openStream(44100, 2, 2, cfg);
+                check(s1 != null && prepareOnLane(cA, s1) && s1.volume.value == 9, "case A initial 60%-capped 9/15");
+                s1.playing = true;
+                cA.setVolume(s1.volume, 2);
+                await(() -> s1.volume.value == 2);
+                cA.releaseStream(s1, false);
+                laneA.submit(() -> {}).get(2, TimeUnit.SECONDS);
+                hideProduct[0] = true;
+                var s2 = cA.openStream(48000, 2, 2, cfg);
+                check(s2 != null && s2.volumeState == s1.volumeState && prepareOnLane(cA, s2)
+                                && s2.volume.value == 2,
+                        "Issue #5A: transient missing product name on song 2 keeps 2/15 instead of jumping to 9/15");
+                cA.releaseStream(s2, false);
+            } finally { cA.close(); laneA.awaitTermination(5, TimeUnit.SECONDS); }
+
+            // Case B: serial number fails with SecurityException on song 1 (starts 1/15), succeeds on song 2.
+            boolean[] denySerial = {true};
+            var flakySerialDac = new UsbDevice(0x1234, 0x5678, "S-GLITCH", "Glitch DAC") {
+                @Override public String getSerialNumber() {
+                    if (denySerial[0]) throw new SecurityException("transient serial denial");
+                    return super.getSerialNumber();
+                }
+            };
+            Application appB = new Application();
+            var mgrB = new AudioManager();
+            mgrB.outputs = new AudioDeviceInfo[]{new AudioDeviceInfo(11, 101)};
+            mgrB.level = 15;
+            appB.routeManager = mgrB;
+            appB.usb.replacement = flakySerialDac;
+            PluginContext rtB = (PluginContext) Proxy.newProxyInstance(PluginContext.class.getClassLoader(),
+                    new Class<?>[]{PluginContext.class}, (o, m, args) -> switch (m.getName()) {
+                        case "getApplication" -> appB;
+                        case "getDataDirectory", "getCacheDirectory" -> dir.toFile();
+                        default -> null;
+                    });
+            var cB = new UsbAudioDeviceController(rtB, () -> {});
+            var laneB = (ScheduledThreadPoolExecutor) field(cB, "lane");
+            try {
+                check(cB.startListening(), "case B listener");
+                cB.acceptStreams(true);
+                var cfg = UsbExclusiveConfig.defaults();
+                var s1 = cB.openStream(44100, 2, 2, cfg);
+                check(s1 != null && prepareOnLane(cB, s1) && s1.volume.value == 1,
+                        "case B denied serial starts safely at 1/15");
+                cB.releaseStream(s1, false);
+                laneB.submit(() -> {}).get(2, TimeUnit.SECONDS);
+                denySerial[0] = false;
+                var s2 = cB.openStream(48000, 2, 2, cfg);
+                check(s2 != null && s2.volumeState == s1.volumeState && prepareOnLane(cB, s2)
+                                && s2.volume.value == 1,
+                        "Issue #5B: serial recovering from unreadable to readable on same connection stays at 1/15");
+                // Issue #1 (round 2): manual adjustment after serial recovers MUST save 2/15 under S-GLITCH!
+                s2.playing = true;
+                cB.setVolume(s2.volume, 2);
+                await(() -> s2.volume.value == 2);
+                var savedAfterRecover = store.load().get(serialId.storageKey());
+                check(savedAfterRecover != null && savedAfterRecover.value() == 2 && savedAfterRecover.max() == 15,
+                        "Issue #1R2: recovered serial persists manual 2/15 instead of leaving stale 12/15");
+                cB.releaseStream(s2, false);
+                laneB.submit(() -> {}).get(2, TimeUnit.SECONDS);
+                // Replug DAC -> must restore saved 2/15, NOT stale 9/15!
+                appB.usb.enumerated = false;
+                invoke(cB, "handleRawDetach", new Class<?>[]{UsbDevice.class}, flakySerialDac);
+                mgrB.outputs = new AudioDeviceInfo[0];
+                cB.reconcilePorts(cB.routeGeneration(), mgrB.outputs);
+                appB.usb.enumerated = true;
+                invoke(cB, "handleRawAttach", new Class<?>[]{UsbDevice.class}, flakySerialDac);
+                mgrB.outputs = new AudioDeviceInfo[]{new AudioDeviceInfo(11, 102)};
+                mgrB.level = 15;
+                var s3 = cB.openStream(44100, 2, 2, cfg);
+                check(s3 != null && prepareOnLane(cB, s3) && s3.volume.value == 2,
+                        "Issue #1R2: replug after recovered-serial adjustment restores 2/15 instead of 9/15");
+                cB.releaseStream(s3, false);
+            } finally { cB.close(); laneB.awaitTermination(5, TimeUnit.SECONDS); }
+        } finally {
+            java.nio.file.Files.deleteIfExists(dir.resolve(com.excent.audioenhancer.usb.UsbDacVolumeStore.FILENAME));
+            java.nio.file.Files.deleteIfExists(dir.resolve(com.excent.audioenhancer.usb.UsbDacVolumeStore.FILENAME + ".tmp"));
+            java.nio.file.Files.deleteIfExists(dir);
+        }
     }
 
     private static void pendingTailActualMute() throws Exception {
@@ -1085,6 +1217,7 @@ public final class UsbAttachmentReceiptChecks {
         unknownAndCoarseVolume();
         deferredFirstProof();
         dacVolumeMemory();
+        trackChangeDescriptorGlitchDoesNotRaiseVolume();
         pendingTailActualMute();
         pendingFirstProofExplicitMuteRace();
         for(int mode=0;mode<3;mode++) tailAttenuationNextSameLease(mode);

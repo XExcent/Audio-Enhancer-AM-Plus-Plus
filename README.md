@@ -1,6 +1,8 @@
 # AM++ 音质增强
 
-> **[1.7.0 · 按 DAC 记忆音量与模块化架构重构](https://github.com/XExcent/Audio-Enhancer-AM-Plus-Plus/releases/tag/v1.7.0)** 支持按 USB DAC 硬件标识分别记忆独占音量（新设备首次接入仍为 `1/15` 安全起步，默认开启 60% 自动恢复上限，并支持一键清空记录），同时完成核心状态机与宿主反射层模块化重构。覆盖导入后请重启 Apple Music，首次测试 DAC 前请先调低音量或断开耳机。
+> **[1.7.1 · USB 音量记忆容错、冷启动无声与 Sing 选轨修复](https://github.com/XExcent/Audio-Enhancer-AM-Plus-Plus/releases/tag/v1.7.1)** 升级无序列号 DAC 为无损指纹（停用旧歧义记录），修复手动调音被自动恢复覆盖、切歌跳音/序列号恢复不保存、单设备存储故障波及其他 DAC 及启动读失败覆盖问题；修复 USB 独占冷启动遇到遗留旧轨丢失播放意图、Sing 标识内存泄漏、切立体声超时无限重试、关闭菜单复活旧选轨及关闭 Sing 后预加载下一首丢失杜比等问题。覆盖导入后请重启 Apple Music，首次测试 DAC 前请先调低音量或断开耳机。
+
+> **[1.7.0 · 按 DAC 记忆音量与模块化架构重构](https://github.com/XExcent/Audio-Enhancer-AM-Plus-Plus/releases/tag/v1.7.0)** 支持按 USB DAC 硬件标识分别记忆独占音量（新设备首次接入仍为 `1/15` 安全起步，默认开启 60% 自动恢复上限，并支持一键清空记录），同时完成核心状态机与宿主反射层模块化重构。
 
 > **[1.6.10 · USB 独占与唱歌标识](https://github.com/XExcent/Audio-Enhancer-AM-Plus-Plus/releases/tag/v1.6.10)** 修复几种 USB 独占一直等待旧音轨或无声的情况。开关麦时，播控会保持显示到「唱歌」辉光结束。开麦后保留低亮度标识和动态声波。
 
@@ -149,7 +151,7 @@ SE 1.4.1 仍可使用原有徽标联动。SE 接管时，即使 AE 的音质菜�
 | Apple Music 7.1.0（1635） | 读取实际 APK，核对 Sing 渲染、歌曲过渡、音轨字段与平板徽标布局 |
 | AM++ 1.7.4 独立版、嵌入版 | 核对插件引用的类型、方法和字段 |
 
-1.7.0 通过 772,351 项本地自动化检查（含 1,734 项源码与字节码架构边界检查、765,603 项随机状态机不变式检查、840 项 Sing 集成检查、447 项 USB 设备连接与双 DAC 音量记忆检查及 294 项 USB 路由检查），并核对 Apple Music 1635 实包接口及双架构 R8 插件包与 ABI。
+1.7.1 通过 862,304 项本地自动化检查（含 1,863 项源码与字节码架构边界检查、855,322 项随机状态机与存储故障注入不变式检查、875 项 Sing 集成与 GC 回收检查、457 项 USB 设备连接与双 DAC 音量记忆检查、323 项 USB 路由冷启动检查及 436 项选轨检查），并核对 Apple Music 1635 实包接口及双架构 R8 插件包与 ABI。
 
 **SE 联动、Sing 手势与分离效果、USB 后台长时间播放、切歌同步和 DAC 双向交接仍需真机验证。** 反馈问题时，请附上 Apple Music 构建号、AM++ 版本、Android 版本、设备型号和复现步骤。涉及 USB 切歌时，请注明 DAC 型号、切歌前后的采样率，以及声音和歌词哪边更慢。涉及 Sing 时请附上完整提示、模型版本和「运行详情」中的引擎与播放实测数据。
 
@@ -160,7 +162,7 @@ Windows 或 Linux 环境需要 JDK 21、Python 3.10+、Android SDK 的 `platform
 ```powershell
 $cache = Join-Path $HOME '.gradle/caches/modules-2/files-2.1'
 python build.py --sdk $env:ANDROID_HOME --gradle-cache $cache --output-dir build/dist
-python tests/run.py --sdk $env:ANDROID_HOME --gradle-cache $cache --plugin-zip build/dist/AudioEnhancer-1.7.0.zip
+python tests/run.py --sdk $env:ANDROID_HOME --gradle-cache $cache --plugin-zip build/dist/AudioEnhancer-1.7.1.zip
 ```
 
 可向测试命令追加以下参数。未提供 APK 时会跳过对应的实包检查。
