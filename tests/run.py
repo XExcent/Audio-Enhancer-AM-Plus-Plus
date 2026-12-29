@@ -212,7 +212,10 @@ def sing_renderer_contract():
     audio = "Lcom/google/android/exoplayer2/audio/"
     fade = "Lcom/apple/android/music/playback/player/PlayerAudioFadeControl;"
     holder = "Lcom/google/android/exoplayer2/MediaPeriodHolder;"
-    return ({fade: {("canFadeBetweenPeriods", f"({holder}{holder})Z")},
+    return ({fade: {("canFadeBetweenPeriods", f"({holder}{holder})Z"),
+                    ("maybeStartCrossFading", f"({holder}{holder}J)Z"),
+                    ("maybeDoFadeOut", f"({holder}J)V"), ("doCrossFade", f"({holder}{holder}J)V"),
+                    ("reset", "()V")},
              renderer: {("render", "(JJ)V"), ("consumeDecoderOutputBuffers", "()Z"),
                         ("consumeFromInputStream", "()V")},
              "Lcom/apple/android/music/playback/controller/LocalMediaPlayerController;": {
@@ -246,8 +249,6 @@ def verify_1631_members(apk_path: Path):
         fragment + "b;": {("P1", "()V"), ("b2", "()V")},
         fragment + "q;": {("onClick", "(Landroid/view/View;)V")},
         play + "controller/LocalMediaPlayerController;": {("setVocalAttenuationLevel", "(F)V"), ("setVocalAttenuationMode", "(I)V")},
-        play + "player/PlayerAudioFadeControl;": {("maybeStartCrossFading", f"({holder}{holder}J)Z"),
-            ("maybeDoFadeOut", f"({holder}J)V"), ("doCrossFade", f"({holder}{holder}J)V"), ("reset", "()V")},
         play + "player/ExoMediaPlayer;": {("onPlayerStateChanged", "(ZI)V"),
             ("onAudioInputFormatChanged", f"(Ljava/lang/Object;{exo}Format;)V")},
         play + "player/HlsFormat;": {("getAudioGroupId", "()Ljava/lang/String;"), ("getCodecs", "()Ljava/lang/String;"),

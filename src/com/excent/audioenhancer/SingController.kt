@@ -12,6 +12,8 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import com.excent.audioenhancer.sing.model.SingSessionStateMachine
+import com.excent.audioenhancer.sing.ActivationProbe
+import com.excent.audioenhancer.coordinator.PluginPolicyReducer.SingState
 import com.excent.audioenhancer.sing.model.SingSessionStateMachine.Load
 import com.excent.audioenhancer.sing.model.SingSessionStateMachine.Playback
 import java.util.function.Consumer
@@ -198,10 +200,9 @@ internal class SingController(
         selectionListener?.let { try { it.close() } catch (_: Throwable) {} }
         selectionListener = null
         val sel = selectionSupplier() ?: return
-        selectionListener = sel.addListener { snap ->
-            handlePlaybackSnapshot(snap)
+        selectionListener = sel.observeCurrent { snap ->
+            if (selectionSupplier() === sel && sel.isCurrent(snap)) handlePlaybackSnapshot(snap)
         }
-        handlePlaybackSnapshot(sel.snapshot())
     }
 
     private fun stopForStereoFailure(reason: String, toast: Boolean = false) {
@@ -215,30 +216,30 @@ internal class SingController(
     private fun handlePlaybackSnapshot(snap: PlaybackSession.Snapshot) {
         if (session.closed) return
         val action = session.playback(snap.isPlayingDolby(), snap.singStereoOnly, snap.switching, snap.sessionId)
-        if (action == Playback.REQUIRE_STEREO || action == Playback.STOP) {
-            if (action == Playback.STOP) {
-                stopForStereoFailure("无法切换至立体声，已自动停止人声分离", toast = true)
-                return
-            }
-            val hasStereo = snap.availableModes.any { it != Mode.ATMOS }
-            val sel = selectionSupplier()
-            if (hasStereo && sel != null) {
-                runtime.log("检测到预加载的杜比全景声曲目，自动切换至普通立体声音轨以保持人声分离", null)
-                session.switchingForSing = true
-                val res = try { sel.setSingStereoOnly(true) } finally { session.switchingForSing = false }
-                if (!res.isAccepted()) {
-                    stopForStereoFailure(res.reason ?: "无法从预加载的杜比全景声切换至立体声，已自动停止人声分离")
-                    return
-                }
-                session.dolbyOverrideActive = res.snapshot.singStereoOnly
-                publishState()
-                return
-            }
-            runtime.log("检测到无立体声音轨的杜比曲目，已自动停止人声分离以保持正常播放", null)
-            stopForStereoFailure("当前曲目仅提供杜比全景声且无立体声备用轨，已自动停止人声分离")
+        if (action == Playback.STOP) {
+            stopForStereoFailure("无法切换至立体声，已自动停止人声分离", toast = true)
             return
         }
+        if (action == Playback.REQUIRE_STEREO) {
+            val sel = selectionSupplier()
+            session.switchingForSing = true
+            val res = try { sel?.correctSing(snap) } finally { session.switchingForSing = false }
+            if (res == null) return
+            if (!res.isAccepted()) {
+                stopForStereoFailure(res.reason ?: "无法切换立体声，已自动停止人声分离")
+                return
+            }
+            if (res.status == PlaybackSession.SwitchResult.Status.APPLIED) session.stereoDispatched(res.sessionId)
+            session.dolbyOverrideActive = res.snapshot.singStereoOnly
+            return publishState()
+        }
         if (action == Playback.PUBLISH) publishState()
+    }
+
+    fun policyState() = when {
+        session.transitioning -> SingState.TRANSITION
+        session.separationActive -> SingState.ACTIVE
+        else -> SingState.OFF
     }
 
     fun performanceSnapshot() = audioProcessor.performanceSnapshot()
@@ -364,6 +365,7 @@ internal class SingController(
     private fun handleTransition(active: Boolean) {
         if (session.closed || session.transitioning == active) return
         session.transitioning = active
+        if (!active) selectionSupplier()?.reconcilePolicy()
         if (active) pipelineHooks?.cancelCorrection()
         if (active && (session.separationActive || audioProcessor.isEnabled || session.dolbyOverrideActive)) {
             session.cancelDeferredAtmosRestore()
@@ -398,12 +400,7 @@ internal class SingController(
             if (deferAtmos) scheduleDeferredAtmosRestore()
             return true
         }
-        session.cancelDeferredAtmosRestore()
-        audioProcessor.setOnExitFadeComplete(null)
-        if (!session.mayStart()) {
-            if (!session.transitioning) showToast(session.lastError)
-            return false
-        }
+        if (!session.mayStart()) return rejectStart(session.lastError)
         if (session.backendDeferred && !session.separationActive) {
             scheduleBackendInit()
             if (session.backendDeferred) {
@@ -411,39 +408,39 @@ internal class SingController(
                 return false
             }
         }
-        if (!session.backendAvailable(missingDependencies)) {
-            showToast(session.lastError)
-            return false
-        }
-        if (session.separationActive && audioProcessor.isEnabled) {
-            return true
-        }
-
-        // Validate selected model integrity before activating separation.
+        if (!session.backendAvailable(missingDependencies)) return rejectStart(session.lastError)
+        if (session.separationActive && audioProcessor.isEnabled) return true
         val resolved = resolveConfiguredVersion(config)
-        if (resolved == null) {
-            session.lastError = "尚未选择分离模型，请在设置中下载并选择模型"
-            showToast(session.lastError)
-            publishState()
-            return false
-        }
+            ?: return rejectStart("尚未选择分离模型，请在设置中下载并选择模型")
         val (model, version) = resolved
         if (!audioProcessor.isEngineReady) {
             // Full SHA-256 verification runs on the initialization worker.
-            if (!modelManager.modelFile(version).isFile) {
-                session.lastError = "模型 ${model.name} 尚未下载，请先在设置中下载"
-                showToast(session.lastError)
-                publishState()
-                return false
-            }
+            if (!modelManager.modelFile(version).isFile) return rejectStart("模型 ${model.name} 尚未下载，请先在设置中下载")
             scheduleBackendInit()
             showToast("正在加载模型 ${model.name}，请稍候数秒后重试")
             return false
         }
 
-        // Dolby Atmos policy: unconditionally switch Dolby Atmos -> Stereo when starting Sing,
-        // and restore original Dolby policy when Sing stops.
-        val result = selectionSupplier()?.setSingStereoOnly(true)
+        val gate = pipelineHooks?.fade
+        val ticket = gate?.reserveMic() ?: -1L
+        if (ticket == 0L) return rejectStart()
+        return try { activate(fromHost, gate, ticket) } finally { gate?.releaseMic(ticket) }
+    }
+
+    private fun rejectStart(reason: String = "歌曲过渡中，结束后可开麦"): Boolean {
+        session.lastError = reason
+        publishState()
+        showToast(session.lastError)
+        return false
+    }
+
+    private fun activate(fromHost: Boolean, gate: SingFadeObserver?, ticket: Long): Boolean {
+        val owner = selectionSupplier()
+        val result = owner?.setSingStereoOnly(true)
+        if (gate?.holdsMic(ticket) == false || session.closed || selectionSupplier() !== owner) {
+            owner?.releaseSingForTransition()
+            return rejectStart()
+        }
         val applied = result?.status == PlaybackSession.SwitchResult.Status.APPLIED
         if (!session.acceptStereo(result != null, result?.isAccepted() == true, applied,
                 result?.snapshot?.singStereoOnly == true, result?.reason, result?.sessionId ?: 0L)) {
@@ -451,25 +448,19 @@ internal class SingController(
             publishState()
             return false
         }
+        session.cancelDeferredAtmosRestore()
+        audioProcessor.setOnExitFadeComplete(null)
         if (applied && fromHost) showToast(session.lastMessage)
         audioProcessor.setStemGains(config.vocalVolume, config.accompanimentVolume)
         pipelineHooks?.cancelCorrection()
         session.separationActive = true
-        val inputAtStart = audioProcessor.totalProcessedFrames
-        val outputAtStart = audioProcessor.separatedFrames
+        val probe = ActivationProbe(audioProcessor.totalProcessedFrames, audioProcessor.separatedFrames)
         pipelineHooks?.beginInputCheck()
         audioProcessor.isEnabled = true
         val check = Runnable {
             if (session.closed || !session.separationActive || !audioProcessor.isEnabled) return@Runnable
-            val message = when {
-                audioProcessor.totalProcessedFrames == inputAtStart ->
-                    "人声分离尚未收到音频：${pipelineHooks?.inputDiagnostic() ?: "音频处理链未安装"}。"
-                audioProcessor.separatedFrames == outputAtStart ->
-                    "人声分离正在等待模型输出。"
-                config.vocalVolume == 1f && config.accompanimentVolume == 1f ->
-                    "人声与伴奏均为 100%，当前听到的是原声。请调低人声音量。"
-                else -> return@Runnable
-            }
+            val message = probe.diagnose(audioProcessor.totalProcessedFrames, audioProcessor.separatedFrames,
+                config.vocalVolume, config.accompanimentVolume) { pipelineHooks?.inputDiagnostic() } ?: return@Runnable
             runtime.log(message, null)
             showToast(message)
         }

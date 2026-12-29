@@ -118,6 +118,13 @@ class SingSessionStateMachine {
     }
 
     enum class Playback { NONE, PUBLISH, STOP, REQUIRE_STEREO }
+
+    /** Planning is speculative. Only an accepted stereo reload spends this track's attempt. */
+    fun stereoDispatched(sessionId: Long) {
+        if (separationActive && !transitioning && track.dolby && track.stereoSessionId == sessionId)
+            track = track.copy(stereoAttempts = MAX_STEREO_RETRIES)
+    }
+
     @JvmOverloads
     fun playback(dolby: Boolean, guarded: Boolean, switching: Boolean, sessionId: Long = 0L): Playback {
         val prior = track
@@ -132,7 +139,6 @@ class SingSessionStateMachine {
                 track = track.copy(stereoSessionId = -1L, stereoAttempts = 0)
                 return Playback.STOP
             }
-            track = track.copy(stereoSessionId = trackedSession, stereoAttempts = attempts + 1)
             return Playback.REQUIRE_STEREO
         }
         return if (prior.dolby != dolby) Playback.PUBLISH else Playback.NONE

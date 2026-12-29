@@ -65,8 +65,11 @@ public final class PlaybackAndLyricsHostTargets {
             }
         }
 
-        public PluginRegistration hookPriority(
-                PluginHooks hooks, Class<?> holder, Predicate<Object> shouldDeclineForControl)
+        public interface FadeDecision {
+            boolean decline(Object control, boolean idle, boolean planned, boolean computing);
+        }
+
+        public PluginRegistration hookPriority(PluginHooks hooks, Class<?> holder, FadeDecision decision)
                 throws ReflectiveOperationException {
             Method canFade = control.getDeclaredMethod("canFadeBetweenPeriods", holder, holder);
             Field planned = control.getDeclaredField("transitionDataAvailable");
@@ -81,12 +84,10 @@ public final class PlaybackAndLyricsHostTargets {
             return hooks.hook(canFade, false, new PluginHook() {
                 @Override public void before(PluginCall call) {
                     Object target = call.getReceiver();
-                    if (target == null || !shouldDeclineForControl.test(target)) return;
+                    if (target == null) return;
                     try {
-                        if (phase.get(target) instanceof Enum<?> state
-                                && "IDLE".equals(state.name())
-                                && !planned.getBoolean(target)
-                                && !started.getBoolean(target)) {
+                        if (phase.get(target) instanceof Enum<?> state && decision.decline(target,
+                                "IDLE".equals(state.name()), planned.getBoolean(target), started.getBoolean(target))) {
                             call.returnResult(false);
                         }
                     } catch (IllegalAccessException | IllegalArgumentException ignored) {

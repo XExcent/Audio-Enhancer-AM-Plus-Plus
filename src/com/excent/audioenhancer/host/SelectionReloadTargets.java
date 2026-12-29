@@ -44,6 +44,37 @@ public final class SelectionReloadTargets {
     public final PrepareMode prepareMode;
     public final Method handlerPost;
 
+    public boolean post(SelectionHostTargets t, Object player, Runnable work) throws ReflectiveOperationException {
+        Object handler = t.exoEventHandler.get(player);
+        return handler != null && (boolean) handlerPost.invoke(handler, work);
+    }
+
+    /** Null means the current host window supports a reload. */
+    public String unavailableReason(SelectionHostTargets t, Object player) throws IllegalAccessException {
+        if (t.exoInnerPlayer.get(player) == null || t.exoEventHandler.get(player) == null)
+            return "播放器内部调度句柄不可用";
+        if (t.exoCurrentWindowDynamic.getBoolean(player)) return "直播流不支持切换音质";
+        int state = t.exoPlaybackState.getInt(player);
+        return state == 1 || state == 4 || t.exoMediaSource.get(player) == null || t.exoPlaybackWindowCount.getInt(player) <= 0
+                ? "当前播放状态下无法切换音质" : null;
+    }
+
+    public void prepareReplacement(Object innerPlayer, Object replacement, long posMs, long durationMs)
+            throws ReflectiveOperationException {
+        // 1626 PlaybackAssetMediaPeriod interprets early positions as ms instead of us.
+        // Reset only in that window. Keep the timeline, queue ID and playWhenReady.
+        boolean reset = posMs > 0L && durationMs > 0L && posMs * 1000L < durationMs;
+        switch (prepareMode) {
+            case SET_SOURCE_RESET_BOOL -> exoSetMediaSource.invoke(innerPlayer, replacement, reset);
+            case SET_SOURCE_START_MS -> exoSetMediaSource.invoke(innerPlayer, replacement, reset ? 0L : Math.max(0L, posMs));
+            case PREPARE_3ARG -> {
+                exoPrepare.invoke(innerPlayer, replacement, reset, false);
+                return;
+            }
+        }
+        exoPrepare.invoke(innerPlayer);
+    }
+
     SelectionReloadTargets(ClassLoader loader, Class<?> exoMediaPlayer, Field exoMediaSourceField,
                   Class<?> queueManager) throws Exception {
         exoMediaPlayerType = exoMediaPlayer;

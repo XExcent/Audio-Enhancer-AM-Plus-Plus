@@ -332,7 +332,10 @@ internal object SingExoHostSupport {
             exoPlayerClass = null
         }
 
-        fun isOwnedByActiveSing(fadeControl: Any, activeSink: Any?, controller: Any?): Boolean {
+        fun isOwnedByActiveSing(fadeControl: Any, activeSink: Any?, controller: Any?): Boolean =
+            currentFadeControl(activeSink, controller) === fadeControl
+
+        fun currentFadeControl(activeSink: Any?, controller: Any?): Any? {
             val players = ArrayList<Any>()
             synchronized(observedPlayers) { players.addAll(observedPlayers.keys) }
             val controllerPlayer = controller?.let { ctrl ->
@@ -350,14 +353,14 @@ internal object SingExoHostSupport {
                         break
                     }
                 }
-                if (sinkOwner != null) return readFadeControl(sinkOwner) === fadeControl
+                if (sinkOwner != null) return readFadeControl(sinkOwner)
             }
-            val preferred = activeSingPlayer?.get() ?: controllerPlayer ?: return false
+            val preferred = controllerPlayer ?: activeSingPlayer?.get() ?: return null
             if (activeSink != null) {
                 val sinks = collectPlayerAudioSinks(preferred)
-                if (sinks.isNotEmpty() && sinks.none { it === activeSink }) return false
+                if (sinks.isNotEmpty() && sinks.none { it === activeSink }) return null
             }
-            return readFadeControl(preferred) === fadeControl
+            return readFadeControl(preferred)
         }
     }
 }

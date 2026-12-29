@@ -391,7 +391,7 @@ public final class SingChecks {
                     hook[0] = callback;
                     return () -> hook[0] = null;
                 }
-            }, group, Object.class, control -> enabled[0] && control == ownedControl);
+            }, group, Object.class, () -> enabled[0], control -> control == ownedControl);
             for (int i = 0; i < 5; i++) {
                 enabled[0] = i != 0;
                 ownedControl.fadePhase = i == 2 ? Phase.FADE_IN : Phase.IDLE;
@@ -402,6 +402,17 @@ public final class SingChecks {
                 check(i == 1 ? Boolean.FALSE.equals(call.getResult()) : !call.isOutcomeChanged(),
                     "priority leaves existing fades, jobs, and default preference untouched");
             }
+            ownedControl.isComputeTransitionJobExecuted = false;
+            enabled[0] = false;
+            long pending = observer.reserveMic();
+            check(pending != 0 && observer.holdsMic(pending), "preparing Sing owns admission");
+            var preparing = new PluginCall(target, ownedControl, new Object[]{new Object(), new Object()}, null, null);
+            hook[0].before(preparing);
+            check(Boolean.FALSE.equals(preparing.getResult()), "preparation holds priority before processor starts");
+            observer.after(new PluginObservation(Fade.class.getDeclaredMethod("maybeStartCrossFading",
+                    Object.class, Object.class, long.class), ownedControl, new Object[0], true, null));
+            check(!observer.holdsMic(pending) && observer.reserveMic() == 0, "external start revokes pending grant");
+            observer.cancel();
             // Issue #3-A: unrelated second FadeControl B is NEVER suppressed even when ownedControl A has priority ON!
             enabled[0] = true;
             unrelatedControl.fadePhase = Phase.IDLE;
@@ -455,6 +466,18 @@ public final class SingChecks {
         check(tracker.isOwnedByActiveSing(fadeB, sinkB, controllerA)
                         && !tracker.isOwnedByActiveSing(fadeA, sinkB, controllerA),
                 "Issue #3-A: live active audio sink authoritatively resolves owning player");
+        var controllerB = new FakeControllerWithPlayer(playerB);
+        check(tracker.isOwnedByActiveSing(fadeB, null, controllerB)
+                        && !tracker.isOwnedByActiveSing(fadeA, null, controllerB)
+                        && !tracker.isOwnedByActiveSing(fadeC, null, controllerB),
+                "current controller beats retained Sing hint without suppressing foreign plans");
+        var events = new ArrayList<Boolean>();
+        var observer = new SingFadeObserver(Fade.class, () -> tracker.currentFadeControl(null, controllerB), events::add);
+        fadeB.fadePhase = Phase.FADE_OUT;
+        observer.after(new PluginObservation(Fade.class.getDeclaredMethod("maybeStartCrossFading",
+                Object.class, Object.class, long.class), fadeB, new Object[0], true, null));
+        check(observer.active() && events.equals(List.of(true)) && observer.reserveMic() == 0,
+                "current B fade blocks mic even while A is retained");
         tracker.clear();
         check(!tracker.isOwnedByActiveSing(fadeA, sinkA, null), "Issue #3-A: cleared tracker fails closed");
 
@@ -1892,7 +1915,69 @@ public final class SingChecks {
         var tick = new PluginObservation(methods.get("doCrossFade"), control, args, null, null);
         var fadeOut = new PluginObservation(methods.get("maybeDoFadeOut"), control, args, null, null);
         var start = methods.get("maybeStartCrossFading");
-        observer.after(new PluginObservation(start, control, args, false, null));
+        var mixed = new PluginObservation(start, control, args, true, null);
+        for (int action = 0; action < 3; action++) {
+            var sampled = new java.util.concurrent.CountDownLatch(1);
+            var resume = new java.util.concurrent.CountDownLatch(1);
+            var race = new SingFadeObserver(Fade.class, () -> {
+                sampled.countDown();
+                try { resume.await(5, java.util.concurrent.TimeUnit.SECONDS); }
+                catch (InterruptedException e) { throw new AssertionError(e); }
+                return control;
+            }, changes::add);
+            control.fadePhase = Phase.FADE_OUT;
+            race.before(mixed);
+            Thread worker = new Thread(() -> race.after(mixed));
+            worker.start();
+            try {
+                check(sampled.await(3, java.util.concurrent.TimeUnit.SECONDS), "sample before reset");
+                control.fadePhase = Phase.IDLE;
+                if (action == 0) race.after(new PluginObservation(methods.get("reset"), control, args, null, null));
+                else if (action == 1) race.cancelControl(control);
+                else race.cancel();
+            } finally { resume.countDown(); worker.join(3000); }
+            check(!worker.isAlive() && !race.active() && changes.isEmpty() && race.reserveMic() != 0,
+                    "reset or cancellation fences a slow phase sample");
+        }
+        var direct = new SingFadeObserver(Fade.class, changes::add);
+        long priorMic = direct.reserveMic();
+        direct.before(mixed);
+        check(direct.holdsMic(priorMic), "in-flight start cannot revoke earlier mic");
+        direct.after(mixed);
+        check(!direct.holdsMic(priorMic), "actual start revokes earlier mic");
+        direct.after(tick);
+        check(direct.active(), "idle tick alone is not a seek receipt");
+        direct.recheck();
+        check(!direct.active() && changes.equals(List.of(true, false)), "IDLE on seek releases a tracked fade");
+        changes.clear();
+        var scoped = new SingFadeObserver(Fade.class, () -> control, changes::add);
+        var foreignStart = new PluginObservation(start, new Fade(), args, true, null);
+        scoped.before(foreignStart);
+        long independent = scoped.reserveMic();
+        check(independent != 0, "an in-flight foreign fade cannot deny a proven local mic request");
+        scoped.after(foreignStart);
+        check(scoped.holdsMic(independent), "foreign receipt does not revoke a local preparation");
+        scoped.releaseMic(independent);
+        var localStart = new PluginObservation(start, control, args, false, null);
+        scoped.before(localStart);
+        check(scoped.reserveMic() == 0, "local start still excludes a racing mic");
+        scoped.after(localStart);
+        check(!scoped.active() && changes.isEmpty(), "verified foreign player cannot close active mic");
+        control.fadePhase = Phase.FADE_IN;
+        check(scoped.reserveMic() == 0, "binding during existing fade rejects mic before first callback");
+        control.fadePhase = Phase.COMPLETED;
+        scoped.after(tick);
+        check(scoped.reserveMic() != 0, "verified end permits fresh click");
+        changes.clear();
+
+        var starting = new PluginObservation(start, control, args, false, null);
+        observer.before(starting);
+        check(observer.reserveMic() == 0, "pending start rejects a racing mic even before FADE_OUT");
+        observer.after(starting);
+        long mic = observer.reserveMic();
+        check(mic != 0 && observer.holdsMic(mic), "skipped start releases mic without toggling UI");
+        observer.releaseMic(mic);
+        check(!observer.holdsMic(mic), "old preparation cannot re-enable Sing");
         observer.after(fadeOut);
         check(changes.isEmpty(), "no lock on planning, idle fade attempts or skipped mix");
         control.fadePhase = Phase.FADE_OUT;
@@ -1914,9 +1999,12 @@ public final class SingChecks {
         observer.after(new PluginObservation(start, control, args, null, new IllegalStateException()));
         check(!observer.active(), "error releases mic");
         observer.after(fadeOut);
+        observer.recheck();
+        check(observer.active(), "seek cannot cancel an observed live fade");
+        control.fadePhase = Phase.COMPLETED;
+        observer.recheck();
         observer.cancel();
-        observer.cancel();
-        check(!observer.active() && changes.size() == 8, "skip or seek cancels once");
+        check(!observer.active() && changes.size() == 8, "completion on seek and teardown notify once");
         // Issue #3-B: Dual-controller overlap (A FADE_OUT, B FADE_IN, B reset) MUST keep active() == true!
         changes.clear();
         Fade ctrlA = new Fade(), ctrlB = new Fade();
@@ -1929,6 +2017,11 @@ public final class SingChecks {
         check(observer.active() && observer.owns(ctrlA) && observer.owns(ctrlB) && changes.equals(List.of(true)),
                 "Issue #3-B: ctrlB FADE_IN joins active set without duplicate edge");
         ctrlB.fadePhase = Phase.IDLE;
+        observer.recheck();
+        check(observer.owns(ctrlA) && !observer.owns(ctrlB) && changes.equals(List.of(true)),
+                "seek releases only idle B while A is fading");
+        ctrlB.fadePhase = Phase.FADE_IN;
+        observer.after(new PluginObservation(methods.get("maybeDoFadeOut"), ctrlB, args, null, null));
         observer.after(new PluginObservation(methods.get("reset"), ctrlB, args, null, null));
         check(observer.active() && observer.owns(ctrlA) && !observer.owns(ctrlB) && changes.equals(List.of(true)),
                 "Issue #3-B: ctrlB reset MUST NOT release lock while ctrlA is still in FADE_OUT");
@@ -2927,7 +3020,10 @@ public final class SingChecks {
             if (action == com.excent.audioenhancer.sing.model.SingSessionStateMachine.Playback.REQUIRE_STEREO) {
                 reloadCount[0]++;
                 singMachine.setSwitchingForSing(true);
-                try { session.requestSingStereoMode(true, null); }
+                try {
+                    var accepted = session.requestSingStereoMode(true, null);
+                    if (accepted.needsHostReload) singMachine.stereoDispatched(accepted.sessionId);
+                }
                 finally { singMachine.setSwitchingForSing(false); }
             } else if (action == com.excent.audioenhancer.sing.model.SingSessionStateMachine.Playback.STOP) {
                 stopped[0] = true;

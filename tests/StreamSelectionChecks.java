@@ -1,5 +1,7 @@
 package com.excent.audioenhancer;
 
+import com.excent.audioenhancer.coordinator.PluginPolicyReducer.SingState;
+import com.excent.audioenhancer.sing.model.SingSessionStateMachine;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -32,6 +34,8 @@ public final class StreamSelectionChecks {
     }
 
     public static void main(String[] args) throws Exception {
+        testOrderedPublication();
+        testConcurrentPublication();
         testPlaybackSessionUnit();
         testConfigurationEpoch();
         testIndependentCorrectionBudget();
@@ -42,6 +46,55 @@ public final class StreamSelectionChecks {
     // -------------------------------------------------------------------------
     // Part 1: Pure PlaybackSession unit checks (zero Android/host dependencies)
     // -------------------------------------------------------------------------
+    private static void testConcurrentPublication() throws Exception {
+        var session = new PlaybackSession();
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var delivered = new java.util.concurrent.CopyOnWriteArrayList<Long>();
+        session.addListener(s -> {
+            if (s.revision != 1) return;
+            entered.countDown();
+            try { release.await(5, java.util.concurrent.TimeUnit.SECONDS); }
+            catch (InterruptedException ex) { Thread.currentThread().interrupt(); }
+        });
+        session.addListener(s -> delivered.add(s.revision));
+        Thread first = new Thread(session::invalidateSelectionPolicy);
+        Thread second = new Thread(session::invalidateSelectionPolicy);
+        first.start();
+        try {
+            check(entered.await(3, java.util.concurrent.TimeUnit.SECONDS), "first delivery started");
+            second.start();
+            second.join(2000);
+            check(!second.isAlive() && delivered.isEmpty(), "concurrent commit neither waits nor overtakes");
+        } finally {
+            release.countDown();
+            first.join(3000);
+            second.join(3000);
+        }
+        check(delivered.equals(List.of(1L, 2L)), "both commits delivered in order");
+    }
+
+    private static void testOrderedPublication() {
+        var session = new PlaybackSession();
+        List<Long> delivered = new java.util.ArrayList<>();
+        List<Long> rebound = new java.util.ArrayList<>();
+        Runnable[] old = new Runnable[1];
+        session.addListener(s -> {
+            if (s.revision == 1) {
+                session.invalidateSelectionPolicy();
+                old[0].run();
+                session.observeCurrent(x -> rebound.add(x.revision));
+            }
+        });
+        old[0] = session.addListener(s -> delivered.add(-s.revision));
+        session.addListener(s -> { throw new IllegalStateException("broken observer"); });
+        session.addListener(s -> delivered.add(s.revision));
+        session.invalidateSelectionPolicy();
+        session.invalidateSelectionPolicy();
+        check(delivered.equals(List.of(1L, 2L, 3L)), "reentry, detach and listener failure isolation");
+        check(rebound.equals(List.of(2L, 3L)), "rebound observer starts at current revision exactly once");
+    }
+
     private static void testIndependentCorrectionBudget() throws Exception {
         PlaybackSession s = new PlaybackSession();
         PlaybackSession.Item item = new PlaybackSession.Item(7, "7", "Synthetic", "", 1, 0, false);
@@ -57,8 +110,17 @@ public final class StreamSelectionChecks {
         s.commitSelectionMutation(old,()->{});
         check(!s.requestManualMode(s.snapshot().sessionId,Mode.HIGH).needsHostReload,"first explicit same-tier decision");
         s.noteStaleHostMutation(old,7,1);
+        var previous = s.snapshot();
+        s.setHostSwitchAvailability(false, "temporarily unavailable");
+        s.setHostSwitchAvailability(true, null);
+        check(s.requestPolicyCorrection(previous.sessionId, 7, previous.revision) == null,
+                "stale posted wake-up cannot spend the current correction budget");
         var repair=s.requestPolicyCorrection(s.snapshot().sessionId,7);
         check(repair!=null,"first correction budget");
+        s.failReload(repair, "transition", false, true);
+        check(!s.snapshot().switching && s.snapshot().stalePeriod, "pre-commit abort restores stale preload");
+        repair=s.requestPolicyCorrection(s.snapshot().sessionId,7);
+        check(repair != null, "deferred preload can retry once");
         check(s.markReloadSourceReplaced(repair),"first correction source replaced");
         s.onSelectionCompleted(s.planSelection(item,7,2),item,7,2,modes,fmts,PlaybackSession.ControlMode.MANUAL,false,null,a,"repair");
         s.onPlayerStateChanged(true,3);
@@ -326,6 +388,7 @@ public final class StreamSelectionChecks {
             r.testRendererFamilyAndCrossFadeGating(loader);
             r.testZeroPeriodIdAndMissingCodecMetadataFallback(loader);
             r.testReviewSelectionAndWatchdogRegressions(loader);
+            r.testPolicyCommitBoundaries(loader);
             r.testDualTrackAndLateMetadataRegressions(loader);
             return r.count;
         }
@@ -968,7 +1031,7 @@ public final class StreamSelectionChecks {
                         var se = mgr.externalSpatial();
                         mgr.updateUsb(true, system);
                         ss.onSpatialChanged(se);
-                        ss.onUsbPathChanged();
+                        ss.reconcilePolicy();
                         w.drainEventHandler();
                         var after = MenuIntegration.adaptSessionSnapshot(ss.snapshot(), mgr.currentSnapshot(), se, Settings.TIERS);
                         ok(after.orderedCandidates.stream().anyMatch(x -> x.id.equals("ATMOS") && x.available),
@@ -1044,18 +1107,18 @@ public final class StreamSelectionChecks {
                     }
                 }
                 int count = world.reloadPrepareCount();
-                ss.onUsbPathChanged();
+                ss.reconcilePolicy();
                 world.drainEventHandler();
                 ok(world.reloadPrepareCount() == count + 1 && ss.bypassUsbForNativeDolby(ss.snapshot()),
                         "live switch to native Dolby reselects active song");
                 mgr.updateUsb(true, UsbExclusiveConfig.SpatialAudioPolicy.BLOCK_SPATIAL);
-                ss.onUsbPathChanged();
+                ss.reconcilePolicy();
                 world.drainEventHandler();
                 ok(ss.snapshot().actualFormat.mode == Mode.LOSSLESS && !ss.bypassUsbForNativeDolby(ss.snapshot()),
                         "live block restores stereo USB");
                 packet.put("se_usb_spatial_enabled", true);
                 mgr.updateSpatial(SpatialBadgeBridge.ExternalSpatialState.read(packet, 56));
-                ss.onUsbPathChanged();
+                ss.reconcilePolicy();
                 world.drainEventHandler();
                 ok(world.reloadPrepareCount() == count + 2 && "AUTO_PREFER".equals(ss.spatialPolicy(ss.snapshot())),
                         "SE on existing stereo path does not reload");
@@ -1588,8 +1651,11 @@ public final class StreamSelectionChecks {
             Map<String, Object> pkt = new HashMap<>(Map.of("se_version", 2, "se_pid", 56, "se_ready", true,
                     "se_can_takeover", true, "se_native_dolby", "SUPPORTED", "se_usb_spatial_enabled", false,
                     "se_probe_track_id", "9601", "se_probe_status", "AVAILABLE"));
+            var state = new java.util.concurrent.atomic.AtomicReference<>(
+                    com.excent.audioenhancer.coordinator.PluginPolicyReducer.SingState.OFF);
             try (DolbyCapabilityManager mgr = DolbyCapabilityManager.forTesting(new DolbyCapabilityManager.ReflectiveHostProbe(loader));
-                 StreamSelection ss = new StreamSelection(rt6.contextProxy(), () -> cfg6, mgr)) {
+                 StreamSelection ss = new StreamSelection(rt6.contextProxy(), () -> cfg6, mgr,
+                         new java.util.concurrent.atomic.AtomicLong(), state::get)) {
                 mgr.updateUsb(true, UsbExclusiveConfig.SpatialAudioPolicy.SYSTEM_FALLBACK);
                 mgr.updateSpatial(SpatialBadgeBridge.ExternalSpatialState.read(pkt, 56));
                 ss.start();
@@ -1603,8 +1669,18 @@ public final class StreamSelectionChecks {
 
                 // Switch USB policy to BLOCK_SPATIAL -> current song switches to stereo
                 mgr.updateUsb(true, UsbExclusiveConfig.SpatialAudioPolicy.BLOCK_SPATIAL);
-                ss.onUsbPathChanged();
+                int initial = w6.reloadPrepareCount();
+                ss.reconcilePolicy();
+                state.set(com.excent.audioenhancer.coordinator.PluginPolicyReducer.SingState.TRANSITION);
+                ss.reconcilePolicy();
                 w6.drainEventHandler();
+                ok(w6.reloadPrepareCount() == initial && !ss.snapshot().switching,
+                        "transition supersedes pending USB repair without spending its budget");
+                state.set(com.excent.audioenhancer.coordinator.PluginPolicyReducer.SingState.OFF);
+                ss.reconcilePolicy();
+                ss.reconcilePolicy();
+                w6.drainEventHandler();
+                ok(w6.reloadPrepareCount() == initial + 1, "repeated wakes produce one repair after handoff");
                 ok(ss.snapshot().actualFormat.mode == Mode.LOSSLESS && !ss.bypassUsbForNativeDolby(ss.snapshot()),
                         "R6: current song moved to stereo on BLOCK_SPATIAL");
 
@@ -1629,7 +1705,7 @@ public final class StreamSelectionChecks {
                 Mode preThird = w6.preloadPeriod(9603L, 9101L, thirdSong, w6.allFiveFormats());
                 ok(preThird == Mode.LOSSLESS, "R6b: third song preloaded stereo under BLOCK_SPATIAL");
                 mgr.updateUsb(true, UsbExclusiveConfig.SpatialAudioPolicy.SYSTEM_FALLBACK);
-                ss.onUsbPathChanged();
+                ss.reconcilePolicy();
                 w6.drainEventHandler();
                 int beforeThird = w6.reloadPrepareCount();
                 w6.switchCurrentItemWithoutReselect(9603L, thirdSong, 0);
@@ -1639,6 +1715,27 @@ public final class StreamSelectionChecks {
                         && ss.bypassUsbForNativeDolby(ss.snapshot()),
                         "R6b: promoted preloaded stereo upgrades to Atmos once under SYSTEM_FALLBACK");
 
+                // The same target now has both Sing and USB constraints. Only Sing may claim it.
+                state.set(com.excent.audioenhancer.coordinator.PluginPolicyReducer.SingState.ACTIVE);
+                int beforeSing = w6.reloadPrepareCount();
+                mgr.updateUsb(true, UsbExclusiveConfig.SpatialAudioPolicy.BLOCK_SPATIAL);
+                ss.reconcilePolicy();
+                w6.drainEventHandler();
+                ok(w6.reloadPrepareCount() == beforeSing, "USB waits for Sing to claim the stereo correction");
+                var stale = ss.snapshot();
+                ss.invalidateSelectionPolicy();
+                ok(ss.correctSing(stale) == null, "obsolete stereo request cannot consume the new revision");
+                var applied = ss.correctSing(ss.snapshot());
+                ss.reconcilePolicy();
+                w6.drainEventHandler();
+                ok(applied != null && applied.isAccepted() && w6.reloadPrepareCount() == beforeSing + 1
+                        && ss.snapshot().singStereoOnly && ss.snapshot().actualFormat.mode != Mode.ATMOS,
+                        "one stereo repair satisfies Sing and blocked USB");
+                state.set(com.excent.audioenhancer.coordinator.PluginPolicyReducer.SingState.OFF);
+                mgr.updateUsb(true, UsbExclusiveConfig.SpatialAudioPolicy.SYSTEM_FALLBACK);
+                ss.setSingStereoOnly(false);
+                w6.drainEventHandler();
+
                 // Manual stereo pin MUST NOT be overridden by USB policy reconciliation!
                 long sid3 = ss.snapshot().sessionId;
                 ss.selectMode(sid3, Mode.HIGH);
@@ -1646,7 +1743,7 @@ public final class StreamSelectionChecks {
                 ok(ss.snapshot().manualMode == Mode.HIGH && ss.snapshot().actualFormat.mode == Mode.HIGH,
                         "R6c: manual stereo pin active");
                 int beforePinCheck = w6.reloadPrepareCount();
-                ss.onUsbPathChanged();
+                ss.reconcilePolicy();
                 w6.fireTimelineChanged();
                 w6.drainEventHandler();
                 ok(w6.reloadPrepareCount() == beforePinCheck && ss.snapshot().manualMode == Mode.HIGH,
@@ -1655,11 +1752,123 @@ public final class StreamSelectionChecks {
                 // Policy change while switching: BLOCK_SPATIAL arrives mid-reload to ATMOS -> settles to stereo!
                 ss.selectMode(sid3, Mode.ATMOS);
                 mgr.updateUsb(true, UsbExclusiveConfig.SpatialAudioPolicy.BLOCK_SPATIAL);
-                ss.onUsbPathChanged(); // switching=true -> does not interrupt in-flight reload
+                ss.reconcilePolicy(); // switching=true -> does not interrupt in-flight reload
                 w6.drainEventHandler();
                 ok(!ss.snapshot().switching && ss.snapshot().actualFormat.mode != Mode.ATMOS
                         && !ss.bypassUsbForNativeDolby(ss.snapshot()),
                         "R6d: mid-switch BLOCK_SPATIAL converges cleanly to stereo without Atmos leak");
+            }
+        }
+
+        private void testPolicyCommitBoundaries(ClassLoader loader) throws Throwable {
+            for (int scenario = 0; scenario <= 7; scenario++) {
+                FakeRuntime rt = new FakeRuntime(loader);
+                HostWorld host = new HostWorld(loader, rt);
+                host.setNativePrefs("HIGH_RES_LOSSLESS", "ALWAYS_ON", true);
+                host.setDeviceCapabilities(true, true);
+                host.setWifi(true);
+                var route = Settings.defaults().stored(Settings.Scene.WIFI)
+                        .toggle(Mode.ATMOS, true).toggle(Mode.LOSSLESS, true).toggle(Mode.HIGH, true);
+                var cfg = Settings.defaults().withSwitch(Settings.Feature.QUALITY, true)
+                        .withSwitch(Settings.Feature.MENU, true).withSwitch(Settings.Feature.QUICK_MENU, true)
+                        .withRoute(Settings.Scene.WIFI, route);
+                var phase = new AtomicReference<>(SingState.OFF);
+                var duringRead = new AtomicReference<Runnable>();
+                try (var mgr = DolbyCapabilityManager.forTesting(new DolbyCapabilityManager.ReflectiveHostProbe(loader));
+                     var ss = new StreamSelection(rt.contextProxy(), () -> {
+                         var change = duringRead.getAndSet(null);
+                         if (change != null) change.run();
+                         return cfg;
+                     }, mgr, new java.util.concurrent.atomic.AtomicLong(), phase::get)) {
+                    mgr.updateUsb(true, UsbExclusiveConfig.SpatialAudioPolicy.SYSTEM_FALLBACK);
+                    mgr.updateSpatial(SpatialBadgeBridge.ExternalSpatialState.read(Map.of(
+                            "se_version", 2, "se_pid", 56, "se_ready", true, "se_can_takeover", true,
+                            "se_native_dolby", "SUPPORTED", "se_usb_spatial_enabled", false,
+                            "se_probe_track_id", "9601", "se_probe_status", "AVAILABLE"), 56));
+                    ss.start();
+                    host.playSong(9601L, host.newSongItem("9601", "Current", "Artist", false), host.allFiveFormats());
+                    var next = host.newSongItem("9602", "Next", "Artist", false);
+                    ok(host.preloadPeriod(9602L, 9100L, next, host.allFiveFormats()) == Mode.ATMOS
+                            && ss.snapshot().isPlayingDolby(), "fixture starts with two Atmos periods");
+                    int initial = host.reloadPrepareCount();
+                    if (scenario < 2) {
+                        var sing = new SingSessionStateMachine();
+                        ok(ss.setSingStereoOnly(true).isAccepted(), "Sing initially allowed");
+                        host.drainEventHandler();
+                        phase.set(SingState.ACTIVE);
+                        sing.enable();
+                        sing.setSeparationActive(true);
+                        sing.playback(false, true, false, ss.snapshot().sessionId);
+                        if (scenario == 0) {
+                            host.setLiveStream(true);
+                            ss.selectMode(ss.snapshot().sessionId, Mode.HIGH);
+                            host.setLiveStream(false);
+                        }
+                        initial = host.reloadPrepareCount();
+                        host.switchCurrentItemWithoutReselect(9602L, next, 0);
+                        var snap = ss.snapshot();
+                        ok(snap.switchable == (scenario == 1) && sing.playback(snap.isPlayingDolby(),
+                                snap.singStereoOnly, snap.switching, snap.sessionId) == SingSessionStateMachine.Playback.REQUIRE_STEREO,
+                                "preloaded Dolby needs correction");
+                        if (scenario == 1) duringRead.set(ss::invalidateSelectionPolicy);
+                        var result = ss.correctSing(snap);
+                        ok(result != null && result.status == PlaybackSession.SwitchResult.Status.APPLIED,
+                                "fresh Sing correction after recovery or revision conflict");
+                        sing.stereoDispatched(result.sessionId);
+                        host.drainEventHandler();
+                        var after = ss.snapshot();
+                        ok(host.reloadPrepareCount() == initial + 1 && !after.isPlayingDolby() && after.singStereoOnly
+                                && sing.playback(false, true, after.switching, after.sessionId) == SingSessionStateMachine.Playback.PUBLISH,
+                                "one accepted reload keeps Sing active");
+                        continue;
+                    }
+                    mgr.updateUsb(true, UsbExclusiveConfig.SpatialAudioPolicy.BLOCK_SPATIAL);
+                    if (scenario == 7) {
+                        try (var hook = ss.addListener(s -> {
+                            if (s.switching) mgr.updateUsb(true, UsbExclusiveConfig.SpatialAudioPolicy.SYSTEM_FALLBACK);
+                        })) {
+                            ss.reconcilePolicy();
+                            host.drainEventHandler();
+                            ok(host.reloadPrepareCount() == initial && !ss.snapshot().switching
+                                    && ss.bypassUsbForNativeDolby(ss.snapshot()), "new policy wins at commit");
+                        }
+                        mgr.updateUsb(true, UsbExclusiveConfig.SpatialAudioPolicy.BLOCK_SPATIAL);
+                    }
+                    if (scenario == 6) {
+                        try (var hook = ss.addListener(s -> { if (s.switching) phase.set(SingState.TRANSITION); })) {
+                            ss.reconcilePolicy();
+                            host.drainEventHandler();
+                            ok(phase.get() == SingState.TRANSITION && host.reloadPrepareCount() == initial
+                                    && !ss.snapshot().switching && ss.snapshot().isPlayingDolby(),
+                                    "transition at publication rolls back before host mutation");
+                        }
+                        phase.set(SingState.OFF);
+                    }
+                    ss.reconcilePolicy();
+                    if (scenario == 2) {
+                        for (int i = 1; i < 64; i++) ss.reconcilePolicy();
+                        ok(((Deque<?>) HostWorld.getField(host.eventHandler, "queue")).size() == 1,
+                                "64 callbacks must share one player wake");
+                    } else if (scenario == 3) duringRead.set(ss::invalidateSelectionPolicy);
+                    else if (scenario == 4) {
+                        host.setLiveStream(true);
+                        host.drainEventHandler();
+                        host.setLiveStream(false);
+                        host.firePlayerStateChanged(true, 3);
+                    }
+                    host.drainEventHandler();
+                    ok(host.reloadPrepareCount() == initial + 1 && !ss.snapshot().switching
+                            && ss.snapshot().actualFormat.mode == Mode.LOSSLESS && !ss.bypassUsbForNativeDolby(ss.snapshot()),
+                            "USB repair converges after scenario " + scenario);
+                    if (scenario == 5) {
+                        mgr.updateUsb(true, UsbExclusiveConfig.SpatialAudioPolicy.SYSTEM_FALLBACK);
+                        ss.reconcilePolicy();
+                        duringRead.set(ss::invalidateSelectionPolicy);
+                        host.drainEventHandler();
+                        ok(host.reloadPrepareCount() == initial + 2 && ss.snapshot().isPlayingDolby()
+                                && ss.bypassUsbForNativeDolby(ss.snapshot()), "fallback upgrade survives invalidation");
+                    }
+                }
             }
         }
 

@@ -34,6 +34,7 @@ import com.excent.audioenhancer.selection.model.SelectionOverrideStateMachine.Re
 import com.excent.audioenhancer.sing.model.SingFadeGateStateMachine;
 import com.excent.audioenhancer.sing.model.SingProcessorFallbackStateMachine;
 import com.excent.audioenhancer.sing.model.SingSessionStateMachine;
+import com.excent.audioenhancer.selection.model.PolicyReconciliationStateMachine;
 import com.excent.audioenhancer.ui.chrome.SingBadgeAvoidanceStateMachine;
 import com.excent.audioenhancer.sing.model.SingClockOffsetPolicy;
 import com.excent.audioenhancer.ui.model.MenuMaterialStatePolicy;
@@ -105,7 +106,9 @@ public final class ArchitectureInvariantChecks {
         sequences("override tokens", 0x53E2L, OverrideTrace::new, SelectionOverrideStateMachine.class);
         sequences("reload watchdog", 0x53EAL, WatchdogTrace::new, HostReloadWatchdogStateMachine.class);
         sequences("Sing fallback", 0x53E3L, FallbackTrace::new, SingProcessorFallbackStateMachine.class);
+        sequences("session publication and admission", 0x5EC0L, SessionTrace::new, SingFadeGateStateMachine.class);
         sequences("Sing fade gate", 0x53EBL, SingFadeGateTrace::new, SingFadeGateStateMachine.class);
+        sequences("policy wake ownership", 0xAE172L, WakeTrace::new, PolicyReconciliationStateMachine.class);
         sequences("Sing session", 0x53E4L, SingTrace::new, SingSessionStateMachine.class);
         sequences("route phases", 0x53E5L, RouteTrace::new, UsbRoutePhaseStateMachine.class);
         sequences("route tickets", 0x53E9L, RouteTicketTrace::new, UsbRouteTicketStateMachine.class);
@@ -643,7 +646,7 @@ public final class ArchitectureInvariantChecks {
             PlaybackSession.FormatInfo f = snap.actualFormat != null ? snap.actualFormat : snap.selectedFormat;
             return new TrackPolicyFacts(true, hasItem, hasItem && snap.item.isStreamingAutoEligible(),
                     snap.singStereoOnly, snap.nativeBypassed, snap.switching, false,
-                    f != null && f.isDolby(), f != null, snap.manualMode, snap.availableModes);
+                    f != null && f.isDolby(), f != null, snap.manualMode, snap.availableModes, snap.isPlayingDolby());
         }
 
         void completePendingIfAny() {
@@ -956,7 +959,7 @@ public final class ArchitectureInvariantChecks {
                             true, rng.nextBoolean(), rng.nextBoolean(), rng.nextBoolean(),
                             rng.nextBoolean(), rng.nextBoolean(), rng.nextBoolean(), rng.nextBoolean(),
                             rng.nextBoolean(), rng.nextBoolean() ? rng.pick(tiers) : null,
-                            tiers.subList(0, rng.nextInt(tiers.size() + 1)));
+                            tiers.subList(0, rng.nextInt(tiers.size() + 1)), rng.nextBoolean());
                     var cap = new CapabilityPolicyFacts(rng.nextBoolean(), rng.nextBoolean(),
                             rng.nextBoolean(), rng.nextBoolean(), rng.nextBoolean(),
                             new Settings.Route(rng.shuffledCopy(tiers), rng.nextInt(tiers.size() + 1)));
@@ -983,6 +986,16 @@ public final class ArchitectureInvariantChecks {
                                 || result.bypassUsbForNativeDolby() != (allowed && track.hasSnapshot()
                                     && track.hasItem() && track.encodedDolby() && !track.singStereoOnly()))
                             throw new AssertionError("native bypass mismatch");
+                        for (boolean stale : new boolean[]{false, true}) {
+                            for (var sing : PluginPolicyReducer.SingState.values()) {
+                                var plan = PluginPolicyReducer.plan(track, cap, sing, stale);
+                                String expected = track.switching() || sing == PluginPolicyReducer.SingState.TRANSITION ? "NONE"
+                                        : sing == PluginPolicyReducer.SingState.ACTIVE && track.needsStereoForSing() ? "SING"
+                                        : stale ? "PRELOAD" : result.usbReselectionNeeded() ? "USB" : "NONE";
+                                if (!plan.correction().name().equals(expected) || !plan.policy().equals(result))
+                                    throw new AssertionError("conflicting reloads");
+                            }
+                        }
                         if (result.usbReselectionNeeded() != PluginPolicyReducer.needsUsbReselection(track, cap))
                             throw new AssertionError("usbReselectionNeeded mismatch");
                     }
@@ -1659,7 +1672,15 @@ public final class ArchitectureInvariantChecks {
                 }
                 case 6 -> { if (!selection.awaiting()) selection.settled(); }
                 case 7 -> {
-                    if (!selection.corrected(1) && !selection.awaiting()) selection.correct(1, prior);
+                    if (!selection.corrected(1) && !selection.awaiting()) {
+                        selection.correct(1, prior);
+                        if ((a & 32) != 0) {
+                            check(selection.refundQueuedCorrection() && !selection.corrected(1),
+                                    "deferred preload must restore its claim");
+                            selection.rollback(prior);
+                            selection.correct(1, prior);
+                        }
+                    }
                     check(selection.awaiting() || selection.corrected(1), "correction budget");
                 }
                 case 8 -> { interactive = !interactive; selection.reconcilePolicy(automatic, interactive); }
@@ -1688,6 +1709,7 @@ public final class ArchitectureInvariantChecks {
                         excludedWindow = ++nextWindow;
                         check(selection.markSourceReplaced(selection.token(), Set.of(excludedWindow)),
                                 "QUEUED reload transitions cleanly to SOURCE_REPLACED");
+                        check(!selection.refundQueuedCorrection(), "committed preload cannot be refunded");
                     }
                 }
                 case 13 -> {
@@ -1695,6 +1717,11 @@ public final class ArchitectureInvariantChecks {
                     if (!selection.awaiting() && !selection.usbCorrected(1L, excludedWindow, usbEpoch)) {
                         selection.beginUsbCorrection(1L, excludedWindow, usbEpoch, prior);
                         check(selection.usbCorrected(1L, excludedWindow, usbEpoch), "USB correction budget recorded");
+                        if ((a & 32) != 0) {
+                            check(!selection.refundQueuedCorrection() && !selection.usbCorrected(1L, excludedWindow, usbEpoch),
+                                    "deferred USB claim must be reusable without flagging a stale preload");
+                            selection.rollback(prior);
+                        }
                     }
                 }
                 case 14 -> usbEpoch++;
@@ -1834,13 +1861,120 @@ public final class ArchitectureInvariantChecks {
         }
     }
 
+    private static final class SessionTrace implements Trace {
+        final PlaybackSession session = new PlaybackSession();
+        final SingFadeGateStateMachine gate = new SingFadeGateStateMachine();
+        final List<Long> seen = new ArrayList<>();
+        long ticket;
+        int starting;
+        boolean active;
+        boolean reenter;
+        SessionTrace() {
+            session.addListener(s -> {
+                if (reenter) {
+                    reenter = false;
+                    session.invalidateSelectionPolicy();
+                }
+            });
+            session.addListener(s -> seen.add(s.revision));
+        }
+        public void step(int a) {
+            switch (a % 8) {
+                case 0, 1 -> { reenter = (a & 8) != 0; session.invalidateSelectionPolicy(); }
+                case 2 -> {
+                    int owner = a % 3;
+                    long t = gate.reserveMic(owner);
+                    check((t != 0) == (!active && (starting == 0 || owner == 2) && ticket == 0),
+                            "exclusive mic grant scoped to the current player");
+                    if (t != 0) ticket = t;
+                }
+                case 3 -> { gate.releaseMic(ticket); ticket = 0; }
+                case 4 -> { gate.beginStart(1); starting++; }
+                case 5 -> { gate.endStart(1); starting = Math.max(0, starting - 1); }
+                case 6 -> { gate.onPhaseObserved(1, true); active = true; ticket = 0; }
+                default -> { gate.onPhaseObserved(1, false); active = false; }
+            }
+            gate.releaseMic(ticket - 1);
+            if (ticket != 0) check(gate.holdsMic(ticket), "stale release stole mic");
+        }
+        public void verify() {
+            check(seen.size() == session.snapshot().revision, "every commit published");
+            for (int i = 0; i < seen.size(); i++)
+                if (seen.get(i) != i + 1L) throw new AssertionError("reentrant publication out of order");
+            check(gate.isActive() == active && gate.micReserved() == (ticket != 0), "receipt ownership");
+        }
+        public void settle() {
+            gate.cancelAll();
+            active = false;
+            starting = 0;
+            ticket = gate.reserveMic();
+            check(ticket != 0, "teardown clears reservations");
+            session.invalidateSelectionPolicy();
+            verify();
+        }
+    }
+
+    private static final class WakeTrace implements Trace {
+        final PolicyReconciliationStateMachine work = new PolicyReconciliationStateMachine();
+        // Equal host objects still own independent handler queues.
+        final Object[] players = {new String("player"), new String("player")};
+        final PolicyReconciliationStateMachine.Ticket[] queued = new PolicyReconciliationStateMachine.Ticket[2];
+        final int[] revision = new int[2], applied = new int[2];
+
+        void wake(int i) {
+            revision[i]++;
+            var ticket = work.request(players[i]);
+            check((ticket != null) == (queued[i] == null), "one handler post per player");
+            if (ticket != null) queued[i] = ticket;
+        }
+        void run(int i, boolean invalidate, boolean reenter) {
+            var ticket = queued[i];
+            if (ticket == null) return;
+            check(work.start(ticket), "pending player must own its wake");
+            int sampled = revision[i];
+            if (reenter) wake(i);
+            if (invalidate) revision[i]++;
+            if (sampled == revision[i]) applied[i] = sampled;
+            boolean retry = work.finish(ticket, invalidate);
+            check(retry == (invalidate || reenter), "lost or redundant repair");
+            if (!retry) queued[i] = null;
+        }
+        public void step(int a) {
+            int i = a & 1;
+            switch ((a >> 1) % 5) {
+                case 0, 1 -> wake(i);
+                case 2 -> {
+                    var old = queued[i];
+                    work.clear();
+                    queued[0] = queued[1] = null;
+                    wake(i);
+                    if (old != null) check(!work.start(old), "cancelled wake cannot steal a new ticket");
+                }
+                default -> run(i, (a & 16) != 0, (a & 32) != 0);
+            }
+        }
+        public void verify() {
+            for (int i = 0; i < 2; i++) check(applied[i] <= revision[i], "future policy applied");
+        }
+        public void settle() {
+            int first = revision[0] & 1;
+            wake(first); wake(1 - first);
+            run(1 - first, false, false); run(first, false, false);
+            for (int i = 0; i < 2; i++)
+                check(applied[i] == revision[i] && queued[i] == null, "independent queues converge in either order");
+        }
+    }
+
     private static final class SingFadeGateTrace implements Trace {
         final SingFadeGateStateMachine gate = new SingFadeGateStateMachine();
         final Set<Long> oracle = new java.util.HashSet<>();
         long generation;
         public void step(int a) {
-            long id = 1L + (a % 6);
+            long id = 1L + ((a / 9) % 6);
             boolean wasActive = !oracle.isEmpty();
+            long sample = gate.beginObservation(id);
+            long other = gate.beginObservation(20);
+            check(gate.isCurrentObservation(id, sample), "independent sample order changed ownership");
             switch (a % 9) {
                 case 0, 1 -> {
                     oracle.add(id);
@@ -1855,11 +1989,13 @@ public final class ArchitectureInvariantChecks {
                 case 3 -> {
                     oracle.remove(id);
                     boolean edge = gate.onResetOrError(id);
+                    check(!gate.isCurrentObservation(id, sample), "reset must fence stale phase");
                     check(edge == (wasActive && oracle.isEmpty()), "reset edge mismatch");
                 }
                 case 4 -> {
                     oracle.remove(id);
                     boolean edge = gate.cancelControl(id);
+                    check(!gate.isCurrentObservation(id, sample), "cancel must fence stale phase");
                     check(edge == (wasActive && oracle.isEmpty()), "cancelControl edge mismatch");
                 }
                 case 5 -> {
@@ -1881,9 +2017,13 @@ public final class ArchitectureInvariantChecks {
                 default -> {
                     oracle.clear();
                     boolean edge = gate.cancelAll();
+                    check(!gate.isCurrentObservation(id, sample), "teardown must fence stale phase");
                     check(edge == wasActive, "cancelAll edge mismatch");
                 }
             }
+            if (a % 9 < 6) check(gate.isCurrentObservation(20, other), "foreign observation invalidated");
+            gate.beginObservation(id);
+            check(!gate.isCurrentObservation(id, sample), "newer phase must supersede older phase");
         }
         public void verify() {
             check(gate.isActive() == !oracle.isEmpty() && gate.activeCount() == oracle.size()
@@ -1898,6 +2038,13 @@ public final class ArchitectureInvariantChecks {
             // Overlap liveness: A active, B active, B resets -> A stays active; A finishes -> inactive!
             gate.cancelAll();
             oracle.clear();
+            gate.beginStart(10L);
+            long sample = gate.beginObservation(10L);
+            gate.cancelControl(10L);
+            gate.beginStart(10L);
+            gate.endStart(10L, sample);
+            check(gate.reserveMic(10L) == 0, "cancelled callback cannot end a new controller start");
+            gate.endStart(10L);
             check(gate.onPhaseObserved(10L, true) && !gate.onPhaseObserved(11L, true), "overlap enter");
             check(!gate.onResetOrError(11L) && gate.isActive() && gate.owns(10L) && !gate.owns(11L),
                     "Issue #3-B liveness: B reset cannot unlock A");
@@ -2003,6 +2150,12 @@ public final class ArchitectureInvariantChecks {
                     if (session.getTransitioning() || !session.getSeparationActive())
                         check(action != SingSessionStateMachine.Playback.REQUIRE_STEREO, "spurious stereo reload");
                     if (action == SingSessionStateMachine.Playback.REQUIRE_STEREO) {
+                        if ((a & 16) != 0) {
+                            check(session.playback(true, a < 128, false, songSession) == action,
+                                    "rejected stale request cannot consume a retry");
+                            break;
+                        }
+                        session.stereoDispatched(songSession);
                         retriesInEpisode++;
                         check(retriesInEpisode <= SingSessionStateMachine.MAX_STEREO_RETRIES,
                                 "unbounded stereo switch retry loop on same Dolby session");
@@ -2036,6 +2189,9 @@ public final class ArchitectureInvariantChecks {
             songSession++;
             var first = session.playback(true, true, false, songSession);
             check(first == SingSessionStateMachine.Playback.REQUIRE_STEREO, "initial stereo switch allowed");
+            session.stereoDispatched(songSession - 1);
+            check(session.playback(true, true, false, songSession) == first, "stale dispatch charged a new track");
+            session.stereoDispatched(songSession);
             var second = session.playback(true, true, false, songSession);
             check(second == SingSessionStateMachine.Playback.STOP, "repeated Dolby timeout must STOP Sing");
             session.setSeparationActive(false);

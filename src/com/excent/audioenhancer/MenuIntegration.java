@@ -295,20 +295,16 @@ public final class MenuIntegration implements AutoCloseable {
             if (selection != null) {
                 this.dataProvider = () -> adaptBound(selection);
                 selectionListenerReg = selection.addListener(sessionSnap -> {
-                    if (closed) return;
-                    MenuPlaybackSnapshot adapted = adaptBound(selection);
-                    updateSnapshot(adapted);
+                    if (closed || boundSelection != selection || !selection.isCurrent(sessionSnap)) return;
+                    updateSnapshot(adaptBound(selection, sessionSnap));
                 });
             } else {
                 this.dataProvider = null;
                 storeBase(MenuPlaybackSnapshot.empty());
             }
         }
-        if (selection == null && needFormatForBadge) {
-            ensureFallbackFormatObserversLocked();
-        } else {
-            closeFallbackFormatObserversLocked();
-        }
+        if (selection == null && needFormatForBadge) ensureFallbackFormatObserversLocked();
+        else closeFallbackFormatObserversLocked();
     }
 
     private void closeSelectionBindingLocked() {
@@ -320,7 +316,11 @@ public final class MenuIntegration implements AutoCloseable {
     }
 
     private MenuPlaybackSnapshot adaptBound(StreamSelection selection) {
-        return adaptSessionSnapshot(selection.snapshot(), dolbyCapability == null ? null : dolbyCapability.currentSnapshot(),
+        return adaptBound(selection, selection.snapshot());
+    }
+
+    private MenuPlaybackSnapshot adaptBound(StreamSelection selection, PlaybackSession.Snapshot snap) {
+        return adaptSessionSnapshot(snap, dolbyCapability == null ? null : dolbyCapability.currentSnapshot(),
                 externalSpatialBadge, selection.currentRoute().order);
     }
 
@@ -329,10 +329,8 @@ public final class MenuIntegration implements AutoCloseable {
         dolbyListenerReg = dolbyCapability.observe(capSnap -> {
             if (closed) return;
             StreamSelection sel = boundSelection;
-            if (sel != null) {
-                MenuPlaybackSnapshot adapted = adaptBound(sel);
-                updateSnapshot(adapted);
-            }
+            if (sel != null) updateSnapshot(adaptSessionSnapshot(sel.snapshot(), capSnap,
+                    externalSpatialBadge, sel.currentRoute().order));
         });
     }
 

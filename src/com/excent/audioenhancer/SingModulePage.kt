@@ -929,7 +929,7 @@ private fun SingSettingsSection(
             SingSettingSwitchRow(
                 icon = { SingWaveIcon(tint = it) },
                 title = "切歌时优先人声分离",
-                description = "分离期间跳过新的智能混音和交叉淡化。已安排的过渡仍由播放器完成，届时会关闭分离。",
+                description = "开麦后尝试跳过新的混音。外部混音和已安排的过渡可能仍会开始，届时将关闭分离。",
                 checked = config.preferSing,
                 enabled = singEnabled,
                 onCheckedChange = onPreferSingChange,

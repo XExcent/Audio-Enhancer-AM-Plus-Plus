@@ -21,8 +21,8 @@ public final class SelectionOverrideStateMachine implements SelectionTypes {
             long claimedWindowSeq) {}
 
     private record Guard(boolean enabled, boolean forced, Mode target, long token, Pin prior) {}
-    private record Correction(long session, long epoch) {}
-    private record UsbCorrection(long session, long windowSeq, long policyEpoch) {}
+    private record Correction(long session, long epoch, long token) {}
+    private record UsbCorrection(long session, long windowSeq, long policyEpoch, long token) {}
 
     private static final Pin NATIVE = new Pin(ControlMode.NATIVE, null, 0);
     private static final long UNSET_WINDOW = Long.MIN_VALUE;
@@ -31,8 +31,8 @@ public final class SelectionOverrideStateMachine implements SelectionTypes {
     private Observed observed = new Observed(ControlMode.NATIVE, false, null);
     private Reload reload = new Reload(0, false, null, ReloadStage.NONE, Set.of(), UNSET_WINDOW);
     private Guard guard = new Guard(false, false, null, -1, null);
-    private Correction correction = new Correction(0, -1);
-    private UsbCorrection usbCorrection = new UsbCorrection(0, UNSET_WINDOW, -1);
+    private Correction correction;
+    private UsbCorrection usbCorrection;
     private long decisionGeneration;
 
     public ControlMode overrideState() { return pin.kind(); }
@@ -56,23 +56,31 @@ public final class SelectionOverrideStateMachine implements SelectionTypes {
 
     public void newDecision() { decisionGeneration++; }
     public boolean corrected(long session) {
-        return correction.session() == session && correction.epoch() == decisionGeneration;
+        return correction != null && correction.session() == session && correction.epoch() == decisionGeneration;
     }
 
     public boolean usbCorrected(long session, long windowSeq, long policyEpoch) {
-        return usbCorrection.session() == session
+        return usbCorrection != null && usbCorrection.session() == session
                 && usbCorrection.windowSeq() == windowSeq
                 && usbCorrection.policyEpoch() == policyEpoch;
     }
 
     public void correct(long session, OverrideSnapshot rollback) {
-        correction = new Correction(session, decisionGeneration);
-        begin(rollback);
+        correction = new Correction(session, decisionGeneration, begin(rollback));
     }
 
     public long beginUsbCorrection(long session, long windowSeq, long policyEpoch, OverrideSnapshot rollback) {
-        usbCorrection = new UsbCorrection(session, windowSeq, policyEpoch);
-        return begin(rollback);
+        usbCorrection = new UsbCorrection(session, windowSeq, policyEpoch, begin(rollback));
+        return token();
+    }
+
+    /** Only a pre-commit cancellation refunds the claim. Return whether to restore a stale period. */
+    public boolean refundQueuedCorrection() {
+        if (reload.stage() != ReloadStage.QUEUED) return false;
+        if (usbCorrection != null && usbCorrection.token() == token()) usbCorrection = null;
+        if (correction == null || correction.token() != token()) return false;
+        correction = null;
+        return true;
     }
 
     public OverrideSnapshot snapshot(Choice spatial) { return new OverrideSnapshot(pin, observed, spatial); }

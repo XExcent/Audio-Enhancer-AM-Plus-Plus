@@ -1,5 +1,31 @@
 # 更新日志
 
+## 1.7.3 · 2026-12-30
+
+### 跨模块策略协调与有序发布
+
+- **统一策略规划与锁外有序派发**：收拢 `PluginPolicyReducer.plan` 切歌单步决策路径（过渡阻塞 → Sing 切立体声 → 过期预加载 → USB 策略冲突），结合发布版本号校验观察新鲜度；新增 `core/OrderedPublisher` 在释放会话锁后按 FIFO 顺序派发快照，取消订阅立即跳过未开始回调，确保菜单与协调器只消费当前绑定快照。
+- **策略协调合并调度与失效重算**：新增纯 JVM 状态机 `selection/model/PolicyReconciliationStateMachine`，按播放器合并重复策略通知（64 次连续重复 USB 回调仅入队 1 次），并在决策因快照失效被拒绝或期间收到并发变更时保证补跑最新一轮策略计算，修复 USB 空间音频策略变化/系统回退/杜比绕行未收敛的问题，同时保留播放器暂时不可切换恢复 `READY` 后的自动纠正能力。
+
+### Sing 过渡准入与自动纠正修复
+
+- **宿主事实优先与过渡时序保护**：
+  - `SingExoHostSupport` 查询淡出控制器时优先使用当前控制器播放器，修复旧播放器存活弱引用干扰当前播放器交叉淡出判定的问题；
+  - `SingFadeGateStateMachine` 与 `SingFadeObserver` 引入按控制器的观测代次校验，保持宿主反射在锁外执行的同时防止 `reset()` 后旧淡出观测重新上锁；`recheck()` 按宿主实时淡出阶段定向核验，修复 `FADE_OUT → IDLE → seek` 取消路径持续锁麦的问题，并维持多控制器重叠过渡隔离。
+- **Sing 自动纠正与过渡边界一致性**：
+  - `StreamSelection.correctSing` 决策前刷新宿主可切换状态，修复宿主恢复可切换后仍因过期缓存拒绝切成立体声的问题；
+  - 过期策略版本拒绝不再消耗 `SingSessionStateMachine` 的唯一纠正机会（仅在实际进入音轨替换前允许重试与退还），并拦截 Sing 已进入 `TRANSITION` 后旧获批切轨继续提交；抽取 `sing/ActivationProbe` 统一开麦无声诊断。
+
+### 架构门禁与验证
+
+- 6 个遗留大类行数基线进一步向下收紧（`MenuIntegration`、`PlaybackSession`、`QualityPlugin`、`SingController`、`SingPipelineHooks`、`StreamSelection`），新增纯状态机 `PolicyReconciliationStateMachine` 纳入运行时模糊覆盖账本；补齐 8 项边界回归与随机序列不变式测试。
+
+### 安装与验证
+
+下载 `AudioEnhancer-1.7.3.zip`，在 AM++ 中覆盖导入并重启 Apple Music。首次连接或切换 DAC 试用时请先断开耳机或调低功放音量。
+
+1,383,708 项本地自动化检查通过（含 2,065 项源码/字节码/全模型模糊覆盖门禁、1,328,212 项随机状态机不变式、48,957 项 Sing 集成检查、520 项选轨与跨模块失效重算检查、508 项 USB 输出与链路检查、485 项 USB 连接回执检查、352 项路由权威检查、318 项菜单与徽标检查、33 项 Sing 视觉模拟宿主检查、54 项宿主兼容检查，以及 Apple Music 1635 实包合约与双架构 R8 发布包校验）。实体手机、Apple Music 1635 实机运行及物理 USB DAC 播放仍待真机验收。
+
 ## 1.7.2 · 2026-12-29
 
 ### USB 独占安全与「当前输出链路」信息面板

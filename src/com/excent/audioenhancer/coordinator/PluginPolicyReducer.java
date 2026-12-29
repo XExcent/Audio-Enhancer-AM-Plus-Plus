@@ -37,14 +37,14 @@ public final class PluginPolicyReducer {
             boolean encodedDolby,
             boolean hasFormat,
             Mode manualMode,
-            Collection<Mode> availableModes) {
+            Collection<Mode> availableModes, boolean needsStereoForSing) {
         public TrackPolicyFacts {
             availableModes = availableModes == null ? List.of() : List.copyOf(availableModes);
         }
 
         public static TrackPolicyFacts empty() {
             return new TrackPolicyFacts(
-                    false, false, false, false, false, false, false, false, false, null, List.of());
+                    false, false, false, false, false, false, false, false, false, null, List.of(), false);
         }
     }
 
@@ -57,12 +57,30 @@ public final class PluginPolicyReducer {
             boolean softwareDolbySupported,
             Settings.Route activeRoute) {}
 
-    /** Immutable combined policy output derived deterministically from current facts. */
+    /** Only the Sing facts relevant to other features cross the boundary. */
+    public enum SingState { OFF, ACTIVE, TRANSITION }
+    public enum Correction { NONE, SING, PRELOAD, USB }
+
     public record EffectivePolicy(
             String spatialPolicy,
             boolean usbNativeDolbyAllowed,
             boolean bypassUsbForNativeDolby,
             boolean usbReselectionNeeded) {}
+
+    public record PlaybackPlan(EffectivePolicy policy, Correction correction) {}
+
+    /** Exactly one owner can repair a given target. Local owners still check their receipts. */
+    public static PlaybackPlan plan(TrackPolicyFacts track, CapabilityPolicyFacts cap,
+                                    SingState sing, boolean stalePeriod) {
+        EffectivePolicy policy = derive(track, cap);
+        Correction action = Correction.NONE;
+        if (!track.switching() && sing != SingState.TRANSITION) {
+            if (sing == SingState.ACTIVE && track.needsStereoForSing()) action = Correction.SING;
+            else if (stalePeriod) action = Correction.PRELOAD;
+            else if (policy.usbReselectionNeeded()) action = Correction.USB;
+        }
+        return new PlaybackPlan(policy, action);
+    }
 
     /** Pure level-triggered derivation of combined SpatialEnhancer &amp; USB Dolby routing policy. */
     public static EffectivePolicy derive(TrackPolicyFacts track, CapabilityPolicyFacts cap) {
@@ -203,19 +221,5 @@ public final class PluginPolicyReducer {
         return singActive
                 || interactiveMenu
                 || (settings != null && settings.checked(Settings.Feature.KEEP_LYRICS_CONTROLS));
-    }
-
-    public static boolean didUsbSpatialInputsChange(
-            boolean exclusiveActive,
-            boolean prevUsbSpatialEnabled,
-            boolean prevReady,
-            String prevNativeDolby,
-            boolean nextUsbSpatialEnabled,
-            boolean nextReady,
-            String nextNativeDolby) {
-        return exclusiveActive
-                && (prevUsbSpatialEnabled != nextUsbSpatialEnabled
-                        || prevReady != nextReady
-                        || !Objects.equals(prevNativeDolby, nextNativeDolby));
     }
 }

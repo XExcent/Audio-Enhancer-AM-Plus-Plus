@@ -9,6 +9,7 @@ import com.excent.audioenhancer.selection.model.SpatialTakeoverStateMachine;
 
 import java.util.*;
 import java.util.function.Consumer;
+import com.excent.audioenhancer.core.OrderedPublisher;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -149,6 +150,8 @@ final class PlaybackSession implements SelectionTypes {
         final String switchUnavailableReason;
         final String lastSelectionRecord;
         final boolean singStereoOnly;
+        final boolean failedSpatial, stalePeriod;
+        final long command;
 
         Snapshot(long sessionId, long revision, Item item,
                  List<Mode> availableModes, Map<Mode, FormatInfo> candidateFormats,
@@ -158,7 +161,7 @@ final class PlaybackSession implements SelectionTypes {
                  boolean switchable, String switchUnavailableReason, String lastSelectionRecord) {
             this(sessionId, revision, item, availableModes, candidateFormats, controlMode, automaticApplied,
                     automaticMode, manualMode, nativeBypassed, switching, actualFormat, selectedFormat,
-                    switchable, switchUnavailableReason, lastSelectionRecord, false, Collections.emptyMap());
+                    switchable, switchUnavailableReason, lastSelectionRecord, false, Collections.emptyMap(), false, false, 0L);
         }
 
         Snapshot(long sessionId, long revision, Item item,
@@ -170,7 +173,7 @@ final class PlaybackSession implements SelectionTypes {
                  boolean singStereoOnly) {
             this(sessionId, revision, item, availableModes, candidateFormats, controlMode, automaticApplied,
                     automaticMode, manualMode, nativeBypassed, switching, actualFormat, selectedFormat,
-                    switchable, switchUnavailableReason, lastSelectionRecord, singStereoOnly, Collections.emptyMap());
+                    switchable, switchUnavailableReason, lastSelectionRecord, singStereoOnly, Collections.emptyMap(), false, false, 0L);
         }
 
         Snapshot(long sessionId, long revision, Item item,
@@ -179,7 +182,11 @@ final class PlaybackSession implements SelectionTypes {
                  Mode manualMode, boolean nativeBypassed, boolean switching,
                  FormatInfo actualFormat, FormatInfo selectedFormat,
                  boolean switchable, String switchUnavailableReason, String lastSelectionRecord,
-                 boolean singStereoOnly, Map<Mode, List<FormatInfo>> rateFormats) {
+                 boolean singStereoOnly, Map<Mode, List<FormatInfo>> rateFormats, boolean failedSpatial,
+                 boolean stalePeriod, long command) {
+            this.stalePeriod = stalePeriod;
+            this.command = command;
+            this.failedSpatial = failedSpatial;
             this.sessionId = sessionId;
             this.revision = revision;
             this.item = item;
@@ -348,10 +355,9 @@ final class PlaybackSession implements SelectionTypes {
             if (reason != null) return rejected(SwitchResult.Status.MODE_UNAVAILABLE, reason).result;
             commands.incrementAndGet();
             spatial.requestSpatial();
-            revision++;
-            next = buildSnapshotLocked();
+            next = commitLocked();
         }
-        dispatch(next);
+        events.drain();
         return new SwitchResult(SwitchResult.Status.APPLIED, expected, next, "正在切换至空间音频");
     }
 
@@ -364,10 +370,9 @@ final class PlaybackSession implements SelectionTypes {
                     currentItem.storeId.equals(se.activeTrackId), se.active, se.phase);
             if (receipt == Receipt.IGNORED) return null;
             if (receipt == Receipt.FAILED) error = se.error.isEmpty() ? "空间音频播放失败，已恢复原音轨" : se.error;
-            revision++;
-            next = buildSnapshotLocked();
+            next = commitLocked();
         }
-        dispatch(next);
+        events.drain();
         return error;
     }
 
@@ -381,10 +386,9 @@ final class PlaybackSession implements SelectionTypes {
         Snapshot notify;
         synchronized (lock) {
             if (!spatial.expireSpatial(expectedSession, sessionId, cmd, commands.get(), selection.sing())) return false;
-            revision++;
-            notify = buildSnapshotLocked();
+            notify = commitLocked();
         }
-        dispatch(notify);
+        events.drain();
         return true;
     }
 
@@ -392,7 +396,7 @@ final class PlaybackSession implements SelectionTypes {
         synchronized (lock) { return sessionId == expected && spatial.failedSpatial(); }
     }
 
-    private final List<Consumer<Snapshot>> listeners = new ArrayList<>();
+    private final OrderedPublisher<Snapshot> events = new OrderedPublisher<>();
     private final SelectionPeriodCache<PreparedPeriod, FormatInfo> periodCache =
             new SelectionPeriodCache<>(MAX_PREPARED_PERIODS, MAX_RECENT_FORMATS);
 
@@ -448,11 +452,10 @@ final class PlaybackSession implements SelectionTypes {
                 selection.observe(ControlMode.NATIVE, false, null);
             }
             if (changed) {
-                revision++;
-                notify = buildSnapshotLocked();
+                notify = commitLocked();
             }
         }
-        if (notify != null) dispatch(notify);
+        if (notify != null) events.drain();
     }
 
     boolean isSelectionPolicyCurrent(SelectionPlan plan) {
@@ -494,47 +497,52 @@ final class PlaybackSession implements SelectionTypes {
     }
 
     boolean hasStaleActivePolicy() {
-        synchronized (lock) {
-            return active && currentItem != null && currentItem.isStreamingAutoEligible()
-                    && periodCache.isStale(new PeriodKey(activeQueueId, activeWindowSeq)) && !selection.corrected(sessionId)
-                    && !selection.awaiting() && !selection.switching() && hostSwitchAvailable
-                    && (!selection.sing() || isPlayingDolbyLocked()) && !spatial.manual() && !spatial.pending();
-        }
+        synchronized (lock) { return stalePolicyLocked(); }
+    }
+
+    private boolean stalePolicyLocked() {
+        return active && currentItem != null && currentItem.isStreamingAutoEligible()
+                && periodCache.isStale(new PeriodKey(activeQueueId, activeWindowSeq)) && !selection.corrected(sessionId)
+                && !selection.awaiting() && !selection.switching() && hostSwitchAvailable
+                && (!selection.sing() || isPlayingDolbyLocked()) && !spatial.manual() && !spatial.pending();
     }
 
     /** Claim at most one correction per active session/config epoch; legitimate user reloads win. */
     ReloadRequest requestPolicyCorrection(long expectedSession, long queueId) {
+        return requestPolicyCorrection(expectedSession, queueId, snapshot().revision);
+    }
+
+    ReloadRequest requestPolicyCorrection(long expectedSession, long queueId, long expectedRevision) {
         Snapshot next;
         ReloadRequest req;
         synchronized (lock) {
-            PeriodKey key = new PeriodKey(activeQueueId, activeWindowSeq);
-            if (!active || sessionId != expectedSession || activeQueueId != queueId || !hostSwitchAvailable
-                    || currentItem == null || !currentItem.isStreamingAutoEligible() || (selection.sing() && !isPlayingDolbyLocked())
-                    || spatial.manual() || spatial.pending() || selection.awaiting() || selection.switching()
-                    || !periodCache.isStale(key) || selection.corrected(sessionId)) return null;
-            periodCache.removeStale(key);
+            if (revision != expectedRevision || sessionId != expectedSession || activeQueueId != queueId
+                    || !stalePolicyLocked()) return null;
+            periodCache.removeStale(new PeriodKey(activeQueueId, activeWindowSeq));
             OverrideSnapshot rollback = currentOverrideLocked();
             selection.correct(sessionId, rollback);
-            revision++;
-            next = buildSnapshotLocked();
+            next = commitLocked();
             req = new ReloadRequest(sessionId, selection.token(), activeQueueId, true,
                     new SwitchResult(SwitchResult.Status.APPLIED, sessionId, next, "正在重新应用音质策略"), rollback);
         }
-        dispatch(next);
+        events.drain();
         return req;
     }
 
     void invalidateSelectionPolicy() {
-        Snapshot notify;
         synchronized (lock) {
             invalidateSelectionPolicyLocked();
-            revision++;
-            notify = buildSnapshotLocked();
+            commitLocked();
         }
-        dispatch(notify);
+        events.drain();
+    }
+
+    private void refundCorrectionLocked() {
+        if (selection.refundQueuedCorrection()) periodCache.markStale(new PeriodKey(activeQueueId, activeWindowSeq));
     }
 
     private void invalidateSelectionPolicyLocked() {
+        refundCorrectionLocked();
         configurationEpoch++;
         selection.invalidate();
     }
@@ -546,11 +554,10 @@ final class PlaybackSession implements SelectionTypes {
             if (this.hostSwitchAvailable != available || !Objects.equals(this.hostSwitchUnavailableReason, normalized)) {
                 this.hostSwitchAvailable = available;
                 this.hostSwitchUnavailableReason = normalized;
-                revision++;
-                notify = buildSnapshotLocked();
+                notify = commitLocked();
             }
         }
-        if (notify != null) dispatch(notify);
+        if (notify != null) events.drain();
     }
 
     boolean markReloadSourceReplaced(ReloadRequest req) {
@@ -588,11 +595,10 @@ final class PlaybackSession implements SelectionTypes {
             String value = record == null || record.isEmpty() ? DEFAULT_RECORD : record;
             if (!value.equals(this.lastSelectionRecord)) {
                 this.lastSelectionRecord = value;
-                revision++;
-                notify = buildSnapshotLocked();
+                notify = commitLocked();
             }
         }
-        if (notify != null) dispatch(notify);
+        if (notify != null) events.drain();
     }
 
     String selectionRecord() {
@@ -605,6 +611,10 @@ final class PlaybackSession implements SelectionTypes {
 
     Snapshot snapshot() {
         synchronized (lock) { return buildSnapshotLocked(); }
+    }
+
+    boolean isCurrent(Snapshot snap) {
+        synchronized (lock) { return revision == snap.revision && sessionId == snap.sessionId; }
     }
 
     PolicyOverride activePolicyOverride() {
@@ -622,15 +632,14 @@ final class PlaybackSession implements SelectionTypes {
     }
 
     Runnable addListener(Consumer<Snapshot> listener) {
-        Objects.requireNonNull(listener, "listener");
-        synchronized (lock) {
-            listeners.add(listener);
-        }
-        return () -> {
-            synchronized (lock) {
-                listeners.remove(listener);
-            }
-        };
+        synchronized (lock) { return events.subscribe(listener, null); }
+    }
+
+    Runnable observeCurrent(Consumer<Snapshot> listener) {
+        Runnable remove;
+        synchronized (lock) { remove = events.subscribe(listener, buildSnapshotLocked()); }
+        events.drain();
+        return remove;
     }
 
     SelectionPlan planSelection(Item item, long queueId, long windowSeq) {
@@ -748,16 +757,14 @@ final class PlaybackSession implements SelectionTypes {
                 if (selectionRecordUpdate != null && !selectionRecordUpdate.isEmpty()) {
                     lastSelectionRecord = selectionRecordUpdate;
                 }
-                revision++;
-                notify = buildSnapshotLocked();
+                notify = commitLocked();
             } else if (selectionRecordUpdate != null && !selectionRecordUpdate.isEmpty()
                     && (activeQueueId == -1L || queueId == activeQueueId)) {
                 lastSelectionRecord = selectionRecordUpdate;
-                revision++;
-                notify = buildSnapshotLocked();
+                notify = commitLocked();
             }
         }
-        if (notify != null) dispatch(notify);
+        if (notify != null) events.drain();
         return matchesActive;
     }
 
@@ -790,12 +797,11 @@ final class PlaybackSession implements SelectionTypes {
                     lastSelectionRecord = "所选采样率未生效，实际播放：" + effective.summary();
                 }
                 if (changed || missedRate) {
-                    revision++;
-                    notify = buildSnapshotLocked();
+                    notify = commitLocked();
                 }
             }
         }
-        if (notify != null) dispatch(notify);
+        if (notify != null) events.drain();
         return missedRate ? notify : null;
     }
 
@@ -832,8 +838,7 @@ final class PlaybackSession implements SelectionTypes {
             if (queueId < 0) {
                 if (activeQueueId != -1L && !isTimelineRefresh) {
                     resetSessionLocked(true);
-                    revision++;
-                    notify = buildSnapshotLocked();
+                    notify = commitLocked();
                 }
             } else if (activeQueueId != queueId) {
                 long prevQueue = activeQueueId;
@@ -847,8 +852,7 @@ final class PlaybackSession implements SelectionTypes {
                 if (cachedFmt != null && prevQueue != queueId) {
                     actualFormat = cachedFmt;
                 }
-                revision++;
-                notify = buildSnapshotLocked();
+                notify = commitLocked();
             } else if (discontinuityReason == 0) {
                 // Same queueId with DISCONTINUITY_REASON_PERIOD_TRANSITION: repeat-one next play!
                 // Clear per-play override, bump sessionId, and promote the preloaded next iteration if available.
@@ -863,19 +867,17 @@ final class PlaybackSession implements SelectionTypes {
                 if (nextIteration != null) {
                     hydrateFromPreparedLocked(nextIteration);
                 }
-                revision++;
-                notify = buildSnapshotLocked();
+                notify = commitLocked();
             } else {
                 // Seek (reason 1/2), internal reselect (4), or same-item timeline refresh (-1):
                 // Preserve sessionId and per-play override!
                 if (item != null && !Objects.equals(currentItem, item)) {
                     currentItem = item;
-                    revision++;
-                    notify = buildSnapshotLocked();
+                    notify = commitLocked();
                 }
             }
         }
-        if (notify != null) dispatch(notify);
+        if (notify != null) events.drain();
     }
 
     /**
@@ -888,10 +890,9 @@ final class PlaybackSession implements SelectionTypes {
             // Bump sessionId and clear override & active binding so re-tapping the same song starts fresh.
             resetSessionLocked(true);
             periodCache.clearAll();
-            revision++;
-            notify = buildSnapshotLocked();
+            notify = commitLocked();
         }
-        if (notify != null) dispatch(notify);
+        if (notify != null) events.drain();
     }
 
     /**
@@ -907,11 +908,10 @@ final class PlaybackSession implements SelectionTypes {
                     hostSwitchAvailable = false;
                     hostSwitchUnavailableReason = "播放器已释放";
                 }
-                revision++;
-                notify = buildSnapshotLocked();
+                notify = commitLocked();
             }
         }
-        if (notify != null) dispatch(notify);
+        if (notify != null) events.drain();
     }
 
     /**
@@ -924,11 +924,10 @@ final class PlaybackSession implements SelectionTypes {
         synchronized (lock) {
             if ((playbackState == 1 || playbackState == 3) && selection.switching() && !selection.awaiting()) {
                 selection.settled();
-                revision++;
-                notify = buildSnapshotLocked();
+                notify = commitLocked();
             }
         }
-        if (notify != null) dispatch(notify);
+        if (notify != null) events.drain();
     }
 
     boolean canRequestUsbReselection(long expectedSessionId, boolean nativePath, long policyEpoch) {
@@ -947,25 +946,25 @@ final class PlaybackSession implements SelectionTypes {
     }
 
     ReloadRequest requestUsbReselection(long expectedSessionId, boolean nativePath, long policyEpoch) {
+        return requestUsbReselection(expectedSessionId, nativePath, policyEpoch, snapshot().revision);
+    }
+
+    ReloadRequest requestUsbReselection(long expectedSessionId, boolean nativePath, long policyEpoch, long expectedRevision) {
         Snapshot next;
         ReloadRequest req;
         synchronized (lock) {
-            if (!active || sessionId != expectedSessionId || !hostSwitchAvailable || activeQueueId < 0
-                    || currentItem == null || !currentItem.isStreamingAutoEligible()
-                    || (nativePath && selection.sing())
-                    || selection.awaiting() || selection.switching() || spatial.pending()
-                    || selection.usbCorrected(sessionId, activeWindowSeq, policyEpoch)) return null;
+            if (revision != expectedRevision || !hostSwitchAvailable
+                    || !canRequestUsbReselection(expectedSessionId, nativePath, policyEpoch)) return null;
             selection.newDecision();
             OverrideSnapshot rollback = currentOverrideLocked();
             if (!nativePath && selection.manualMode() == Mode.ATMOS) selection.dropPin();
             spatial.forgetExit();
             long token = selection.beginUsbCorrection(sessionId, activeWindowSeq, policyEpoch, rollback);
-            revision++;
-            next = buildSnapshotLocked();
+            next = commitLocked();
             req = new ReloadRequest(sessionId, token, activeQueueId, true,
                     new SwitchResult(SwitchResult.Status.APPLIED, sessionId, next, "正在更新 USB 音频路径"), rollback);
         }
-        dispatch(next);
+        events.drain();
         return req;
     }
 
@@ -1027,19 +1026,17 @@ final class PlaybackSession implements SelectionTypes {
             if (alreadyPlaying && !resetToDefault && !firstPin) {
                 periodCache.removeStale(new PeriodKey(activeQueueId, activeWindowSeq));
                 selection.select(mode, rateHz, null);
-                revision++;
-                notify = buildSnapshotLocked();
+                notify = commitLocked();
                 req = new ReloadRequest(sessionId, selection.token(), activeQueueId, false,
                         new SwitchResult(SwitchResult.Status.APPLIED, sessionId, notify, "本次播放使用" + mode.label), rollback);
             } else {
                 long token = selection.select(mode, rateHz, rollback);
-                revision++;
-                notify = buildSnapshotLocked();
+                notify = commitLocked();
                 req = new ReloadRequest(sessionId, token, activeQueueId, true,
                         new SwitchResult(SwitchResult.Status.APPLIED, sessionId, notify, "正在切换至" + mode.label), rollback);
             }
         }
-        if (notify != null) dispatch(notify);
+        if (notify != null) events.drain();
         return req;
     }
 
@@ -1078,14 +1075,13 @@ final class PlaybackSession implements SelectionTypes {
             spatial.exit(commands.incrementAndGet());
             if (keepClock) periodCache.removeStale(new PeriodKey(activeQueueId, activeWindowSeq));
             long token = selection.select(null, 0, keepClock ? null : rollback);
-            revision++;
-            Snapshot snap = buildSnapshotLocked();
+            Snapshot snap = commitLocked();
             notify = snap;
             req = new ReloadRequest(sessionId, token, activeQueueId, !keepClock,
                     new SwitchResult(SwitchResult.Status.APPLIED, sessionId, snap, "正在恢复本次播放的默认音质"),
                     rollback);
         }
-        if (notify != null) dispatch(notify);
+        if (notify != null) events.drain();
         return req;
     }
 
@@ -1095,18 +1091,24 @@ final class PlaybackSession implements SelectionTypes {
      * Dolby/auto/native strategy when Sing stops — without ever mutating persisted user settings.
      */
     ReloadRequest requestSingStereoMode(boolean enable, Settings.Route preferredAutoRoute) {
-        return requestSingStereoMode(enable, preferredAutoRoute, true);
+        return requestSingStereoMode(enable, preferredAutoRoute, true, null);
     }
 
     void releaseSingForTransition() {
-        requestSingStereoMode(false, null, false);
+        requestSingStereoMode(false, null, false, null);
+    }
+
+    ReloadRequest correctSing(Snapshot observed, Settings.Route route) {
+        return requestSingStereoMode(true, route, true, Objects.requireNonNull(observed));
     }
 
     private ReloadRequest requestSingStereoMode(boolean enable, Settings.Route preferredAutoRoute,
-                                                boolean allowReload) {
+                                                boolean allowReload, Snapshot observed) {
         Snapshot notify = null;
         ReloadRequest req;
         synchronized (lock) {
+            if (observed != null && (sessionId != observed.sessionId || revision != observed.revision
+                    || selection.awaiting() || selection.switching() || spatial.pending() || !isPlayingDolbyLocked())) return null;
             if (!active) {
                 return rejected(SwitchResult.Status.NOT_ACTIVE, "暂时无法切换至立体声");
             }
@@ -1119,16 +1121,14 @@ final class PlaybackSession implements SelectionTypes {
                 if (currentItem == null || !currentItem.isSong() || activeQueueId < 0) {
                     changeSingLocked(true);
                     selection.clearTarget();
-                    revision++;
-                    Snapshot snap = buildSnapshotLocked();
+                    Snapshot snap = commitLocked();
                     notify = snap;
                     req = new ReloadRequest(sessionId, selection.token(), activeQueueId, false,
                             new SwitchResult(SwitchResult.Status.NO_OP, sessionId, snap, "人声分离已就绪，播放时将使用立体声"), null);
                 } else if (!isPlayingDolbyLocked()) {
                     changeSingLocked(true);
                     selection.clearTarget();
-                    revision++;
-                    Snapshot snap = buildSnapshotLocked();
+                    Snapshot snap = commitLocked();
                     notify = snap;
                     req = new ReloadRequest(sessionId, selection.token(), activeQueueId, false,
                             new SwitchResult(SwitchResult.Status.NO_OP, sessionId, snap, "当前已是立体声音轨"), null);
@@ -1139,8 +1139,7 @@ final class PlaybackSession implements SelectionTypes {
                         changeSingLocked(false);
                         selection.clearTarget();
                         if (changed) {
-                            revision++;
-                            notify = buildSnapshotLocked();
+                            notify = commitLocked();
                         }
                         req = bestStereo == null
                                 ? rejected(SwitchResult.Status.MODE_UNAVAILABLE,
@@ -1152,8 +1151,7 @@ final class PlaybackSession implements SelectionTypes {
                         OverrideSnapshot rollback = captureOverrideLocked();
                         changeSingLocked(true);
                         long token = selection.forceStereo(bestStereo, rollback);
-                        revision++;
-                        Snapshot snap = buildSnapshotLocked();
+                        Snapshot snap = commitLocked();
                         notify = snap;
                         req = new ReloadRequest(sessionId, token, activeQueueId, true,
                                 new SwitchResult(SwitchResult.Status.APPLIED, sessionId, snap,
@@ -1179,16 +1177,14 @@ final class PlaybackSession implements SelectionTypes {
                     // Rolling back a host reload must never turn the microphone back on.
                     OverrideSnapshot rollback = currentOverrideLocked();
                     long token = selection.begin(rollback);
-                    revision++;
-                    Snapshot snap = buildSnapshotLocked();
+                    Snapshot snap = commitLocked();
                     notify = snap;
                     req = new ReloadRequest(sessionId, token, activeQueueId, true,
                             new SwitchResult(SwitchResult.Status.APPLIED, sessionId, snap,
                                     "人声分离已关闭，正在恢复杜比全景声"),
                             rollback);
                 } else {
-                    revision++;
-                    Snapshot snap = buildSnapshotLocked();
+                    Snapshot snap = commitLocked();
                     notify = snap;
                     req = new ReloadRequest(sessionId, selection.token(), activeQueueId, false,
                             new SwitchResult(SwitchResult.Status.NO_OP, sessionId, snap,
@@ -1197,7 +1193,7 @@ final class PlaybackSession implements SelectionTypes {
                 }
             }
         }
-        if (notify != null) dispatch(notify);
+        if (notify != null) events.drain();
         return req;
     }
 
@@ -1218,21 +1214,13 @@ final class PlaybackSession implements SelectionTypes {
         return null;
     }
 
-    /**
-     * Checks whether a posted host reload is still the latest valid reload for this session.
-     */
     boolean isReloadCurrent(long expectedSessionId, long expectedReloadToken, long expectedQueueId) {
         synchronized (lock) {
-            return active
-                    && this.sessionId == expectedSessionId
-                    && selection.current(expectedReloadToken)
-                    && this.activeQueueId == expectedQueueId;
+            return active && sessionId == expectedSessionId && selection.current(expectedReloadToken)
+                    && activeQueueId == expectedQueueId;
         }
     }
 
-    /**
-     * Rolls back an accepted reload request if dispatching or executing on the host player failed.
-     */
     boolean expireHostReload(ReloadRequest req) {
         Snapshot notify;
         synchronized (lock) {
@@ -1240,10 +1228,9 @@ final class PlaybackSession implements SelectionTypes {
             boolean wasSing = selection.expire(req.reloadToken, automaticEnabled, interactiveEnabled);
             if (wasSing) { changeSingLocked(false); selection.clearTarget(); }
             lastSelectionRecord = wasSing ? "杜比全景声切换立体声超时，已保留原音轨" : "宿主未确认音轨切换，保留实际播放状态";
-            revision++;
-            notify = buildSnapshotLocked();
+            notify = commitLocked();
         }
-        dispatch(notify);
+        events.drain();
         return true;
     }
 
@@ -1252,13 +1239,16 @@ final class PlaybackSession implements SelectionTypes {
     }
 
     SwitchResult failReload(ReloadRequest req, String reason, boolean canRestoreSpatial) {
+        return failReload(req, reason, canRestoreSpatial, false);
+    }
+
+    SwitchResult failReload(ReloadRequest req, String reason, boolean canRestoreSpatial, boolean deferred) {
         Snapshot notify = null;
         SwitchResult failed;
         synchronized (lock) {
-            if (req != null && req.rollbackState != null
-                    && this.sessionId == req.sessionId
-                    && selection.current(req.reloadToken)
-                    && req.queueId == activeQueueId && req.needsHostReload) {
+            if (req != null && req.rollbackState != null && req.needsHostReload
+                    && isReloadCurrent(req.sessionId, req.reloadToken, req.queueId)) {
+                if (deferred) refundCorrectionLocked();
                 OverrideSnapshot prev = req.rollbackState;
                 selection.rollback(prev);
                 selection.reconcilePolicy(automaticEnabled, interactiveEnabled);
@@ -1271,14 +1261,13 @@ final class PlaybackSession implements SelectionTypes {
                 if (interactiveEnabled && spatial.restore(commands.get(), prev.spatial(), canRestoreSpatial, selection.sing())) {
                     commands.incrementAndGet();
                 }
-                revision++;
-                notify = buildSnapshotLocked();
+                notify = commitLocked();
             }
             Snapshot snap = notify != null ? notify : buildSnapshotLocked();
             failed = new SwitchResult(SwitchResult.Status.HOST_UNAVAILABLE, snap.sessionId, snap,
                     reason == null || reason.isEmpty() ? "无法切换音质，请重试" : reason);
         }
-        if (notify != null) dispatch(notify);
+        if (notify != null) events.drain();
         return failed;
     }
 
@@ -1369,22 +1358,14 @@ final class PlaybackSession implements SelectionTypes {
                 reason,
                 lastSelectionRecord,
                 selection.sing(),
-                rateFormats
+                rateFormats, spatial.failedSpatial(), stalePolicyLocked(), commands.get()
         );
     }
 
-    private void dispatch(Snapshot snapshot) {
-        List<Consumer<Snapshot>> copy;
-        synchronized (lock) {
-            if (listeners.isEmpty()) return;
-            copy = new ArrayList<>(listeners);
-        }
-        for (Consumer<Snapshot> listener : copy) {
-            try {
-                listener.accept(snapshot);
-            } catch (Throwable ignored) {
-                // Listeners must not break playback callbacks.
-            }
-        }
+    private Snapshot commitLocked() {
+        revision++;
+        Snapshot snapshot = buildSnapshotLocked();
+        events.enqueue(snapshot);
+        return snapshot;
     }
 }

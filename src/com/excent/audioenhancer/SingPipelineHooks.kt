@@ -99,7 +99,8 @@ internal class SingPipelineHooks(
         var alphaBeforeFade = 1f
     }
 
-    private var fade: SingFadeObserver? = null
+    var fade: SingFadeObserver? = null
+        private set
     private val hooks = HookGroup(runtime)
     private val mainHandler: Handler? by lazy {
         try {
@@ -264,6 +265,7 @@ internal class SingPipelineHooks(
             controllerRef = null
             sinkSingState.clear()
             sinkProxies.clear()
+            fade?.cancel()
             fadeOwners.clear()
             badgeStateSub?.let { try { it.close() } catch (_: Throwable) {} }
             badgeStateSub = null
@@ -724,7 +726,9 @@ internal class SingPipelineHooks(
         try {
             val type = cl.loadClass(Host.FADE_CONTROL)
             val holder = cl.loadClass("com.google.android.exoplayer2.MediaPeriodHolder")
-            val observer = SingFadeObserver(type) { active ->
+            val observer = SingFadeObserver(type, {
+                fadeOwners.currentFadeControl(activeAudioSink(), controllerRef?.get())
+            }) { active ->
                 if (installed) {
                     onTransition(active)
                     mainHandler?.post {
@@ -737,8 +741,8 @@ internal class SingPipelineHooks(
             observer.install(runtime.hooks, hooks, holder)
             fade = observer
             try {
-                observer.installPriority(runtime.hooks, hooks, holder) { control ->
-                    installed && processor.isEnabled && sliderConfig().preferSing &&
+                observer.installPriority(runtime.hooks, hooks, holder, { processor.isEnabled || processor.isExitFading }) { control ->
+                    installed && sliderConfig().preferSing &&
                         fadeOwners.isOwnedByActiveSing(control, activeAudioSink(), controllerRef?.get())
                 }
             } catch (e: Exception) {
@@ -753,9 +757,7 @@ internal class SingPipelineHooks(
                 hooks.add(runtime.hooks.observe(m, object : PluginObserver {
                     override fun after(call: PluginObservation) {
                         call.receiver?.let(fadeOwners::observePlayer)
-                        if (fade?.active() != true) return
-                        val control = call.receiver?.let(Host::readFadeControl)
-                        if (control == null) fade?.cancel() else fade?.cancelControl(control)
+                        call.receiver?.let(Host::readFadeControl)?.let { fade?.cancelControl(it) }
                     }
                 }))
             }
@@ -837,10 +839,6 @@ internal class SingPipelineHooks(
                     if (syncingHostState) return
                     val mode = (call.arguments.firstOrNull() as? Number)?.toInt() ?: return
                     val wantEnable = mode == 1
-                    if (wantEnable && fade?.active() == true) {
-                        call.returnResult(null)
-                        return
-                    }
                     if (wantEnable) {
                         suppressHostInitLevelUntilMs = System.currentTimeMillis() + 800L
                     }
@@ -855,35 +853,21 @@ internal class SingPipelineHooks(
             }))
         }
 
-        Host.findMethod(ctrlCls, "seekToPosition", Long::class.javaPrimitiveType!!)?.let { m ->
-            hooks.add(runtime.hooks.observe(m, object : PluginObserver {
-                override fun after(call: PluginObservation) {
-                    if (internalSeek.get() == true) return
-                    cancelCorrection()
-                    fade?.cancel()
-                    SingBadgeState.onPlaybackSeekOrSkip()
-                }
-            }))
-        }
-        for (name in listOf("skipToNextItem", "skipToPreviousItem")) {
-            Host.findMethod(ctrlCls, name)?.let { m ->
-                hooks.add(runtime.hooks.observe(m, object : PluginObserver {
-                    override fun after(call: PluginObservation) {
-                        cancelCorrection()
-                        fade?.cancel()
-                        SingBadgeState.onPlaybackSeekOrSkip()
-                    }
-                }))
+        val discontinuity = object : PluginObserver {
+            override fun after(call: PluginObservation) {
+                if (internalSeek.get() == true) return
+                cancelCorrection()
+                fade?.recheck()
+                SingBadgeState.onPlaybackSeekOrSkip()
             }
         }
-        Host.findMethod(ctrlCls, "skipToQueueItemWithId", Long::class.javaPrimitiveType!!)?.let { m ->
-            hooks.add(runtime.hooks.observe(m, object : PluginObserver {
-                override fun after(call: PluginObservation) {
-                    cancelCorrection()
-                    fade?.cancel()
-                    SingBadgeState.onPlaybackSeekOrSkip()
-                }
-            }))
+        for (name in listOf("seekToPosition", "skipToQueueItemWithId")) {
+            Host.findMethod(ctrlCls, name, Long::class.javaPrimitiveType!!)?.let {
+                hooks.add(runtime.hooks.observe(it, discontinuity))
+            }
+        }
+        for (name in listOf("skipToNextItem", "skipToPreviousItem")) {
+            Host.findMethod(ctrlCls, name)?.let { hooks.add(runtime.hooks.observe(it, discontinuity)) }
         }
     }
 

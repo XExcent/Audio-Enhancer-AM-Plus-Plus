@@ -1,12 +1,15 @@
 package com.excent.audioenhancer;
 
 import com.excent.audioenhancer.coordinator.PluginPolicyReducer;
+import com.excent.audioenhancer.coordinator.PluginPolicyReducer.Correction;
+import com.excent.audioenhancer.coordinator.PluginPolicyReducer.SingState;
+import com.excent.audioenhancer.coordinator.PluginPolicyReducer.PlaybackPlan;
 import com.excent.audioenhancer.coordinator.PluginPolicyReducer.CapabilityPolicyFacts;
 import com.excent.audioenhancer.coordinator.PluginPolicyReducer.TrackPolicyFacts;
 import com.excent.audioenhancer.selection.model.HostReloadWatchdogStateMachine;
+import com.excent.audioenhancer.selection.model.PolicyReconciliationStateMachine;
 import dev.amenhancer.plugin.api.*;
 import com.excent.audioenhancer.host.SelectionHostTargets;
-import com.excent.audioenhancer.host.SelectionReloadTargets;
 import com.excent.audioenhancer.host.SelectionReloadTargets.CapturedSourceCtor;
 import com.excent.audioenhancer.host.SelectionTrackClassifier;
 import com.excent.audioenhancer.host.SelectionTrackClassifier.TrackCandidate;
@@ -35,6 +38,7 @@ final class StreamSelection implements AutoCloseable {
     private final DolbyCapabilityManager dolbyCapability;
     private final boolean ownsDolbyCapability;
     private final PlaybackSession session;
+    private final Supplier<SingState> singState;
 
     private final Object lifecycleLock = new Object();
     private final HookGroup sharedRegistrations;
@@ -69,6 +73,12 @@ final class StreamSelection implements AutoCloseable {
 
     StreamSelection(PluginContext runtime, Supplier<Settings> settings, DolbyCapabilityManager dolbyCapability,
                     AtomicLong commands) {
+        this(runtime, settings, dolbyCapability, commands, () -> SingState.OFF);
+    }
+
+    StreamSelection(PluginContext runtime, Supplier<Settings> settings, DolbyCapabilityManager dolbyCapability,
+                    AtomicLong commands, Supplier<SingState> singState) {
+        this.singState = singState;
         session = new PlaybackSession(commands);
         session.addListener(ignored -> { syncSpatialTimeout(); cancelResolvedHostReloadWatchdog(); });
         this.runtime = Objects.requireNonNull(runtime, "runtime");
@@ -155,6 +165,8 @@ final class StreamSelection implements AutoCloseable {
         return session.snapshot();
     }
 
+    boolean isCurrent(PlaybackSession.Snapshot snap) { return session.isCurrent(snap); }
+
     Settings.Route currentRoute() {
         WeakReference<Object> ref = lastPlayerContextRef.get();
         Object context = ref == null ? null : ref.get();
@@ -173,8 +185,8 @@ final class StreamSelection implements AutoCloseable {
         boolean hasItem = snap.item != null, autoOk = hasItem && snap.item.isStreamingAutoEligible();
         boolean hasFmt = snap.actualFormat != null || snap.selectedFormat != null;
         return new TrackPolicyFacts(true, hasItem, autoOk, snap.singStereoOnly, snap.nativeBypassed,
-                snap.switching, session.failedSpatial(snap.sessionId), encodedDolby(snap),
-                hasFmt, snap.manualMode, snap.availableModes);
+                snap.switching, snap.failedSpatial, encodedDolby(snap),
+                hasFmt, snap.manualMode, snap.availableModes, snap.isPlayingDolby());
     }
 
     CapabilityPolicyFacts toCapabilityFacts() {
@@ -182,6 +194,10 @@ final class StreamSelection implements AutoCloseable {
         return new CapabilityPolicyFacts(automaticEnabled, dSnap.usbActive(),
                 dSnap.systemFallback(), dSnap.deferSpatialForUsb(),
                 dSnap.isSoftwareDolbySupported(), currentRoute());
+    }
+
+    PlaybackPlan plan(PlaybackSession.Snapshot snap, CapabilityPolicyFacts cap) {
+        return PluginPolicyReducer.plan(toTrackFacts(snap), cap, singState.get(), snap.stalePeriod);
     }
 
     boolean canCorrectSingPosition(PlaybackSession.Snapshot before) {
@@ -201,25 +217,16 @@ final class StreamSelection implements AutoCloseable {
         return format != null && (format.mode == Mode.ATMOS || AudioFormatUtil.isDolby(format.mimeType, format.codecs));
     }
 
-    void onUsbPathChanged() {
-        if (!started || !installed) return;
-        PlaybackSession.Snapshot now = snapshot();
-        CapabilityPolicyFacts cap = toCapabilityFacts();
-        long policyEpoch = dolbyCapability.policyEpoch();
-        if (now.switching || !PluginPolicyReducer.derive(toTrackFacts(now), cap).usbReselectionNeeded()
-                || !session.canRequestUsbReselection(now.sessionId, cap.usbSystemFallbackAllowed(), policyEpoch)) return;
-        refreshHostSwitchAvailability(activePlayer());
-        PlaybackSession.ReloadRequest reload =
-                session.requestUsbReselection(now.sessionId, cap.usbSystemFallbackAllowed(), policyEpoch);
-        if (reload != null) executeHostReload(reload);
+    void reconcilePolicy() {
+        reconcileActivePolicy(targets, activePlayer());
     }
 
     boolean bypassUsbForNativeDolby(PlaybackSession.Snapshot snap) {
-        return PluginPolicyReducer.derive(toTrackFacts(snap), toCapabilityFacts()).bypassUsbForNativeDolby();
+        return plan(snap, toCapabilityFacts()).policy().bypassUsbForNativeDolby();
     }
 
     String spatialPolicy(PlaybackSession.Snapshot snap) {
-        return PluginPolicyReducer.deriveSpatialPolicy(toTrackFacts(snap), toCapabilityFacts());
+        return plan(snap, toCapabilityFacts()).policy().spatialPolicy();
     }
 
     private static final long SPATIAL_TIMEOUT_MS = 15_000L;
@@ -251,6 +258,7 @@ final class StreamSelection implements AutoCloseable {
         long requestedSession = snapshot().sessionId;
         String error = session.acknowledgeSpatial(dolbyCapability.deferSpatialForUsb()
                 ? SpatialBadgeBridge.ExternalSpatialState.INACTIVE : se);
+        reconcilePolicy();
         if (error != null) {
             new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
                 if (session.failedSpatial(requestedSession))
@@ -259,10 +267,17 @@ final class StreamSelection implements AutoCloseable {
         }
     }
 
-    void invalidateSelectionPolicy() { session.invalidateSelectionPolicy(); }
+    void invalidateSelectionPolicy() {
+        session.invalidateSelectionPolicy();
+        reconcilePolicy();
+    }
 
     String selectionRecord() {
         return session.selectionRecord();
+    }
+
+    PluginRegistration observeCurrent(Consumer<PlaybackSession.Snapshot> listener) {
+        return session.observeCurrent(listener)::run;
     }
 
     PluginRegistration addListener(Consumer<PlaybackSession.Snapshot> listener) {
@@ -295,10 +310,7 @@ final class StreamSelection implements AutoCloseable {
         PlaybackSession.Item item = session.snapshot().item;
         PlaybackSession.ReloadRequest req = session.requestManualMode(expectedSessionId, mode, rateHz,
                 se.version == 2 && item != null && se.activeFor(item.storeId));
-        if (!req.needsHostReload) {
-            return req.result;
-        }
-        return executeHostReload(req);
+        return executeHostReload(req, 0L);
     }
 
     private Object activeSelectorAudioCapabilities() {
@@ -325,14 +337,32 @@ final class StreamSelection implements AutoCloseable {
     PlaybackSession.SwitchResult restoreNative(long expectedSessionId) {
         refreshHostSwitchAvailability(activePlayer());
         PlaybackSession.ReloadRequest req = session.requestRestoreNative(expectedSessionId, dolbyCapability.externalSpatial().ready);
-        if (!req.needsHostReload) {
-            return req.result;
-        }
-        return executeHostReload(req);
+        return executeHostReload(req, 0L);
     }
 
     void releaseSingForTransition() {
         session.releaseSingForTransition();
+    }
+
+    PlaybackSession.SwitchResult correctSing(PlaybackSession.Snapshot observed) {
+        if (!isCurrent(observed)) return null;
+        // Refresh can itself publish a revision. Retry only within the original playback session.
+        for (int attempt = 0; attempt < 3; attempt++) {
+            refreshHostSwitchAvailability(activePlayer());
+            var snap = snapshot();
+            if (snap.sessionId != observed.sessionId) return null;
+            long epoch = dolbyCapability.policyEpoch();
+            var cap = toCapabilityFacts();
+            if (epoch != dolbyCapability.policyEpoch()) continue;
+            if (plan(snap, cap).correction() != Correction.SING) return null;
+            var req = session.correctSing(snap, cap.automaticQualityEnabled() ? cap.activeRoute() : null);
+            if (req != null) {
+                var result = req.needsHostReload ? dispatchHostReload(req, 0L) : req.result;
+                if (result != null) return result;
+            }
+            if (isCurrent(snap)) break;
+        }
+        return null;
     }
 
     PlaybackSession.SwitchResult setSingStereoOnly(boolean enable) {
@@ -349,23 +379,8 @@ final class StreamSelection implements AutoCloseable {
      */
     PlaybackSession.SwitchResult setSingStereoOnly(boolean enable, long waitReloadMs) {
         refreshHostSwitchAvailability(activePlayer());
-        Settings.Route preferredRoute = null;
-        if (automaticEnabled) {
-            try {
-                WeakReference<Object> pcRef = lastPlayerContextRef.get();
-                Object pc = pcRef == null ? null : pcRef.get();
-                if (pc != null && targets != null) {
-                    preferredRoute = streamingRoute(pc);
-                } else {
-                    Settings s = safeSettings();
-                    preferredRoute = s.effective(Settings.Scene.WIFI);
-                }
-            } catch (Throwable ignored) {}
-        }
+        Settings.Route preferredRoute = automaticEnabled ? currentRoute() : null;
         PlaybackSession.ReloadRequest req = session.requestSingStereoMode(enable, preferredRoute);
-        if (!req.needsHostReload) {
-            return req.result;
-        }
         return executeHostReload(req, waitReloadMs);
     }
 
@@ -418,7 +433,7 @@ final class StreamSelection implements AutoCloseable {
         stopHandlerInstalled = false;
         closeGroupQuietly(sharedRegistrations);
         synchronized (playerAuthority) {
-            activePlayerRef.set(null);
+            replacePlayer(null);
             pendingActivation = null;
             latestPrepare = null;
             retiredPlayers.clear();
@@ -462,6 +477,11 @@ final class StreamSelection implements AutoCloseable {
     private Object activePlayer() {
         WeakReference<Object> ref = activePlayerRef.get();
         return ref == null ? null : ref.get();
+    }
+
+    private void replacePlayer(Object player) {
+        repairs.clear();
+        activePlayerRef.set(player == null ? null : new WeakReference<>(player));
     }
 
     // Only explicit queue activation may replace an established player. Decoder,
@@ -550,7 +570,7 @@ final class StreamSelection implements AutoCloseable {
                     // callback arrival order nor playWhenReady identifies the primary.
                     if (!authoritativeActivation) {
                         retiredPlayers.add(new WeakReference<>(current));
-                        activePlayerRef.set(null);
+                        replacePlayer(null);
                         ambiguousBootstrap = true;
                         session.onExternalQueueReset();
                     }
@@ -559,7 +579,7 @@ final class StreamSelection implements AutoCloseable {
             }
             if (current != null) retiredPlayers.add(new WeakReference<>(current));
             retiredPlayers.removeIf(ref -> ref.get() == player);
-            activePlayerRef.set(new WeakReference<>(player));
+            replacePlayer(player);
             authoritativeActivation = verifiedActivation;
             ambiguousBootstrap = false;
             if (verifiedActivation) pendingActivation = null;
@@ -584,21 +604,8 @@ final class StreamSelection implements AutoCloseable {
             return;
         }
         try {
-            int state = t.exoPlaybackState.getInt(player);
-            int windowCount = t.exoPlaybackWindowCount.getInt(player);
-            boolean dynamic = t.exoCurrentWindowDynamic.getBoolean(player);
-            Object mediaSource = t.exoMediaSource.get(player);
-            Object innerPlayer = t.exoInnerPlayer.get(player);
-            Object eventHandler = t.exoEventHandler.get(player);
-            if (innerPlayer == null || eventHandler == null) {
-                session.setHostSwitchAvailability(false, "播放器内部调度句柄不可用");
-            } else if (dynamic) {
-                session.setHostSwitchAvailability(false, "直播流不支持切换音质");
-            } else if (state == 1 || state == 4 || mediaSource == null || windowCount <= 0) {
-                session.setHostSwitchAvailability(false, "当前播放状态下无法切换音质");
-            } else {
-                session.setHostSwitchAvailability(true, null);
-            }
+            String reason = t.reload.unavailableReason(t, player);
+            session.setHostSwitchAvailability(reason == null, reason);
         } catch (Throwable error) {
             session.setHostSwitchAvailability(false, "读取播放器状态失败：" + error.getClass().getSimpleName());
         }
@@ -665,27 +672,26 @@ final class StreamSelection implements AutoCloseable {
         if (session.expireHostReload(req)) runtime.log("音质重载未收到宿主确认，已解除等待", null);
     }
 
-    private PlaybackSession.SwitchResult executeHostReload(PlaybackSession.ReloadRequest req) {
-        return executeHostReload(req, 0L);
+    private PlaybackSession.SwitchResult executeHostReload(PlaybackSession.ReloadRequest req, long waitReloadMs) {
+        var result = req.needsHostReload ? dispatchHostReload(req, waitReloadMs) : null;
+        return result != null ? result : req.result;
     }
 
-    private PlaybackSession.SwitchResult executeHostReload(PlaybackSession.ReloadRequest req, long waitReloadMs) {
+    // An automatic Sing correction needs a dispatch receipt even if a listener superseded the claim.
+    private PlaybackSession.SwitchResult dispatchHostReload(PlaybackSession.ReloadRequest req, long waitReloadMs) {
         SelectionHostTargets t = this.targets;
         Object exoPlayer = activePlayer();
         if (t == null || t.reload == null) return failReload(req, t == null ? "选轨目标未初始化" : t.reloadUnavailableReason);
         if (exoPlayer == null) return failReload(req, "播放器尚未就绪");
-        if (!session.isReloadCurrent(req.sessionId, req.reloadToken, req.queueId)) return req.result;
+        if (!session.isReloadCurrent(req.sessionId, req.reloadToken, req.queueId)) return null;
         try {
-            Object eventHandler = t.exoEventHandler.get(exoPlayer);
-            if (eventHandler == null) return failReload(req, "播放器事件处理器不可用");
             CountDownLatch done = waitReloadMs > 0L ? new CountDownLatch(1) : null;
             Runnable reloadAction = () -> {
                 try { performHostReloadOnPlayerThread(t, exoPlayer, req); }
                 finally { if (done != null) done.countDown(); }
             };
-            if (!armHostReloadWatchdog(req)) return req.result;
-            boolean posted = (boolean) t.reload.handlerPost.invoke(eventHandler, reloadAction);
-            if (!posted) return failReload(req, "播放已结束，请重新播放后再试");
+            if (!armHostReloadWatchdog(req)) return null;
+            if (!t.reload.post(t, exoPlayer, reloadAction)) return failReload(req, "播放已结束，请重新播放后再试");
             if (done != null) {
                 try { done.await(waitReloadMs, TimeUnit.MILLISECONDS); }
                 catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
@@ -729,27 +735,15 @@ final class StreamSelection implements AutoCloseable {
                 failReload(req, "播放源已更改，请重新选择音质");
                 return;
             }
+            if (singState.get() == SingState.TRANSITION) {
+                session.failReload(req, "歌曲过渡中，已取消音质切换", false, true);
+                return;
+            }
             preReplacementTimelineRef.set(lastActiveTimelineRef.get());
             if (!session.markReloadSourceReplaced(req)) return;
             hostMutationStarted = true;
             t.exoMediaSource.set(exoPlayer, replacement);
-            // Verified 1626 ExoPlayerImpl.prepare(source, resetPosition, resetState=false):
-            // cleanly tears down renderers & MediaPeriods (avoiding ProtectedSampleStream NPE) while
-            // preserving timeline, playbackQueueId, and playWhenReady.
-            // Guard against 1626 PlaybackAssetMediaPeriod.selectTracks ms-vs-us startPosition bug:
-            // when posMs * 1000 < durationMs (early in the track), resetPosition=true restarts at 0
-            // instead of feeding posMs * 1000 into PlaybackAssetMediaPeriod.startPosition.
-            boolean earlyMsUsBugWindow = posMs > 0L && durationMs > 0L && posMs * 1000L < durationMs;
-            if (t.reload.prepareMode == SelectionReloadTargets.PrepareMode.SET_SOURCE_RESET_BOOL) {
-                t.reload.exoSetMediaSource.invoke(innerPlayer, replacement, Boolean.valueOf(earlyMsUsBugWindow));
-                t.reload.exoPrepare.invoke(innerPlayer);
-            } else if (t.reload.prepareMode == SelectionReloadTargets.PrepareMode.SET_SOURCE_START_MS) {
-                long startMs = earlyMsUsBugWindow ? 0L : Math.max(0L, posMs);
-                t.reload.exoSetMediaSource.invoke(innerPlayer, replacement, Long.valueOf(startMs));
-                t.reload.exoPrepare.invoke(innerPlayer);
-            } else {
-                t.reload.exoPrepare.invoke(innerPlayer, replacement, Boolean.valueOf(earlyMsUsBugWindow), Boolean.FALSE);
-            }
+            t.reload.prepareReplacement(innerPlayer, replacement, posMs, durationMs);
         } catch (Throwable error) {
             Throwable root = error instanceof InvocationTargetException && error.getCause() != null
                     ? error.getCause() : error;
@@ -758,7 +752,7 @@ final class StreamSelection implements AutoCloseable {
         } finally {
             if (hostMutationStarted && !session.isReloadIdentityCurrent(req) && activePlayer() == exoPlayer) {
                 session.noteStaleReloadMutation(req);
-                schedulePolicyCorrection(t, exoPlayer);
+                reconcileActivePolicy(t, exoPlayer);
             }
         }
     }
@@ -1115,7 +1109,7 @@ final class StreamSelection implements AutoCloseable {
                         }
                         if (current == call.getReceiver()) {
                             retiredPlayers.add(new WeakReference<>(current));
-                            activePlayerRef.set(null);
+                            replacePlayer(null);
                             session.onPlayerStopped(true);
                         }
                     }
@@ -1630,62 +1624,55 @@ final class StreamSelection implements AutoCloseable {
         commitSelectionMutation(frame, () -> targets.put(id, format));
     }
 
+    private final PolicyReconciliationStateMachine repairs = new PolicyReconciliationStateMachine();
+
     private void reconcileActivePolicy(SelectionHostTargets t, Object player) {
-        if (session.hasStaleActivePolicy()) {
-            schedulePolicyCorrection(t, player);
-            return;
-        }
-        scheduleUsbPolicyCorrection(t, player);
+        if (!started || !installed || t == null || t.reload == null || player == null) return;
+        var owner = activePlayerRef.get();
+        if (owner == null || owner.get() != player) return;
+        var ticket = repairs.request(owner);
+        if (ticket != null) postRepair(t, player, ticket);
     }
 
-    private void schedulePolicyCorrection(SelectionHostTargets t, Object player) {
-        if (!started || !installed || t.reload == null || player == null || activePlayer() != player
-                || !session.hasStaleActivePolicy()) return;
+    private void postRepair(SelectionHostTargets t, Object player, PolicyReconciliationStateMachine.Ticket ticket) {
         try {
-            long queue = t.exoPlaybackQueueId.getLong(player);
-            long expected = session.snapshot().sessionId;
-            Object handler = t.exoEventHandler.get(player);
-            if (handler == null) return;
-            t.reload.handlerPost.invoke(handler, (Runnable) () -> {
-                try {
-                    if (!started || !installed || activePlayer() != player
-                            || t.exoPlaybackQueueId.getLong(player) != queue) return;
-                    refreshHostSwitchAvailability(player);
-                    PlaybackSession.ReloadRequest req = session.requestPolicyCorrection(expected, queue);
-                    if (req != null && armHostReloadWatchdog(req)) performHostReloadOnPlayerThread(t, player, req);
-                } catch (Throwable failure) { runtime.log("重新应用音质策略失败", failure); }
-            });
+            if (t.reload.post(t, player, () -> {
+                if (!repairs.start(ticket)) return;
+                boolean retry = false;
+                try { retry = repairCurrentPolicy(t, player); }
+                catch (Throwable failure) { runtime.log("重新应用音质策略失败", failure); }
+                finally { if (repairs.finish(ticket, retry)) postRepair(t, player, ticket); }
+            })) return;
         } catch (Throwable failure) { runtime.log("重新应用音质策略无法调度", failure); }
+        repairs.cancel(ticket);
     }
 
-    private void scheduleUsbPolicyCorrection(SelectionHostTargets t, Object player) {
-        if (!started || !installed || t.reload == null || player == null || activePlayer() != player) return;
-        PlaybackSession.Snapshot now = snapshot();
-        CapabilityPolicyFacts cap = toCapabilityFacts();
-        long policyEpoch = dolbyCapability.policyEpoch();
-        if (now.switching || !PluginPolicyReducer.derive(toTrackFacts(now), cap).usbReselectionNeeded()
-                || !session.canRequestUsbReselection(now.sessionId, cap.usbSystemFallbackAllowed(), policyEpoch)) return;
-        try {
-            long queue = t.exoPlaybackQueueId.getLong(player);
-            long expected = now.sessionId;
-            Object handler = t.exoEventHandler.get(player);
-            if (handler == null) return;
-            t.reload.handlerPost.invoke(handler, (Runnable) () -> {
-                try {
-                    if (!started || !installed || activePlayer() != player
-                            || t.exoPlaybackQueueId.getLong(player) != queue) return;
-                    PlaybackSession.Snapshot latest = snapshot();
-                    CapabilityPolicyFacts latestCap = toCapabilityFacts();
-                    long latestEpoch = dolbyCapability.policyEpoch();
-                    if (latest.sessionId != expected || latest.switching
-                            || !PluginPolicyReducer.derive(toTrackFacts(latest), latestCap).usbReselectionNeeded()) return;
-                    refreshHostSwitchAvailability(player);
-                    PlaybackSession.ReloadRequest req =
-                            session.requestUsbReselection(expected, latestCap.usbSystemFallbackAllowed(), latestEpoch);
-                    if (req != null && armHostReloadWatchdog(req)) performHostReloadOnPlayerThread(t, player, req);
-                } catch (Throwable failure) { runtime.log("重新应用 USB 空间音频策略失败", failure); }
-            });
-        } catch (Throwable failure) { runtime.log("重新应用 USB 空间音频策略无法调度", failure); }
+    // A wake grants no permission. Only the latest player, queue, revision and policy can commit.
+    private boolean repairCurrentPolicy(SelectionHostTargets t, Object player) throws IllegalAccessException {
+        if (!started || !installed || activePlayer() != player) return false;
+        refreshHostSwitchAvailability(player);
+        var snap = snapshot();
+        long queue = t.exoPlaybackQueueId.getLong(player);
+        // A stale preload may have no menu candidates yet. Session admission checks the host.
+        if (snap.item == null || snap.item.queueId != queue) return false;
+        long epoch = dolbyCapability.policyEpoch();
+        var cap = toCapabilityFacts();
+        Correction action = plan(snap, cap).correction();
+        if (!isCurrent(snap) || epoch != dolbyCapability.policyEpoch()) return true;
+        if (activePlayer() != player || t.exoPlaybackQueueId.getLong(player) != queue) return false;
+        var req = switch (action) {
+            case PRELOAD -> session.requestPolicyCorrection(snap.sessionId, queue, snap.revision);
+            case USB -> session.requestUsbReselection(snap.sessionId, cap.usbSystemFallbackAllowed(), epoch, snap.revision);
+            default -> null;
+        };
+        if (req == null) return !isCurrent(snap) || epoch != dolbyCapability.policyEpoch();
+        if (epoch != dolbyCapability.policyEpoch()) {
+            session.failReload(req, "音质策略已更改", false, true);
+            return true;
+        }
+        if (!armHostReloadWatchdog(req)) return true;
+        performHostReloadOnPlayerThread(t, player, req);
+        return false;
     }
 
     @SuppressWarnings("unchecked")

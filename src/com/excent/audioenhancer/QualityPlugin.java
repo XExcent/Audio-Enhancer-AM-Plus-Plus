@@ -54,7 +54,7 @@ public final class QualityPlugin extends AmppPlugin {
     private volatile SpatialBadgeBridge spatialBadgeBridge;
     private volatile SpatialBadgeBridge.ExternalSpatialState externalSpatialBadge =
             SpatialBadgeBridge.ExternalSpatialState.INACTIVE;
-    private SingController sing;
+    private volatile SingController sing;
     private LyricsControls lyricsControls;
     private volatile boolean closed;
 
@@ -78,7 +78,7 @@ public final class QualityPlugin extends AmppPlugin {
         spatialBadgeBridge = new SpatialBadgeBridge(context, this::onExternalSpatialBadgeChanged);
         for (Settings.Feature module : new Settings.Feature[]{QUALITY, MENU, TOAST, SING, KEEP_LYRICS_CONTROLS})
             startSavedModule(module);
-        spatialBadgeBridge.start(captureOutbound(spatialBadgeBridge));
+        spatialBadgeBridge.start(capture(spatialBadgeBridge).outbound());
         publishSpatial();
     }
 
@@ -143,8 +143,7 @@ public final class QualityPlugin extends AmppPlugin {
         if (menu != null) menu.refresh();
     }
 
-    private CapabilityPolicyFacts currentCapabilityFacts(StreamSelection sel) {
-        if (sel != null) return sel.toCapabilityFacts();
+    private CapabilityPolicyFacts idleCapabilityFacts() {
         DolbyCapabilityManager.Snapshot dSnap = dolbyCapability != null ? dolbyCapability.currentSnapshot() : null;
         return new CapabilityPolicyFacts(
                 quality != null, exclusiveActive,
@@ -154,22 +153,23 @@ public final class QualityPlugin extends AmppPlugin {
                 config.effective(Settings.Scene.WIFI));
     }
 
-    private SpatialBadgeBridge.AeOutboundState buildOutbound(
-            PlaybackSession.Snapshot snap, EffectivePolicy effective, long command) {
-        MenuIntegration currentMenu = menu;
-        MenuConfig effectiveMenu = currentMenu == null ? null : currentMenu.getConfig();
-        return new SpatialBadgeBridge.AeOutboundState(quality != null,
-                effectiveMenu != null && (effectiveMenu.shortPressMenuEnabled || effectiveMenu.longPressMenuEnabled),
-                snap != null && snap.singStereoOnly, exclusiveActive, notifications != null,
-                snap == null ? 0 : snap.sessionId, snap == null ? null : snap.item,
-                effective.spatialPolicy(), command);
-    }
+    private record Publication(EffectivePolicy policy, SpatialBadgeBridge.AeOutboundState outbound,
+                               SpatialBadgeBridge.ExternalSpatialState external) {}
 
-    private SpatialBadgeBridge.AeOutboundState captureOutbound(SpatialBadgeBridge bridge) {
+    private Publication capture(SpatialBadgeBridge bridge) {
         StreamSelection current = selection;
         PlaybackSession.Snapshot snap = current == null ? null : current.snapshot();
-        TrackPolicyFacts track = current != null && snap != null ? current.toTrackFacts(snap) : TrackPolicyFacts.empty();
-        return buildOutbound(snap, PluginPolicyReducer.derive(track, currentCapabilityFacts(current)), bridge.commands.get());
+        CapabilityPolicyFacts cap = current == null ? idleCapabilityFacts() : current.toCapabilityFacts();
+        EffectivePolicy policy = current == null ? PluginPolicyReducer.derive(TrackPolicyFacts.empty(), cap)
+                : current.plan(snap, cap).policy();
+        MenuIntegration currentMenu = menu;
+        MenuConfig config = currentMenu == null ? null : currentMenu.getConfig();
+        var outbound = new SpatialBadgeBridge.AeOutboundState(cap.automaticQualityEnabled(),
+                config != null && (config.shortPressMenuEnabled || config.longPressMenuEnabled),
+                snap != null && snap.singStereoOnly, cap.usbExclusiveActive(), notifications != null,
+                snap == null ? 0 : snap.sessionId, snap == null ? null : snap.item,
+                policy.spatialPolicy(), snap == null ? bridge.commands.get() : snap.command);
+        return new Publication(policy, outbound, externalSpatialBadge);
     }
 
     // Session listeners may run on the player thread during teardown; avoid plugin lock.
@@ -180,16 +180,13 @@ public final class QualityPlugin extends AmppPlugin {
         synchronized (bridge) {
             if (closed || bridge != spatialBadgeBridge) return;
             AudioOutputController output = usb;
-            StreamSelection current = selection;
-            long command = bridge.commands.get();
-            PlaybackSession.Snapshot snap = current == null ? null : current.snapshot();
-            TrackPolicyFacts track = current != null && snap != null ? current.toTrackFacts(snap) : TrackPolicyFacts.empty();
-            EffectivePolicy effective = PluginPolicyReducer.derive(track, currentCapabilityFacts(current));
+            Publication publication = capture(bridge);
+            EffectivePolicy effective = publication.policy();
             if (output != null) output.setBypassUsbForNativeDolby(
                     effective.usbNativeDolbyAllowed(), effective.bypassUsbForNativeDolby());
-            SpatialBadgeBridge.AeOutboundState state = buildOutbound(snap, effective, command);
+            SpatialBadgeBridge.AeOutboundState state = publication.outbound();
             PlaybackNotifications observer = notifications;
-            if (observer != null) observer.updateSpatial(state, externalSpatialBadge);
+            if (observer != null) observer.updateSpatial(state, publication.external());
             bridge.publishAeState(state);
         }
     }
@@ -213,11 +210,8 @@ public final class QualityPlugin extends AmppPlugin {
             if (selection == null || (quality == null && !interactive(config) && sing == null)) {
                 configureSelection(quality != null, interactive(config), sing != null);
             }
-            if (selection != null) {
-                selection.onSpatialChanged(externalSpatialBadge);
-                selection.onUsbPathChanged();
-            }
-            if (menu != null || externalSpatialBadge.active) configureMenu(config, true);
+            if (selection != null) selection.onSpatialChanged(externalSpatialBadge);
+            if (menu != null || externalSpatialBadge.active) refreshMenu(config);
         } catch (Exception | LinkageError failure) {
             runtime.log("无法更新 USB 空间音频策略", failure);
         }
@@ -480,12 +474,18 @@ public final class QualityPlugin extends AmppPlugin {
             return;
         }
         if (selection == null) {
-            StreamSelection candidate = new StreamSelection(runtime, this::currentSettings, dolbyCapability, spatialBadgeBridge.commands);
+            StreamSelection candidate = new StreamSelection(runtime, this::currentSettings, dolbyCapability,
+                    spatialBadgeBridge.commands, () -> {
+                        SingController owner = sing;
+                        return owner == null ? PluginPolicyReducer.SingState.OFF : owner.policyState();
+                    });
             try {
                 candidate.configure(automatic, interactive, singGuard);
                 candidate.start();
                 selection = candidate;
-                spatialSelectionListener = candidate.addListener(ignored -> publishSpatial());
+                spatialSelectionListener = candidate.addListener(s -> {
+                    if (candidate == selection && candidate.isCurrent(s)) publishSpatial();
+                });
             } catch (Exception | LinkageError failure) {
                 candidate.close();
                 throw failure;
@@ -540,15 +540,9 @@ public final class QualityPlugin extends AmppPlugin {
 
     synchronized void onExternalSpatialBadgeChanged(SpatialBadgeBridge.ExternalSpatialState next) {
         if (closed || externalSpatialBadge.equals(next)) return;
-        boolean usbPathChanged = PluginPolicyReducer.didUsbSpatialInputsChange(
-                exclusiveActive, externalSpatialBadge.usbSpatialEnabled, externalSpatialBadge.ready,
-                externalSpatialBadge.nativeDolby, next.usbSpatialEnabled, next.ready, next.nativeDolby);
         externalSpatialBadge = next;
         if (dolbyCapability != null) dolbyCapability.updateSpatial(next);
-        if (selection != null) {
-            selection.onSpatialChanged(next);
-            if (usbPathChanged) selection.onUsbPathChanged();
-        }
+        if (selection != null) selection.onSpatialChanged(next);
         watchNetwork();
         if (usb != null) usb.setSpatialRendering(next.active);
         publishSpatial();
@@ -557,7 +551,7 @@ public final class QualityPlugin extends AmppPlugin {
             if (menu != null && (interactive(config) || config.enabled(EXTENDED_BADGE))) {
                 menu.updateExternalSpatialBadge(next);
             } else {
-                configureMenu(config, true);
+                refreshMenu(config);
             }
         } catch (Exception | LinkageError failure) {
             runtime.log("无法同步 SpatialEnhancer 音质标识", failure);
@@ -565,10 +559,12 @@ public final class QualityPlugin extends AmppPlugin {
     }
 
     private void configureMenu(Settings next) throws Exception {
-        configureMenu(next, false);
+        configureSelection(quality != null, interactive(next), next.checked(SING));
+        refreshMenu(next);
+        if (!PluginPolicyReducer.needsLyricsTimer(next, sing != null, interactive(next))) closeLyricsTimer();
     }
 
-    private void configureMenu(Settings next, boolean externalChange) throws Exception {
+    private void refreshMenu(Settings next) throws Exception {
         boolean interactive = interactive(next);
         boolean deferForUsb = dolbyCapability != null && dolbyCapability.deferSpatialForUsb();
         boolean active = PluginPolicyReducer.needsMenuIntegration(next, externalSpatialBadge.active, deferForUsb);
@@ -576,8 +572,6 @@ public final class QualityPlugin extends AmppPlugin {
             menu.close();
             menu = null;
         }
-        // An SE notification must never reconfigure the playback or lyrics modules.
-        if (!externalChange) configureSelection(quality != null, interactive, next.checked(SING));
         if (active) {
             MenuIntegration candidate = menu != null ? menu : new MenuIntegration(runtime, hostResolver, dolbyCapability);
             try {
@@ -598,7 +592,6 @@ public final class QualityPlugin extends AmppPlugin {
             }
             menu.setLyricsTimer(timer);
         }
-        if (!externalChange && !PluginPolicyReducer.needsLyricsTimer(next, sing != null, interactive)) closeLyricsTimer();
     }
 
     // Each independent feature gets its cleanup attempt, even when another hook registration fails.
