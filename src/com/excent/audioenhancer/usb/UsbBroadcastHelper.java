@@ -1,15 +1,20 @@
 package com.excent.audioenhancer.usb;
 
+import android.Manifest;
+import android.app.ActivityManager;
 import android.app.Application;
+import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.pm.PackageManager;
 import android.hardware.usb.UsbDevice;
 import android.hardware.usb.UsbManager;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
 import android.os.Build;
+import android.os.PowerManager;
 import com.excent.audioenhancer.usb.model.UsbVolumeRoutePolicy;
 import java.io.File;
 import java.io.FileInputStream;
@@ -17,6 +22,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.BiConsumer;
 
 /**
  * Android broadcast registration split and optional kernel ALSA-to-USB bus verification helper.
@@ -70,6 +76,55 @@ public final class UsbBroadcastHelper {
         catch (RuntimeException | LinkageError ignored) {}
         try { app.unregisterReceiver(permissionReceiver); }
         catch (RuntimeException | LinkageError ignored) {}
+    }
+
+    public static PowerManager.WakeLock createPartialWakeLock(
+            Application app, BiConsumer<String, Throwable> logError) {
+        if (app == null || app.checkSelfPermission(Manifest.permission.WAKE_LOCK)
+                != PackageManager.PERMISSION_GRANTED) return null;
+        PowerManager pm = (PowerManager) app.getSystemService(Context.POWER_SERVICE);
+        if (pm == null) return null;
+        try {
+            PowerManager.WakeLock wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "audioenhancer:usb_exclusive");
+            wl.setReferenceCounted(false);
+            return wl;
+        } catch (RuntimeException error) {
+            if (logError != null) logError.accept("WakeLock creation failed", error);
+            return null;
+        }
+    }
+
+    /** Returns {@code [visible, screenOff]} from current process importance and PowerManager. */
+    public static boolean[] queryInitialVisibility(Application app) {
+        try {
+            ActivityManager.RunningAppProcessInfo info = new ActivityManager.RunningAppProcessInfo();
+            ActivityManager.getMyMemoryState(info);
+            boolean visible = info.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND;
+            PowerManager power = (PowerManager) app.getSystemService(Context.POWER_SERVICE);
+            boolean screenOff = power != null && !power.isInteractive();
+            return new boolean[] {visible, screenOff};
+        } catch (RuntimeException | LinkageError ignored) {
+            return new boolean[] {false, false};
+        }
+    }
+
+    public static boolean requestUsbPermission(
+            Application app,
+            UsbManager usbManager,
+            String permissionAction,
+            UsbDevice dev,
+            BiConsumer<String, Throwable> logError) {
+        try {
+            Intent permIntent = new Intent(permissionAction).setPackage(app.getPackageName());
+            int flags = PendingIntent.FLAG_UPDATE_CURRENT
+                    | (Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0);
+            PendingIntent pi = PendingIntent.getBroadcast(app, 0, permIntent, flags);
+            usbManager.requestPermission(dev, pi);
+            return true;
+        } catch (RuntimeException error) {
+            if (logError != null) logError.accept("UsbManager.requestPermission failed", error);
+            return false;
+        }
     }
 
     /**

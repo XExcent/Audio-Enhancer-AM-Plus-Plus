@@ -2,9 +2,11 @@ package com.excent.audioenhancer;
 
 import com.excent.audioenhancer.host.AudioTrackHostTargets;
 import com.excent.audioenhancer.host.UsbExoHostHooks;
+import com.excent.audioenhancer.usb.UsbDeviceProbe;
 import com.excent.audioenhancer.usb.model.UsbPcmTrackGuardStateMachine;
 import com.excent.audioenhancer.usb.model.UsbPcmTrackGuardStateMachine.Write;
 import com.excent.audioenhancer.usb.model.UsbSignalPathPolicy;
+import com.excent.audioenhancer.usb.model.UsbTrackRecoveryStateMachine;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioDeviceInfo;
@@ -105,14 +107,8 @@ final class UsbExclusiveOutput implements UsbOutput {
             return fallbackCopyBuf;
         }
 
-        // AudioTrack consumes native PCM bytes irrespective of ByteBuffer.order().
         ByteBuffer copyPcmBytes(ByteBuffer src, int bytes) {
-            ByteBuffer out = scratch(bytes);
-            int pos = src.position();
-            if (src.hasArray()) out.put(src.array(), src.arrayOffset() + pos, bytes);
-            else for (int i = 0; i < bytes; i++) out.put(src.get(pos + i));
-            out.flip();
-            return out;
+            return UsbDeviceProbe.copyPcmBytes(src, scratch(bytes), bytes);
         }
 
         // Keep preloaded PCM local until play(). No second deck can claim the active DAC.
@@ -239,12 +235,7 @@ final class UsbExclusiveOutput implements UsbOutput {
             return guard.routeExpired(now) ? AudioTrack.ERROR_DEAD_OBJECT : 0;
         }
 
-        static boolean usb(AudioDeviceInfo device) {
-            if (device == null) return false;
-            int type = device.getType();
-            return type == AudioDeviceInfo.TYPE_USB_DEVICE || type == AudioDeviceInfo.TYPE_USB_HEADSET
-                    || type == AudioDeviceInfo.TYPE_USB_ACCESSORY;
-        }
+        static boolean usb(AudioDeviceInfo device) { return UsbDeviceProbe.isUsbAudioSink(device); }
 
         // Audio port IDs are not UsbDevice IDs and may change after a kernel rebind.
         // Do not select an arbitrary USB output when more than one DAC is present.
@@ -334,13 +325,7 @@ final class UsbExclusiveOutput implements UsbOutput {
         }
 
         private static java.util.List<AudioDeviceInfo> actualRoutes(AudioTrack track) {
-            if (Build.VERSION.SDK_INT >= 36) return Api36.routes(track);
-            AudioDeviceInfo actual = track.getRoutedDevice();
-            return actual == null ? java.util.List.of() : java.util.List.of(actual);
-        }
-
-        private static final class Api36 {
-            static java.util.List<AudioDeviceInfo> routes(AudioTrack track) { return track.getRoutedDevices(); }
+            return UsbDeviceProbe.actualTrackRoutes(track);
         }
 
     }
@@ -411,6 +396,21 @@ final class UsbExclusiveOutput implements UsbOutput {
     // written frame counts, timestamp polling and the position tracker together.
     void resumeHost(Object sink, Field audioTrack, Method flush) throws ReflectiveOperationException {
         if (finishingSystem) UsbExoHostHooks.resumeHostSink(sink, audioTrack, flush, this::beginRebuild);
+    }
+
+    UsbExoHostHooks.RecoveryDirective evaluateFailedTrackRecovery(AudioTrack track, boolean afterWriteException) {
+        VirtualSession s = activeSession(track);
+        if (s == null || s.retired || s.fallbackToAndroid) return UsbExoHostHooks.RecoveryDirective.PASS_THROUGH;
+        UsbAudioDeviceController.ActiveStream stream = s.stream;
+        if (stream == null || !stream.failed) return UsbExoHostHooks.RecoveryDirective.PASS_THROUGH;
+        boolean playing = enabled && !draining && !guarding && !flags.closed && !flags.bypassUsbForNativeDolby
+                && s.playState == AudioTrack.PLAYSTATE_PLAYING;
+        return switch (devices.evaluateTrackRebuild(stream, enabled, playing)) {
+            case REBUILD_HOST_TRACK -> UsbExoHostHooks.RecoveryDirective.REBUILD;
+            case WAIT_CLOSE, WAIT_BACKOFF -> UsbExoHostHooks.RecoveryDirective.DEFER;
+            case DECLINE_NOT_RECOVERABLE, DECLINE_ALREADY_REBUILT, DECLINE_BUDGET_EXHAUSTED ->
+                    UsbExoHostHooks.RecoveryDirective.PASS_THROUGH;
+        };
     }
 
     private Consumer<Object> beginRebuild(AudioTrack track) {
@@ -1128,6 +1128,9 @@ final class UsbExclusiveOutput implements UsbOutput {
         var resume = UsbExoHostHooks.installDefaultAudioSinkResumeHook(
                 runtime, prio, () -> finishingSystem, this::beginRebuild);
         if (resume != null) hooks.add(resume);
+        var recovery = UsbExoHostHooks.installDefaultAudioSinkRecoveryHook(
+                runtime, prio, this::evaluateFailedTrackRecovery);
+        if (recovery != null) hooks.add(recovery);
 
         AudioTrackHostTargets.ExclusiveMethodTargets targets = AudioTrackHostTargets.resolveExclusiveMethodTargets();
         hooks.add(ph.intercept(targets.play, prio, false, chain -> {
@@ -1310,12 +1313,7 @@ final class UsbExclusiveOutput implements UsbOutput {
             int bytes = n * width;
             bytes -= bytes % s.frameBytes;
             ByteBuffer copy = s.scratch(bytes);
-            if (width == 1) copy.put((byte[]) a, offset, bytes);
-            else if (width == 2)
-                for (int i = 0; i < bytes / 2; i++) copy.putShort(((short[]) a)[offset + i]);
-            else
-                for (int i = 0; i < bytes / 4; i++) copy.putFloat(((float[]) a)[offset + i]);
-            copy.flip();
+            UsbDeviceProbe.copyArrayToBuffer(a, offset, bytes, width, copy);
             written = submit(s, copy, bytes, mode);
         }
         if (written == FALLBACK) return androidFallback(chain, s);
@@ -1509,9 +1507,7 @@ final class UsbExclusiveOutput implements UsbOutput {
         boolean liveStream = snap != null && (enabled || draining) && !flags.hookFailed && stream != null
                 && !stream.released.get() && !stream.failed && (tail || !stream.retiring)
                 && !stream.detached && snap.authorized && nativeLoaded;
-        String dolbyNote = "原生杜比仅在可确认 DAC 关联时由 Android 输出；无法确认时请关闭独占并重新播放普通轨"
-                + (Build.VERSION.SDK_INT < 28 ? "（系统版本无法确认音频端口）"
-                    : Build.VERSION.SDK_INT < 36 ? "（系统只能检查当前路由，无法确认镜像输出）" : "");
+        String dolbyNote = UsbSignalPathPolicy.dolbyNote(Build.VERSION.SDK_INT);
         UsbAudioDeviceController.OpenError err = snap == null ? null : devices.openError(snap);
         UsbSignalPathPolicy.InputFacts facts = buildSignalFacts(
                 hostAvailable, nativeLoaded, quarantined, closeNotice, snap, stream, tail, liveStream, dolbyNote, err);

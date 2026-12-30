@@ -10,11 +10,19 @@ public final class UsbVolumeSafetyStateMachine {
     private record TailRequest(Object token, long mediaEpoch, long memoryEpoch) {}
 
     private Attachment owner;
+    private Attachment hardwareFaultOwner;
     private long generation = 1;
     private boolean explicitMute;
     private volatile boolean preferHardware;
 
     public void preferHardware(boolean enabled) { preferHardware = enabled; }
+    public void clearHardwareFault() { hardwareFaultOwner = null; }
+    public void markHardwareFault(int id, String path, long epoch) {
+        hardwareFaultOwner = new Attachment(id, path, epoch);
+    }
+    public boolean hardwareFaulted(int id, String path, long epoch) {
+        return new Attachment(id, path, epoch).equals(hardwareFaultOwner);
+    }
     public boolean explicitMute() { return explicitMute; }
     public long generation() { return generation; }
     public void invalidateLease() { generation++; }
@@ -24,12 +32,15 @@ public final class UsbVolumeSafetyStateMachine {
         if (!key.equals(owner)) {
             invalidateLease();
             owner = key;
+            if (!key.equals(hardwareFaultOwner)) hardwareFaultOwner = null;
         }
         return generation;
     }
 
     public void revoke(int id, String path, long epoch) {
-        if (new Attachment(id, path, epoch).equals(owner)) invalidateLease();
+        Attachment key = new Attachment(id, path, epoch);
+        if (key.equals(owner)) invalidateLease();
+        if (key.equals(hardwareFaultOwner)) hardwareFaultOwner = null;
     }
 
     /** Only a verified current gain and matching user action can change persistent mute intent. */
@@ -59,7 +70,13 @@ public final class UsbVolumeSafetyStateMachine {
     }
 
     public boolean wantsHardware(Channel channel) {
-        return preferHardware && channel.floor > 0f && channel.floor <= 1f && !channel.softwareOnly;
+        return preferHardware && channel.floor > 0f && channel.floor <= 1f && !channel.softwareOnly
+                && (owner == null || !owner.equals(hardwareFaultOwner));
+    }
+
+    public boolean wantsHardware(Channel channel, int id, String path, long epoch) {
+        return preferHardware && channel.floor > 0f && channel.floor <= 1f && !channel.softwareOnly
+                && !hardwareFaulted(id, path, epoch);
     }
 
     /** Hardware observations are owned by the serial USB lane. Drain requests can arrive concurrently. */
@@ -81,6 +98,7 @@ public final class UsbVolumeSafetyStateMachine {
         public boolean softwareOnly() { return softwareOnly; }
         public void hardwareWriteStarted() { dirty = true; }
         public void hardwareVerified(long nowNs) { lastVerifiedNs = nowNs; }
+        public boolean hasVerifiedHardware() { return lastVerifiedNs != 0L; }
         public void hardwareFailed() { softwareOnly = true; }
         public void handleClosed() { dirty = false; }
 

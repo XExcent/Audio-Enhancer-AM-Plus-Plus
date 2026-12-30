@@ -2,12 +2,14 @@ package com.excent.audioenhancer;
 
 import android.app.Application;
 import com.excent.audioenhancer.UsbExclusiveOutput.VirtualSession;
+import com.excent.audioenhancer.host.UsbExoHostHooks;
 import dev.amenhancer.plugin.api.*;
 import java.io.File;
 import java.lang.reflect.Field;
 import java.lang.reflect.Proxy;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
+import java.util.Map;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -337,6 +339,246 @@ public final class UsbHandoffChecks {
             output.releaseSession(badTrack, true);
             sync();
         }
+    }
+
+    private static final class SyntheticWriteException extends Exception {
+        final int errorCode;
+        SyntheticWriteException(int errorCode) { this.errorCode = errorCode; }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static final class SimulatedDefaultAudioSink {
+        android.media.AudioTrack audioTrack;
+        VirtualSession session;
+        int flushes;
+        final Map<android.media.AudioTrack, VirtualSession> sessions;
+        final int sampleRate, channels, encoding, bufferBytes;
+
+        SimulatedDefaultAudioSink(Map<android.media.AudioTrack, VirtualSession> sessions,
+                int sampleRate, int channels, int encoding, int bufferBytes) {
+            this.sessions = sessions;
+            this.sampleRate = sampleRate;
+            this.channels = channels;
+            this.encoding = encoding;
+            this.bufferBytes = bufferBytes;
+        }
+
+        void mountNewTrack() {
+            audioTrack = new android.media.AudioTrack();
+            session = new VirtualSession(sampleRate, channels, encoding, bufferBytes);
+            sessions.put(audioTrack, session);
+            output.playSession(session);
+        }
+
+        public void flush() {
+            flushes++;
+            if (audioTrack != null && session != null) {
+                output.pauseSession(session);
+                output.flushSession(session);
+                output.endTrack(audioTrack, session, true);
+            }
+            audioTrack = null;
+            session = null;
+        }
+
+        boolean handleBuffer(ByteBuffer pcm) throws Throwable {
+            Field trackField = SimulatedDefaultAudioSink.class.getDeclaredField("audioTrack");
+            trackField.setAccessible(true);
+            var flushMethod = SimulatedDefaultAudioSink.class.getDeclaredMethod("flush");
+            flushMethod.setAccessible(true);
+            return (Boolean) UsbExoHostHooks.handleHostBufferRecovery(
+                    this, trackField, flushMethod, SyntheticWriteException.class,
+                    output::evaluateFailedTrackRecovery,
+                    () -> {
+                        if (audioTrack == null) {
+                            mountNewTrack();
+                        }
+                        int written = send(session, pcm);
+                        if (written < 0) throw new SyntheticWriteException(written);
+                        return !pcm.hasRemaining();
+                    });
+        }
+    }
+
+    private static String stalledSameHandleReport(int rate, int slot, long queued, long dropped) {
+        return "reportVersion=2 source=player_pcm feedbackMode=Explicit feedbackEndpoint=0x81 feedbackState=Locked "
+                + "recommendedAction=FreshOpen actionOwner=Kotlin nativeStreamGeneration=2 candidateId=2 recoveryEpoch=0 actionGeneration=2 actionId=1 "
+                + "transportRunning=false feedbackReady=true realPcmReleased=true canAcceptPcm=false "
+                + "playbackReady=false feedbackReusable=true terminalFailure=true actionLatched=true "
+                + "transportFailed=true deviceOnline=true running=false inFlight=4 "
+                + "errorCode=TransferCompletionStalled lastError=event_loop_completion_stalled "
+                + "playerUnderrunBytes=0 playerDroppedBytes=" + (dropped * 2 * slot) + " "
+                + "uacVersion=2.0 rateControl=active_alt_get_cur_verified pcmLevel=" + (queued * 2 * slot) + "/" + (rate * 2L * slot * 1500 / 1000)
+                + " sampleRate=" + rate + " negotiatedRate=" + rate + " channels=2 bits=16 subslotBytes=" + slot;
+    }
+
+    private static String feedbackLostFreshOpenReport(int rate, int slot, long queued, long actionId) {
+        return "reportVersion=2 source=player_pcm feedbackMode=Explicit feedbackEndpoint=0x81 feedbackState=Failed "
+                + "recommendedAction=FreshOpen actionOwner=Kotlin nativeStreamGeneration=2 candidateId=2 recoveryEpoch=0 actionGeneration=2 actionId=" + actionId + " "
+                + "transportRunning=false feedbackReady=false realPcmReleased=true canAcceptPcm=false "
+                + "playbackReady=false feedbackReusable=false terminalFailure=true actionLatched=true "
+                + "transportFailed=true deviceOnline=true running=false inFlight=0 "
+                + "errorCode=FeedbackLost lastError=feedback_lost "
+                + "playerUnderrunBytes=0 playerDroppedBytes=0 "
+                + "uacVersion=2.0 rateControl=active_alt_get_cur_verified pcmLevel=" + (queued * 2 * slot) + "/" + (rate * 2L * slot * 1500 / 1000)
+                + " sampleRate=" + rate + " negotiatedRate=" + rate + " channels=2 bits=16 subslotBytes=" + slot;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void sameHandleRearmAndHostRebuildClosedLoop() throws Throwable {
+        var usb = INSTANCE;
+        field(output, "guarding").setBoolean(output, false);
+        field(output, "draining").setBoolean(output, false);
+        devices.resetAllStreams();
+        sync();
+
+        // 1. P0 #1: Native 1500 ms stall latches stopRequested=true with transfers/eventThread still pending.
+        // SameHandleRearm MUST call pausePlayerPcm first so playPlayerPcm clears stopRequested instead of failing.
+        var rearmTrack = new VirtualSession(44100, 2, 2, 8192);
+        play(rearmTrack);
+        var rs = rearmTrack.stream;
+        check(send(rearmTrack, ByteBuffer.allocateDirect(4096)) == 4096, "rearm initial write");
+        await(() -> rs.started, "rearm initial start");
+        int pausesBefore = usb.pauses, playsBefore = usb.plays, opensBefore = usb.opens;
+        usb.stopRequested = true;
+        usb.resourcesPending = true;
+        usb.reportOverride = stalledSameHandleReport(44100, 2, usb.queued, 0);
+        try {
+            sample(rs, false);
+        } finally {
+            usb.reportOverride = null;
+        }
+        check(!rs.failed && rs.started && rs.gate.isOpen() && !usb.stopRequested && !usb.resourcesPending
+                        && usb.pauses == pausesBefore + 1 && usb.plays == playsBefore + 1 && usb.opens == opensBefore,
+                "SameHandleRearm pauses/cleans pending transfers first and restarts on same handle");
+        check(send(rearmTrack, ByteBuffer.allocateDirect(4096)) == 4096, "post-rearm PCM write succeeds");
+        output.releaseSession(rearmTrack, true);
+        sync();
+
+        // 2. P0 #2 + P1 #3: Explicit async feedback loss requests FreshOpen with 10,240 queued frames.
+        // In-place reopen refuses (preserving queue safety), then DefaultAudioSink recovery hook closes the loop!
+        var sessions = (Map<android.media.AudioTrack, VirtualSession>) field(output, "sessions").get(output);
+        var sink = new SimulatedDefaultAudioSink(sessions, 44100, 2, 2, 48000);
+        sink.mountNewTrack();
+        sync();
+        var s1 = sink.session.stream;
+        check(sink.handleBuffer(ByteBuffer.allocateDirect(10240 * 4)), "feedback scenario 10,240 frames written");
+        await(() -> s1.started, "feedback scenario started");
+        int acksBefore = usb.acknowledgedActions;
+        usb.forcedCloseStatus = 1; // keep native close pending briefly to test WAIT_CLOSE defer!
+        usb.reportOverride = feedbackLostFreshOpenReport(44100, 2, usb.queued, 1);
+        try {
+            sample(s1, false);
+        } finally {
+            usb.reportOverride = null;
+        }
+        check(s1.failed && usb.acknowledgedActions == acksBefore + 1 && devices.closeInProgress(),
+                "FreshOpen with 10,240 queued frames fails closed and starts verified native close");
+        ByteBuffer nextPcm = ByteBuffer.allocateDirect(4096);
+        int flushesBefore = sink.flushes;
+        check(!sink.handleBuffer(nextPcm) && sink.flushes == flushesBefore && nextPcm.position() == 0,
+                "while close is pending, handleBuffer defers without flush or WriteException");
+        // Complete verified close -> next handleBuffer cleanly flushes & rebuilds AudioTrack and resumes playback!
+        usb.forcedCloseStatus = 2;
+        devices.requestCloseReconcile();
+        sync();
+        check(!devices.closeInProgress(), "verified close completed before host track rebuild");
+        // First handleBuffer after close triggers flush() + mountNewTrack(); prepare runs async on lane so wait and retry.
+        sink.handleBuffer(nextPcm);
+        sync();
+        check(sink.flushes == flushesBefore + 1 && sink.session != null && sink.session.stream != null
+                        && !sink.session.stream.failed && sink.session.stream != s1,
+                "DefaultAudioSink recovery hook rebuilt AudioTrack and opened fresh USB stream");
+        if (nextPcm.hasRemaining()) check(sink.handleBuffer(nextPcm), "rebuilt track consumes deferred PCM cleanly");
+        await(() -> sink.session.stream.started, "rebuilt track started playback without seek");
+
+        // 3. In-flight WriteException(-6) caught inside handleBuffer triggers flush and returns false (never throws to MediaCodecAudioRenderer or loops in SVAudioRendererV2).
+        Thread.sleep(160); // exceed 150 ms rebuild backoff
+        var s2 = sink.session.stream;
+        s2.failed = true; // simulate write-path failure BEFORE monitor sample ran!
+        ByteBuffer inflightPcm = ByteBuffer.allocateDirect(4096);
+        int flushesBeforeInflight = sink.flushes;
+        // First tick retires s2 immediately and defers while close runs.
+        check(!sink.handleBuffer(inflightPcm) && inflightPcm.position() == 0,
+                "in-flight WriteException(-6) caught, retired old stream, and deferred without throwing");
+        sync();
+        // Next tick after close finishes flushes & rebuilds!
+        sink.handleBuffer(inflightPcm);
+        sync();
+        check(sink.flushes == flushesBeforeInflight + 1 && sink.session.stream != null && !sink.session.stream.failed,
+                "in-flight WriteException cleanly rebuilt AudioTrack on next tick");
+        if (inflightPcm.hasRemaining()) check(sink.handleBuffer(inflightPcm), "rebuilt track after WriteException wrote PCM");
+
+        // 4. Summary #4: Post-starvation startWhenReady playPlayerPcm failure triggers bounded rebuild (attempt 3/3).
+        Thread.sleep(160);
+        var s3 = sink.session.stream;
+        usb.completed = s3.acceptedFrames;
+        usb.queued = 0;
+        sample(s3, false);
+        sample(s3, true); // enters PAUSE_DRY -> s3.started = false
+        check(!s3.started && !s3.failed, "starvation paused empty transport");
+        usb.forcePlayFail = true;
+        try {
+            check(send(sink.session, ByteBuffer.allocateDirect(4096)) == 4096, "refill triggers startWhenReady");
+            await(() -> s3.failed, "startWhenReady play failure marked stream failed");
+            sync();
+        } finally {
+            usb.forcePlayFail = false;
+        }
+        ByteBuffer afterStarve = ByteBuffer.allocateDirect(4096);
+        int flushesBeforeStarve = sink.flushes;
+        sink.handleBuffer(afterStarve);
+        sync();
+        check(sink.flushes == flushesBeforeStarve + 1 && sink.session.stream != null && !sink.session.stream.failed,
+                "post-starvation restart failure recovered via bounded host track rebuild (3/3)");
+        if (afterStarve.hasRemaining()) check(sink.handleBuffer(afterStarve), "post-starvation rebuilt track consumes PCM");
+
+        // 5. Budget exhaustion (4th failure inside 30s window) MUST NOT rebuild and MUST fail closed (rethrows WriteException).
+        Thread.sleep(160);
+        var s4 = sink.session.stream;
+        usb.reportOverride = feedbackLostFreshOpenReport(44100, 2, Math.max(1L, usb.queued), 99);
+        try {
+            sample(s4, false);
+        } finally {
+            usb.reportOverride = null;
+        }
+        sync();
+        check(s4.failed, "4th failure inside 30s window");
+        int flushesAtCap = sink.flushes;
+        boolean threwAtCap = false;
+        try {
+            sink.handleBuffer(ByteBuffer.allocateDirect(4096));
+        } catch (SyntheticWriteException expected) {
+            threwAtCap = expected.errorCode == -6;
+        }
+        check(threwAtCap && sink.flushes == flushesAtCap,
+                "rebuild budget exhaustion refuses flush and fails closed with WriteException(-6)");
+        sink.flush();
+        sync();
+        devices.resetAllStreams();
+        sync();
+
+        // 6. Safety: detached DAC or disabled exclusive mode MUST decline rebuild (PASS_THROUGH, zero flushes).
+        sink.mountNewTrack();
+        sync();
+        var s5 = sink.session.stream;
+        check(sink.handleBuffer(ByteBuffer.allocateDirect(4096)), "detach safety initial write");
+        await(() -> s5.started, "detach safety started");
+        s5.detached = true;
+        s5.failed = true;
+        int flushesBeforeDetach = sink.flushes;
+        boolean threwOnDetach = false;
+        try {
+            sink.handleBuffer(ByteBuffer.allocateDirect(4096));
+        } catch (SyntheticWriteException expected) {
+            threwOnDetach = expected.errorCode == -6;
+        }
+        check(threwOnDetach && sink.flushes == flushesBeforeDetach,
+                "detached DAC refuses host track rebuild and fails closed");
+        sink.flush();
+        sync();
+        devices.resetAllStreams();
+        sync();
     }
 
     private static void recoverInput() throws Exception {
@@ -1018,6 +1260,7 @@ public final class UsbHandoffChecks {
             devices.acceptStreams(true);
             nativeDolbyHandoff();
             droppedFrameAccountingRecovery();
+            sameHandleRearmAndHostRebuildClosedLoop();
             recoverTransport(false);
             recoverTransport(true);
             rejectUnsafeTransfers();

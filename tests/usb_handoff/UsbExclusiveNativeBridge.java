@@ -33,6 +33,12 @@ public final class UsbExclusiveNativeBridge {
     public volatile long underrunBytes;
     public volatile int bufferMs, plays;
     public volatile boolean dropOnPause;
+    public volatile boolean stopRequested, resourcesPending, forcePlayFail, forcePauseFail;
+    public volatile String reportOverride;
+    public volatile boolean focusMuted;
+    public volatile int hardwareFailRemaining;
+    public volatile int hardwareRestores;
+    public volatile int acknowledgedActions;
     private int bits, slot, outChannels = 2, frameBytes;
 
     public boolean ensureLoaded() { return loaded; }
@@ -56,6 +62,8 @@ public final class UsbExclusiveNativeBridge {
         completed = queued = dropped = writes = maxRequest = 0;
         rawDroppedBytes = -1;
         underrunBytes = 0;
+        stopRequested = resourcesPending = false;
+        focusMuted = false;
         pcm.reset();
     }
     public String runtimeReport(long h) {
@@ -63,6 +71,7 @@ public final class UsbExclusiveNativeBridge {
         gainAtReport = level;
         duringReport.run();
         if (invalidReport) return "synthetic invalid report";
+        if (reportOverride != null) return reportOverride;
         String droppedField = rawDroppedBytes == -2 ? ""
                 : " playerDroppedBytes=" + (rawDroppedBytes >= 0 ? rawDroppedBytes : dropped * outChannels * slot);
         return "reportVersion=2 feedbackMode=Disabled feedbackState=Disabled "
@@ -79,9 +88,20 @@ public final class UsbExclusiveNativeBridge {
     public volatile Runnable duringHardwareSet = () -> {};
     public boolean hasHardwareVolume(long h) { check(h); return hardwareSupported; }
     public float hardwareFloorGain(long h) { check(h); return hardwareSupported ? .01f : 0f; }
-    public boolean setHardwareVolume(long h,float fraction) { check(h); duringHardwareSet.run(); hardwareSets++; hardwareRatio=fraction; return hardwareSupported; }
-    public boolean restoreHardwareVolume(long h) { check(h); hardwareRatio=0f; return hardwareSupported; }
-    public boolean setPlayerFocusMuted(long h, boolean muted) { check(h); return true; }
+    public boolean setHardwareVolume(long h,float fraction) {
+        check(h);
+        duringHardwareSet.run();
+        hardwareSets++;
+        if (hardwareFailRemaining > 0) {
+            hardwareFailRemaining--;
+            focusMuted = true;
+            return false;
+        }
+        hardwareRatio=fraction;
+        return hardwareSupported;
+    }
+    public boolean restoreHardwareVolume(long h) { check(h); hardwareRestores++; hardwareRatio=0f; return hardwareSupported; }
+    public boolean setPlayerFocusMuted(long h, boolean muted) { check(h); focusMuted = muted; return true; }
     public boolean setPlayerBitPerfect(long h, boolean exact) { check(h); return true; }
     public boolean setPlayerVolume(long h, float value) {
         check(h);
@@ -97,8 +117,32 @@ public final class UsbExclusiveNativeBridge {
     }
     public boolean configurePlayerTransferWindow(long h, int ms) { check(h); return true; }
     public boolean preparePlayerPcm(long h, int hz, int channels, int encoding) { check(h); gainAtPrepare=level; return true; }
-    public boolean playPlayerPcm(long h) { check(h); plays++; return true; }
-    public boolean pausePlayerPcm(long h) { check(h); pauses++; if (dropOnPause) queued = 0; return true; }
+    public boolean playPlayerPcm(long h) {
+        check(h);
+        // Mirror native startStreamingInternal (usb_exclusive_transfer_run.cpp:402-411):
+        // when stopRequested is latched while transfers/eventThread are still pending,
+        // playPlayerPcm refuses until pausePlayerPcm runs stopStreamingInternal first.
+        if (stopRequested && resourcesPending) return false;
+        if (forcePlayFail) return false;
+        stopRequested = false;
+        resourcesPending = false;
+        plays++;
+        return true;
+    }
+    public boolean pausePlayerPcm(long h) {
+        check(h);
+        if (forcePauseFail) return false;
+        pauses++;
+        resourcesPending = false;
+        if (dropOnPause) queued = 0;
+        return true;
+    }
+    public moe.ouom.neriplayer.data.model.playback.usb.UsbExclusiveRecoveryActionAckStatus acknowledgeRecoveryAction(
+            long h, long actionGeneration, long actionId) {
+        check(h);
+        acknowledgedActions++;
+        return moe.ouom.neriplayer.data.model.playback.usb.UsbExclusiveRecoveryActionAckStatus.Acked;
+    }
     public boolean flushPlayerPcm(long h) { check(h); flushes++; clear(); return true; }
     public long completedAudioFrames(long h) { check(h); return completed; }
     public long queuedPlayerFrames(long h) { check(h); return queued; }

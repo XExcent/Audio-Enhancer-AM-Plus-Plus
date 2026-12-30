@@ -102,6 +102,16 @@ class NeriSession {
         }
     }
 
+    /** Forces the next gain update to run the full focus-mute/unmute guard sequence. */
+    void invalidateGainGuard() {
+        writer.lock();
+        try {
+            gainHandle = 0L;
+        } finally {
+            writer.unlock();
+        }
+    }
+
     /** Transient zero guard before the new native PCM epoch is open. With
      * zero accepted frames in that epoch and a closed write gate, this
      * cannot have processed any delivered source PCM. Preserve all previous

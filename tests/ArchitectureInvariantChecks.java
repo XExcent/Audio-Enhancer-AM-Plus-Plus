@@ -25,6 +25,7 @@ import com.excent.audioenhancer.usb.model.UsbSignalPathPolicy;
 import com.excent.audioenhancer.usb.model.UsbSignalPathPolicy.InputFacts;
 import com.excent.audioenhancer.usb.model.UsbSignalPathPolicy.SignalPathSnapshot;
 import com.excent.audioenhancer.usb.model.UsbSignalPathPolicy.Stage;
+import com.excent.audioenhancer.usb.model.UsbTrackRecoveryStateMachine;
 import com.excent.audioenhancer.usb.model.UsbTransportHealthStateMachine;
 import com.excent.audioenhancer.usb.model.UsbTransportHealthStateMachine.Decision;
 import com.excent.audioenhancer.usb.model.UsbVolumeSafetyStateMachine;
@@ -104,6 +105,7 @@ public final class ArchitectureInvariantChecks {
         testPorts();
         testCloseBarrier();
         testTransportHealth();
+        testTrackRecovery();
         testVolumeSafety();
         testDiagnosticRecorderStateMachine();
         testIndependentUsbObservations();
@@ -1501,6 +1503,29 @@ public final class ArchitectureInvariantChecks {
                         if (old != m.safety.lease(7, "p", m.epoch)
                                 || old == m.safety.lease(7, "p", m.epoch + 1) || m.safety.explicitMute() != m.muted)
                             throw new AssertionError("mute preference lost on replug");
+                        m.safety.preferHardware(true);
+                        var ch = new UsbVolumeSafetyStateMachine.Channel();
+                        ch.setFloor(0.01f);
+                        long leaseEpoch = m.epoch + 2;
+                        m.safety.lease(7, "p", leaseEpoch);
+                        if (!m.safety.wantsHardware(ch, 7, "p", leaseEpoch))
+                            throw new AssertionError("healthy attachment refused hardware volume");
+                        m.safety.markHardwareFault(7, "p", leaseEpoch);
+                        if (m.safety.wantsHardware(ch, 7, "p", leaseEpoch) || m.safety.wantsHardware(ch))
+                            throw new AssertionError("faulted attachment still requested hardware volume");
+                        // Same attachment lease must preserve hardware fault across track rebuilds.
+                        m.safety.lease(7, "p", leaseEpoch);
+                        if (!m.safety.hardwareFaulted(7, "p", leaseEpoch))
+                            throw new AssertionError("same-attachment rebuild cleared hardware fault");
+                        // New attachment epoch (replug) or explicit clearHardwareFault restores eligibility.
+                        m.safety.lease(7, "p", leaseEpoch + 1);
+                        if (m.safety.hardwareFaulted(7, "p", leaseEpoch + 1)
+                                || !m.safety.wantsHardware(ch, 7, "p", leaseEpoch + 1))
+                            throw new AssertionError("replug did not clear previous attachment hardware fault");
+                        m.safety.markHardwareFault(7, "p", leaseEpoch + 1);
+                        m.safety.clearHardwareFault();
+                        if (!m.safety.wantsHardware(ch, 7, "p", leaseEpoch + 1))
+                            throw new AssertionError("explicit clearHardwareFault did not restore eligibility");
                     }
                 },
                 UsbVolumeSafetyStateMachine.class);
@@ -4057,5 +4082,231 @@ public final class ArchitectureInvariantChecks {
                     }
                 },
                 DiagnosticRecorderStateMachine.class);
+    }
+
+    private enum RecoveryOp {
+        RECOVERABLE_REBUILD,
+        CLOSE_PENDING_SHORT,
+        CLOSE_PENDING_EXPIRED,
+        BACKOFF_STEP,
+        DUPLICATE_STREAM,
+        UNSAFE_DETACHED,
+        UNSAFE_DISABLED,
+        UNSAFE_QUARANTINED,
+        UNSAFE_DOLBY,
+        UNSAFE_NON_RECOVERABLE,
+        UNSAFE_PAUSED,
+        STABLE_PROGRESS_SHORT,
+        STABLE_PROGRESS_RESET,
+        WINDOW_EXPIRE,
+        REPLUG_ATTACHMENT
+    }
+
+    private static final class RecoveryModel {
+        final UsbTrackRecoveryStateMachine sm = new UsbTrackRecoveryStateMachine();
+        long nowNs = 1_000_000_000L;
+        long epoch = 1L;
+        long currentStreamId = sm.nextStreamId();
+        long lastRebuiltStreamId = 0L;
+        long head = 0L;
+        long windowStartNs = 0L;
+        long lastRebuildNs = 0L;
+        long stableSinceNs = 0L;
+        long stableHead = -1L;
+        int usedInWindow = 0;
+    }
+
+    private static void testTrackRecovery() {
+        var recoverableKinds = new UsbTrackRecoveryStateMachine.FailureKind[] {
+                UsbTrackRecoveryStateMachine.FailureKind.SAME_HANDLE_REARM_FAILED,
+                UsbTrackRecoveryStateMachine.FailureKind.FRESH_OPEN_BLOCKED,
+                UsbTrackRecoveryStateMachine.FailureKind.START_RESTART_FAILED,
+                UsbTrackRecoveryStateMachine.FailureKind.STALL_RECOVERY_FAILED,
+                UsbTrackRecoveryStateMachine.FailureKind.HARDWARE_VOLUME_FAILED,
+                UsbTrackRecoveryStateMachine.FailureKind.TRANSPORT_ERROR
+        };
+        checks += InvariantFuzzRunner.runSequences("usb-track-recovery", 0x71AC5EEDL, 2400, 44,
+                new InvariantFuzzRunner.ModelSpec<RecoveryModel, RecoveryOp>() {
+                    @Override public RecoveryModel initialState(DeterministicRng rng) { return new RecoveryModel(); }
+                    @Override public RecoveryOp randomAction(RecoveryModel m, DeterministicRng rng) {
+                        var ops = RecoveryOp.values();
+                        return ops[rng.nextInt(ops.length)];
+                    }
+                    @Override public RecoveryModel step(RecoveryModel m, RecoveryOp op) {
+                        var kind = recoverableKinds[(int) (m.currentStreamId % recoverableKinds.length)];
+                        switch (op) {
+                            case RECOVERABLE_REBUILD -> {
+                                m.nowNs += UsbTrackRecoveryStateMachine.MIN_BACKOFF_NS + 1_000_000L;
+                                if (m.usedInWindow > 0 && m.nowNs - m.windowStartNs >= UsbTrackRecoveryStateMachine.WINDOW_NS) {
+                                    m.usedInWindow = 0;
+                                    m.windowStartNs = 0L;
+                                }
+                                m.currentStreamId = m.sm.nextStreamId();
+                                m.sm.recordFailure(m.currentStreamId, kind);
+                                var facts = new UsbTrackRecoveryStateMachine.RebuildFacts(
+                                        7, "/dev/bus/usb/001/007", m.epoch, m.currentStreamId,
+                                        m.sm.failureKindFor(m.currentStreamId, true, true, false),
+                                        true, true, false, false, false, true, false);
+                                var dec = m.sm.evaluateAndClaimRebuild(facts, m.nowNs);
+                                if (m.usedInWindow >= UsbTrackRecoveryStateMachine.MAX_REBUILDS_PER_WINDOW) {
+                                    if (dec != UsbTrackRecoveryStateMachine.Decision.DECLINE_BUDGET_EXHAUSTED)
+                                        throw new AssertionError("expected budget exhaustion, got " + dec);
+                                } else {
+                                    if (dec != UsbTrackRecoveryStateMachine.Decision.REBUILD_HOST_TRACK)
+                                        throw new AssertionError("expected REBUILD_HOST_TRACK, got " + dec);
+                                    if (m.usedInWindow == 0) m.windowStartNs = m.nowNs;
+                                    m.usedInWindow++;
+                                    m.lastRebuildNs = m.nowNs;
+                                    m.lastRebuiltStreamId = m.currentStreamId;
+                                    m.stableSinceNs = 0L;
+                                    m.stableHead = -1L;
+                                }
+                            }
+                            case CLOSE_PENDING_SHORT -> {
+                                m.nowNs += 50_000_000L;
+                                if (m.usedInWindow > 0 && m.nowNs - m.windowStartNs >= UsbTrackRecoveryStateMachine.WINDOW_NS) {
+                                    m.usedInWindow = 0;
+                                    m.windowStartNs = 0L;
+                                }
+                                long sid = m.sm.nextStreamId();
+                                var facts = new UsbTrackRecoveryStateMachine.RebuildFacts(
+                                        7, "/dev/bus/usb/001/007", m.epoch, sid, kind,
+                                        true, true, false, false, false, true, true);
+                                var dec = m.sm.evaluateAndClaimRebuild(facts, m.nowNs);
+                                var expected = m.usedInWindow >= UsbTrackRecoveryStateMachine.MAX_REBUILDS_PER_WINDOW
+                                        ? UsbTrackRecoveryStateMachine.Decision.DECLINE_BUDGET_EXHAUSTED
+                                        : UsbTrackRecoveryStateMachine.Decision.WAIT_CLOSE;
+                                if (dec != expected) throw new AssertionError("close-wait mismatch: " + dec + " vs " + expected);
+                            }
+                            case CLOSE_PENDING_EXPIRED -> {
+                                long sid = m.sm.nextStreamId();
+                                if (m.usedInWindow > 0 && m.nowNs - m.windowStartNs >= UsbTrackRecoveryStateMachine.WINDOW_NS) {
+                                    m.usedInWindow = 0;
+                                    m.windowStartNs = 0L;
+                                }
+                                var facts = new UsbTrackRecoveryStateMachine.RebuildFacts(
+                                        7, "/dev/bus/usb/001/007", m.epoch, sid, kind,
+                                        true, true, false, false, false, true, true);
+                                m.sm.evaluateAndClaimRebuild(facts, m.nowNs);
+                                m.nowNs += UsbTrackRecoveryStateMachine.MAX_CLOSE_WAIT_NS;
+                                if (m.usedInWindow > 0 && m.nowNs - m.windowStartNs >= UsbTrackRecoveryStateMachine.WINDOW_NS) {
+                                    m.usedInWindow = 0;
+                                    m.windowStartNs = 0L;
+                                }
+                                var dec = m.sm.evaluateAndClaimRebuild(facts, m.nowNs);
+                                if (dec != UsbTrackRecoveryStateMachine.Decision.DECLINE_NOT_RECOVERABLE
+                                        && dec != UsbTrackRecoveryStateMachine.Decision.DECLINE_BUDGET_EXHAUSTED)
+                                    throw new AssertionError("expired close wait did not fail closed: " + dec);
+                            }
+                            case BACKOFF_STEP -> {
+                                if (m.lastRebuildNs > 0L && m.nowNs - m.lastRebuildNs < UsbTrackRecoveryStateMachine.MIN_BACKOFF_NS
+                                        && m.usedInWindow < UsbTrackRecoveryStateMachine.MAX_REBUILDS_PER_WINDOW) {
+                                    long sid = m.sm.nextStreamId();
+                                    var facts = new UsbTrackRecoveryStateMachine.RebuildFacts(
+                                            7, "/dev/bus/usb/001/007", m.epoch, sid, kind,
+                                            true, true, false, false, false, true, false);
+                                    var dec = m.sm.evaluateAndClaimRebuild(facts, m.nowNs);
+                                    if (dec != UsbTrackRecoveryStateMachine.Decision.WAIT_BACKOFF)
+                                        throw new AssertionError("expected WAIT_BACKOFF, got " + dec);
+                                }
+                            }
+                            case DUPLICATE_STREAM -> {
+                                if (m.lastRebuiltStreamId > 0L) {
+                                    m.nowNs += UsbTrackRecoveryStateMachine.MIN_BACKOFF_NS;
+                                    var facts = new UsbTrackRecoveryStateMachine.RebuildFacts(
+                                            7, "/dev/bus/usb/001/007", m.epoch, m.lastRebuiltStreamId, kind,
+                                            true, true, false, false, false, true, false);
+                                    var dec = m.sm.evaluateAndClaimRebuild(facts, m.nowNs);
+                                    if (dec != UsbTrackRecoveryStateMachine.Decision.DECLINE_ALREADY_REBUILT)
+                                        throw new AssertionError("same failed stream rebuilt twice: " + dec);
+                                }
+                            }
+                            case UNSAFE_DETACHED, UNSAFE_DISABLED, UNSAFE_QUARANTINED,
+                                    UNSAFE_DOLBY, UNSAFE_NON_RECOVERABLE, UNSAFE_PAUSED -> {
+                                long sid = m.sm.nextStreamId();
+                                var fk = op == RecoveryOp.UNSAFE_NON_RECOVERABLE
+                                        ? UsbTrackRecoveryStateMachine.FailureKind.NON_RECOVERABLE : kind;
+                                var facts = new UsbTrackRecoveryStateMachine.RebuildFacts(
+                                        7, "/dev/bus/usb/001/007", m.epoch, sid, fk,
+                                        op != RecoveryOp.UNSAFE_DISABLED,
+                                        op != RecoveryOp.UNSAFE_DETACHED,
+                                        op == RecoveryOp.UNSAFE_QUARANTINED,
+                                        op == RecoveryOp.UNSAFE_DOLBY,
+                                        false,
+                                        op != RecoveryOp.UNSAFE_PAUSED,
+                                        false);
+                                var dec = m.sm.evaluateAndClaimRebuild(facts, m.nowNs);
+                                if (dec != UsbTrackRecoveryStateMachine.Decision.DECLINE_NOT_RECOVERABLE)
+                                    throw new AssertionError("unsafe rebuild granted for " + op + ": " + dec);
+                            }
+                            case STABLE_PROGRESS_SHORT -> {
+                                m.nowNs += 1_000_000_000L;
+                                m.head += 1024L;
+                                m.sm.observeConfirmedProgress(7, "/dev/bus/usb/001/007", m.epoch, m.head, m.nowNs);
+                                if (m.stableHead < 0L || m.stableSinceNs == 0L || m.head < m.stableHead) {
+                                    m.stableSinceNs = m.nowNs;
+                                    m.stableHead = m.head;
+                                } else if (m.nowNs - m.stableSinceNs >= UsbTrackRecoveryStateMachine.STABLE_RESET_NS) {
+                                    m.usedInWindow = 0;
+                                    m.windowStartNs = 0L;
+                                    m.stableSinceNs = m.nowNs;
+                                    m.stableHead = m.head;
+                                } else {
+                                    m.stableHead = m.head;
+                                }
+                            }
+                            case STABLE_PROGRESS_RESET -> {
+                                m.head += 1024L;
+                                m.sm.observeConfirmedProgress(7, "/dev/bus/usb/001/007", m.epoch, m.head, m.nowNs);
+                                m.nowNs += UsbTrackRecoveryStateMachine.STABLE_RESET_NS;
+                                m.head += 1024L;
+                                m.sm.observeConfirmedProgress(7, "/dev/bus/usb/001/007", m.epoch, m.head, m.nowNs);
+                                m.usedInWindow = 0;
+                                m.windowStartNs = 0L;
+                                m.stableSinceNs = m.nowNs;
+                                m.stableHead = m.head;
+                            }
+                            case WINDOW_EXPIRE -> {
+                                m.nowNs += UsbTrackRecoveryStateMachine.WINDOW_NS;
+                            }
+                            case REPLUG_ATTACHMENT -> {
+                                m.epoch++;
+                                m.sm.observeAttachment(7, "/dev/bus/usb/001/007", m.epoch);
+                                m.usedInWindow = 0;
+                                m.windowStartNs = 0L;
+                                m.lastRebuildNs = 0L;
+                                m.lastRebuiltStreamId = 0L;
+                                m.stableSinceNs = 0L;
+                                m.stableHead = -1L;
+                            }
+                        }
+                        return m;
+                    }
+                    @Override public void checkInvariants(RecoveryModel m, List<RecoveryOp> history) {
+                        int used = m.sm.rebuildsInWindow();
+                        if (used < 0 || used > UsbTrackRecoveryStateMachine.MAX_REBUILDS_PER_WINDOW)
+                            throw new AssertionError("rebuildsInWindow out of bounds: " + used);
+                        // Unrecorded unready streams and detached streams must NEVER classify as recoverable,
+                        // while an already-recorded recoverable failure survives closeHandle() clearing ready=false.
+                        if (m.sm.failureKindFor(999_999L, true, false, false).recoverable()
+                                || m.sm.failureKindFor(m.currentStreamId, true, false, true).recoverable())
+                            throw new AssertionError("unready or detached stream classified recoverable");
+                        if (UsbTrackRecoveryStateMachine.classifyNativeTerminalFailure("StopPreserveIntent", true, true).recoverable()
+                                || UsbTrackRecoveryStateMachine.classifyNativeTerminalFailure("FreshOpen", true, false).recoverable())
+                            throw new AssertionError("offline or StopPreserveIntent classified recoverable");
+                    }
+                    @Override public void checkLiveness(RecoveryModel m, List<RecoveryOp> history) {
+                        long t = m.nowNs + UsbTrackRecoveryStateMachine.WINDOW_NS + UsbTrackRecoveryStateMachine.MIN_BACKOFF_NS;
+                        long sid = m.sm.nextStreamId();
+                        m.sm.recordFailure(sid, UsbTrackRecoveryStateMachine.FailureKind.FRESH_OPEN_BLOCKED);
+                        var facts = new UsbTrackRecoveryStateMachine.RebuildFacts(
+                                7, "/dev/bus/usb/001/007", m.epoch, sid,
+                                m.sm.failureKindFor(sid, true, true, false),
+                                true, true, false, false, false, true, false);
+                        if (m.sm.evaluateAndClaimRebuild(facts, t) != UsbTrackRecoveryStateMachine.Decision.REBUILD_HOST_TRACK)
+                            throw new AssertionError("recovery failed to become live after window expiry");
+                    }
+                },
+                UsbTrackRecoveryStateMachine.class);
     }
 }

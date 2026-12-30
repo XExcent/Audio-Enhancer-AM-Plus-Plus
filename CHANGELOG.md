@@ -1,5 +1,27 @@
 # 更新日志
 
+## 1.7.6 · 2026-12-30
+
+### USB 独占自动恢复闭环、硬件音量故障恢复与原生触发摘要日志
+
+- **修复 `SameHandleRearm` 与原生 `stopRequested=true` 冲突**：原生驱动 1500 ms 传输停滞超时后会在旧传输资源尚未回收前将 `stopRequested` 置为 `true`，导致直接调用 `playPlayerPcm` 被 `usb_exclusive_transfer_run.cpp:402-411` 拒绝。现于 `UsbAudioDeviceController.rearmSameHandle` 先执行 `USB.pausePlayerPcm(s.handle)`（触发原生 `stopStreamingInternal` 清理旧传输/事件线程并将未播 PCM 保留至 `playerReplayBuffer`）、核验帧队列一致性、通过 `NeriSession.invalidateGainGuard()` 重置增益保护并复核权限与安全音量后再启动 `playPlayerPcm`（同步补齐 `recoverStall` 增益保护重置），恢复成功后跳过已过期的旧 `runtimeReport` 采样直接续调度监控。
+- **建立终止故障后的宿主 `AudioTrack` 有界自动重建闭环（覆盖显式异步反馈 `FreshOpen` 与后台断供重启失败）**：
+  - 结合 Apple Music 7.1.0 (1635) 静态合约分析，`DefaultAudioSink.writeBuffer` 收到 `-6`（`ERROR_DEAD_OBJECT`）时直接抛出 `WriteException` 而不调用 `flush()`，且 `SVAudioRendererV2` 会静默吞掉该异常导致永久失声直至手动拖动进度条；
+  - 新增纯 JVM 零 Android/反射依赖状态机 `usb/model/UsbTrackRecoveryStateMachine` 与宿主 ACL `host/UsbExoHostHooks.installDefaultAudioSinkRecoveryHook`（拦截 `DefaultAudioSink.handleBuffer(ByteBuffer, long)`）：当发生 `FreshOpen`（队列非空拒绝原地重开，真机实测于小米 Android 17 + FIIO KA13 后台复现）、`SameHandleRearm` 失败、传输错误或后台断供后 `startWhenReady` 重启失败时，先以 `WAIT_CLOSE`（最长 4 s）等待旧句柄确认关闭与关闭屏障通过，再自动触发 `DefaultAudioSink.flush()` 在当前精确播放时间戳无缝重建音轨并恢复播放；
+  - 严格保留安全护栏：不修改 `vendor/neriplayer` 上游驱动，队列非空仍禁止原地重开，拔出/失权/禁用/路由隔离/原生杜比旁路/未播放/首次打开协商失败一律 fail-closed 拒绝重建，限制 30 秒滑窗内至多重建 3 次（最小退避 150 ms，稳定确认推进 10 秒自动重置预算，跨插拔周期独立隔离）。
+- **完善硬件音量周期验证失败后的安全恢复**：在 `usb/model/UsbVolumeSafetyStateMachine` 增加按插拔周期隔离的硬件故障锁定（`markHardwareFault` / `wantsHardware` / `clearHardwareFault`）。周期 1 秒硬件音量回读失败时：原生保持 `focusMuted=true` 静音下执行 1 次有界静音重试（`SET_CUR + GET_CUR` 核验一致后再经 4 步受保护流程解除静音）；持续失败时绝不在队列非空时调用 `restoreHardwareVolume` 防止全音量重放，锁定该插拔周期为软件音量并通过上述重建闭环在安全关闭旧会话后自动以纯软件衰减续播（重新插拔或手动重开硬件音量后解除锁定）。
+- **新增故障瞬间原生摘要诊断日志（适配 Android 17 限制 `logcat` 场景）**：在 `NeriPolicy.recoverySummary` 格式化紧凑单行原生触发快照（含 `action`/`nativeAction`/`errorCode`/`lastError`、显式反馈状态与 `feedbackClockFailure`/`holdover`/`age`、`completedTransfers`/`inFlight`/`isoPacketErrors` 及队列/帧计数），在 `sample()` 触发恢复或传输故障瞬间写入 `[AE]` 内部事件环，即使在 Android 17 无法读取 `logcat` 时也能完整保留故障瞬间原生根因。
+
+### 架构门禁与验证
+
+- 根包零新增文件，提取无状态设备/端口/PCM 辅助类 `usb/UsbDeviceProbe` 并扩充 `usb/UsbBroadcastHelper` / `usb/model/UsbSignalPathPolicy`；`UsbAudioDeviceController.java`（2325→2296）与 `UsbExclusiveOutput.java`（1568→1564）基线进一步向下收紧；新增纯状态机 `UsbTrackRecoveryStateMachine`（2,400 序列）及扩展后的 `UsbVolumeSafetyStateMachine` 均纳入运行时 `>= 2,000` 序列随机不变式覆盖门禁。
+
+### 安装与验证
+
+下载 `AudioEnhancer-1.7.6.zip`，在 AM++ 中覆盖导入并重启 Apple Music。首次连接或切换 DAC 试用时请先断开耳机或调低功放音量。
+
+1,688,770 项本地自动化检查通过（含 2,350 项源码/字节码/全模型模糊覆盖门禁、1,632,314 项随机状态机不变式、49,045 项 Sing 集成检查、411 项 Sing 1635 真矢量视觉模拟宿主检查、1,137 项 USB 生命周期检查、538 项 USB 挂载回执与硬件音量故障恢复检查、530 项 USB 输出检查、520 项选轨检查、494 项 NeriPlayer 策略与故障摘要报告检查、352 项路由权威检查、318 项菜单与徽标检查、299 项 USB 交接与自动重建闭环检查、117 项配置与诊断日志录制检查、55 项渲染接缝检查、54 项宿主兼容检查，以及 Apple Music 1635 实包合约与双架构 R8 发布包 `min-api 26` DEX 校验）。本次修复基于真实用户日志定位了 `FreshOpen` 故障链，但 `1.7.6` 自身在实体手机与物理 DAC 上的自动重建续播表现仍待真机实测验收。
+
 ## 1.7.5 · 2026-12-30
 
 ### USB 独占帧记账、旧版 Android 兼容与音量联动稳定性修复

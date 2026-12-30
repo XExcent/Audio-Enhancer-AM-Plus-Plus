@@ -565,7 +565,54 @@ public final class UsbAttachmentReceiptChecks {
                 INSTANCE.duringHardwareSet = () -> {};
                 resume.countDown();
             }
-        } finally {c.close();lane.awaitTermination(5,TimeUnit.SECONDS);INSTANCE.hardwareSupported=false;}
+
+            // P1 #4A: Transient 1-shot periodic hardware-volume verification failure recovers via single safe retry while muted!
+            c.resetAllStreams();
+            lane.submit(() -> {}).get(2, TimeUnit.SECONDS);
+            c.syncLiveHardwareVolume(true);
+            var s2 = c.openStream(44100, 2, 2, new UsbExclusiveConfig(true, UsbExclusiveConfig.DEFAULT_BUFFER_MS));
+            check(s2 != null && prepareOnLane(c, s2) && s2.hardwareVolumeActive, "hw verify retry fixture prepared");
+            s2.playing = true; s2.allowWrites();
+            var buf2 = java.nio.ByteBuffer.allocateDirect(4096);
+            check(s2.write(buf2, buf2.remaining(), false) == 4096 && INSTANCE.queued == 1024, "queued frames before transient hw verify glitch");
+            await(() -> s2.started);
+            int setsBeforeRetry = INSTANCE.hardwareSets, restoresBeforeRetry = INSTANCE.hardwareRestores;
+            INSTANCE.hardwareFailRemaining = 1; // transient 300ms timeout on first GET_CUR; second SET_CUR+GET_CUR succeeds!
+            s2.gain.hardwareVerified(System.nanoTime() - 2_000_000_000L);
+            var levelMethod = UsbAudioDeviceController.class.getDeclaredMethod(
+                    "level", s2.getClass(), UsbVolume.View.class, int.class, boolean.class);
+            levelMethod.setAccessible(true);
+            boolean retryOk = lane.submit(() -> (Boolean) levelMethod.invoke(c, s2, null, 0, false)).get(2, TimeUnit.SECONDS);
+            check(retryOk && !s2.failed && s2.hardwareVolumeActive && !INSTANCE.focusMuted
+                            && INSTANCE.hardwareSets == setsBeforeRetry + 2 && INSTANCE.hardwareRestores == restoresBeforeRetry,
+                    "transient periodic hardware volume glitch recovers via one muted retry and unmutes safely");
+
+            // P1 #4B: Persistent hardware-volume verification failure with queued frames MUST NOT call restoreHardwareVolume,
+            // marks attachment hardware-faulted, and allows rebuilt stream to resume safely in software volume mode!
+            int restoresBeforeFail = INSTANCE.hardwareRestores;
+            INSTANCE.hardwareFailRemaining = 10;
+            s2.gain.hardwareVerified(System.nanoTime() - 2_000_000_000L);
+            var sampleMethod = UsbAudioDeviceController.class.getDeclaredMethod("sample", s2.getClass());
+            sampleMethod.setAccessible(true);
+            lane.submit(() -> { sampleMethod.invoke(c, s2); return true; }).get(2, TimeUnit.SECONDS);
+            lane.submit(() -> {}).get(2, TimeUnit.SECONDS);
+            INSTANCE.hardwareFailRemaining = 0;
+            check(s2.failed && s2.gain.dirty() && INSTANCE.hardwareRestores == restoresBeforeFail,
+                    "persistent hw verify failure with queued frames never restores DAC volume over queued audio");
+            check(c.evaluateTrackRebuild(s2, true, true)
+                            == com.excent.audioenhancer.usb.model.UsbTrackRecoveryStateMachine.Decision.REBUILD_HOST_TRACK,
+                    "persistent hw verify failure authorizes bounded host track rebuild after close");
+            int setsBeforeSwRebuild = INSTANCE.hardwareSets;
+            var s3 = c.openStream(44100, 2, 2, new UsbExclusiveConfig(true, UsbExclusiveConfig.DEFAULT_BUFFER_MS));
+            check(s3 != null && prepareOnLane(c, s3) && !s3.hardwareVolumeActive && s3.systemGain > 0f
+                            && INSTANCE.hardwareSets == setsBeforeSwRebuild && !s3.failed,
+                    "rebuilt stream after persistent hardware volume fault runs cleanly in software volume mode");
+            // Explicit user re-enable clears the attachment hardware fault.
+            s3.playing = true; s3.allowWrites();
+            c.syncLiveHardwareVolume(true);
+            await(() -> s3.hardwareVolumeActive);
+            check(!s3.failed && s3.hardwareVolumeActive, "explicit user re-enable restores hardware volume eligibility");
+        } finally {c.close();lane.awaitTermination(5,TimeUnit.SECONDS);INSTANCE.hardwareSupported=false;INSTANCE.hardwareFailRemaining=0;}
     }
 
     private static void unknownAndCoarseVolume() throws Exception {

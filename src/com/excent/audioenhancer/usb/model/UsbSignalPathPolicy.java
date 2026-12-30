@@ -77,6 +77,12 @@ public final class UsbSignalPathPolicy {
         return perfect ? " · USB 段逐比特" : " · USB 段非逐比特";
     }
 
+    public static String dolbyNote(int sdkInt) {
+        return "原生杜比仅在可确认 DAC 关联时由 Android 输出；无法确认时请关闭独占并重新播放普通轨"
+                + (sdkInt < 28 ? "（系统版本无法确认音频端口）"
+                    : sdkInt < 36 ? "（系统只能检查当前路由，无法确认镜像输出）" : "");
+    }
+
     public static StatusPresentation evaluatePresentation(InputFacts f, boolean outputPending) {
         SignalPathSnapshot sp = evaluate(f);
         if (f == null || !f.usbHostAvailable()) {

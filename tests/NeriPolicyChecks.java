@@ -75,6 +75,25 @@ public final class NeriPolicyChecks {
         check(misaligned.droppedFrames(8) == -1L, "misaligned playerDroppedBytes fails closed");
         var detached = NeriPolicy.parseReport(valid.replace("deviceOnline=true", "deviceOnline=false"));
         check(!detached.getCanAcceptPcm(), "device loss cannot admit writes even with stale readiness");
+        String fbFailed = "reportVersion=2 feedbackMode=explicit feedbackEndpoint=0x84 feedbackState=Failed "
+                + "feedbackClockFailure=holdover_timeout feedbackTimeouts=1 feedbackHoldoverCount=1 "
+                + "feedbackHoldoverTotalMs=532 feedbackLastAgeMs=532 feedbackTransferErrors=2 feedbackPacketErrors=3 "
+                + "feedbackInFlight=0 recommendedAction=FRESH_OPEN actionOwner=Kotlin actionLatched=true "
+                + "nativeStreamGeneration=2 candidateId=2 recoveryEpoch=1 actionGeneration=2 actionId=7 "
+                + "transportRunning=false feedbackReady=false realPcmReleased=true canAcceptPcm=false "
+                + "playbackReady=false feedbackReusable=false terminalFailure=true transportFailed=true "
+                + "deviceOnline=true running=false completedTransfers=3680 inFlight=0 isoPacketErrors=6 "
+                + "isoPacketErrorScore=4 playerDroppedBytes=136 playerUnderrunBytes=0 "
+                + "errorCode=FeedbackLost lastError=explicit_feedback_failed "
+                + "sampleRate=44100 negotiatedRate=44100 channels=2 bits=16 subslotBytes=2";
+        var fbReport = NeriPolicy.parseReport(fbFailed);
+        String summary = NeriPolicy.recoverySummary("FreshOpen", fbReport, 15944L, 1310720L, 1294742L);
+        check(fbReport.getValid() && summary.contains("action=FreshOpen")
+                && summary.contains("err=FeedbackLost/explicit_feedback_failed")
+                && summary.contains("fb=Failed/HoldoverTimeout(to=1 ho=1/532ms age=532ms txErr=2 pktErr=3 inF=0)")
+                && summary.contains("isoErr=6 score=4")
+                && summary.contains("frames=q:15944/acc:1310720/head:1294742/dropB:136/urB:0"),
+                "recovery diagnostic summary captures native failure fields: " + summary);
         for (String invalid : new String[]{
             "", "running=false transportFailed=true lastError=jni_bridge_failure",
             valid.replace("actionGeneration=2", "actionGeneration=3"),

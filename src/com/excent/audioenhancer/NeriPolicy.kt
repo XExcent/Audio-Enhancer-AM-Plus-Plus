@@ -73,6 +73,7 @@ internal object NeriPolicy {
 
     data class Report(
         val valid: Boolean,
+        val deviceOnline: Boolean,
         val running: Boolean,
         val transportFailed: Boolean,
         val canAcceptPcm: Boolean,
@@ -110,6 +111,7 @@ internal object NeriPolicy {
         val firstError = if (metrics.lastError != "none" && metrics.lastError.isNotEmpty()) metrics.lastError else metrics.errorCode.name
         return Report(
             valid = valid,
+            deviceOnline = valid && metrics.deviceOnline != false,
             running = metrics.running == true,
             transportFailed = !valid || metrics.transportFailed == true || metrics.terminalFailure == true,
             canAcceptPcm = valid && metrics.canAcceptPcm == true && metrics.deviceOnline != false,
@@ -137,6 +139,34 @@ internal object NeriPolicy {
             pcmCapacityBytes = metrics.pcmCapacityBytes ?: 0L,
             metrics = metrics
         )
+    }
+
+    @JvmStatic
+    fun recoverySummary(action: String, report: Report, queued: Long, accepted: Long, head: Long): String {
+        val m = report.metrics
+        return buildString(256) {
+            append("USB 恢复触发: action=").append(action)
+            append(" nativeAction=").append(report.action.name)
+            append(" valid=").append(report.valid)
+            append(" gen=").append(m.nativeStreamGeneration ?: -1L)
+            append(" err=").append(m.errorCode.name).append('/').append(report.error)
+            append(" fb=").append(m.feedbackState.name).append('/').append(m.feedbackClockFailure.name)
+            append("(to=").append(m.feedbackTimeouts ?: -1L)
+            append(" ho=").append(m.feedbackHoldoverCount ?: -1L).append('/').append(m.feedbackHoldoverTotalMs ?: -1L).append("ms")
+            append(" age=").append(m.feedbackLastAgeMs ?: -1L).append("ms")
+            append(" txErr=").append(m.feedbackTransferErrors ?: -1L)
+            append(" pktErr=").append(m.feedbackPacketErrors ?: -1L)
+            append(" inF=").append(m.feedbackInFlight ?: -1).append(')')
+            append(" xfer=run:").append(m.running).append("/tRun:").append(m.transportRunning)
+            append("/fail:").append(m.transportFailed).append("/on:").append(m.deviceOnline)
+            append("(done=").append(m.completedTransfers ?: -1L)
+            append(" inF=").append(m.inFlightTransfers ?: -1)
+            append(" isoErr=").append(m.isoPacketErrors ?: -1L)
+            append(" score=").append(m.isoPacketErrorScore ?: -1).append(')')
+            append(" frames=q:").append(queued).append("/acc:").append(accepted)
+            append("/head:").append(head).append("/dropB:").append(report.droppedBytes)
+            append("/urB:").append(report.underrunBytes)
+        }
     }
 
     /** Per-playback recovery budgets, evaluated on the session worker (not a PCM callback). */

@@ -5,7 +5,9 @@ import dev.amenhancer.plugin.api.PluginContext;
 import dev.amenhancer.plugin.api.PluginHooks;
 import dev.amenhancer.plugin.api.PluginRegistration;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
 import java.util.function.BiPredicate;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -21,6 +23,8 @@ import java.util.function.Consumer;
 public final class UsbExoHostHooks {
     private static final String DEFAULT_AUDIO_SINK =
             "com.google.android.exoplayer2.audio.DefaultAudioSink";
+    private static final String AUDIO_SINK_WRITE_EXCEPTION =
+            "com.google.android.exoplayer2.audio.AudioSink$WriteException";
     private static final String POSITION_TRACKER =
             "com.google.android.exoplayer2.audio.AudioTrackPositionTracker";
     private static final String SV_AUDIO_RENDERER_V2 =
@@ -41,6 +45,21 @@ public final class UsbExoHostHooks {
     public interface SinkTrackRebuildCoordinator {
         /** Null declines the rebuild. The returned receipt belongs to this exact track lifetime. */
         Consumer<Object> beginRebuildIfEligible(AudioTrack currentTrack);
+    }
+
+    /** Action returned by {@link FailedTrackRecoveryCoordinator} around {@code DefaultAudioSink.handleBuffer}. */
+    public enum RecoveryDirective { PASS_THROUGH, DEFER, REBUILD }
+
+    /** Coordinates bounded {@code DefaultAudioSink.flush()} track rebuilds after recoverable USB failures. */
+    @FunctionalInterface
+    public interface FailedTrackRecoveryCoordinator {
+        RecoveryDirective evaluate(AudioTrack currentTrack, boolean afterWriteException);
+    }
+
+    /** Throwing supplier seam for invoking the original {@code DefaultAudioSink.handleBuffer} body. */
+    @FunctionalInterface
+    public interface BufferInvocation {
+        Object proceed() throws Throwable;
     }
 
     /**
@@ -243,6 +262,107 @@ public final class UsbExoHostHooks {
                             });
         } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
             runtime.log("USB sink resume unavailable", error);
+            return null;
+        }
+    }
+
+    /**
+     * Wraps one {@code DefaultAudioSink.handleBuffer(ByteBuffer, long)} invocation so recoverable
+     * USB track failures cleanly trigger {@code DefaultAudioSink.flush()} (rebuilding the track at
+     * the exact current presentation timestamp) instead of looping {@code WriteException(-6)} inside
+     * {@code SVAudioRendererV2} or aborting playback in {@code MediaCodecAudioRenderer}.
+     */
+    public static Object handleHostBufferRecovery(
+            Object sink,
+            Field audioTrackField,
+            Method flushMethod,
+            Class<?> writeExceptionClass,
+            FailedTrackRecoveryCoordinator coordinator,
+            BufferInvocation proceed)
+            throws Throwable {
+        AudioTrack track = readSinkTrack(sink, audioTrackField);
+        if (track != null) {
+            RecoveryDirective before = coordinator.evaluate(track, false);
+            if (before == RecoveryDirective.DEFER) return Boolean.FALSE;
+            if (before == RecoveryDirective.REBUILD) invokeSinkFlush(sink, flushMethod);
+        }
+        try {
+            return proceed.proceed();
+        } catch (Throwable error) {
+            if (isWriteException(writeExceptionClass, error)) {
+                AudioTrack failedTrack = readSinkTrack(sink, audioTrackField);
+                if (failedTrack != null) {
+                    RecoveryDirective after = coordinator.evaluate(failedTrack, true);
+                    if (after == RecoveryDirective.DEFER) return Boolean.FALSE;
+                    if (after == RecoveryDirective.REBUILD) {
+                        invokeSinkFlush(sink, flushMethod);
+                        return Boolean.FALSE;
+                    }
+                }
+            }
+            throw error;
+        }
+    }
+
+    private static boolean isWriteException(Class<?> writeExceptionClass, Throwable error) {
+        if (writeExceptionClass == null || error == null) return false;
+        if (writeExceptionClass.isInstance(error)) return true;
+        return error instanceof InvocationTargetException ite
+                && writeExceptionClass.isInstance(ite.getCause());
+    }
+
+    private static AudioTrack readSinkTrack(Object sink, Field audioTrackField) {
+        try {
+            return (AudioTrack) audioTrackField.get(sink);
+        } catch (IllegalAccessException | RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    private static void invokeSinkFlush(Object sink, Method flushMethod) throws Throwable {
+        try {
+            flushMethod.invoke(sink);
+        } catch (InvocationTargetException ite) {
+            Throwable cause = ite.getCause();
+            if (cause instanceof RuntimeException || cause instanceof Error) throw cause;
+            throw new RuntimeException("USB sink flush failed", cause != null ? cause : ite);
+        } catch (IllegalAccessException ignored) {
+        }
+    }
+
+    /** Installs {@code DefaultAudioSink.handleBuffer(ByteBuffer, long)} interception for USB track recovery. */
+    public static PluginRegistration installDefaultAudioSinkRecoveryHook(
+            PluginContext runtime,
+            int priority,
+            FailedTrackRecoveryCoordinator coordinator) {
+        try {
+            ClassLoader loader = runtime.getHostClassLoader();
+            Class<?> sink = loader.loadClass(DEFAULT_AUDIO_SINK);
+            Class<?> writeEx = loader.loadClass(AUDIO_SINK_WRITE_EXCEPTION);
+            Field audioTrack = sink.getDeclaredField("audioTrack");
+            Method flush = sink.getDeclaredMethod("flush");
+            Method handleBuffer = sink.getDeclaredMethod("handleBuffer", ByteBuffer.class, long.class);
+            if (audioTrack.getType() != AudioTrack.class
+                    || flush.getReturnType() != void.class
+                    || handleBuffer.getReturnType() != boolean.class) {
+                return null;
+            }
+            audioTrack.setAccessible(true);
+            flush.setAccessible(true);
+            return runtime.getHooks()
+                    .intercept(
+                            handleBuffer,
+                            priority,
+                            false,
+                            chain -> handleHostBufferRecovery(
+                                    chain.getThisObject(),
+                                    audioTrack,
+                                    flush,
+                                    writeEx,
+                                    coordinator,
+                                    chain::proceed));
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
+            runtime.log("USB sink recovery hook unavailable", error);
             return null;
         }
     }
