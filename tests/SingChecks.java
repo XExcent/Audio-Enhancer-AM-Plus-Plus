@@ -1,6 +1,7 @@
 package com.excent.audioenhancer;
 
-import com.excent.audioenhancer.ui.chrome.SingSliderMotion;
+import com.excent.audioenhancer.ui.chrome.PlayerChromeArbitrator.WaveMotionStateMachine;
+import com.excent.audioenhancer.ui.chrome.SingMicStateMachine;
 import org.francasio.sing.audio.PcmOutput;
 import org.francasio.sing.audio.VrChunking;
 import org.francasio.sing.audio.backend.MnnInferenceBackend;
@@ -86,6 +87,7 @@ public final class SingChecks {
         testSingPriority();
         testSingDeliveryRegressions();
         testLyricsSlider();
+        testMic();
         testSliderTouchOwnership();
         testLyricsControls();
         testPcmRoundTrips();
@@ -777,10 +779,76 @@ public final class SingChecks {
         check(SingSlotContent.resolve(true, false, true) == SingSlotContent.DIM, "only enabled Sing keeps a dim indicator");
         check(SingSlotContent.resolve(true, false, false) == SingSlotContent.EMPTY &&
                 SingSlotContent.resolve(false, true, true) == SingSlotContent.EMPTY, "no indicator on hidden tablet or mic off");
-        var motion = new SingSliderMotion();
-        check(!motion.active(800, 100, true) && motion.active(1024, 180, true), "icon starts with advancing separation");
-        check(!motion.active(1024, 600, true) && !motion.active(1300, 700, false), "pause and disabled animations stay still");
-        check(motion.active(1500, 710, true) && !motion.active(0, 730, true), "icon resumes and resets on a new counter");
+        var motion = new WaveMotionStateMachine();
+        check(!motion.step(800, 100, true) && motion.step(1024, 180, true), "icon starts with advancing separation");
+        check(!motion.step(1024, 600, true) && !motion.step(1300, 700, false), "pause and disabled animations stay still");
+        check(motion.step(1500, 710, true) && !motion.step(0, 730, true), "icon resumes and resets on a new counter");
+    }
+
+    private static void testMic() {
+        var idle = SingMicStateMachine.REST.sample(100, true, false);
+        check(idle == SingMicStateMachine.REST, "wait for first eligible view");
+        var start = idle.sample(110, true, true);
+        check(start.animating() && start.bodyScale() == 1 && start.elapsed() == 0 && start.started() == 110,
+                "On begins immediately at native size");
+        var midpoint = start.sample(230, true, true);
+        checkNear(midpoint.bodyScale(), 1.085403f, .00001f, "body spring before counterpulse");
+        check(midpoint.scale() == 1 && midpoint.elapsed() == 120, "pulse independent of star parent");
+        var hidden = midpoint.sample(340, true, false);
+        check(!hidden.animating() && hidden.started() == 110, "visibility suspends frame delivery");
+        check(hidden.sample(400, true, true).bodyScale() == micAt(290).bodyScale()
+                && hidden.sample(400, true, true).elapsed() == 290, "brief focus loss preserves opening age");
+        var resumed = hidden.sample(2610, true, true);
+        check(resumed.animating() && resumed.scale() == 1.15f && resumed.bodyScale() == 1,
+                "focus return catches up to loop peak");
+        check(resumed.sample(100, true, true).equals(resumed) && resumed.sample(1110, true, true).equals(resumed),
+                "clock regression cannot replay opening or rewind loop");
+        var paused = resumed.sample(62610, true, true);
+        check(paused.animating() && paused.elapsed() == 62500 && paused.scale() == resumed.scale(),
+                "loop runs indefinitely without playback events");
+        check(hidden.sample(500, false, false) == SingMicStateMachine.REST, "hidden disable resets clock");
+        var off = paused.sample(62610, false, true);
+        check(off == SingMicStateMachine.REST && off.sample(62610, true, true).elapsed() == 0,
+                "visible disable resets even on same-timestamp reactivation");
+        checkNear(SingMicStateMachine.breath(375), 1.019374f, .00001f, "cubic x inversion");
+        checkNear(SingMicStateMachine.breath(750), 1.075f, .00001f, "rising midpoint");
+        checkNear(SingMicStateMachine.breath(1500), 1.15f, .00001f, "breath peak");
+        checkNear(SingMicStateMachine.breath(3000), 1f, .00001f, "breath rest");
+        long[] delays = {355,830,0}, leave = {90,195,0}, enter = {585,745,490};
+        float[] dx = {-1,1.588f,0}, dy = {-1.5f,1,1}, degrees = {10,-10,-5};
+        for (var s : SingMicStateMachine.Star.values()) {
+            int j = s.ordinal();
+            long base = delays[j];
+            check(s.delay == base && s.leave == leave[j] && s.enter == enter[j], "archive begin times");
+            var a = s.loop(base);
+            check(s.loop(0).equals(a) && a.opacity() == 1 && a.scale() == 1, "fill backwards");
+            var b = s.loop(base + 1000);
+            var c = s.loop(base + 1020);
+            checkNear(b.x(), s.x + 1.14286f * dx[j], .00001f, "outward x");
+            checkNear(b.y(), s.y + 1.14286f * dy[j], .00001f, "outward y");
+            checkNear(b.degrees(), degrees[j], .00001f, "outward rotation");
+            checkNear(c.degrees(), j == 0 ? -10 : 10, .00001f, "reset rotation");
+            checkNear(c.x(), s.x + 1.14286f * (j == 0 ? 1 : j == 1 ? -1 : 0), .00001f, "inward x");
+            checkNear(c.y(), s.y - 1.14286f * dy[j], .00001f, "inward y");
+            checkNear(b.scale(), j == 1 ? 1.4f : 1.5f, .00001f, "outgoing scale");
+            checkNear(c.scale(), j == 1 ? .6f : .5f, .00001f, "incoming scale");
+            checkNear(s.loop(base+800).opacity(), j == 1 ? 0 : .2f, .00001f, "right fades early");
+            checkNear(s.loop(base+1510).opacity(), .5f, .00001f, "second leg midpoint");
+            check(b.opacity() == 0 && c.opacity() == 0 && s.loop(base+1010).opacity() == 0,
+                    "invisible reset");
+            check(s.loop(base+2000).equals(a), "seamless loop");
+            check(micAt(s.enter).incoming(s) == null && micAt(s.enter+50).incoming(s).opacity() > 0,
+                    "incoming spring delay");
+            check(micAt(s.leave).outgoing(s).scale() == 1 && micAt(s.leave+50).outgoing(s).scale() > 1,
+                    "outgoing spring delay");
+            check(micAt(999).incoming(s) != null && micAt(1000).incoming(s) == null
+                    && micAt(1000).outgoing(s).equals(a), "On Loop after one second");
+            check(micAt(7000).outgoing(s).equals(micAt(13000).outgoing(s)), "no replay of On");
+        }
+    }
+
+    private static SingMicStateMachine micAt(long ms) {
+        return SingMicStateMachine.REST.sample(0, true, true).sample(ms, true, true);
     }
 
     private static void testSliderTouchOwnership() {
@@ -2253,7 +2321,70 @@ public final class SingChecks {
             SingBadgeState.INSTANCE.nativeGlow(glow, false);
             check(!SingBadgeState.INSTANCE.isSingBadgeAvoidanceActive() && scheduledTask[0] == null,
                     "short or disabled animation ends without a blank 3.5s wait");
+
+            // 6. iOS 17.7 takeover mode: 250ms exit handoff instead of 3500ms Sing-Off wait
+            SingBadgeState.setIosTakeoverActive(true);
+            SingBadgeState.onSingModeChanged(true);
+            check(SingBadgeState.isIosTakeoverActive() && SingBadgeState.INSTANCE.isSingBadgeAvoidanceActive(),
+                    "iOS takeover keeps avoidance active on ON");
+            SingBadgeState.onSingModeChanged(false);
+            long exitSeq = SingBadgeState.INSTANCE.getTransitionSeq();
+            check(scheduledDelay[0] == SingBadgeState.IOS_EXIT_DURATION_MS && scheduledTask[0] != null,
+                    "iOS takeover schedules 250ms exit timer instead of 3500ms");
+            SingBadgeState.completeExit(exitSeq - 1);
+            check(SingBadgeState.INSTANCE.isSingBadgeAvoidanceActive(), "stale completeExit ignored");
+            SingBadgeState.completeExit(exitSeq);
+            check(!SingBadgeState.INSTANCE.isSingBadgeAvoidanceActive()
+                    && SingBadgeState.INSTANCE.getLastTransition() == SingBadgeTransition.FADE_IN
+                    && scheduledTask[0] == null,
+                    "completeExit settles to FADE_IN immediately and cancels fallback timer");
+
+            // 7. iOS 17.7 SingBadgeTransitionStateMachine exact timing & shared multi-slot session
+            var sm = new com.excent.audioenhancer.ui.chrome.SingBadgeTransitionStateMachine();
+            Object lyricsSlot = new Object();
+            Object playerSlot = new Object();
+            var y0 = sm.sync(lyricsSlot, true, true, false, true, true, 1000L, true);
+            check(y0.phase() == com.excent.audioenhancer.ui.chrome.SingBadgeTransitionStateMachine.Phase.YIELDING
+                    && !y0.visible() && y0.animating(), "yields invisibly while quality badge fades out");
+            var yMid = sm.sync(lyricsSlot, true, true, false, true, true, 1200L, true);
+            check(yMid.phase() == com.excent.audioenhancer.ui.chrome.SingBadgeTransitionStateMachine.Phase.YIELDING
+                    && !yMid.visible(), "remains yielding before 250ms");
+            var s0 = sm.sync(lyricsSlot, true, true, false, true, false, 1250L, true);
+            check(s0.phase() == com.excent.audioenhancer.ui.chrome.SingBadgeTransitionStateMachine.Phase.SWEEPING
+                    && s0.visible() && s0.animating() && s0.rootAlpha() == 0f && s0.sweepProgress() == 0f
+                    && s0.sweepAlpha() == 1f && s0.shadowOpacity() == 0.6f, "starts sweeping at t=0 after yield");
+            var sMid = sm.sync(lyricsSlot, true, true, false, true, false, 2750L, true);
+            check(sMid.phase() == com.excent.audioenhancer.ui.chrome.SingBadgeTransitionStateMachine.Phase.SWEEPING
+                    && sMid.rootAlpha() > 0.99f && Math.abs(sMid.sweepProgress() - 0.5f) < 1e-4f
+                    && sMid.sweepAlpha() == 1f && sMid.shadowOpacity() == 0.6f, "exact 1.5s sweep midpoint");
+            var dMid = sm.sync(lyricsSlot, true, true, false, true, false, 5250L, true);
+            check(dMid.phase() == com.excent.audioenhancer.ui.chrome.SingBadgeTransitionStateMachine.Phase.DECAYING
+                    && dMid.sweepProgress() == 1f && Math.abs(dMid.sweepAlpha() - 0.5f) < 1e-4f
+                    && Math.abs(dMid.shadowOpacity() - 0.3f) < 1e-4f, "exact 4.0s decay midpoint");
+            var steady = sm.sync(lyricsSlot, true, true, false, true, false, 6250L, true);
+            check(steady.phase() == com.excent.audioenhancer.ui.chrome.SingBadgeTransitionStateMachine.Phase.STEADY
+                    && steady.visible() && !steady.animating() && steady.rootAlpha() == 1f
+                    && steady.sweepAlpha() == 0f && steady.shadowOpacity() == 0f, "settles seamlessly into STEADY at 5s");
+            var hiddenLyrics = sm.sync(lyricsSlot, true, true, false, false, false, 6500L, true);
+            check(!hiddenLyrics.visible() && !hiddenLyrics.animating(), "hidden lyrics slot pauses callbacks");
+            var coverSteady = sm.sync(playerSlot, true, true, false, true, false, 6600L, true);
+            check(coverSteady.phase() == com.excent.audioenhancer.ui.chrome.SingBadgeTransitionStateMachine.Phase.STEADY
+                    && coverSteady.visible() && !coverSteady.animating(), "cover player inherits STEADY without sweep replay");
+            var ex0 = sm.sync(playerSlot, false, true, false, true, false, 7000L, true);
+            check(ex0.phase() == com.excent.audioenhancer.ui.chrome.SingBadgeTransitionStateMachine.Phase.EXITING
+                    && ex0.visible() && ex0.animating() && !ex0.exitCompleted(), "starts 250ms exit");
+            // Hidden lyrics slot syncing during cover player's active exit must NOT abort cover player's exit.
+            var hiddenDuringExit = sm.sync(lyricsSlot, false, true, false, false, false, 7100L, true);
+            check(!hiddenDuringExit.visible() && !hiddenDuringExit.exitCompleted(), "hidden sibling does not abort exit");
+            var exMid = sm.sync(playerSlot, false, true, false, true, false, 7125L, true);
+            check(exMid.phase() == com.excent.audioenhancer.ui.chrome.SingBadgeTransitionStateMachine.Phase.EXITING
+                    && Math.abs(exMid.rootAlpha() - 0.5f) < 1e-4f && exMid.rootScale() < 0.96f
+                    && exMid.rootScale() > 0.9f, "exact 125ms shrink+fade midpoint");
+            var exEnd = sm.sync(playerSlot, false, true, false, true, false, 7250L, true);
+            check(exEnd.phase() == com.excent.audioenhancer.ui.chrome.SingBadgeTransitionStateMachine.Phase.IDLE
+                    && !exEnd.visible() && !exEnd.animating() && exEnd.exitCompleted(), "completes exit at 250ms");
         } finally {
+            SingBadgeState.setIosTakeoverActive(false);
             SingBadgeState.setTimerSchedulerForTests(null);
             SingBadgeState.resetImmediate();
         }

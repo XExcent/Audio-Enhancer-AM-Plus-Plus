@@ -57,7 +57,7 @@ public final class UsbAttachmentReceiptChecks {
         if(receiptRaces){INSTANCE.forcedCloseStatus=2;c.requestCloseReconcile();}
         first.join(2000);second.join(2000);
         check(!first.isAlive()&&!second.isAlive()&&failure.get()==null,"double close returns safely: "+failure.get());
-        check(app.unregisterReceiverCalls==1,"exact one listener shutdown");
+        check(app.unregisterReceiverCalls==2&&app.receivers.isEmpty(),"exact one listener shutdown");
         if(!receiptRaces) {
             check(!fd.closed&&!lane.isShutdown()&&c.closeInProgress(),"double close keeps late receipt worker and FD");
             INSTANCE.forcedCloseStatus=2;c.requestCloseReconcile();
@@ -65,7 +65,7 @@ public final class UsbAttachmentReceiptChecks {
         await(()->stream.released.get());
         check(fd.closed&&lane.awaitTermination(6,TimeUnit.SECONDS),"receipt closes FD then executor");
         c.close();
-        check(app.unregisterReceiverCalls==1,"post-termination close is idempotent");
+        check(app.unregisterReceiverCalls==2,"post-termination close is idempotent");
     }
 
     private static void parkedOwnership(boolean incompatibleNext, boolean inherit) throws Exception {
@@ -139,6 +139,106 @@ public final class UsbAttachmentReceiptChecks {
         var method=c.getClass().getDeclaredMethod("prepare",UsbAudioDeviceController.ActiveStream.class);
         method.setAccessible(true);
         return (boolean)lane.submit(()->method.invoke(c,s)).get(3,TimeUnit.SECONDS);
+    }
+
+    private static void alsaVolumeLinkageAndReceiverFlags() throws Exception {
+        Build.VERSION.SDK_INT = 34;
+        Application app = new Application();
+        var manager = new AudioManager();
+        app.routeManager = manager;
+        var alsaHeadset = new AudioDeviceInfo(AudioDeviceInfo.TYPE_USB_HEADSET, 210, "Moondrop Dawn Pro", "card=1;device=0;");
+        manager.outputs = new AudioDeviceInfo[]{alsaHeadset};
+        manager.level = 12;
+        var c = controller(app);
+        var lane = (ScheduledThreadPoolExecutor) field(c, "lane");
+        try {
+            // Partial failure on second receiver registration must roll back both receivers cleanly.
+            app.failSecondReceiverRegistration = true;
+            check(!c.startListening() && !c.listenerReady() && app.receivers.isEmpty(),
+                    "second receiver registration failure rolls back permission receiver");
+            app.failSecondReceiverRegistration = false;
+            check(c.startListening() && c.listenerReady() && app.receivers.size() == 2,
+                    "both permission and system receivers registered on API 34");
+            check(Integer.valueOf(android.content.Context.RECEIVER_NOT_EXPORTED).equals(app.receiverFlags.get(app.receivers.get(0)))
+                    && Integer.valueOf(android.content.Context.RECEIVER_EXPORTED).equals(app.receiverFlags.get(app.receivers.get(1))),
+                    "permission receiver stays NOT_EXPORTED while system/volume receiver uses RECEIVER_EXPORTED");
+
+            c.acceptStreams(true);
+            var stream = c.openStream(44100, 2, 2, UsbExclusiveConfig.defaults());
+            check(stream != null && prepareOnLane(c, stream), "ALSA USB headset prepares");
+            check(stream.volume != null && stream.volume.following && stream.volume.verified
+                    && stream.volume.value == 1 && manager.level == 1 && manager.streamWrites == 1,
+                    "single real-Android ALSA USB DAC (card=1;device=0;) links and writes Android system volume");
+
+            // Hardware volume key UP and DOWN broadcasts control DAC volume over real ALSA USB port.
+            stream.playing = true;
+            stream.allowWrites();
+            var pcm = java.nio.ByteBuffer.allocateDirect(16384);
+            check(stream.write(pcm, pcm.remaining(), false) > 0, "ALSA test PCM write");
+            await(() -> stream.started);
+            INSTANCE.confirmTail();
+            check(stream.head() > 0 && stream.transferred, "ALSA test PCM transferred");
+            manager.level = 2;
+            deliverVolumeBroadcast(app, volumeChanged(1, 2));
+            await(() -> stream.volume.value == 2);
+            manager.level = 1;
+            deliverVolumeBroadcast(app, volumeChanged(2, 1));
+            await(() -> stream.volume.value == 1);
+
+            // Single DAC exposing both TYPE_USB_DEVICE and TYPE_USB_HEADSET on the same ALSA card=1 stays linked.
+            var volume = (UsbVolume.SystemVolume) field(c, "system");
+            var alsaDeviceSameCard = new AudioDeviceInfo(AudioDeviceInfo.TYPE_USB_DEVICE, 211, "Moondrop Dawn Pro", "card=1;device=0;");
+            // getAudioDevicesForAttributes returns active singleton; getDevices(OUTPUTS) may expose both types on card=1.
+            var dualAudio = new AudioManager() {
+                @Override public java.util.List<AudioDeviceInfo> getAudioDevicesForAttributes(android.media.AudioAttributes a) {
+                    return java.util.List.of(alsaHeadset);
+                }
+            };
+            dualAudio.outputs = new AudioDeviceInfo[]{alsaHeadset, alsaDeviceSameCard};
+            dualAudio.level = 5;
+            app.routeManager = dualAudio;
+            var dualMedia = new UsbMediaVolume(dualAudio, c, () -> stream.attachment);
+            var dualRead = dualMedia.read();
+            check(dualRead.usable() && dualRead.writable, "same ALSA card exposed as USB_DEVICE + USB_HEADSET remains writable");
+
+            // Two distinct ALSA cards visible in outputs (card=1 and card=2) must NOT guess.
+            var secondCard = new AudioDeviceInfo(AudioDeviceInfo.TYPE_USB_DEVICE, 212, "Other DAC", "card=2;device=0;");
+            dualAudio.outputs = new AudioDeviceInfo[]{alsaHeadset, secondCard};
+            check(!dualMedia.read().usable(), "two ALSA cards visible rejects ambiguous ALSA match");
+
+            // Two physical USB DACs enumerated in UsbManager must NOT guess for ALSA address.
+            dualAudio.outputs = new AudioDeviceInfo[]{alsaHeadset};
+            app.usb.extra = new UsbDevice(){@Override public int getDeviceId(){return 8;}};
+            check(!dualMedia.read().usable(), "two enumerated USB DACs rejects ambiguous ALSA match");
+            app.usb.extra = null;
+
+            // Android 9-12 (API 31) fallback links sole ALSA USB DAC when no competing Bluetooth/wired sink exists.
+            Build.VERSION.SDK_INT = 31;
+            dualAudio.outputs = new AudioDeviceInfo[]{
+                    new AudioDeviceInfo(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, 1, "Speaker", ""),
+                    alsaHeadset};
+            var legacyRead = dualMedia.read();
+            check(legacyRead.usable() && legacyRead.writable, "API 31 sole ALSA USB DAC links cleanly");
+            dualAudio.outputs = new AudioDeviceInfo[]{
+                    new AudioDeviceInfo(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, 2, "AirPods", "AA:BB"),
+                    alsaHeadset};
+            check(!dualMedia.read().usable(), "API 31 with Bluetooth A2DP present refuses to guess route");
+            Build.VERSION.SDK_INT = 34;
+
+            // Toggling systemVolumeLink OFF switches UsbMediaVolume cleanly to independent mode.
+            dualMedia.setLinkEnabled(false);
+            var indepRead = dualMedia.read();
+            check(indepRead.independent && !indepRead.usable() && !indepRead.writable,
+                    "disabled systemVolumeLink returns independent reading");
+            c.releaseStream(stream, false);
+            lane.submit(() -> {}).get(2, TimeUnit.SECONDS);
+            c.stopListening();
+            check(app.receivers.isEmpty(), "stopListening unregisters both permission and system receivers");
+        } finally {
+            Build.VERSION.SDK_INT = 33;
+            c.close();
+            check(lane.awaitTermination(5, TimeUnit.SECONDS), "ALSA linkage fixture closes");
+        }
     }
 
     private static void volumeFingerprint() throws Exception {
@@ -515,7 +615,7 @@ public final class UsbAttachmentReceiptChecks {
             var c = (UsbAudioDeviceController) field(output, "physical");
             var lane = (ScheduledThreadPoolExecutor) field(c, "lane");
             var defaults = plugin.usbExclusiveConfig();
-            check(defaults.rememberDacVolume && defaults.capRememberedDacVolume, "safe memory defaults");
+            check(defaults.systemVolumeLink && defaults.capRememberedDacVolume, "safe link and cap defaults");
 
             class Hotplug {
                 int port = 101;
@@ -614,14 +714,38 @@ public final class UsbAttachmentReceiptChecks {
             var capped = hot.connect(a, true);
             check(capped.volume.value == 9, "deferred route restores 60% with a writable system proof");
             hot.saved("A001", 12);
-            plugin.updateUsbExclusiveConfig(defaults.withRememberDacVolume(false));
-            plugin.setUsbExclusiveVolume(capped.volume, 7);
-            await(() -> capped.volume.value == 7);
-            hot.saved("A001", 12);
+            // Turning off systemVolumeLink switches live to independent 0..100% slider, ignores system broadcasts,
+            // while always-on DAC volume memory keeps saving and restoring on replug.
+            plugin.updateUsbExclusiveConfig(defaults.withSystemVolumeLink(false));
+            await(() -> capped.volume != null && !capped.volume.following && capped.volume.max == 100);
+            int writesBeforeUnlinked = manager.streamWrites;
+            plugin.setUsbExclusiveVolume(capped.volume, 40);
+            await(() -> capped.volume.value == 40);
+            check(manager.streamWrites == writesBeforeUnlinked, "unlinked slider never writes Android AudioManager");
+            manager.level = 0;
+            deliverVolumeBroadcast(app, volumeChanged(9, 0));
+            lane.submit(() -> {}).get(3, TimeUnit.SECONDS);
+            check(capped.volume.value == 40 && !capped.volume.muted, "unlinked mode ignores system volume broadcasts");
             hot.unplug();
-            check(hot.connect(a, false).volume.value == 1, "live disabled policy skips restore");
+            // Replugging while still unlinked restores remembered 40/100 directly (under 60% cap) without system writes.
+            app.usb.replacement = a;
+            app.usb.enumerated = true;
+            invoke(c, "handleRawAttach", new Class<?>[]{UsbDevice.class}, a);
+            manager.outputs = new AudioDeviceInfo[]{new AudioDeviceInfo(22, 199, "USB DAC A", "card=1;device=0;")};
+            manager.level = 15;
+            var unlinkedReplug = c.openStream(44100, 2, 2, plugin.usbExclusiveConfig());
+            check(unlinkedReplug != null && prepareOnLane(c, unlinkedReplug), "unlinked replug prepares");
+            check(unlinkedReplug.volume.value == 40 && unlinkedReplug.volume.max == 100 && !unlinkedReplug.volume.following
+                    && manager.streamWrites == writesBeforeUnlinked,
+                    "unlinked replug restores remembered volume independently");
             hot.unplug();
             plugin.updateUsbExclusiveConfig(defaults.withCapRememberedDacVolume(false));
+            // Restore A001 back to 12/15 before testing uncapped restore.
+            var relinked = hot.connect(a, false);
+            plugin.setUsbExclusiveVolume(relinked.volume, 12);
+            await(() -> relinked.volume.value == 12);
+            hot.saved("A001", 12);
+            hot.unplug();
             var restored = hot.connect(a, false);
             check(restored.volume.value == 12 && plugin.rememberedDacVolumeCount() == 2,
                     "uncapped restore reads original A level");
@@ -1414,6 +1538,9 @@ public final class UsbAttachmentReceiptChecks {
             INSTANCE.forcedCloseStatus=2;c.close();
             check(lane.awaitTermination(6,TimeUnit.SECONDS),"cleanup termination");
         }
+        // Real Android ALSA USB volume linkage (card=X;device=Y;), dual-interface same card,
+        // multi-DAC rejection, API 28-32 fallback, and RECEIVER_EXPORTED vs RECEIVER_NOT_EXPORTED flags.
+        alsaVolumeLinkageAndReceiverFlags();
         mixerTransactions();
         volumeFingerprint();
         firstGainAndTrackLease();

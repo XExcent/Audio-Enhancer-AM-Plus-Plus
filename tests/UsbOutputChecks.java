@@ -813,6 +813,41 @@ public final class UsbOutputChecks {
                 && UsbMediaVolume.localTarget(android.media.AudioDeviceInfo.TYPE_REMOTE_SUBMIX) == null
                 && UsbMediaVolume.localTarget(android.media.AudioDeviceInfo.TYPE_UNKNOWN) == null,
                 "exclude remote, Bluetooth and unknown routes");
+
+        // Independent mode (systemVolumeLink=false): never stuck in provisional mute, restores remembered level locally.
+        UsbVolume.SystemVolume independentSystem = new UsbVolume.SystemVolume() {
+            @Override public UsbVolume.Reading read() { return UsbVolume.Reading.independent(); }
+            @Override public void write(int index, java.util.function.BooleanSupplier current) {
+                throw new AssertionError("independent mode must never write system volume");
+            }
+        };
+        UsbVolume indep = new UsbVolume(time::get);
+        indep.beginTrack(70);
+        UsbVolume.View iv = indep.update(independentSystem, null, 0, () -> true);
+        check(iv.value == 1 && iv.max == 100 && !iv.following && !iv.verified && !iv.muted,
+                "independent unseen DAC starts at safe 1% without blocking in pendingFirstProof");
+        iv = indep.update(independentSystem, iv, 42, () -> true);
+        check(iv.value == 42 && iv.max == 100 && !iv.following && !iv.muted,
+                "independent slider updates local USB volume cleanly");
+
+        // 150-step OEM fine-volume scale (e.g. HyperOS/MIUI/Samsung): single key press steps by 10, large jump blocked.
+        MediaVolume fine = new MediaVolume();
+        fine.max = 150;
+        fine.value = 10;
+        UsbVolume fineVol = new UsbVolume(time::get);
+        fineVol.beginTrack(71);
+        UsbVolume.View fv = fineVol.update(fine, null, 0, () -> true);
+        check(fv.value == 1 && fv.max == 150 && fine.value == 1, "fine-volume unseen starts at 1/150");
+        time.addAndGet(200_000_000L);
+        fine.value = 11;
+        var fineStep = new UsbVolume.Step(fv, 1, 11, time.get());
+        fv = fineVol.update(fine, null, 0, () -> true, fineStep);
+        check(fineStep.confirmed && fv.value == 11, "150-step OEM single key press (+10) raises DAC volume cleanly");
+        time.addAndGet(200_000_000L);
+        fine.value = 150;
+        var blastStep = new UsbVolume.Step(fv, 11, 150, time.get());
+        fv = fineVol.update(fine, null, 0, () -> true, blastStep);
+        check(!blastStep.confirmed && fv.value == 11, "150-step large route jump (+139) remains blocked");
     }
 
     private static void checkLiveVolume() throws Exception {
@@ -938,21 +973,23 @@ public final class UsbOutputChecks {
                 "volume and buffer settings preserve route policy");
         check(UsbExclusiveConfig.decode("spatialAudioPolicy=INVALID".getBytes()).spatialAudioPolicy == block,
                 "invalid policy fails closed");
-        check(def.rememberDacVolume && def.capRememberedDacVolume, "DAC volume memory & 60% cap default true");
-        UsbExclusiveConfig memOff = def.withRememberDacVolume(false).withCapRememberedDacVolume(false);
-        UsbExclusiveConfig memReload = UsbExclusiveConfig.decode(memOff.encode());
-        check(memReload.equals(memOff) && !memReload.rememberDacVolume && !memReload.capRememberedDacVolume,
-                "rememberDacVolume & capRememberedDacVolume round-trip");
+        check(def.systemVolumeLink && def.capRememberedDacVolume, "system volume link & 60% cap default true");
+        UsbExclusiveConfig linkOff = def.withSystemVolumeLink(false).withCapRememberedDacVolume(false);
+        UsbExclusiveConfig linkReload = UsbExclusiveConfig.decode(linkOff.encode());
+        check(linkReload.equals(linkOff) && !linkReload.systemVolumeLink && !linkReload.capRememberedDacVolume,
+                "systemVolumeLink & capRememberedDacVolume round-trip");
         UsbExclusiveConfig partialCapOff = def.withCapRememberedDacVolume(false);
         check(UsbExclusiveConfig.decode(partialCapOff.encode()).equals(partialCapOff)
                         && !partialCapOff.equals(def),
                 "capRememberedDacVolume independent toggle round-trip");
-        UsbExclusiveConfig corruptFlags = UsbExclusiveConfig.decode(
-                "rememberDacVolume=bogus\ncapRememberedDacVolume=invalid\n".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
-        check(corruptFlags.rememberDacVolume && corruptFlags.capRememberedDacVolume,
-                "corrupt volume memory booleans fail closed to safe defaults");
-        check(UsbExclusiveConfig.updateToast(def, def.withRememberDacVolume(false)).contains("关闭"),
-                "toast reflects rememberDacVolume change");
+        UsbExclusiveConfig legacyMemOff = UsbExclusiveConfig.decode(
+                "rememberDacVolume=false\nsystemVolumeLink=bogus\ncapRememberedDacVolume=invalid\n"
+                        .getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        check(legacyMemOff.systemVolumeLink && legacyMemOff.capRememberedDacVolume
+                        && !new String(legacyMemOff.encode(), java.nio.charset.StandardCharsets.US_ASCII).contains("rememberDacVolume"),
+                "retired rememberDacVolume ignored & corrupt flags fail safe to defaults");
+        check(UsbExclusiveConfig.updateToast(def, def.withSystemVolumeLink(false)).contains("联动"),
+                "toast reflects systemVolumeLink change");
         check(UsbExclusiveConfig.updateToast(def, def.withCapRememberedDacVolume(false)).contains("上限保护"),
                 "toast reflects capRememberedDacVolume change");
     }

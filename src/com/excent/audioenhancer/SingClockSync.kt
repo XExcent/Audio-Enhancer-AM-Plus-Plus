@@ -73,10 +73,13 @@ object SingBadgeState {
     const val FADE_OUT_DURATION_MS: Long = 250L
     const val DISABLE_COOLDOWN_MS: Long = 3500L
     const val FADE_IN_DURATION_MS: Long = 300L
+    const val IOS_EXIT_DURATION_MS: Long = 250L
+    const val IOS_QUALITY_RESTORE_MS: Long = 1000L
 
     private val lock = Any()
     private val listeners = CopyOnWriteArrayList<Runnable>()
     private val activeBadgeBinders = AtomicInteger(0)
+    private val iosTakeover = AtomicBoolean(false)
     private val managedViews = Collections.synchronizedMap(WeakHashMap<Any, Boolean>())
     private val avoidance = SingBadgeAvoidanceStateMachine()
     private class Timer {
@@ -89,6 +92,27 @@ object SingBadgeState {
     val isSingBadgeAvoidanceActive get() = avoidance.state().active()
     val lastTransition get() = SingBadgeTransition.valueOf(avoidance.state().transition().name)
     val transitionSeq get() = avoidance.state().sequence()
+
+    @JvmStatic
+    val isIosTakeoverActive: Boolean
+        get() = iosTakeover.get()
+
+    @JvmStatic
+    fun setIosTakeoverActive(active: Boolean) {
+        iosTakeover.set(active)
+    }
+
+    @JvmStatic
+    fun completeExit(seq: Long) {
+        val shouldNotify: Boolean
+        synchronized(lock) {
+            shouldNotify = avoidance.cooldown(seq)
+            if (shouldNotify) cancelPendingCooldownLocked()
+        }
+        if (shouldNotify) {
+            notifyListeners()
+        }
+    }
 
     fun nativeGlow(token: Any, visible: Boolean) {
         synchronized(lock) {
@@ -214,6 +238,7 @@ object SingBadgeState {
 
     private fun scheduleCooldownLocked() {
         val seq = transitionSeq
+        val delayMs = if (iosTakeover.get()) IOS_EXIT_DURATION_MS else DISABLE_COOLDOWN_MS
         val task = Runnable {
             synchronized(lock) {
                 if (seq != transitionSeq) return@Runnable
@@ -224,12 +249,12 @@ object SingBadgeState {
         }
         val scheduler = timer.scheduler
         if (scheduler != null) {
-            timer.pending = scheduler(DISABLE_COOLDOWN_MS, task)
+            timer.pending = scheduler(delayMs, task)
             return
         }
         val handler = defaultMainHandler
         if (handler != null) {
-            handler.postDelayed(task, DISABLE_COOLDOWN_MS)
+            handler.postDelayed(task, delayMs)
             timer.pending = AutoCloseable { handler.removeCallbacks(task) }
         } else {
             // Without a scheduler, settle immediately unless a visible glow holds the slot.

@@ -464,7 +464,6 @@ internal fun UsbModulePage(
     var usbStatus by remember { mutableStateOf(safeUsbStatus(plugin)) }
     var exclusiveStatus by remember { mutableStateOf(safeUsbExclusiveStatus(plugin)) }
     var exclusiveConfig by remember { mutableStateOf(safeUsbExclusiveConfig(plugin)) }
-    var rememberedDacCount by remember { mutableIntStateOf(safeRememberedDacCount(plugin)) }
     var seUsbSpatial by remember { mutableStateOf(safeDolbySnapshot(plugin).usbSpatialEnabled) }
     DisposableEffect(plugin) {
         val handle = plugin.observeDolbyCapability { next -> seUsbSpatial = next.usbSpatialEnabled }
@@ -481,7 +480,6 @@ internal fun UsbModulePage(
     fun saveExclusiveConfig(updated: UsbExclusiveConfig) {
         val msg = runCatching { plugin.updateUsbExclusiveConfig(updated) }.getOrDefault("更新设置失败")
         exclusiveConfig = safeUsbExclusiveConfig(plugin)
-        rememberedDacCount = safeRememberedDacCount(plugin)
         toast.show(msg)
     }
 
@@ -496,7 +494,6 @@ internal fun UsbModulePage(
             plugin.observeUsbExclusiveStatus(Consumer { next ->
                 if (active && next != null) {
                     exclusiveStatus = next
-                    rememberedDacCount = safeRememberedDacCount(plugin)
                 }
             })
         }.getOrNull()
@@ -564,27 +561,19 @@ internal fun UsbModulePage(
                 muted = vol?.muted == true,
                 target = vol?.target.orEmpty(),
                 token = vol?.token,
-                rememberDacVolume = exclusiveConfig.rememberDacVolume,
+                systemVolumeLink = exclusiveConfig.systemVolumeLink,
                 enabled = exclusiveStatus.active && !runner.busy,
                 onValueChange = { idx -> if (vol != null) plugin.setUsbExclusiveVolume(vol, idx) },
             )
             UsbVolumeMemorySection(
-                rememberDacVolume = exclusiveConfig.rememberDacVolume,
+                systemVolumeLink = exclusiveConfig.systemVolumeLink,
                 capRememberedDacVolume = exclusiveConfig.capRememberedDacVolume,
-                rememberedCount = rememberedDacCount,
                 controlsEnabled = usbEnabled && exclusiveChecked && !runner.busy,
-                clearEnabled = !runner.busy,
-                onRememberChanged = { next ->
-                    if (usbEnabled && exclusiveChecked && !runner.busy) saveExclusiveConfig(exclusiveConfig.withRememberDacVolume(next))
+                onSystemVolumeLinkChanged = { next ->
+                    if (usbEnabled && exclusiveChecked && !runner.busy) saveExclusiveConfig(exclusiveConfig.withSystemVolumeLink(next))
                 },
                 onCapChanged = { next ->
                     if (usbEnabled && exclusiveChecked && !runner.busy) saveExclusiveConfig(exclusiveConfig.withCapRememberedDacVolume(next))
-                },
-                onClearClicked = {
-                    if (runner.busy) return@UsbVolumeMemorySection
-                    val msg = runCatching { plugin.clearRememberedDacVolumes() }.getOrDefault("清除失败，请重试")
-                    rememberedDacCount = safeRememberedDacCount(plugin)
-                    toast.show(msg)
                 },
             )
             SwitchPreference(
@@ -876,9 +865,6 @@ private fun safeUsbExclusiveStatus(plugin: QualityPlugin): UsbOutput.Status =
 
 private fun safeUsbExclusiveConfig(plugin: QualityPlugin): UsbExclusiveConfig =
     runCatching { plugin.usbExclusiveConfig() }.getOrElse { UsbExclusiveConfig.defaults() }
-
-private fun safeRememberedDacCount(plugin: QualityPlugin): Int =
-    runCatching { plugin.rememberedDacVolumeCount() }.getOrDefault(0)
 
 private fun safeDolbySnapshot(plugin: QualityPlugin): DolbyCapabilityManager.Snapshot =
     runCatching { plugin.dolbyCapabilitySnapshot() }.getOrElse {

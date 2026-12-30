@@ -26,7 +26,11 @@ import dev.amenhancer.plugin.api.PluginObserver
 import org.francasio.sing.audio.PcmOutput
 import java.lang.ref.WeakReference
 import java.lang.reflect.Field
+import com.excent.audioenhancer.host.SingBadgeHost
 import com.excent.audioenhancer.host.SingExoHostSupport as Host
+import com.excent.audioenhancer.ui.chrome.SingBadgeTransitionStateMachine
+import com.excent.audioenhancer.ui.chrome.SingMicChrome
+import com.excent.audioenhancer.ui.chrome.SingQualityBadgeAnimator
 import java.nio.ByteBuffer
 import java.util.Collections
 import java.util.WeakHashMap
@@ -88,7 +92,6 @@ internal class SingPipelineHooks(
         var savedNoTextVis: Int? = null
         var savedKaraokeVis: Int? = null
         var suppressed: Boolean = false
-        var fadingOut: Boolean = false
         var lastHandledTransitionSeq: Long = -1L
     }
 
@@ -148,15 +151,17 @@ internal class SingPipelineHooks(
         else inputStatus ?: "等待宿主送入音频"
     @Volatile var lyricsTimer: LyricsControls? = null
     private val badgeSlots = WeakHashMap<View, WeakReference<SingBadgeSlot>>()
+    private val badgeTransition = SingBadgeTransitionStateMachine()
+    private val qualityAnimator = SingQualityBadgeAnimator()
     private val trackedBadges = Collections.synchronizedMap(WeakHashMap<View, TrackedBadgeViews>())
     private val sinkProxies = Collections.synchronizedMap(WeakHashMap<Any, SingProxyAudioProcessor>())
     private val fadeOwners = Host.SingFadeOwnerTracker()
     private val allProxyHolders = Collections.synchronizedList(ArrayList<WeakReference<SingProxyAudioProcessor>>())
 
     @Volatile private var installed = false
+    private val mic = SingMicChrome { installed && processor.isEnabled }
     @Volatile private var syncingHostState = false
     @Volatile private var suppressHostInitLevelUntilMs: Long = 0L
-    private val sliderGlints = com.excent.audioenhancer.ui.chrome.SingSliderGlints({ installed && processor.isEnabled }, { processor.separatedFrames })
     private val lyricsSlider = SingLyricsSlider(sliderConfig, { installed && processor.isEnabled && !syncingHostState }) {
         // A real drag takes precedence over the initial 1.0 sent by the host.
         suppressHostInitLevelUntilMs = 0L
@@ -220,11 +225,9 @@ internal class SingPipelineHooks(
                 val seq = SingBadgeState.transitionSeq
                 mainHandler?.post {
                     if (!installed || seq != SingBadgeState.transitionSeq) return@post
-                    if (SingBadgeState.isSingEnabled) controls.forEach { (view, state) ->
-                        if (state.binding === this) bindSliderGlyph(view)
-                    }
-                    sliderGlints.stateChanged()
-                    badgeSlots.values.toList().forEach { it.get()?.refresh() }
+                    val slots = badgeSlots.values.mapNotNull { it.get() }.sortedByDescending { it.isContainerShown }
+                    slots.forEach { it.refresh() }
+                    if (seq != SingBadgeState.transitionSeq) return@post
                     applyBadgeAvoidanceToTrackedViews(active, transition, seq, fromHostBind = false)
                 }
             })
@@ -245,6 +248,7 @@ internal class SingPipelineHooks(
             burstDriver?.stop()
             burstDriver = null
             mainHandler?.removeCallbacksAndMessages(null)
+            mainHandler?.let(mic::requestRefresh)
             synchronized(allProxyHolders) {
                 for (ref in allProxyHolders) {
                     ref.get()?.detach()
@@ -253,7 +257,7 @@ internal class SingPipelineHooks(
             }
             mainHandler?.post {
                 lyricsSlider.releaseTouch()
-                sliderGlints.close()
+                mic.close()
                 for ((view, state) in controls.entries.toList()) {
                     if (state.binding !== this) continue
                     updateControl(view, state, false)
@@ -269,8 +273,11 @@ internal class SingPipelineHooks(
             fadeOwners.clear()
             badgeStateSub?.let { try { it.close() } catch (_: Throwable) {} }
             badgeStateSub = null
+            SingBadgeState.setIosTakeoverActive(false)
             SingBadgeState.resetImmediate()
             mainHandler?.post {
+                qualityAnimator.cancelAll()
+                badgeTransition.reset()
                 applyBadgeAvoidanceToTrackedViews(
                     active = false,
                     transition = SingBadgeTransition.RESTORE_IMMEDIATE,
@@ -336,6 +343,7 @@ internal class SingPipelineHooks(
 
     fun notifyHostSeparationState(active: Boolean) {
         lyricsSlider.cancelTap()
+        mainHandler?.let(mic::requestRefresh)
         val controller = controllerRef?.get() ?: return
         if (active) {
             suppressHostInitLevelUntilMs = System.currentTimeMillis() + 800L
@@ -781,11 +789,9 @@ internal class SingPipelineHooks(
         }
     }
 
-    private fun bindSliderGlyph(view: View) = Host.bindVocalGlyph(view, runtime.hostPackageName, sliderGlints::bind)
-
     private fun bindControl(view: View) {
         if (!installed) return
-        bindSliderGlyph(view)
+        mic.bind(view)
         val state = controls.getOrPut(view) { ControlState() }
         if (state.binding == null) state.originalLongClickable = view.isLongClickable
         state.binding = this
@@ -844,11 +850,9 @@ internal class SingPipelineHooks(
                     }
                     val changed = processor.isEnabled != wantEnable
                     val accepted = onUserToggleSeparation(wantEnable)
+                    mainHandler?.let(mic::requestRefresh)
                     if (changed && accepted) lyricsSlider.confirmToggle()
-                    if (wantEnable && !accepted) {
-                        call.returnResult(null)
-                        return
-                    }
+                    if (wantEnable && !accepted) call.returnResult(null)
                 }
             }))
         }
@@ -873,6 +877,9 @@ internal class SingPipelineHooks(
 
     private fun installVocalControlLongPressHook(cl: ClassLoader) {
         val controlCls = Host.vocalControl(cl) ?: return
+        try {
+            hooks.add(mic.install(cl, runtime.hooks, runtime.hostPackageName))
+        } catch (e: Exception) { runtime.log("Sing microphone animation unavailable", e) }
         try {
             val gesture = runCatching { hostResolver.resolveLyricsControls()?.touch }.getOrNull()
             if (!lyricsSlider.install(controlCls, runtime.hooks, hooks, gesture)) {
@@ -902,7 +909,7 @@ internal class SingPipelineHooks(
             val text = badge.findViewById<android.widget.TextView>(res.getIdentifier("karaoke_badge_text", "id", pkg)) ?: return
             val titleId = res.getIdentifier("karaoke_badge_on", "string", pkg)
             val title = if (res.configuration.locales[0]?.language == "zh") "唱歌" else if (titleId != 0) res.getString(titleId) else "Sing"
-            slot = SingBadgeSlot(badge, text, title) { lyricsTimer }
+            slot = SingBadgeSlot(badge, text, title, { lyricsTimer }, badgeTransition, pkg)
             badgeSlots[badge] = WeakReference(slot)
         }
         slot.refresh()
@@ -1027,30 +1034,25 @@ internal class SingPipelineHooks(
                 }))
             }
 
-            // Guard host karaoke-badge updater void(VocalAttenuationControl$d) so its fade animations
-            // never flash the lossless/quality badge back over the "唱歌模式已开启 / Sing" pill.
-            val vacDCls = Host.findClass(Host.VOCAL_CONTROL_STATE_ENUM, cl)
-            if (vacDCls != null) {
-                val updater = Host.badgeUpdater(lyricsFragCls, vacDCls)
-                val getView = Host.findMethod(lyricsFragCls, "getView")
-                if (updater != null) {
-                    hooks.add(runtime.hooks.observe(updater, object : PluginObserver {
-                        override fun after(call: PluginObservation) {
-                            if (!installed || call.throwable != null) return
-                            // Also covers enabling the plugin on an already bound page.
-                            runCatching { bindSingSlot(getView?.invoke(call.receiver) as? View) }
-                                .onFailure { runtime.log("唱歌标识绑定失败", it) }
-                            if (SingBadgeState.isSingBadgeAvoidanceActive) {
-                                applyBadgeAvoidanceToTrackedViews(
-                                    active = true,
-                                    transition = SingBadgeState.lastTransition,
-                                    transitionSeq = SingBadgeState.transitionSeq,
-                                    fromHostBind = true
-                                )
-                            }
-                        }
-                    }))
+            // Suppress Android's standalone karaoke_badge ON/OFF glow (PlayerLyricsViewFragment.C2)
+            // so the iOS 17.7 full-lifecycle Sing badge owns the slot cleanly; fail open if absent.
+            val takeoverReg = SingBadgeHost.installNativeBadgeTakeover(cl, runtime.hooks, runtime.hostPackageName) { root ->
+                if (!installed) return@installNativeBadgeTakeover
+                runCatching { bindSingSlot(root) }.onFailure { runtime.log("唱歌标识绑定失败", it) }
+                if (SingBadgeState.isSingBadgeAvoidanceActive) {
+                    applyBadgeAvoidanceToTrackedViews(
+                        active = true,
+                        transition = SingBadgeState.lastTransition,
+                        transitionSeq = SingBadgeState.transitionSeq,
+                        fromHostBind = true
+                    )
                 }
+            }
+            if (takeoverReg != null) {
+                hooks.add(takeoverReg)
+                SingBadgeState.setIosTakeoverActive(true)
+            } else {
+                SingBadgeState.setIosTakeoverActive(false)
             }
         }
 
@@ -1103,44 +1105,15 @@ internal class SingPipelineHooks(
         }
     }
 
-    private fun fadeOutBadgeView(view: View, entry: TrackedBadgeViews) {
-        if (view.visibility == View.VISIBLE && view.alpha > 0.01f) {
-            entry.fadingOut = true
-            view.animate()?.cancel()
-            view.animate()
-                ?.alpha(0f)
-                ?.setDuration(SingBadgeState.FADE_OUT_DURATION_MS)
-                ?.withEndAction {
-                    entry.fadingOut = false
-                    if (SingBadgeState.isSingBadgeAvoidanceActive) {
-                        view.alpha = 0f
-                        view.visibility = View.INVISIBLE
-                    }
-                }
-                ?.start()
-        } else {
-            view.animate()?.cancel()
-            view.alpha = 0f
-            if (view.visibility == View.VISIBLE) {
-                view.visibility = View.INVISIBLE
-            }
-        }
+    private fun fadeOutBadgeView(view: View) {
+        qualityAnimator.yieldForSing(view) { SingBadgeState.isSingBadgeAvoidanceActive }
     }
 
     private fun restoreBadgeView(view: View, savedVis: Int?, animateFadeIn: Boolean) {
-        view.animate()?.cancel()
         if (savedVis != null) {
             view.visibility = savedVis
         }
-        if (animateFadeIn && view.visibility == View.VISIBLE) {
-            view.alpha = 0f
-            view.animate()
-                ?.alpha(1f)
-                ?.setDuration(SingBadgeState.FADE_IN_DURATION_MS)
-                ?.start()
-        } else {
-            view.alpha = 1f
-        }
+        qualityAnimator.restoreAfterSing(view, animateFadeIn, SingBadgeState.isIosTakeoverActive)
     }
 
     private fun applyAvoidanceToEntry(
@@ -1162,25 +1135,14 @@ internal class SingPipelineHooks(
             entry.lastHandledTransitionSeq = transitionSeq
 
             if (shouldAnimateFadeOut) {
-                entry.withText?.let { fadeOutBadgeView(it, entry) }
-                entry.noText?.let { fadeOutBadgeView(it, entry) }
-            } else if (!entry.fadingOut) {
-                // Keep quality badges quietly hidden during Sing active & 3.5s post-disable hold
-                // without interrupting an in-flight 250ms fade-out or shifting layout with GONE.
-                entry.withText?.let {
-                    it.animate()?.cancel()
-                    it.alpha = 0f
-                    if (it.visibility == View.VISIBLE) it.visibility = View.INVISIBLE
-                }
-                entry.noText?.let {
-                    it.animate()?.cancel()
-                    it.alpha = 0f
-                    if (it.visibility == View.VISIBLE) it.visibility = View.INVISIBLE
-                }
+                entry.withText?.let(::fadeOutBadgeView)
+                entry.noText?.let(::fadeOutBadgeView)
+            } else {
+                entry.withText?.let { if (!qualityAnimator.isYielding(it)) qualityAnimator.hideImmediately(it) }
+                entry.noText?.let { if (!qualityAnimator.isYielding(it)) qualityAnimator.hideImmediately(it) }
             }
         } else if (entry.suppressed) {
             entry.suppressed = false
-            entry.fadingOut = false
             val animateFadeIn = !fromHostBind &&
                 transition == SingBadgeTransition.FADE_IN &&
                 transitionSeq != entry.lastHandledTransitionSeq

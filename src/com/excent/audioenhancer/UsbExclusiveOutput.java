@@ -604,7 +604,8 @@ final class UsbExclusiveOutput implements UsbOutput {
         this.config = configStore.read();
         this.observers = new UsbOutput.Observers(runtime, new UsbOutput.Status(false, "正在检测 USB DAC"));
         this.devices = new UsbAudioDeviceController(runtime, this::refresh);
-        this.devices.syncVolumeMemoryConfig(this.config.rememberDacVolume, this.config.capRememberedDacVolume);
+        this.devices.syncVolumeMemoryConfig(true, this.config.capRememberedDacVolume);
+        this.devices.syncLiveSystemVolumeLink(this.config.systemVolumeLink);
         refresh();
     }
 
@@ -621,10 +622,8 @@ final class UsbExclusiveOutput implements UsbOutput {
             UsbExclusiveConfig previous = config;
             config = next;
             if (previous.hardwareVolume != next.hardwareVolume) devices.syncLiveHardwareVolume(next.hardwareVolume);
-            if (previous.rememberDacVolume != next.rememberDacVolume
-                    || previous.capRememberedDacVolume != next.capRememberedDacVolume) {
-                devices.syncVolumeMemoryConfig(next.rememberDacVolume, next.capRememberedDacVolume);
-            }
+            if (previous.systemVolumeLink != next.systemVolumeLink) devices.syncLiveSystemVolumeLink(next.systemVolumeLink);
+            if (previous.capRememberedDacVolume != next.capRememberedDacVolume) devices.syncVolumeMemoryConfig(true, next.capRememberedDacVolume);
             refresh();
             return true;
         } catch (Exception | LinkageError error) {

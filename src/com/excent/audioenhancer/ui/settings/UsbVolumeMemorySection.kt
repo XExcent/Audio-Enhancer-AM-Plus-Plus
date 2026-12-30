@@ -2,7 +2,6 @@ package com.excent.audioenhancer.ui.settings
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.key
-import top.yukonga.miuix.kmp.preference.ArrowPreference
 import top.yukonga.miuix.kmp.preference.SliderPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
 
@@ -15,17 +14,15 @@ internal fun UsbVolumeSliderPreference(
     muted: Boolean,
     target: String,
     token: Any?,
-    rememberDacVolume: Boolean,
+    systemVolumeLink: Boolean,
     enabled: Boolean,
     onValueChange: (Int) -> Unit,
 ) {
-    val startHint = if (rememberDacVolume) {
-        "首次连接从最低非零档开始，已记住的 DAC 重插时自动恢复；切换设备期间请留意音量"
-    } else {
-        "新连接从最低非零档开始；设备切换期间请留意音量"
-    }
+    val startHint = "首次连接从最低非零档开始，已记住的 DAC 重插时自动恢复；切换设备期间请留意音量"
     val note = when {
         value == null -> startHint
+        !systemVolumeLink -> if (muted) "系统音量联动已关闭 · 已静音，可拖动滑条明确解除"
+            else "系统音量联动已关闭 · 滑条仅调节 USB（独立刻度）"
         !following -> if (muted) "系统未联动 · 已静音，可拖动滑条明确解除"
             else "系统未联动 · 滑条仅调节 USB（独立刻度）"
         else -> {
@@ -56,37 +53,24 @@ internal fun UsbVolumeSliderPreference(
 
 @Composable
 internal fun UsbVolumeMemorySection(
-    rememberDacVolume: Boolean,
+    systemVolumeLink: Boolean,
     capRememberedDacVolume: Boolean,
-    rememberedCount: Int,
     controlsEnabled: Boolean,
-    clearEnabled: Boolean,
-    onRememberChanged: (Boolean) -> Unit,
+    onSystemVolumeLinkChanged: (Boolean) -> Unit,
     onCapChanged: (Boolean) -> Unit,
-    onClearClicked: () -> Unit,
 ) {
     SwitchPreference(
-        title = "记住各 USB DAC 音量",
-        summary = "重插时恢复手动调节的 USB 音量。无记录时从最低非零档开始。没有有效序列号且硬件标识相同的 DAC 会共用记录。",
-        checked = rememberDacVolume,
+        title = "系统音量联动",
+        summary = "开启后将手机音量键与系统媒体音量联动至当前 USB DAC；关闭后仅通过上方滑条独立调节 USB 音量。",
+        checked = systemVolumeLink,
         enabled = controlsEnabled,
-        onCheckedChange = onRememberChanged,
+        onCheckedChange = onSystemVolumeLinkChanged,
     )
     SwitchPreference(
         title = "重插恢复音量上限保护（60%）",
-        summary = "自动恢复时将音量限制在 60% 以内，避免换接高灵敏度耳机时意外过大；仅限制自动恢复，不覆盖原始保存音量。",
+        summary = "插件默认记住各 USB DAC 音量。开启上限保护后，重插自动恢复不会超过 60%，仅限制自动恢复，不覆盖原始保存音量。",
         checked = capRememberedDacVolume,
-        enabled = controlsEnabled && rememberDacVolume,
+        enabled = controlsEnabled,
         onCheckedChange = onCapChanged,
-    )
-    ArrowPreference(
-        title = "清除已记住的 DAC 音量",
-        summary = if (rememberedCount > 0) {
-            "已记住 $rememberedCount 台 USB DAC；点按清除后，下次重插将从最低非零档起步。"
-        } else {
-            "当前尚未记住任何 USB DAC 的音量。"
-        },
-        enabled = clearEnabled && rememberedCount > 0,
-        onClick = onClearClicked,
     )
 }

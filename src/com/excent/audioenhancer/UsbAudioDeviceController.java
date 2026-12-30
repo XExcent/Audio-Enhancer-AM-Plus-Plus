@@ -1,5 +1,6 @@
 package com.excent.audioenhancer;
 
+import com.excent.audioenhancer.usb.UsbBroadcastHelper;
 import com.excent.audioenhancer.usb.UsbDacVolumeCoordinator;
 import com.excent.audioenhancer.usb.model.UsbAttachmentPortStateMachine;
 import com.excent.audioenhancer.usb.model.UsbAttachmentPortStateMachine.Port;
@@ -21,7 +22,6 @@ import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
-import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.hardware.usb.UsbDevice;
 import android.hardware.usb.UsbDeviceConnection;
@@ -265,7 +265,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
         t.setDaemon(true);
         return t;
     });
-    private final UsbVolume.SystemVolume system;
+    private final UsbMediaVolume system;
     private final Map<Attachment, UsbVolume> levels = new HashMap<>();
     private final UsbVolumeSafetyStateMachine volumeSafety = new UsbVolumeSafetyStateMachine();
     private final UsbDacVolumeCoordinator dacVolumeMemory;
@@ -452,6 +452,9 @@ final class UsbAudioDeviceController implements AutoCloseable {
                     || UsbManager.ACTION_USB_DEVICE_DETACHED.equals(action))) requestCloseReconcile();
         }
     };
+    private final BroadcastReceiver permissionReceiver = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) { receiver.onReceive(context, intent); }
+    };
 
     UsbAudioDeviceController(PluginContext runtime, Runnable onStateChanged) {
         this.runtime = runtime;
@@ -517,20 +520,8 @@ final class UsbAudioDeviceController implements AutoCloseable {
                 }
             }
             try {
-                IntentFilter filter = new IntentFilter();
-                filter.addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED);
-                filter.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED);
-                filter.addAction(ACTION_USB_PERMISSION);
-                filter.addAction(Intent.ACTION_SCREEN_OFF);
-                filter.addAction(Intent.ACTION_SCREEN_ON);
-                filter.addAction(ACTION_VOLUME_CHANGED);
-                filter.addAction(ACTION_MUTE_CHANGED);
-                filter.addAction(ACTION_ROUTE_CHANGED);
-                if (Build.VERSION.SDK_INT >= 33) {
-                    app.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
-                } else {
-                    app.registerReceiver(receiver, filter);
-                }
+                UsbBroadcastHelper.registerReceivers(app, permissionReceiver, receiver,
+                        ACTION_USB_PERMISSION, ACTION_VOLUME_CHANGED, ACTION_MUTE_CHANGED, ACTION_ROUTE_CHANGED);
                 registered = true;
                 disabled.set(false);
                 return true;
@@ -540,8 +531,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
                 registered = false;
                 disabled.set(true);
                 acceptingStreams = false;
-                try { app.unregisterReceiver(receiver); }
-                catch (RuntimeException | LinkageError ignored) {}
+                UsbBroadcastHelper.unregisterReceivers(app, permissionReceiver, receiver);
                 if (trackingVisibility) {
                     trackingVisibility = false;
                     startedActivities.clear();
@@ -571,9 +561,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
                 registered = false;
                 // Invalidate every captured token across a gap in authoritative observation.
                 physical.listenerGap();
-                try {
-                    app.unregisterReceiver(receiver);
-                } catch (RuntimeException | LinkageError ignored) {}
+                UsbBroadcastHelper.unregisterReceivers(app, permissionReceiver, receiver);
             }
         }
     }
@@ -955,6 +943,14 @@ final class UsbAudioDeviceController implements AutoCloseable {
         }
     }
 
+    boolean matchesSoleAlsaVolumePort(Attachment direct, AudioDeviceInfo port, int alsaCard) {
+        synchronized (stateLock) {
+            return listenerReady() && direct != null && sameVolumeOwner(direct)
+                    && !physical.detached(direct.deviceId)
+                    && UsbBroadcastHelper.matchesSoleAlsaPort(app, usbManager, direct.deviceId, direct.path, port, alsaCard);
+        }
+    }
+
     // A different path for the same reusable ID retires prior owners like a raw attach.
     private long ensureAttachmentEpoch(UsbDevice device) {
         int id = device.getDeviceId();
@@ -1114,7 +1110,8 @@ final class UsbAudioDeviceController implements AutoCloseable {
                 // Queue retirement before the new owner can post prepare() on the same lane.
                 releaseStream(activeStream, false);
             }
-            dacVolumeMemory.configureStream(config.rememberDacVolume, config.capRememberedDacVolume);
+            dacVolumeMemory.configureStream(true, config.capRememberedDacVolume);
+            system.configureLink(config.systemVolumeLink);
             long lease = volumeSafety.lease(attachment.deviceId, attachment.path, attachment.epoch);
             UsbVolume volume = levels.computeIfAbsent(attachment, key -> new UsbVolume(dacVolumeMemory, dacId));
             volume.refinePersistenceIdentity(dacId);
@@ -2069,6 +2066,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
     }
 
     private void volumeBroadcast(Intent intent, String action) {
+        if (!system.isLinkEnabled()) return;
         ActiveStream tail = drainingStream;
         if (tail != null) tail.gain.requestTailCheck();
         ActiveStream s = activeStream;
@@ -2098,6 +2096,8 @@ final class UsbAudioDeviceController implements AutoCloseable {
         volumeSafety.preferHardware(preferHardware);
         volumeHint();
     }
+
+    void syncLiveSystemVolumeLink(boolean enabled) { system.setLinkEnabled(enabled); volumeHint(); }
 
     private void updateLevel(ActiveStream s, UsbVolume.View gesture, int value, UsbVolume.Step step) {
         if (!owns(s) || !s.ready || !s.playing) return;

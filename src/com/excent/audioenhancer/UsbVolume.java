@@ -6,6 +6,7 @@ import com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine.DacIden
 import com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine.RestoreDecision;
 import com.excent.audioenhancer.usb.model.UsbVolumeEchoStateMachine;
 import com.excent.audioenhancer.usb.model.UsbVolumeEchoStateMachine.ObservationKind;
+import com.excent.audioenhancer.usb.model.UsbVolumeRoutePolicy;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
@@ -27,22 +28,31 @@ final class UsbVolume {
         final Object route;
         final String target;
         final int min, max, index;
-        final boolean mute, writable;
+        final boolean mute, writable, independent;
 
         Reading(long route, String target, int min, int max, int index, boolean mute) {
-            this(route == 0 ? null : Long.valueOf(route), target, min, max, index, mute, true);
+            this(route == 0 ? null : Long.valueOf(route), target, min, max, index, mute, true, false);
         }
         Reading(Object route, String target, int min, int max, int index, boolean mute) {
-            this(route, target, min, max, index, mute, true);
+            this(route, target, min, max, index, mute, true, false);
         }
         Reading(Object route, String target, int min, int max, int index, boolean mute, boolean writable) {
+            this(route, target, min, max, index, mute, writable, false);
+        }
+        private Reading(Object route, String target, int min, int max, int index,
+                        boolean mute, boolean writable, boolean independent) {
             this.route = route;
             this.target = target;
             this.min = min;
             this.max = max;
             this.index = index;
-            this.mute = mute || index == 0;
+            this.mute = mute || (!independent && index == 0);
             this.writable = writable;
+            this.independent = independent;
+        }
+
+        static Reading independent() {
+            return new Reading(null, null, 0, LOCAL_MAX, 0, false, false, true);
         }
 
         boolean usable() {
@@ -212,8 +222,8 @@ final class UsbVolume {
 
     private static boolean usable(Reading r) { return r != null && r.usable(); }
     private static boolean knownMuteAndRoute(Reading r) {
-        return r != null && r.route != null && r.max > 0
-                && r.index >= r.min && r.index <= r.max;
+        return r != null && (r.independent
+                || r.route != null && r.max > 0 && r.index >= r.min && r.index <= r.max);
     }
     private static Reading read(SystemVolume system) {
         try { return system.read(); }
@@ -367,12 +377,13 @@ final class UsbVolume {
     private boolean freshAdjacentStep(Step step, Reading now) {
         if (step == null || step.origin == null || step.origin.token != token
                 || !usable(now) || !now.sameRoute(last)
-                || last.index != step.previous || now.index != step.current
-                || Math.abs(step.current - step.previous) != 1) return false;
+                || last.index != step.previous || now.index != step.current) return false;
+        int delta = Math.abs(step.current - step.previous);
+        if (delta < 1 || delta > UsbVolumeRoutePolicy.maxAuthorizedStepDelta(now.max)) return false;
         long time = clock.getAsLong();
         long age = time - step.receivedNs;
         if (age < 0 || age > MAX_STEP_AGE_NS) return false;
-        // A decrease always attenuates. Only a matching, unambiguous one-step
+        // A decrease always attenuates. Only a matching, unambiguous single-key
         // receipt can turn that attenuation into a durable preference.
         if (step.current < step.previous)
             return !last.mute && (!now.mute || step.current == 0);
@@ -442,7 +453,7 @@ final class UsbVolume {
                     value = Math.max(0, value - (last.level() - now.level()));
                     if (value == 0) muteIntent = true;
                 } else if (step != null && step.confirmed && step.current > step.previous) {
-                    value = Math.min(max, value + 1);
+                    value = Math.min(max, value + (step.current - step.previous));
                     if (value > 0) muteIntent = false;
                 }
             }

@@ -12,7 +12,9 @@ import com.excent.audioenhancer.ui.chrome.PlayerChromeArbitrator;
 import com.excent.audioenhancer.ui.chrome.PlayerChromeArbitrator.QualityBadgeMode;
 import com.excent.audioenhancer.ui.chrome.PlayerChromeArbitrator.QualityTier;
 import com.excent.audioenhancer.ui.chrome.PlayerChromeArbitrator.WaveMotionStateMachine;
-import com.excent.audioenhancer.ui.chrome.SingSliderMotion;
+import com.excent.audioenhancer.ui.chrome.SingBadgeTransitionStateMachine;
+import com.excent.audioenhancer.ui.chrome.SingMicStateMachine;
+import com.excent.audioenhancer.ui.chrome.PlayerChromeArbitrator.WaveMotionStateMachine;
 import com.excent.audioenhancer.usb.model.UsbAttachmentPortStateMachine;
 import com.excent.audioenhancer.usb.model.UsbAttachmentPortStateMachine.Port;
 import com.excent.audioenhancer.usb.model.UsbPcmTrackGuardStateMachine;
@@ -53,6 +55,7 @@ import com.excent.audioenhancer.usb.model.UsbDacVolumeSyncStateMachine.CommitPla
 import com.excent.audioenhancer.usb.model.UsbDacVolumeSyncStateMachine.LoadStatus;
 import com.excent.audioenhancer.usb.model.UsbVolumeEchoStateMachine;
 import com.excent.audioenhancer.usb.model.UsbVolumeEchoStateMachine.ObservationKind;
+import com.excent.audioenhancer.usb.model.UsbVolumeRoutePolicy;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.Collections;
@@ -89,7 +92,8 @@ public final class ArchitectureInvariantChecks {
         }
         testFuzzRunnerCounterexampleShrinking();
         testSingSlotArbitrationAndMotionInvariants();
-        testSliderGlintLifetimes();
+        testSingBadgeTransitionInvariants();
+        testMicMotion();
         testPlaybackSessionRandomizedInvariants();
         testCrossModulePolicyAndSessionFuzz();
         testNeriPolicyNoSrcInvariants();
@@ -117,6 +121,7 @@ public final class ArchitectureInvariantChecks {
         testSingClockAndMenuMaterialPolicies();
         testUsbDacVolumeMemoryInvariants();
         testUsbSignalPathPolicyInvariants();
+        testUsbVolumeRoutePolicyInvariants();
         sequences("volume sync fault isolation", 0xDAC055L, VolumeSyncTrace::new, UsbDacVolumeSyncStateMachine.class);
         sequences("volume echo sync", 0xDAC0E0L, VolumeEchoTrace::new, UsbVolumeEchoStateMachine.class);
         sequences("volume receipts", 0xDAC048L, VolumeReceiptTrace::new);
@@ -210,7 +215,7 @@ public final class ArchitectureInvariantChecks {
     private record MotionStep(long frameDelta, long timeDeltaMs, boolean animationsEnabled) {}
 
     private record MotionModelState(
-            SingSliderMotion motion, WaveMotionStateMachine wave,
+            WaveMotionStateMachine wave,
             long frames,
             long nowMs,
             long lastAdvanceMs,
@@ -263,7 +268,7 @@ public final class ArchitectureInvariantChecks {
                 new InvariantFuzzRunner.ModelSpec<MotionModelState, MotionStep>() {
                     @Override
                     public MotionModelState initialState(InvariantFuzzRunner.DeterministicRng rng) {
-                        return new MotionModelState(new SingSliderMotion(), new WaveMotionStateMachine(), 0L, 1_000L, -1L, false, false);
+                        return new MotionModelState(new WaveMotionStateMachine(), 0L, 1_000L, -1L, false, false);
                     }
 
                     @Override
@@ -292,7 +297,7 @@ public final class ArchitectureInvariantChecks {
                         } else if (nextFrames < s.frames) {
                             nextLastAdvance = -1L;
                         }
-                        boolean active = s.motion.active(nextFrames, nextNow, a.animationsEnabled);
+                        boolean active = s.wave.step(nextFrames, nextNow, a.animationsEnabled);
                         if (!a.animationsEnabled && active) {
                             throw new AssertionError("Wave animation must stop immediately when system animations are disabled");
                         }
@@ -302,12 +307,11 @@ public final class ArchitectureInvariantChecks {
                         if (nextLastAdvance >= 0 && nextNow - nextLastAdvance > 320L && active) {
                             throw new AssertionError("Motion must quiesce >320ms after separated frames stop advancing");
                         }
-                        if (s.wave.step(nextFrames, nextNow, a.animationsEnabled) != active
-                                || active != (a.animationsEnabled && nextLastAdvance >= 0
-                                        && nextNow - nextLastAdvance <= 320)) {
-                            throw new AssertionError("Wave progress window or adapter mismatch");
+                        if (active != (a.animationsEnabled && nextLastAdvance >= 0
+                                && nextNow - nextLastAdvance <= 320)) {
+                            throw new AssertionError("Wave progress window mismatch");
                         }
-                        return new MotionModelState(s.motion, s.wave, nextFrames, nextNow, nextLastAdvance, true, active);
+                        return new MotionModelState(s.wave, nextFrames, nextNow, nextLastAdvance, true, active);
                     }
 
                     @Override
@@ -316,61 +320,11 @@ public final class ArchitectureInvariantChecks {
                     @Override
                     public void checkLiveness(MotionModelState finalState, List<MotionStep> history) {
                         // Liveness/quiescence: after 400ms of zero frame progress, wave MUST rest
-                        boolean stillMoving = finalState.motion.active(finalState.frames, finalState.nowMs + 400L, true);
-                        if (stillMoving || finalState.wave.step(finalState.frames, finalState.nowMs + 321, true)) {
-                            throw new AssertionError("SingSliderMotion failed quiescence liveness after 400ms pause");
+                        if (finalState.wave.step(finalState.frames, finalState.nowMs + 321, true)) {
+                            throw new AssertionError("WaveMotionStateMachine failed quiescence liveness after pause");
                         }
                     }
-                }, SingSliderMotion.class, PlayerChromeArbitrator.class);
-    }
-
-    private record GlintFrame(boolean visible, boolean attached, boolean sing, boolean animations,
-                              int frames, int elapsed) {}
-    private static final class GlintTrace {
-        final SingSliderMotion motion = new SingSliderMotion();
-        long now, frames, observed = -1, advance = -1;
-        boolean moving;
-    }
-    private static void testSliderGlintLifetimes() {
-        checks += InvariantFuzzRunner.runSequences("slider-glint-lifecycle", 0x516C1L, 2400, 36,
-                new InvariantFuzzRunner.ModelSpec<GlintTrace, GlintFrame>() {
-            public GlintTrace initialState(DeterministicRng rng) { return new GlintTrace(); }
-            public GlintFrame randomAction(GlintTrace s, DeterministicRng r) {
-                return new GlintFrame(r.nextInt(7)!=0, r.nextInt(9)!=0, r.nextInt(9)!=0,
-                        r.nextInt(10)!=0, r.pick(List.of(-1,0,0,0,256,512)), r.nextInt(440));
-            }
-            public GlintTrace step(GlintTrace s, GlintFrame a) {
-                s.now += a.elapsed;
-                s.frames = a.frames<0 ? 0 : s.frames+a.frames;
-                boolean eligible = a.visible && a.attached && a.sing && a.animations;
-                if (!eligible) s.observed = s.advance = -1;
-                else if (s.frames != s.observed) {
-                    s.advance = (s.observed >= 0 && s.frames > s.observed) ? s.now : -1;
-                    s.observed = s.frames;
-                }
-                s.moving = s.motion.update(eligible, s.frames, s.now);
-                if (s.moving != (eligible && s.advance >= 0 && s.now - s.advance <= 320))
-                    throw new AssertionError("inactive, reduced-motion, and stale-clock states must not animate");
-                return s;
-            }
-            public void checkInvariants(GlintTrace s, List<GlintFrame> h) {
-                int lit=0;
-                for (int i=0; i<3; i++) {
-                    float p = s.motion.pulse(i,s.now);
-                    if (!(p >= 0 && p <= 1) || (!s.moving && p != 0)) throw new AssertionError("bad glint");
-                    if (p>0) lit++;
-                }
-                if (lit>1) throw new AssertionError("stars should not flash in unison");
-            }
-            public void checkLiveness(GlintTrace s, List<GlintFrame> h) {
-                if (s.motion.update(false,s.frames,s.now+1) || s.motion.update(true,s.frames+99,s.now+2))
-                    throw new AssertionError("reattach must establish a new counter baseline");
-                if (!s.motion.update(true,s.frames+100,s.now+3)) throw new AssertionError("fresh progress resumes");
-                if (s.motion.pulse(0,s.now+303) != 1 || s.motion.pulse(1,s.now+303)!=0)
-                    throw new AssertionError("the first glint must peak locally");
-                if (s.motion.update(true,s.frames+100,s.now+324)) throw new AssertionError("pause settles");
-            }
-        }, SingSliderMotion.class, PlayerChromeArbitrator.class);
+                }, PlayerChromeArbitrator.class);
     }
 
     // -------------------------------------------------------------------------
@@ -3461,5 +3415,395 @@ public final class ArchitectureInvariantChecks {
                     }
                 },
                 UsbSignalPathPolicy.class);
+    }
+
+    private record BadgeTransitionAction(
+            boolean secondSlot,
+            boolean singEnabled,
+            boolean avoidanceActive,
+            boolean nativeGlowVisible,
+            boolean shown,
+            boolean qualityYielding,
+            boolean animationsEnabled,
+            long advanceMs,
+            boolean detachSlot) {}
+
+    private static final class BadgeTransitionModel {
+        final SingBadgeTransitionStateMachine machine = new SingBadgeTransitionStateMachine();
+        final Object slotA = new Object();
+        final Object slotB = new Object();
+        long nowMs = 1_000L;
+        long highWaterMs = 1_000L;
+        boolean everSteadyInCurrentOn;
+        boolean prevSingEnabled;
+        boolean prevNativeGlow;
+        SingBadgeTransitionStateMachine.Frame lastFrame = SingBadgeTransitionStateMachine.Frame.HIDDEN;
+    }
+
+    private record MicStep(int dt, boolean enabled, boolean shown, boolean focused, boolean animations) {}
+    private record MicRun(long now, SingMicStateMachine state) {}
+
+    private static void testMicMotion() {
+        checks += InvariantFuzzRunner.runSequences("sing-mic", 0x51A6CAFE, 3200, 64,
+                new InvariantFuzzRunner.ModelSpec<MicRun, MicStep>() {
+                    public MicRun initialState(DeterministicRng rng) {
+                        return new MicRun(0, SingMicStateMachine.REST);
+                    }
+                    public MicStep randomAction(MicRun m, DeterministicRng rng) {
+                        int dt = switch (rng.nextInt(10)) {
+                            case 0 -> -rng.nextInt(5000);
+                            case 1 -> rng.nextInt(30000);
+                            case 2 -> 1000;
+                            default -> rng.nextInt(120);
+                        };
+                        return new MicStep(dt, rng.nextInt(14) != 0, rng.nextInt(8) != 0,
+                                rng.nextInt(9) != 0, rng.nextInt(10) != 0);
+                    }
+                    public MicRun step(MicRun m, MicStep a) {
+                        long t = Math.max(0, m.now + a.dt);
+                        boolean ok = a.shown && a.focused && a.animations;
+                        var old = m.state;
+                        var f = old.sample(t, a.enabled, ok);
+                        if (!f.equals(old.sample(t, a.enabled, a.animations && a.focused && a.shown))
+                                || !f.equals(f.sample(t, a.enabled, ok))) throw new AssertionError("fact order or duplicate");
+                        if (f.animating() != (a.enabled && ok)) throw new AssertionError("frame eligibility");
+                        if (!a.enabled || (!ok && old.started() < 0)) {
+                            if (f != SingMicStateMachine.REST) throw new AssertionError("reset or waiting for visibility");
+                        } else if (old.started() < 0) {
+                            if (f.started() != t || f.elapsed() != 0 || f.bodyScale() != 1 || f.scale() != 1)
+                                throw new AssertionError("immediate native entry pose");
+                        } else if (f.started() != old.started() || f.elapsed() != Math.max(old.elapsed(), t-old.started())) {
+                            throw new AssertionError("session lost, stalled or rewound");
+                        }
+                        return new MicRun(t, f);
+                    }
+                    private boolean bounded(SingMicStateMachine.Pose p) {
+                        return p.x() > 0 && p.x() < 36 && p.y() > 0 && p.y() < 36
+                                && p.opacity() >= 0 && p.opacity() <= 1 && Math.abs(p.degrees()) <= 10;
+                    }
+                    public void checkInvariants(MicRun m, List<MicStep> history) {
+                        var f = m.state;
+                        long t = m.now;
+                        float b = SingMicStateMachine.breath(t);
+                        if (!(f.scale() >= 1 && f.scale() <= 1.15f
+                                && f.bodyScale() >= .99f && f.bodyScale() <= 1.2f
+                                && b >= 1 && b <= 1.15f && b == SingMicStateMachine.breath(t + 3000)
+                                && b == SingMicStateMachine.breath(3000 - t)))
+                            throw new AssertionError("breath bounds");
+                        for (var s : SingMicStateMachine.Star.values()) {
+                            var p = s.loop(t + s.delay);
+                            int age = (int) (t % 2000);
+                            int fade = s == SingMicStateMachine.Star.RIGHT ? 800 : 1000;
+                            float alpha = age < fade ? (fade-age)/(float)fade : Math.max(0, (age-1020)/980f);
+                            if (!p.equals(s.loop(t + s.delay + 2000)) || !(p.x() > 0 && p.x() < 36
+                                    && p.y() > 0 && p.y() < 36 && p.scale() >= .5f && p.scale() <= 1.5f
+                                    && p.opacity() >= 0 && p.opacity() <= 1 && Math.abs(p.degrees()) <= 10)
+                                    || Math.abs(p.opacity() - alpha) > .00001f)
+                                throw new AssertionError(s + " phase or bounds " + p);
+                            var out = f.outgoing(s);
+                            var in = f.incoming(s);
+                            if (!(bounded(out) && out.scale() >= .5f && out.scale() <= 2)
+                                    || (in != null && !(f.elapsed() > s.enter && f.elapsed() < 1000
+                                    && bounded(in) && in.scale() >= .2f
+                                    && in.scale() < 1.3f)))
+                                throw new AssertionError("entry spring bounds");
+                            if (f.elapsed() >= 1000 && !out.equals(s.loop(f.elapsed()-1000)))
+                                throw new AssertionError("loop origin");
+                        }
+                    }
+                    public void checkLiveness(MicRun m, List<MicStep> history) {
+                        var active = m.state.sample(m.now, true, true);
+                        long t = active.started() + active.elapsed();
+                        var hidden = active.sample(t, true, false);
+                        var resumed = hidden.sample(t + 5000, true, true);
+                        if (hidden.animating() || !resumed.animating() || resumed.started() != active.started()
+                                || resumed.elapsed() != active.elapsed() + 5000
+                                || !resumed.equals(resumed.sample(active.started() - 1, true, true)))
+                            throw new AssertionError("hidden callbacks or opening replay");
+                        var off = hidden.sample(t, false, false);
+                        var fresh = off.sample(t, true, true);
+                        var star = SingMicStateMachine.Star.BOTTOM;
+                        var loop = fresh.sample(t+1000, true, true);
+                        if (off != SingMicStateMachine.REST || fresh.elapsed() != 0 || !fresh.animating()
+                                || fresh.sample(t+999, true, true).incoming(star) == null
+                                || loop.incoming(star) != null || !loop.outgoing(star).equals(star.loop(0))
+                                || !loop.sample(t+60000, true, true).animating())
+                            throw new AssertionError("disable, fresh entry or uninterrupted loop");
+                    }
+                }, SingMicStateMachine.class);
+    }
+
+    private static void testSingBadgeTransitionInvariants() {
+        // Pure curve and analytical spring invariants across boundary and extreme inputs.
+        check(SingBadgeTransitionStateMachine.easeIos(0.0) == 0f
+                && SingBadgeTransitionStateMachine.easeIos(1.0) == 1f
+                && Math.abs(SingBadgeTransitionStateMachine.easeIos(0.5) - 0.5f) < 1e-4f,
+                "easeIos endpoints and midpoint");
+        check(SingBadgeTransitionStateMachine.easeInOut(0.0) == 0f
+                && SingBadgeTransitionStateMachine.easeInOut(1.0) == 1f
+                && Math.abs(SingBadgeTransitionStateMachine.easeInOut(0.5) - 0.5f) < 1e-4f,
+                "easeInOut endpoints and midpoint");
+        float prevIos = 0f, prevInOut = 0f, prevExitScale = 1f;
+        for (int i = 0; i <= 100; i++) {
+            double u = i / 100.0;
+            float e1 = SingBadgeTransitionStateMachine.easeIos(u);
+            float e2 = SingBadgeTransitionStateMachine.easeInOut(u);
+            float eSym = SingBadgeTransitionStateMachine.easeIos(1.0 - u);
+            float exScale = SingBadgeTransitionStateMachine.exitScale(i * 5L);
+            check(e1 >= prevIos - 1e-6f && e1 <= 1f && Math.abs((e1 + eSym) - 1f) < 1e-4f,
+                    "easeIos monotonic and symmetric at u=" + u);
+            check(e2 >= prevInOut - 1e-6f && e2 <= 1f, "easeInOut monotonic at u=" + u);
+            check(exScale <= prevExitScale + 1e-6f && exScale >= SingBadgeTransitionStateMachine.EXIT_TARGET_SCALE - 1e-6f,
+                    "exitScale monotonic shrink to 0.9");
+            prevIos = e1;
+            prevInOut = e2;
+            prevExitScale = exScale;
+        }
+        check(Float.isFinite(SingBadgeTransitionStateMachine.springUnit(1_000_000_000L, 1, 300, 40))
+                && Math.abs(SingBadgeTransitionStateMachine.exitScale(1_000_000_000L) - 0.9f) < 1e-5f
+                && Math.abs(SingBadgeTransitionStateMachine.enterAlpha(1_000_000_000L) - 1f) < 1e-5f
+                && Math.abs(SingBadgeTransitionStateMachine.restoreScale(1_000_000_000L) - 1f) < 1e-5f,
+                "analytical springs remain overflow-free for extreme elapsed times");
+
+        checks += InvariantFuzzRunner.runSequences(
+                "sing-badge-transition",
+                0x51A6FADEL,
+                3200,
+                48,
+                new InvariantFuzzRunner.ModelSpec<BadgeTransitionModel, BadgeTransitionAction>() {
+                    @Override public BadgeTransitionModel initialState(DeterministicRng rng) { return new BadgeTransitionModel(); }
+                    @Override public BadgeTransitionAction randomAction(BadgeTransitionModel m, DeterministicRng rng) {
+                        boolean secondSlot = rng.nextInt(4) == 0;
+                        boolean singOn = rng.nextInt(3) != 0;
+                        boolean avoid = singOn || rng.nextInt(2) == 0;
+                        boolean nativeGlow = rng.nextInt(14) == 0;
+                        boolean shown = rng.nextInt(7) != 0;
+                        boolean yielding = rng.nextInt(3) == 0;
+                        boolean anim = rng.nextInt(7) != 0;
+                        long dt = switch (rng.nextInt(10)) {
+                            case 0 -> -rng.nextInt(500);
+                            case 1 -> rng.nextIntRange(1000, 6000);
+                            case 2 -> 0L;
+                            default -> rng.nextIntRange(16, 300);
+                        };
+                        boolean detach = rng.nextInt(16) == 0;
+                        return new BadgeTransitionAction(secondSlot, singOn, avoid, nativeGlow, shown, yielding, anim, dt, detach);
+                    }
+                    @Override public BadgeTransitionModel step(BadgeTransitionModel m, BadgeTransitionAction a) {
+                        Object slot = a.secondSlot() ? m.slotB : m.slotA;
+                        m.nowMs = Math.max(0L, m.nowMs + a.advanceMs());
+                        m.highWaterMs = Math.max(m.highWaterMs, m.nowMs);
+                        if (a.detachSlot()) {
+                            m.machine.detachSlot(slot);
+                            m.lastFrame = SingBadgeTransitionStateMachine.Frame.HIDDEN;
+                            return m;
+                        }
+                        if (!a.singEnabled() || a.nativeGlowVisible()) {
+                            m.everSteadyInCurrentOn = false;
+                        }
+                        m.lastFrame = m.machine.sync(
+                                slot,
+                                a.singEnabled(),
+                                a.avoidanceActive(),
+                                a.nativeGlowVisible(),
+                                a.shown(),
+                                a.qualityYielding(),
+                                m.nowMs,
+                                a.animationsEnabled());
+                        if (a.singEnabled() && !a.nativeGlowVisible()
+                                && m.lastFrame.phase() == SingBadgeTransitionStateMachine.Phase.STEADY) {
+                            m.everSteadyInCurrentOn = true;
+                        }
+                        m.prevSingEnabled = a.singEnabled();
+                        m.prevNativeGlow = a.nativeGlowVisible();
+                        return m;
+                    }
+                    @Override public void checkInvariants(BadgeTransitionModel m, List<BadgeTransitionAction> history) {
+                        if (history.isEmpty()) return;
+                        BadgeTransitionAction last = history.get(history.size() - 1);
+                        if (last.detachSlot()) return;
+                        var f = m.lastFrame;
+                        if (f.rootAlpha() < -1e-6f || f.rootAlpha() > 1f + 1e-6f
+                                || f.rootScale() < SingBadgeTransitionStateMachine.EXIT_TARGET_SCALE - 1e-6f
+                                || f.rootScale() > 1f + 1e-6f
+                                || f.sweepProgress() < -1e-6f || f.sweepProgress() > 1f + 1e-6f
+                                || f.sweepAlpha() < -1e-6f || f.sweepAlpha() > 1f + 1e-6f
+                                || f.shadowOpacity() < -1e-6f
+                                || f.shadowOpacity() > SingBadgeTransitionStateMachine.SHADOW_PEAK_OPACITY + 1e-6f) {
+                            throw new AssertionError("Frame parameter out of bounds: " + f);
+                        }
+                        if ((!last.shown() || last.nativeGlowVisible()) && (f.visible() || f.animating())) {
+                            throw new AssertionError("Hidden slot or native glow must never draw or animate: " + f);
+                        }
+                        if (!last.animationsEnabled() && f.animating()) {
+                            throw new AssertionError("Reduced motion must never schedule animations: " + f);
+                        }
+                        if (f.phase() == SingBadgeTransitionStateMachine.Phase.YIELDING && f.visible()) {
+                            throw new AssertionError("YIELDING must remain invisible until sibling quality finishes: " + f);
+                        }
+                        if (f.phase() == SingBadgeTransitionStateMachine.Phase.STEADY) {
+                            if (f.rootAlpha() != 1f || f.rootScale() != 1f || f.sweepAlpha() != 0f
+                                    || f.shadowOpacity() != 0f || f.animating()) {
+                                throw new AssertionError("STEADY must be crisp base glyph with zero callbacks: " + f);
+                            }
+                        }
+                        if (f.phase() == SingBadgeTransitionStateMachine.Phase.IDLE
+                                && (f.visible() || f.animating() || f.rootAlpha() != 0f)) {
+                            throw new AssertionError("IDLE must be hidden and silent: " + f);
+                        }
+                        if (f.exitCompleted() && (last.singEnabled() || f.phase() != SingBadgeTransitionStateMachine.Phase.IDLE)) {
+                            throw new AssertionError("exitCompleted may only emit on transition to IDLE while disabled: " + f);
+                        }
+                        if (m.everSteadyInCurrentOn && last.singEnabled() && !last.nativeGlowVisible()
+                                && f.phase() != SingBadgeTransitionStateMachine.Phase.STEADY) {
+                            throw new AssertionError("Steady session must never rewind back into sweep/decay: " + f);
+                        }
+                    }
+                    @Override public void checkLiveness(BadgeTransitionModel m, List<BadgeTransitionAction> history) {
+                        long t = m.highWaterMs + 100L;
+                        m.machine.sync(m.slotA, true, true, false, true, true, t, true);
+                        var yielded = m.machine.sync(
+                                m.slotA, true, true, false, true, true,
+                                t + SingBadgeTransitionStateMachine.QUALITY_YIELD_MS, true);
+                        var settled = m.machine.sync(
+                                m.slotA, true, true, false, true, false,
+                                t + SingBadgeTransitionStateMachine.QUALITY_YIELD_MS
+                                        + SingBadgeTransitionStateMachine.ACTIVE_ANIM_MS,
+                                true);
+                        if (settled.phase() != SingBadgeTransitionStateMachine.Phase.STEADY
+                                || !settled.visible() || settled.animating() || settled.rootAlpha() != 1f) {
+                            throw new AssertionError("Failed to converge to STEADY: " + yielded + " -> " + settled);
+                        }
+                        // Second slot (e.g. Now Playing after leaving Lyrics) inherits STEADY without sweep replay.
+                        var handoff = m.machine.sync(
+                                m.slotB, true, true, false, true, false,
+                                t + SingBadgeTransitionStateMachine.QUALITY_YIELD_MS
+                                        + SingBadgeTransitionStateMachine.ACTIVE_ANIM_MS + 50L,
+                                true);
+                        if (handoff.phase() != SingBadgeTransitionStateMachine.Phase.STEADY
+                                || !handoff.visible() || handoff.animating()) {
+                            throw new AssertionError("Shared session replayed sweep on second slot: " + handoff);
+                        }
+                        long exitStart = t + 10_000L;
+                        m.machine.detachSlot(m.slotB);
+                        m.machine.sync(m.slotA, false, true, false, true, false, exitStart, true);
+                        var exited = m.machine.sync(
+                                m.slotA, false, true, false, true, false,
+                                exitStart + SingBadgeTransitionStateMachine.EXIT_MS, true);
+                        if (exited.phase() != SingBadgeTransitionStateMachine.Phase.IDLE
+                                || exited.visible() || exited.animating() || !exited.exitCompleted()) {
+                            throw new AssertionError("EXITING failed to settle within EXIT_MS: " + exited);
+                        }
+                    }
+                },
+                SingBadgeTransitionStateMachine.class);
+    }
+
+    private record RoutePolicyState(UsbVolumeRoutePolicy.Facts facts, UsbVolumeRoutePolicy.Resolution resolution) {}
+
+    private static void testUsbVolumeRoutePolicyInvariants() {
+        check(UsbVolumeRoutePolicy.parseAlsaCard("card=1;device=0;") == 1, "parse ALSA with trailing semicolon");
+        check(UsbVolumeRoutePolicy.parseAlsaCard("card=0;device=0") == 0, "parse ALSA without trailing semicolon");
+        check(UsbVolumeRoutePolicy.parseAlsaCard("device=0;card=3;") == 3, "parse reversed ALSA key order");
+        check(UsbVolumeRoutePolicy.parseAlsaCard("/dev/bus/usb/001/007") == -1, "reject usbfs path as ALSA");
+        check(UsbVolumeRoutePolicy.parseAlsaCard("card=1") == -1, "reject incomplete ALSA missing device");
+        check(UsbVolumeRoutePolicy.parseAlsaCard("card=-1;device=0") == -1, "reject negative card");
+        check(UsbVolumeRoutePolicy.kernelUsbBusMatchesPath("001/007\n", "/dev/bus/usb/001/007"), "kernel usbbus matches");
+        check(!UsbVolumeRoutePolicy.kernelUsbBusMatchesPath("001/008\n", "/dev/bus/usb/001/007"), "kernel usbbus mismatch");
+        check(UsbVolumeRoutePolicy.maxAuthorizedStepDelta(15) == 1
+                && UsbVolumeRoutePolicy.maxAuthorizedStepDelta(25) == 1
+                && UsbVolumeRoutePolicy.maxAuthorizedStepDelta(150) == 10, "step delta bounds");
+
+        checks += InvariantFuzzRunner.runSequences(
+                "usb-volume-route-policy",
+                0xDA5A15A1L,
+                2400,
+                16,
+                new InvariantFuzzRunner.ModelSpec<RoutePolicyState, UsbVolumeRoutePolicy.Facts>() {
+                    @Override public RoutePolicyState initialState(DeterministicRng rng) {
+                        var f = new UsbVolumeRoutePolicy.Facts(false, true, true, false, 0,
+                                UsbVolumeRoutePolicy.RouteKind.NONE, false, false, false, -1, null, false, false);
+                        return new RoutePolicyState(f, UsbVolumeRoutePolicy.resolve(f));
+                    }
+                    @Override public UsbVolumeRoutePolicy.Facts randomAction(RoutePolicyState s, DeterministicRng rng) {
+                        boolean link = rng.nextInt(5) != 0;
+                        boolean api = rng.nextInt(8) != 0;
+                        boolean audio = rng.nextInt(8) != 0;
+                        boolean owner = rng.nextInt(6) != 0;
+                        int count = rng.nextInt(4);
+                        var kind = rng.pick(UsbVolumeRoutePolicy.RouteKind.values());
+                        boolean sink = rng.nextInt(6) != 0;
+                        boolean exactDirect = rng.nextInt(4) == 0;
+                        boolean exactOther = !exactDirect && rng.nextInt(4) == 0;
+                        int card = rng.nextInt(3) == 0 ? -1 : rng.nextInt(4);
+                        int kPick = rng.nextInt(3);
+                        Boolean kMatch = kPick == 0 ? null : (kPick == 1 ? Boolean.TRUE : Boolean.FALSE);
+                        return new UsbVolumeRoutePolicy.Facts(link, api, audio, owner, count, kind, sink,
+                                exactDirect, exactOther, card, kMatch, rng.nextBoolean(), rng.nextBoolean());
+                    }
+                    @Override public RoutePolicyState step(RoutePolicyState s, UsbVolumeRoutePolicy.Facts f) {
+                        return new RoutePolicyState(f, UsbVolumeRoutePolicy.resolve(f));
+                    }
+                    @Override public void checkInvariants(RoutePolicyState st, List<UsbVolumeRoutePolicy.Facts> history) {
+                        var f = st.facts();
+                        var r = st.resolution();
+                        // Pure determinism check
+                        if (r != UsbVolumeRoutePolicy.resolve(f)) {
+                            throw new AssertionError("Non-deterministic route resolution");
+                        }
+                        if (!f.systemLinkEnabled() && r != UsbVolumeRoutePolicy.Resolution.INDEPENDENT) {
+                            throw new AssertionError("Disabled link must always be INDEPENDENT: " + r);
+                        }
+                        if (f.systemLinkEnabled() && r == UsbVolumeRoutePolicy.Resolution.INDEPENDENT) {
+                            throw new AssertionError("Enabled link cannot return INDEPENDENT");
+                        }
+                        if (r.linksToSystem()) {
+                            if (!f.systemLinkEnabled() || !f.apiSupported() || !f.audioAvailable()
+                                    || !f.directOwnerActive() || f.activeRouteCount() != 1 || !f.sinkAndValidId()) {
+                                throw new AssertionError("Linked despite invalid preconditions: " + f + " -> " + r);
+                            }
+                        }
+                        if (f.routeKind() == UsbVolumeRoutePolicy.RouteKind.SPEAKER
+                                || f.routeKind() == UsbVolumeRoutePolicy.RouteKind.WIRED) {
+                            if (r.matchesDirectUsb()) {
+                                throw new AssertionError("Speaker/wired must never authorize writable direct USB: " + r);
+                            }
+                        }
+                        if (f.routeKind() == UsbVolumeRoutePolicy.RouteKind.UNSUPPORTED
+                                || f.routeKind() == UsbVolumeRoutePolicy.RouteKind.NONE) {
+                            if (r.linksToSystem()) {
+                                throw new AssertionError("Unsupported/Bluetooth route must never link: " + r);
+                            }
+                        }
+                        if (f.routeKind() == UsbVolumeRoutePolicy.RouteKind.USB && !f.exactUsbMatchesDirect()) {
+                            if (f.exactUsbMatchesOther() && r.linksToSystem()) {
+                                throw new AssertionError("Proven other USB DAC must always be rejected: " + r);
+                            }
+                            if (f.alsaCard() < 0 && r.linksToSystem()) {
+                                throw new AssertionError("Non-ALSA unmatched USB address must be rejected: " + r);
+                            }
+                            if (Boolean.FALSE.equals(f.kernelBusMatches()) && r.linksToSystem()) {
+                                throw new AssertionError("Kernel usbbus mismatch must always be rejected: " + r);
+                            }
+                            if (f.kernelBusMatches() == null && (!f.soleUsbIsDirect() || !f.portVisibleAndUniqueAlsaCard())
+                                    && r.linksToSystem()) {
+                                throw new AssertionError("Ambiguous multi-DAC ALSA route must be rejected: " + r);
+                            }
+                        }
+                    }
+                    @Override public void checkLiveness(RoutePolicyState st, List<UsbVolumeRoutePolicy.Facts> history) {
+                        var soleAlsa = new UsbVolumeRoutePolicy.Facts(true, true, true, true, 1,
+                                UsbVolumeRoutePolicy.RouteKind.USB, true, false, false, 1, null, true, true);
+                        if (UsbVolumeRoutePolicy.resolve(soleAlsa) != UsbVolumeRoutePolicy.Resolution.SOLE_ALSA_USB) {
+                            throw new AssertionError("Sole ALSA USB DAC must resolve to SOLE_ALSA_USB");
+                        }
+                        var unlinked = new UsbVolumeRoutePolicy.Facts(false, true, true, true, 1,
+                                UsbVolumeRoutePolicy.RouteKind.USB, true, true, false, 1, Boolean.TRUE, true, true);
+                        if (UsbVolumeRoutePolicy.resolve(unlinked) != UsbVolumeRoutePolicy.Resolution.INDEPENDENT) {
+                            throw new AssertionError("Disabled link must resolve to INDEPENDENT");
+                        }
+                    }
+                },
+                UsbVolumeRoutePolicy.class);
     }
 }

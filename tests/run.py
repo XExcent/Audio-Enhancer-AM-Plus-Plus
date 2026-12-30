@@ -305,7 +305,7 @@ def verify_1631_members(apk_path: Path):
 
 
 def verify_1635_sing_tablet_badge(apk_path: Path, aapt2_path: Path):
-    """Verify only the host surface used by the tablet Sing fix, not the full plugin."""
+    """Check the Sing tablet and live vocal-mask host contracts."""
     def dump(what, *extra):
         return subprocess.check_output(
             [str(aapt2_path), "dump", what, str(apk_path), *extra], text=True, encoding="utf8")
@@ -318,6 +318,10 @@ def verify_1635_sing_tablet_badge(apk_path: Path, aapt2_path: Path):
     badge = app + "common/views/FullWidthAlphaGradientFlexboxLayout"
     methods = {
         app + "player/fragment/PlayerLyricsViewFragment;": {("C2", f"({state})V")},
+        app + "common/views/MaskingView;": {
+            ("onDraw", "(Landroid/graphics/Canvas;)V"), ("getDrawableMask", "()Landroid/graphics/drawable/Drawable;"),
+            ("getMaskWidth", "()Ljava/lang/Integer;"), ("getMaskHeight", "()Ljava/lang/Integer;"),
+        },
         badge + "$a;": {("b", "([I[FLjava/lang/Float;)V")},
         "Landroidx/fragment/app/g;": {("getId", "()I"), ("getView", "()Landroid/view/View;")},
     }
@@ -362,6 +366,9 @@ def verify_1635_sing_tablet_badge(apk_path: Path, aapt2_path: Path):
         return next(i for i, e in enumerate(elements) if e[1] == name and e[2] == expected)
 
     sheet = xml("fragment_player_lyrics_sheet")
+    pill = xml("view_vocal_attenuation")
+    find(pill, "com.apple.android.music.common.views.MaskingView", "id/vocal_on")
+    find(pill, "ImageView", "id/vocal_off")
     controls = find(sheet, "FrameLayout", "id/controls")
     control = find(sheet, "com.apple.android.music.common.views.VocalAttenuationControl", "id/vocal_ctrl")
     if sheet[controls][0] != sheet[control][0]:
@@ -378,7 +385,7 @@ def verify_1635_sing_tablet_badge(apk_path: Path, aapt2_path: Path):
     for res in ("id/audio_badge_with_text", "id/audio_badge_no_text"):
         if not any(e[2] == resources[res] and e[0] == progress[karaoke][0] for e in progress):
             raise AssertionError(f"1635 Sing and {res} no longer occupy the same level")
-    print("    1635 Sing renderer, tablet badge DEX and layout contract verified.")
+    print("    1635 Sing renderer, vocal mask, tablet badge DEX and layout contract verified.")
 
 
 def build_synthetic_1629_apk(out: Path, javac_exe: str, java_exe: str, d8_jar: Path, android_jar: Path, kotlin_jars: list[Path]):
@@ -1018,7 +1025,8 @@ def main():
         subprocess.run([sys.executable, str(repo / "tests/arch_checks.py"), "--classes", str(classes)], check=True)
 
         from sing_slider_chrome import verify as verify_sing_visual_adapters
-        verify_sing_visual_adapters(out, classes, cp, javac_exe, run_java)
+        aapt2 = args.sdk / "build-tools/37.0.0" / ("aapt2.exe" if os.name == "nt" else "aapt2")
+        verify_sing_visual_adapters(out, classes, cp, javac_exe, run_java, args.apk_1635, aapt2)
 
         plugin_jar = out / "plugin.jar"
         with zipfile.ZipFile(plugin_jar, "w") as z:
@@ -1161,7 +1169,6 @@ def main():
             "HostCompatibilityChecks",
         )
 
-        aapt2 = args.sdk / "build-tools/37.0.0" / ("aapt2.exe" if os.name == "nt" else "aapt2")
         if args.apk:
             verify_apk_contract(args.apk, aapt2)
         if args.apk_1631:

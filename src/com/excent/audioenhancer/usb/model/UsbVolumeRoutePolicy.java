@@ -1,0 +1,173 @@
+package com.excent.audioenhancer.usb.model;
+
+/**
+ * Pure JVM policy resolving Android system media-volume route correlation for USB exclusive output.
+ *
+ * <p>Real Android devices report ALSA addresses ({@code card=X;device=Y;}) on
+ * {@code AudioDeviceInfo.getAddress()} rather than {@code /dev/bus/usb/BBB/DDD} paths. This policy
+ * deterministically decides between independent slider mode, relative local-route linkage, exact or
+ * kernel-verified USB linkage, single-DAC ALSA linkage, and strict rejection when multiple DACs or
+ * mismatched paths create ambiguity. Zero Android/IO/reflection imports.
+ */
+public final class UsbVolumeRoutePolicy {
+    private UsbVolumeRoutePolicy() {}
+
+    public enum RouteKind {
+        NONE,
+        SPEAKER,
+        WIRED,
+        USB,
+        UNSUPPORTED
+    }
+
+    public enum Resolution {
+        INDEPENDENT,
+        REJECT,
+        LOCAL_RELATIVE,
+        EXACT_USB,
+        KERNEL_VERIFIED_USB,
+        SOLE_ALSA_USB;
+
+        public boolean linksToSystem() {
+            return this == LOCAL_RELATIVE || matchesDirectUsb();
+        }
+
+        public boolean matchesDirectUsb() {
+            return this == EXACT_USB || this == KERNEL_VERIFIED_USB || this == SOLE_ALSA_USB;
+        }
+    }
+
+    public record Facts(
+            boolean systemLinkEnabled,
+            boolean apiSupported,
+            boolean audioAvailable,
+            boolean directOwnerActive,
+            int activeRouteCount,
+            RouteKind routeKind,
+            boolean sinkAndValidId,
+            boolean exactUsbMatchesDirect,
+            boolean exactUsbMatchesOther,
+            int alsaCard,
+            Boolean kernelBusMatches,
+            boolean soleUsbIsDirect,
+            boolean portVisibleAndUniqueAlsaCard) {}
+
+    /**
+     * Parses the ALSA sound card index from an Android USB {@code AudioDeviceInfo} address such as
+     * {@code card=1;device=0;} or {@code card=2;device=0}. Returns {@code -1} for non-ALSA strings
+     * (including {@code /dev/bus/usb/...} paths, blank strings, or malformed values).
+     */
+    public static int parseAlsaCard(String address) {
+        if (address == null || address.isEmpty() || address.startsWith("/dev/")) {
+            return -1;
+        }
+        int card = -1;
+        boolean hasDevice = false;
+        int start = 0;
+        int len = address.length();
+        while (start < len) {
+            int semi = address.indexOf(';', start);
+            int end = semi < 0 ? len : semi;
+            if (end > start) {
+                int eq = address.indexOf('=', start);
+                if (eq <= start || eq >= end - 1) {
+                    return -1;
+                }
+                String key = address.substring(start, eq).trim();
+                int parsed = parseNonNegativeInt(address, eq + 1, end);
+                if (parsed < 0) {
+                    return -1;
+                }
+                if ("card".equals(key)) {
+                    if (card >= 0) return -1;
+                    card = parsed;
+                } else if ("device".equals(key)) {
+                    if (hasDevice) return -1;
+                    hasDevice = true;
+                } else {
+                    return -1;
+                }
+            }
+            if (semi < 0) break;
+            start = semi + 1;
+        }
+        return card >= 0 && hasDevice ? card : -1;
+    }
+
+    private static int parseNonNegativeInt(String s, int from, int to) {
+        while (from < to && s.charAt(from) <= ' ') from++;
+        while (to > from && s.charAt(to - 1) <= ' ') to--;
+        if (from >= to || to - from > 6) return -1;
+        int val = 0;
+        for (int i = from; i < to; i++) {
+            char c = s.charAt(i);
+            if (c < '0' || c > '9') return -1;
+            val = val * 10 + (c - '0');
+        }
+        return val;
+    }
+
+    /**
+     * Verifies whether a kernel {@code /proc/asound/cardX/usbbus} line (e.g. {@code "001/002"})
+     * matches the {@code UsbDevice.getDeviceName()} node (e.g. {@code "/dev/bus/usb/001/002"}).
+     */
+    public static boolean kernelUsbBusMatchesPath(String procUsbbusContent, String directDevicePath) {
+        if (procUsbbusContent == null || directDevicePath == null) return false;
+        String trimmed = procUsbbusContent.trim();
+        int slash = trimmed.indexOf('/');
+        if (slash <= 0 || slash >= trimmed.length() - 1 || trimmed.indexOf('/', slash + 1) >= 0) {
+            return false;
+        }
+        for (int i = 0; i < trimmed.length(); i++) {
+            if (i == slash) continue;
+            char c = trimmed.charAt(i);
+            if (c < '0' || c > '9') return false;
+        }
+        return directDevicePath.equals("/dev/bus/usb/" + trimmed);
+    }
+
+    /**
+     * Maximum authorized single hardware-key step delta for a given Android media stream range.
+     * Standard 15/25-step scales permit only 1 step; 150-step fine-volume OEM scales (e.g. HyperOS
+     * / MIUI / Samsung Sound Assistant) permit up to {@code max / 15} (10) per key press while
+     * still rejecting large route-switch jumps.
+     */
+    public static int maxAuthorizedStepDelta(int streamMax) {
+        if (streamMax <= 0) return 1;
+        return Math.max(1, streamMax / 15);
+    }
+
+    /** Pure level-triggered resolution of media-volume linkage authority. */
+    public static Resolution resolve(Facts facts) {
+        if (facts == null) return Resolution.REJECT;
+        if (!facts.systemLinkEnabled()) return Resolution.INDEPENDENT;
+        if (!facts.apiSupported() || !facts.audioAvailable() || !facts.directOwnerActive()) {
+            return Resolution.REJECT;
+        }
+        if (facts.activeRouteCount() != 1 || !facts.sinkAndValidId() || facts.routeKind() == null) {
+            return Resolution.REJECT;
+        }
+        if (facts.routeKind() == RouteKind.SPEAKER || facts.routeKind() == RouteKind.WIRED) {
+            return Resolution.LOCAL_RELATIVE;
+        }
+        if (facts.routeKind() != RouteKind.USB) {
+            return Resolution.REJECT;
+        }
+        if (facts.exactUsbMatchesDirect()) {
+            return Resolution.EXACT_USB;
+        }
+        if (facts.exactUsbMatchesOther()) {
+            return Resolution.REJECT;
+        }
+        if (facts.alsaCard() < 0) {
+            return Resolution.REJECT;
+        }
+        if (facts.kernelBusMatches() != null) {
+            return facts.kernelBusMatches() ? Resolution.KERNEL_VERIFIED_USB : Resolution.REJECT;
+        }
+        if (facts.soleUsbIsDirect() && facts.portVisibleAndUniqueAlsaCard()) {
+            return Resolution.SOLE_ALSA_USB;
+        }
+        return Resolution.REJECT;
+    }
+}

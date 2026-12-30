@@ -1,5 +1,27 @@
 # 更新日志
 
+## 1.7.4 · 2026-12-30
+
+### Sing 动效与音质标识位 iOS 17.7 规格重构
+
+- **iOS 17.7 歌词滑块麦克风动效**：依据官方 iOS 17.7（`21H16`）`Microphone.caar` 参数与控制流重构歌词页人声滑块麦克风动效（新增 `host/SingMaskHost`、`ui/chrome/SingMicStateMachine`、`ui/chrome/SingMicMask`、`ui/chrome/SingMicChrome`，移除旧 `SingSliderGlints` / `SingSliderMotion`）。点击开启后即刻起播 1 秒 `On` 入场脉冲（麦身双阻尼弹簧 + 旧三星错相旋转淡出 + 新三星错相旋转弹入），满 1 秒转入持续 `On Loop`（3 秒 `cubic-bezier(0.42, 0, 0.58, 1)` `1.00× ↔ 1.15×` 呼吸缩放 + 2 秒错相 `0 / 355 / 830 ms` 三星漂移/缩放/旋转/淡出）；暂停或拖动进度不中断循环，跨歌词页视图保留同一会话时钟且在失焦/隐藏/关闭系统动画时立即停止回调，关闭 Sing 同步交还宿主原生淡出。运行时直接读取宿主自带 `ic_nowplaying_vocal.xml` 六条轮廓，在 `MaskingView` 硬件层以 `DST_OUT` 分层绘制（无静态死星重影、零每帧 Bitmap 分配）。
+- **iOS 17.7 全周期音质标识位「唱歌」标识**：新增宿主 ACL `host/SingBadgeHost` 非独占拦截安卓宿主 `PlayerLyricsViewFragment.C2` 的 `ON` / `OFF` 独立提醒（去掉延迟 1 秒闪没断层与「唱歌功能已关」3.5 秒等待，保留 `DRAGGING` 与平板双栏护栏，未知宿主签名自动安全回退）；新增纯状态机 `ui/chrome/SingBadgeTransitionStateMachine`、零每帧分配绘制器 `ui/chrome/SingIosBadgeDrawable` 与共享音质动画器 `ui/chrome/SingQualityBadgeAnimator`。开启 Sing 时同级音质标识先 250 ms 缩至 `0.9×` 并按 `cubic-bezier(0.75, 0, 0.25, 1)` 淡出（无音质标识的普通曲目 0 ms 直进），随后「唱歌」同一字形蒙版以 3 秒 24 dp 羽化白光横扫 + 3 dp 柔光阴影（`0.6`）与 2 秒并行回落无缝转入常显（取宿主 `@color/audio_badge_color`，零逐帧回调），歌词页与封面播放页及播控自动隐藏共享同一会话不重播扫光；关闭时 250 ms 缩退并立即触发原音质 `0.9× → 1.0×` 弹簧回弹与 1 秒淡入。
+
+### USB 独占系统音量联动与 DAC 音量记忆精简
+
+- **新增「系统音量联动」开关与真机联动修复**：在「音频输出」设置中新增「系统音量联动」开关（默认开启；关闭后改为滑条独立刻度调节 USB 音量）。新增纯策略 `usb/model/UsbVolumeRoutePolicy` 与 `usb/UsbBroadcastHelper`，支持解析真机 `AudioDeviceInfo` 的 ALSA 地址（`card=X;device=Y;`）并结合 `/proc/asound/cardX/usbbus` 核对设备总线，修复 Android 13/14+ 媒体音量广播 `RECEIVER_EXPORTED` 接收，并按 `max / 15` 兼容 150 级细粒度媒体音量的单次按键步进上限。
+- **精简 DAC 音量记忆设置项**：各 USB DAC 音量记忆改为默认常开，移除设置页冗余的「记住各 USB DAC 音量」开关与清空按钮，保留「重插恢复音量上限保护（60%）」。
+
+### 架构门禁与验证
+
+- 根包零新增文件；`PlayerBadgeBinder.kt`（1005→965）、`PlayerBadgeBinder$BoundBadge` 可变字段（22→21）、`SettingsModulePage.kt`（892→878）、`SingPipelineHooks.kt`（1195→1157）、`UsbExclusiveOutput.java`（1569→1568）向下收紧；新增纯状态机/策略均纳入运行时 `>= 2,000` 序列随机不变式覆盖门禁。
+
+### 安装与验证
+
+下载 `AudioEnhancer-1.7.4.zip`，在 AM++ 中覆盖导入并重启 Apple Music。首次连接或切换 DAC 试用时请先断开耳机或调低功放音量。
+
+1,558,699 项本地自动化检查通过（含 2,162 项源码/字节码/全模型模糊覆盖门禁、1,502,618 项随机状态机不变式、49,042 项 Sing 集成检查、405 项 Sing 1635 真矢量视觉模拟宿主检查、520 项选轨检查、514 项 USB 输出检查、510 项 USB 连接与 ALSA 音量联动检查、352 项路由权威检查、318 项菜单与徽标检查、54 项宿主兼容检查，以及 Apple Music 1635 实包合约与双架构 R8 发布包校验）。实体手机上的 GPU 混色观感、歌词/封面跨页过渡与物理 USB DAC 按键联动仍待真机验收。
+
 ## 1.7.3 · 2026-12-30
 
 ### 跨模块策略协调与有序发布
