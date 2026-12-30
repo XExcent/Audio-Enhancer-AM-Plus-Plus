@@ -2383,6 +2383,19 @@ public final class SingChecks {
             var exEnd = sm.sync(playerSlot, false, true, false, true, false, 7250L, true);
             check(exEnd.phase() == com.excent.audioenhancer.ui.chrome.SingBadgeTransitionStateMachine.Phase.IDLE
                     && !exEnd.visible() && !exEnd.animating() && exEnd.exitCompleted(), "completes exit at 250ms");
+            // Detached OFF -> ON cycle with a newer session sequence must start a fresh opening sweep.
+            var sess1 = sm.sync(lyricsSlot, 10L, true, true, false, true, false, 8000L, true);
+            check(sess1.phase() == com.excent.audioenhancer.ui.chrome.SingBadgeTransitionStateMachine.Phase.SWEEPING,
+                    "session 10 enters SWEEPING");
+            var sess1Steady = sm.sync(lyricsSlot, 10L, true, true, false, true, false, 13000L, true);
+            check(sess1Steady.phase() == com.excent.audioenhancer.ui.chrome.SingBadgeTransitionStateMachine.Phase.STEADY,
+                    "session 10 reaches STEADY");
+            sm.detachSlot(lyricsSlot);
+            sm.detachSlot(playerSlot);
+            var sess2 = sm.sync(playerSlot, 12L, true, true, false, true, false, 13500L, true);
+            check(sess2.phase() == com.excent.audioenhancer.ui.chrome.SingBadgeTransitionStateMachine.Phase.SWEEPING
+                    && sess2.visible() && sess2.animating(),
+                    "detached OFF->ON new session 12 restarts opening sweep");
         } finally {
             SingBadgeState.setIosTakeoverActive(false);
             SingBadgeState.setTimerSchedulerForTests(null);

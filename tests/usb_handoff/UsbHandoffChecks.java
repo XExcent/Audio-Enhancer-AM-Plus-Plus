@@ -202,7 +202,8 @@ public final class UsbHandoffChecks {
         lane.submit(() -> {
             if (dry) {
                 INSTANCE.underrunBytes += 4096;
-                s.health.sample(System.nanoTime() - 1_000_000_000L, true, s.head(), s.acceptedFrames, true);
+                s.health.sample(System.nanoTime() - 1_000_000_000L, true, s.head(), s.acceptedFrames,
+                        INSTANCE.dropped, INSTANCE.queued, true);
             } else {
                 s.health.markProgress(System.nanoTime() - 4_000_000_000L);
             }
@@ -210,6 +211,132 @@ public final class UsbHandoffChecks {
             return true;
         }).get(3, TimeUnit.SECONDS);
         sync();
+    }
+
+    private static void droppedFrameAccountingRecovery() throws Exception {
+        var usb = INSTANCE;
+        // Paired matrix matching the 5 reported scenarios:
+        // (background/foreground, droppedFrames = 0 / 1 / 44, starvation > 3.4s including dry-pause cooldown).
+        boolean[] foregrounds = {false, false, false, false, true};
+        long[] dropCounts = {0, 44, 44, 1, 44};
+        boolean[] prolonged = {true, false, true, true, true};
+        for (int i = 0; i < dropCounts.length; i++) {
+            visibility(foregrounds[i]);
+            var track = new VirtualSession(44100, 2, 2, 8192);
+            play(track);
+            var s = track.stream;
+            check(send(track, ByteBuffer.allocateDirect(4096)) == 4096, "dropped scenario initial write " + i);
+            await(() -> s.started, "dropped scenario started " + i);
+            long dropped = dropCounts[i];
+            long completed = 1024 - dropped;
+            usb.completed = completed;
+            usb.dropped = dropped;
+            usb.queued = 0;
+            // Observe real confirmed playback clock (never inflated by dropped frames).
+            sample(s, false);
+            check(track.headFrames() == completed && !s.failed,
+                    "real playback clock excludes dropped frames: scenario " + i);
+            int pauses = usb.pauses, opens = usb.opens;
+            // First starvation (>700ms): triggers PAUSE_DRY and cleanly pauses the empty transport.
+            sample(s, true);
+            check(s.health.waitingForInput() && !s.failed && !s.started && s.gate.isOpen()
+                    && usb.pauses == pauses + 1, "dry pause works with dropped=" + dropped + " scenario " + i);
+            if (prolonged[i]) {
+                // Simulate >3.40s continued starvation both while dry-paused and after resuming into cooldown WAIT.
+                sample(s, false);
+                check(!s.failed && s.health.waitingForInput() && s.gate.isOpen(),
+                        "prolonged starvation stays healthy with dropped=" + dropped + " scenario " + i);
+                check(send(track, ByteBuffer.allocateDirect(4096)) == 4096, "resume write 1 scenario " + i);
+                await(() -> s.started, "auto restart after dry pause scenario " + i);
+                usb.completed += 1024;
+                usb.queued = 0;
+                sample(s, false);
+                check(!s.health.waitingForInput() && track.headFrames() == completed + 1024,
+                        "resumed cleanly after dropped starvation scenario " + i);
+                // Second starvation inside 30s dry-pause cooldown (Decision.WAIT keeps s.started=true) for >3.4s:
+                sample(s, true);
+                check(s.health.waitingForInput() && s.started && !s.failed,
+                        "cooldown WAIT keeps waiting state scenario " + i);
+                sample(s, false);
+                check(!s.failed && s.started && s.health.waitingForInput(),
+                        "prolonged >3.4s cooldown starvation with dropped=" + dropped + " never falsely stalls");
+            }
+            // Supply fresh PCM and confirm full recovery without seeking or reopening the handle.
+            check(send(track, ByteBuffer.allocateDirect(4096)) == 4096, "recovery write scenario " + i);
+            await(() -> s.started, "restarted after starvation scenario " + i);
+            usb.completed += 1024;
+            usb.queued = 0;
+            sample(s, false);
+            check(!s.health.waitingForInput() && !s.failed && usb.opens == opens,
+                    "recovered on same handle with dropped=" + dropped + " scenario " + i);
+            // End-of-track drain must finish immediately when queued=0 and completed+dropped==accepted (not 2.5s timeout).
+            long drainStartNs = System.nanoTime();
+            output.releaseSession(track, true);
+            sync();
+            long drainMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - drainStartNs);
+            check(drainMs < 1000L, "drain settled promptly with dropped=" + dropped + " (" + drainMs + " ms)");
+        }
+
+        // Real bus stall AFTER 44 dropped frames with queued data still present -> consistentQueue passes & rearms.
+        visibility(false);
+        var stallTrack = new VirtualSession(44100, 2, 2, 8192);
+        play(stallTrack);
+        var st = stallTrack.stream;
+        check(send(stallTrack, ByteBuffer.allocateDirect(8192)) == 8192, "stall with drop initial write");
+        await(() -> st.started, "stall with drop started");
+        usb.completed = 980;
+        usb.dropped = 44;
+        usb.queued = 1024;
+        int plays = usb.plays, pauses = usb.pauses;
+        sample(st, false); // advances progress.head to 980
+        sample(st, false); // >3s stalled with 1024 queued frames
+        check(!st.failed && st.started && st.gate.isOpen() && usb.pauses == pauses + 1 && usb.plays == plays + 1,
+                "real stall after 44 dropped frames passes consistentQueue and rearms");
+        output.releaseSession(stallTrack, true);
+        sync();
+
+        // Corrupt unaccounted queue drop AFTER 44 prior dropped frames MUST still fail closed.
+        var corruptTrack = new VirtualSession(44100, 2, 2, 8192);
+        play(corruptTrack);
+        var ct = corruptTrack.stream;
+        check(send(corruptTrack, ByteBuffer.allocateDirect(8192)) == 8192, "corrupt stall write");
+        await(() -> ct.started, "corrupt stall started");
+        usb.completed = 980;
+        usb.dropped = 44;
+        usb.queued = 1024;
+        sample(ct, false);
+        usb.dropOnPause = true;
+        int playsBeforeCorrupt = usb.plays;
+        sample(ct, false);
+        usb.dropOnPause = false;
+        check(ct.failed && usb.plays == playsBeforeCorrupt,
+                "unaccounted frame loss on pause still fails closed even with prior dropped frames");
+        output.releaseSession(corruptTrack, true);
+        sync();
+
+        // Misaligned or missing playerDroppedBytes MUST fail closed on stall consistency check.
+        for (long badRaw : new long[]{353L, -2L}) {
+            var badTrack = new VirtualSession(44100, 2, 2, 8192);
+            play(badTrack);
+            var bt = badTrack.stream;
+            check(send(badTrack, ByteBuffer.allocateDirect(8192)) == 8192, "bad report write " + badRaw);
+            await(() -> bt.started, "bad report started " + badRaw);
+            usb.completed = 980;
+            usb.dropped = 44;
+            usb.queued = 1024;
+            sample(bt, false);
+            usb.rawDroppedBytes = badRaw;
+            int playsBeforeBad = usb.plays;
+            try {
+                sample(bt, false);
+            } finally {
+                usb.rawDroppedBytes = -1;
+            }
+            check(bt.failed && usb.plays == playsBeforeBad,
+                    "corrupt/missing playerDroppedBytes fails closed: raw=" + badRaw);
+            output.releaseSession(badTrack, true);
+            sync();
+        }
     }
 
     private static void recoverInput() throws Exception {
@@ -890,6 +1017,7 @@ public final class UsbHandoffChecks {
         devices.acceptStreams(true);
             devices.acceptStreams(true);
             nativeDolbyHandoff();
+            droppedFrameAccountingRecovery();
             recoverTransport(false);
             recoverTransport(true);
             rejectUnsafeTransfers();

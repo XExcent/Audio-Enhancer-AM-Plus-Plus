@@ -134,6 +134,7 @@ internal class SingBadgeSlot @JvmOverloads constructor(
             && SingBadgeHost.isSiblingQualityBadgeVisible(badge, hostPackage)
         val frame = transition.sync(
             token,
+            exitSeq,
             singEnabled,
             avoidanceActive,
             nativeVisible,

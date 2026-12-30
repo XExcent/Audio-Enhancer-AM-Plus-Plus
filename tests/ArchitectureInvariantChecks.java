@@ -55,6 +55,7 @@ import com.excent.audioenhancer.usb.model.UsbDacVolumeSyncStateMachine.CommitPla
 import com.excent.audioenhancer.usb.model.UsbDacVolumeSyncStateMachine.LoadStatus;
 import com.excent.audioenhancer.usb.model.UsbVolumeEchoStateMachine;
 import com.excent.audioenhancer.usb.model.UsbVolumeEchoStateMachine.ObservationKind;
+import com.excent.audioenhancer.core.DiagnosticRecorderStateMachine;
 import com.excent.audioenhancer.usb.model.UsbVolumeRoutePolicy;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
@@ -104,6 +105,7 @@ public final class ArchitectureInvariantChecks {
         testCloseBarrier();
         testTransportHealth();
         testVolumeSafety();
+        testDiagnosticRecorderStateMachine();
         testIndependentUsbObservations();
         testIndependentReceipts();
         sequences("spatial commands", 0x53E1L, SpatialTrace::new, SpatialTakeoverStateMachine.class);
@@ -1298,15 +1300,19 @@ public final class ArchitectureInvariantChecks {
                 UsbCloseBarrierStateMachine.class);
     }
 
-    private enum HealthEvent { DRY, ADVANCE, STALL, PAUSED, FRESH, FRESH_QUEUED, FRESH_UNPLAYED, EXTEND }
+    private enum HealthEvent {
+        DRY, ADVANCE, DROP_ONE, DROP_BURST, STALL, UNACCOUNTED_STALL, PAUSED,
+        FRESH, FRESH_QUEUED, FRESH_UNPLAYED, FRESH_DROPPED, FRESH_UNVERIFIED, EXTEND
+    }
     private static final class HealthModel {
         final UsbTransportHealthStateMachine health = new UsbTransportHealthStateMachine();
-        long now = 1, head, lastRetry, lastPause;
+        long now = 1, head, dropped, lastRetry, lastPause;
         boolean attempted, extended;
+        long accepted() { return head + dropped; }
     }
 
     private static void testTransportHealth() {
-        checks += InvariantFuzzRunner.runSequences("transport-health", 0xDACC0DEL, 2000, 42,
+        checks += InvariantFuzzRunner.runSequences("transport-health", 0xDACC0DEL, 2400, 48,
                 new InvariantFuzzRunner.ModelSpec<HealthModel, HealthEvent>() {
                     public HealthModel initialState(DeterministicRng rng) { return new HealthModel(); }
                     public HealthEvent randomAction(HealthModel m, DeterministicRng rng) {
@@ -1314,27 +1320,49 @@ public final class ArchitectureInvariantChecks {
                     }
                     public HealthModel step(HealthModel m, HealthEvent e) {
                         var h = m.health;
+                        long base = h.base();
                         switch (e) {
+                            case DROP_ONE, DROP_BURST -> {
+                                // Non-fatal native ISO packet error drops frames without advancing playback clock head.
+                                long delta = e == HealthEvent.DROP_ONE ? 1L : 44L;
+                                m.dropped += delta;
+                                m.now += 100_000_000L;
+                                var result = h.sample(m.now, true, m.head, m.accepted(), m.dropped, 0L, false);
+                                if (result == Decision.REARM || result == Decision.STOP)
+                                    throw new AssertionError("drained stream with dropped frames treated as stall");
+                            }
                             case DRY -> {
                                 boolean waiting = h.waitingForInput();
-                                h.sample(m.now, true, m.head, m.head, true);
+                                h.sample(m.now, true, m.head, m.accepted(), m.dropped, 0L, true);
                                 m.now += 700_000_000L;
-                                Decision dry = h.sample(m.now, true, m.head, m.head, true);
+                                Decision dry = h.sample(m.now, true, m.head, m.accepted(), m.dropped, 0L, true);
                                 boolean eligible = m.lastPause == 0 || m.now - m.lastPause >= 30_000_000_000L;
                                 if (dry != (waiting ? Decision.NONE : eligible ? Decision.PAUSE_DRY : Decision.WAIT)
-                                        || !h.waitingForInput()) throw new AssertionError("dry misclassified");
+                                        || !h.waitingForInput()) throw new AssertionError("dry misclassified with dropped=" + m.dropped);
                                 if (dry == Decision.PAUSE_DRY) h.dryPauseConfirmed(m.lastPause = m.now);
+                                // Prolonged starvation (>3.4s) after dropped frames must stay waiting, never stall/stop.
+                                m.now += 3_400_000_000L;
+                                Decision prolonged = h.sample(m.now, true, m.head, m.accepted(), m.dropped, 0L, true);
+                                if (prolonged == Decision.REARM || prolonged == Decision.STOP || !h.waitingForInput())
+                                    throw new AssertionError("prolonged dry starvation with dropped frames falsely stalled");
                             }
                             case ADVANCE, PAUSED -> {
                                 m.now += 10_000_000_000L;
                                 if (e == HealthEvent.ADVANCE) m.head++;
-                                var result = h.sample(m.now, e == HealthEvent.ADVANCE, m.head, m.head, false);
+                                var result = h.sample(m.now, e == HealthEvent.ADVANCE, m.head, m.accepted(), m.dropped, 0L, false);
                                 if (result == Decision.REARM || result == Decision.STOP)
                                     throw new AssertionError("progress or pause treated as stall");
                             }
                             case STALL -> {
                                 m.now += 3_000_000_001L;
-                                var result = h.sample(m.now, true, m.head, m.head + 1, false);
+                                long queued = 10L;
+                                long acceptedWithQueue = m.accepted() + queued;
+                                var result = h.sample(m.now, true, m.head, acceptedWithQueue, m.dropped, queued, false);
+                                long completedInEpoch = m.head - base;
+                                if (!h.consistentQueue(acceptedWithQueue, completedInEpoch, m.dropped, queued)
+                                        || h.consistentQueue(acceptedWithQueue, completedInEpoch, m.dropped, queued - 1)
+                                        || h.consistentQueue(acceptedWithQueue, completedInEpoch, -1L, queued))
+                                    throw new AssertionError("consistentQueue dropped-frame conservation check failed");
                                 if (result == Decision.REARM) {
                                     if (m.lastRetry != 0 && m.now - m.lastRetry < 30_000_000_000L)
                                         throw new AssertionError("rearm budget");
@@ -1343,12 +1371,37 @@ public final class ArchitectureInvariantChecks {
                                 } else if (result != Decision.STOP || m.lastRetry == 0)
                                     throw new AssertionError("missed bus stall");
                             }
-                            case FRESH, FRESH_QUEUED, FRESH_UNPLAYED -> {
-                                boolean allowed = h.claimFreshOpen(m.head + (e == HealthEvent.FRESH_UNPLAYED ? 1 : 0),
-                                        m.head, e == HealthEvent.FRESH_QUEUED ? 1 : 0);
-                                if (allowed != (!m.attempted && e == HealthEvent.FRESH))
-                                    throw new AssertionError("unsafe fresh open");
-                                if (allowed) h.reopened(m.head);
+                            case UNACCOUNTED_STALL -> {
+                                // Unaccounted missing frame (queued=0 but accepted > head + dropped) is NOT empty and fails consistentQueue.
+                                m.now += 3_000_000_001L;
+                                long corruptAccepted = m.accepted() + 1L;
+                                var result = h.sample(m.now, true, m.head, corruptAccepted, m.dropped, 0L, true);
+                                if (result != Decision.REARM && result != Decision.STOP)
+                                    throw new AssertionError("unaccounted missing frame masked as dry starvation");
+                                if (h.consistentQueue(corruptAccepted, m.head - base, m.dropped, 0L))
+                                    throw new AssertionError("unaccounted missing frame passed consistentQueue");
+                                if (result == Decision.REARM) {
+                                    h.rearmed(m.lastRetry = m.now);
+                                    h.markProgress(m.now);
+                                }
+                            }
+                            case FRESH, FRESH_QUEUED, FRESH_UNPLAYED, FRESH_DROPPED, FRESH_UNVERIFIED -> {
+                                long freshDropped = switch (e) {
+                                    case FRESH_DROPPED -> Math.max(1L, m.dropped);
+                                    case FRESH_UNVERIFIED -> -1L;
+                                    default -> m.dropped;
+                                };
+                                long freshQueued = e == HealthEvent.FRESH_QUEUED ? 1L : 0L;
+                                long freshAccepted = m.head + Math.max(0L, freshDropped) + freshQueued
+                                        + (e == HealthEvent.FRESH_UNPLAYED ? 1L : 0L);
+                                boolean allowed = h.claimFreshOpen(freshAccepted, m.head, freshDropped, freshQueued);
+                                boolean expected = !m.attempted && e == HealthEvent.FRESH && m.dropped == 0L;
+                                if (allowed != expected)
+                                    throw new AssertionError("unsafe fresh open: allowed=" + allowed + " expected=" + expected);
+                                if (allowed) {
+                                    h.reopened(m.head);
+                                    m.dropped = 0L;
+                                }
                                 m.attempted = true;
                             }
                             case EXTEND -> {
@@ -1362,14 +1415,18 @@ public final class ArchitectureInvariantChecks {
                     public void checkInvariants(HealthModel m, List<HealthEvent> history) {
                         if (m.health.freshOpenUsed() != m.attempted || m.health.extendedBuffer() != m.extended)
                             throw new AssertionError("lost stream budget");
+                        if (!m.health.isDrainedAtHead(m.accepted(), m.head, m.dropped, 0L)
+                                || m.health.isDrainedAtHead(m.accepted(), m.head, -1L, 0L)
+                                || m.health.isDrainedAtHead(m.accepted(), m.head, m.dropped, 1L))
+                            throw new AssertionError("drained ledger invariant broken");
                     }
                     public void checkLiveness(HealthModel m, List<HealthEvent> history) {
                         m.head++;
                         m.now += 30_000_000_000L;
-                        m.health.sample(m.now, true, m.head, m.head, false);
+                        m.health.sample(m.now, true, m.head, m.accepted(), m.dropped, 0L, false);
                         if (m.health.waitingForInput()
-                                || m.health.sample(m.now + 3_000_000_000L, true, m.head, m.head + 1, false) != Decision.NONE
-                                || m.health.sample(m.now + 3_000_000_001L, true, m.head, m.head + 1, false) != Decision.REARM)
+                                || m.health.sample(m.now + 3_000_000_000L, true, m.head, m.accepted() + 1, m.dropped, 1L, false) != Decision.NONE
+                                || m.health.sample(m.now + 3_000_000_001L, true, m.head, m.accepted() + 1, m.dropped, 1L, false) != Decision.REARM)
                             throw new AssertionError("progress did not renew recovery budget");
                     }
                 },
@@ -1385,14 +1442,15 @@ public final class ArchitectureInvariantChecks {
         long epoch = 1;
         boolean muted;
     }
-    private record GainEvent(int kind, int cap, int outstanding, int queued) {}
+    private record GainEvent(int kind, int cap, int outstanding, int dropped, int queued) {}
 
     private static void testVolumeSafety() {
         checks += InvariantFuzzRunner.runSequences("volume-safety", 0xA77EL, 2000, 36,
                 new InvariantFuzzRunner.ModelSpec<GainModel, GainEvent>() {
                     public GainModel initialState(DeterministicRng rng) { return new GainModel(); }
                     public GainEvent randomAction(GainModel m, DeterministicRng rng) {
-                        return new GainEvent(rng.nextInt(9), rng.nextInt(16), rng.nextInt(3), rng.nextInt(3));
+                        int[] drops = {0, 1, 44, -1};
+                        return new GainEvent(rng.nextInt(9), rng.nextInt(16), rng.nextInt(3), drops[rng.nextInt(drops.length)], rng.nextInt(3));
                     }
                     public GainModel step(GainModel m, GainEvent e) {
                         int before = m.tail.tailLimit();
@@ -1422,8 +1480,9 @@ public final class ArchitectureInvariantChecks {
                             }
                         }
                         if (m.tail.tailLimit() > before) throw new AssertionError("tail amplified");
-                        boolean allow = UsbVolumeSafetyStateMachine.canRestore(true, 80 + e.outstanding, 20, 60, e.queued);
-                        if (allow != (e.outstanding == 0 && e.queued == 0))
+                        long accepted = 80L + Math.max(0, e.dropped) + e.outstanding;
+                        boolean allow = UsbVolumeSafetyStateMachine.canRestore(true, accepted, 20, 60, e.dropped, e.queued);
+                        if (allow != (e.dropped >= 0 && e.outstanding == 0 && e.queued == 0))
                             throw new AssertionError("unity replay after hardware restore");
                         return m;
                     }
@@ -2422,12 +2481,22 @@ public final class ArchitectureInvariantChecks {
         final SingBadgeAvoidanceStateMachine badge = new SingBadgeAvoidanceStateMachine();
         final Set<Integer> glowing = new java.util.HashSet<>();
         boolean enabled;
+        long enabledSeq = -1L;
         public void step(int a) {
             int id = a % 5;
             switch (a % 8) {
                 case 0, 1 -> { glowing.add(id); badge.nativeGlow(id, true); }
                 case 2 -> { glowing.remove(id); badge.nativeGlow(id, false); }
-                case 3 -> { enabled = true; badge.modeChanged(true); }
+                case 3 -> {
+                    boolean wasEnabled = enabled;
+                    enabled = true;
+                    badge.modeChanged(true);
+                    if (!wasEnabled) {
+                        long seq = badge.state().sequence();
+                        check(seq > enabledSeq, "new Sing ON session must advance sequence");
+                        enabledSeq = seq;
+                    }
+                }
                 case 4 -> { enabled = false; badge.modeChanged(false); }
                 case 5 -> badge.seek();
                 case 6 -> badge.cooldown(badge.state().sequence());
@@ -2437,8 +2506,9 @@ public final class ArchitectureInvariantChecks {
         public void verify() {
             var state = badge.state();
             check(!badge.cooldown(state.sequence() - 1) && state.equals(badge.state())
-                    && state.enabled() == enabled && (state.active() || !enabled && glowing.isEmpty()),
-                    "visible native pill lost its slot");
+                    && state.enabled() == enabled && (state.active() || !enabled && glowing.isEmpty())
+                    && (!enabled || state.sequence() == enabledSeq),
+                    "visible native pill lost its slot or ON session sequence drifted");
         }
         public void settle() {
             badge.modeChanged(false);
@@ -3419,6 +3489,7 @@ public final class ArchitectureInvariantChecks {
 
     private record BadgeTransitionAction(
             boolean secondSlot,
+            boolean bumpSession,
             boolean singEnabled,
             boolean avoidanceActive,
             boolean nativeGlowVisible,
@@ -3434,6 +3505,7 @@ public final class ArchitectureInvariantChecks {
         final Object slotB = new Object();
         long nowMs = 1_000L;
         long highWaterMs = 1_000L;
+        long sessionSeq = 1L;
         boolean everSteadyInCurrentOn;
         boolean prevSingEnabled;
         boolean prevNativeGlow;
@@ -3574,6 +3646,7 @@ public final class ArchitectureInvariantChecks {
                     @Override public BadgeTransitionModel initialState(DeterministicRng rng) { return new BadgeTransitionModel(); }
                     @Override public BadgeTransitionAction randomAction(BadgeTransitionModel m, DeterministicRng rng) {
                         boolean secondSlot = rng.nextInt(4) == 0;
+                        boolean bumpSession = rng.nextInt(12) == 0;
                         boolean singOn = rng.nextInt(3) != 0;
                         boolean avoid = singOn || rng.nextInt(2) == 0;
                         boolean nativeGlow = rng.nextInt(14) == 0;
@@ -3587,7 +3660,8 @@ public final class ArchitectureInvariantChecks {
                             default -> rng.nextIntRange(16, 300);
                         };
                         boolean detach = rng.nextInt(16) == 0;
-                        return new BadgeTransitionAction(secondSlot, singOn, avoid, nativeGlow, shown, yielding, anim, dt, detach);
+                        return new BadgeTransitionAction(
+                                secondSlot, bumpSession, singOn, avoid, nativeGlow, shown, yielding, anim, dt, detach);
                     }
                     @Override public BadgeTransitionModel step(BadgeTransitionModel m, BadgeTransitionAction a) {
                         Object slot = a.secondSlot() ? m.slotB : m.slotA;
@@ -3598,11 +3672,16 @@ public final class ArchitectureInvariantChecks {
                             m.lastFrame = SingBadgeTransitionStateMachine.Frame.HIDDEN;
                             return m;
                         }
+                        if (a.bumpSession()) {
+                            m.sessionSeq++;
+                            m.everSteadyInCurrentOn = false;
+                        }
                         if (!a.singEnabled() || a.nativeGlowVisible()) {
                             m.everSteadyInCurrentOn = false;
                         }
                         m.lastFrame = m.machine.sync(
                                 slot,
+                                m.sessionSeq,
                                 a.singEnabled(),
                                 a.avoidanceActive(),
                                 a.nativeGlowVisible(),
@@ -3661,12 +3740,18 @@ public final class ArchitectureInvariantChecks {
                     }
                     @Override public void checkLiveness(BadgeTransitionModel m, List<BadgeTransitionAction> history) {
                         long t = m.highWaterMs + 100L;
-                        m.machine.sync(m.slotA, true, true, false, true, true, t, true);
+                        long liveSeq = m.sessionSeq + 10L;
+                        m.machine.sync(m.slotA, liveSeq, true, true, false, true, true, t, true);
+                        // Hidden slotB syncing with qualityYielding=false must NOT prematurely end slotA's YIELDING.
+                        var hiddenWait = m.machine.sync(m.slotB, liveSeq, true, true, false, false, false, t + 100L, true);
+                        if (m.machine.phase() != SingBadgeTransitionStateMachine.Phase.YIELDING || hiddenWait.visible()) {
+                            throw new AssertionError("Hidden slot prematurely ended YIELDING: " + hiddenWait);
+                        }
                         var yielded = m.machine.sync(
-                                m.slotA, true, true, false, true, true,
+                                m.slotA, liveSeq, true, true, false, true, true,
                                 t + SingBadgeTransitionStateMachine.QUALITY_YIELD_MS, true);
                         var settled = m.machine.sync(
-                                m.slotA, true, true, false, true, false,
+                                m.slotA, liveSeq, true, true, false, true, false,
                                 t + SingBadgeTransitionStateMachine.QUALITY_YIELD_MS
                                         + SingBadgeTransitionStateMachine.ACTIVE_ANIM_MS,
                                 true);
@@ -3676,7 +3761,7 @@ public final class ArchitectureInvariantChecks {
                         }
                         // Second slot (e.g. Now Playing after leaving Lyrics) inherits STEADY without sweep replay.
                         var handoff = m.machine.sync(
-                                m.slotB, true, true, false, true, false,
+                                m.slotB, liveSeq, true, true, false, true, false,
                                 t + SingBadgeTransitionStateMachine.QUALITY_YIELD_MS
                                         + SingBadgeTransitionStateMachine.ACTIVE_ANIM_MS + 50L,
                                 true);
@@ -3684,11 +3769,21 @@ public final class ArchitectureInvariantChecks {
                                 || !handoff.visible() || handoff.animating()) {
                             throw new AssertionError("Shared session replayed sweep on second slot: " + handoff);
                         }
-                        long exitStart = t + 10_000L;
+                        // Detached OFF -> ON with a newer sessionSeq must start a fresh opening sweep.
+                        m.machine.detachSlot(m.slotA);
                         m.machine.detachSlot(m.slotB);
-                        m.machine.sync(m.slotA, false, true, false, true, false, exitStart, true);
+                        var fresh = m.machine.sync(
+                                m.slotA, liveSeq + 2L, true, true, false, true, false,
+                                t + 9_000L, true);
+                        if (fresh.phase() != SingBadgeTransitionStateMachine.Phase.SWEEPING
+                                || !fresh.visible() || !fresh.animating()) {
+                            throw new AssertionError("Detached OFF->ON new session skipped sweep: " + fresh);
+                        }
+                        long exitStart = t + 10_000L;
+                        m.machine.sync(m.slotA, liveSeq + 2L, true, true, false, true, false, exitStart - 10L, true);
+                        m.machine.sync(m.slotA, liveSeq + 3L, false, true, false, true, false, exitStart, true);
                         var exited = m.machine.sync(
-                                m.slotA, false, true, false, true, false,
+                                m.slotA, liveSeq + 3L, false, true, false, true, false,
                                 exitStart + SingBadgeTransitionStateMachine.EXIT_MS, true);
                         if (exited.phase() != SingBadgeTransitionStateMachine.Phase.IDLE
                                 || exited.visible() || exited.animating() || !exited.exitCompleted()) {
@@ -3713,6 +3808,17 @@ public final class ArchitectureInvariantChecks {
         check(UsbVolumeRoutePolicy.maxAuthorizedStepDelta(15) == 1
                 && UsbVolumeRoutePolicy.maxAuthorizedStepDelta(25) == 1
                 && UsbVolumeRoutePolicy.maxAuthorizedStepDelta(150) == 10, "step delta bounds");
+        check(!UsbVolumeRoutePolicy.shouldInvalidateOnMediaEpochChange(true)
+                && UsbVolumeRoutePolicy.shouldInvalidateOnMediaEpochChange(false),
+                "media epoch invalidation only applies outside independent mode");
+        for (int mask = 0; mask < 64; mask++) {
+            boolean inv = (mask & 1) != 0, curU = (mask & 2) != 0, prevU = (mask & 4) != 0,
+                    same = (mask & 8) != 0, curI = (mask & 16) != 0, prevI = (mask & 32) != 0;
+            boolean reset = UsbVolumeRoutePolicy.shouldResetRoute(inv, curU, prevU, same, curI, prevI);
+            if (curI && prevI) check(!reset, "independent->independent never resets on media churn");
+            else if (curI != prevI) check(reset, "mode toggle between linked and independent always resets safely");
+            else check(reset == (inv || (!same && (curU || prevU))), "linked->linked preserves exact route reset policy");
+        }
 
         checks += InvariantFuzzRunner.runSequences(
                 "usb-volume-route-policy",
@@ -3805,5 +3911,151 @@ public final class ArchitectureInvariantChecks {
                     }
                 },
                 UsbVolumeRoutePolicy.class);
+    }
+
+    private enum DiagnosticOp {
+        START, CHUNK_SMALL, CHUNK_LARGE, CHUNK_STALE, BEGIN_STOP, COMPLETE_STOP, COMPLETE_STALE, INSTANT_EXPORT, ABORT
+    }
+
+    private static final class DiagnosticModel {
+        final DiagnosticRecorderStateMachine sm = new DiagnosticRecorderStateMachine(512L);
+        long nowMs = 1_000L;
+        long highestSessionId = 0L;
+        long activeSessionId = 0L;
+        long expectedBytes = 0L;
+        long expectedLines = 0L;
+        long expectedDropped = 0L;
+        boolean expectedTruncated = false;
+        DiagnosticRecorderStateMachine.Phase expectedPhase = DiagnosticRecorderStateMachine.Phase.IDLE;
+    }
+
+    private static void testDiagnosticRecorderStateMachine() {
+        checks += InvariantFuzzRunner.runSequences(
+                "diagnostic-recorder-state-machine",
+                0xD1A6106L,
+                2400,
+                40,
+                new InvariantFuzzRunner.ModelSpec<DiagnosticModel, DiagnosticOp>() {
+                    @Override public DiagnosticModel initialState(DeterministicRng rng) { return new DiagnosticModel(); }
+                    @Override public DiagnosticOp randomAction(DiagnosticModel m, DeterministicRng rng) {
+                        return rng.pick(DiagnosticOp.values());
+                    }
+                    @Override public DiagnosticModel step(DiagnosticModel m, DiagnosticOp op) {
+                        m.nowMs += 250L;
+                        switch (op) {
+                            case START -> {
+                                var r = m.sm.start(m.nowMs);
+                                if (m.expectedPhase == DiagnosticRecorderStateMachine.Phase.IDLE) {
+                                    if (!r.accepted() || r.sessionId() <= m.highestSessionId)
+                                        throw new AssertionError("valid start rejected or non-monotonic id");
+                                    m.highestSessionId = r.sessionId();
+                                    m.activeSessionId = r.sessionId();
+                                    m.expectedPhase = DiagnosticRecorderStateMachine.Phase.RECORDING;
+                                    m.expectedBytes = m.expectedLines = m.expectedDropped = 0L;
+                                    m.expectedTruncated = false;
+                                } else if (r.accepted()) {
+                                    throw new AssertionError("double start accepted while " + m.expectedPhase);
+                                }
+                            }
+                            case CHUNK_SMALL, CHUNK_LARGE -> {
+                                int len = op == DiagnosticOp.CHUNK_SMALL ? 96 : 300;
+                                var r = m.sm.recordChunk(m.activeSessionId, len, 1);
+                                if (m.expectedPhase != DiagnosticRecorderStateMachine.Phase.RECORDING) {
+                                    if (r.accepted() || r.bytesToWrite() != 0)
+                                        throw new AssertionError("chunk accepted outside RECORDING");
+                                } else if (m.expectedBytes + len <= m.sm.maxBytes()) {
+                                    if (!r.accepted() || r.bytesToWrite() != len || r.justTruncated())
+                                        throw new AssertionError("in-budget chunk misclassified");
+                                    m.expectedBytes += len;
+                                    m.expectedLines += 1;
+                                } else {
+                                    boolean first = !m.expectedTruncated;
+                                    if (!r.accepted() || r.bytesToWrite() != 0 || r.justTruncated() != first)
+                                        throw new AssertionError("overflow chunk violated cap or first-truncation flag");
+                                    m.expectedTruncated = true;
+                                    m.expectedDropped += 1;
+                                }
+                            }
+                            case CHUNK_STALE -> {
+                                long stale = m.activeSessionId == 0L ? 999L : m.activeSessionId - 1L;
+                                var r = m.sm.recordChunk(stale, 32, 1);
+                                if (r.accepted() || r.bytesToWrite() != 0)
+                                    throw new AssertionError("stale session chunk accepted");
+                            }
+                            case BEGIN_STOP -> {
+                                var r = m.sm.beginStop();
+                                if (m.expectedPhase == DiagnosticRecorderStateMachine.Phase.RECORDING) {
+                                    if (!r.accepted() || r.sessionId() != m.activeSessionId)
+                                        throw new AssertionError("valid stop rejected");
+                                    m.expectedPhase = DiagnosticRecorderStateMachine.Phase.STOPPING;
+                                } else if (r.accepted()) {
+                                    throw new AssertionError("beginStop accepted while " + m.expectedPhase);
+                                }
+                            }
+                            case COMPLETE_STOP -> {
+                                var summary = new DiagnosticRecorderStateMachine.ExportSummary(
+                                        "ae.txt", "Download/AudioEnhancer/ae.txt", "content://test/1",
+                                        m.expectedBytes, m.expectedLines, m.expectedDropped, 500L, m.expectedTruncated, true, null);
+                                boolean ok = m.sm.completeStop(m.activeSessionId, summary);
+                                if (m.expectedPhase == DiagnosticRecorderStateMachine.Phase.STOPPING) {
+                                    if (!ok) throw new AssertionError("matching completeStop rejected");
+                                    m.expectedPhase = DiagnosticRecorderStateMachine.Phase.IDLE;
+                                    m.activeSessionId = 0L;
+                                    m.expectedBytes = m.expectedLines = m.expectedDropped = 0L;
+                                    m.expectedTruncated = false;
+                                } else if (ok) {
+                                    throw new AssertionError("completeStop accepted while " + m.expectedPhase);
+                                }
+                            }
+                            case COMPLETE_STALE -> {
+                                var summary = new DiagnosticRecorderStateMachine.ExportSummary(
+                                        "stale.txt", "stale", null, 1L, 1L, 0L, 1L, false, true, null);
+                                if (m.sm.completeStop(m.activeSessionId + 77L, summary))
+                                    throw new AssertionError("stale completeStop accepted");
+                            }
+                            case INSTANT_EXPORT -> {
+                                var summary = new DiagnosticRecorderStateMachine.ExportSummary(
+                                        "snap.txt", "Download/AudioEnhancer/snap.txt", "content://test/2",
+                                        128L, 3L, 0L, 0L, false, false, null);
+                                m.sm.recordInstantExport(summary);
+                            }
+                            case ABORT -> {
+                                m.sm.abort();
+                                m.expectedPhase = DiagnosticRecorderStateMachine.Phase.IDLE;
+                                m.activeSessionId = 0L;
+                                m.expectedBytes = m.expectedLines = m.expectedDropped = 0L;
+                                m.expectedTruncated = false;
+                            }
+                        }
+                        return m;
+                    }
+                    @Override public void checkInvariants(DiagnosticModel m, List<DiagnosticOp> history) {
+                        var snap = m.sm.snapshot();
+                        if (snap.phase() != m.expectedPhase || snap.sessionId() != m.activeSessionId)
+                            throw new AssertionError("phase/session drift: " + snap);
+                        if (snap.bytesWritten() < 0 || snap.bytesWritten() > m.sm.maxBytes())
+                            throw new AssertionError("byte cap violated: " + snap.bytesWritten());
+                        if (snap.bytesWritten() != m.expectedBytes || snap.linesCaptured() != m.expectedLines
+                                || snap.droppedLines() != m.expectedDropped || snap.truncated() != m.expectedTruncated)
+                            throw new AssertionError("accounting drift: " + snap);
+                    }
+                    @Override public void checkLiveness(DiagnosticModel m, List<DiagnosticOp> history) {
+                        m.sm.abort();
+                        var started = m.sm.start(m.nowMs + 10L);
+                        if (!started.accepted()) throw new AssertionError("cannot start after abort");
+                        var chunk = m.sm.recordChunk(started.sessionId(), 64, 1);
+                        if (!chunk.accepted() || chunk.bytesToWrite() != 64)
+                            throw new AssertionError("fresh recording failed to accept in-budget chunk");
+                        var stop = m.sm.beginStop();
+                        if (!stop.accepted()) throw new AssertionError("cannot stop active recording");
+                        var done = new DiagnosticRecorderStateMachine.ExportSummary(
+                                "final.txt", "Download/AudioEnhancer/final.txt", "content://test/3",
+                                64L, 1L, 0L, 100L, false, true, null);
+                        if (!m.sm.completeStop(stop.sessionId(), done)
+                                || m.sm.snapshot().phase() != DiagnosticRecorderStateMachine.Phase.IDLE)
+                            throw new AssertionError("recorder failed to converge to IDLE");
+                    }
+                },
+                DiagnosticRecorderStateMachine.class);
     }
 }

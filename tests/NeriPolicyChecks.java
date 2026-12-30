@@ -62,6 +62,17 @@ public final class NeriPolicyChecks {
         check(snapshot.getSampleRate() == 176400 && snapshot.getNegotiatedRate() == 176400
                 && snapshot.getChannelCount() == 2 && snapshot.getBitDepth() == 24 && snapshot.getSubslotBytes() == 4,
                 "reported source rate and verified transport tuple stay distinct");
+        check(snapshot.getDroppedBytes() == -1L && snapshot.droppedFrames(8) == -1L,
+                "missing playerDroppedBytes fails closed instead of assuming zero");
+        var zeroDrop = NeriPolicy.parseReport(valid + " playerDroppedBytes=0");
+        check(zeroDrop.getDroppedBytes() == 0L && zeroDrop.droppedFrames(8) == 0L,
+                "explicit zero dropped bytes decodes to 0 frames");
+        var fortyFour = NeriPolicy.parseReport(valid + " playerDroppedBytes=352");
+        check(fortyFour.getDroppedBytes() == 352L && fortyFour.droppedFrames(8) == 44L
+                && fortyFour.droppedFrames(4) == -1L && fortyFour.droppedFrames(0) == -1L,
+                "dropped bytes convert using verified output frame width and reject mismatches");
+        var misaligned = NeriPolicy.parseReport(valid + " playerDroppedBytes=353");
+        check(misaligned.droppedFrames(8) == -1L, "misaligned playerDroppedBytes fails closed");
         var detached = NeriPolicy.parseReport(valid.replace("deviceOnline=true", "deviceOnline=false"));
         check(!detached.getCanAcceptPcm(), "device loss cannot admit writes even with stale readiness");
         for (String invalid : new String[]{

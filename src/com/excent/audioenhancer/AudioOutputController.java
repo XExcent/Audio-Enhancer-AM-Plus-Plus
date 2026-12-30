@@ -264,6 +264,39 @@ final class AudioOutputController implements AutoCloseable {
         return prompted;
     }
 
+    String diagnosticDetail() {
+        StringBuilder sb = new StringBuilder(256);
+        sb.append("authorityPhase=").append(authority.phase())
+                .append(" mode=").append(authority.mode())
+                .append(" desired=").append(authority.desired())
+                .append(" draining=").append(isDraining())
+                .append(" quarantined=").append(physical.routeQuarantined());
+        UsbAudioDeviceController.ActiveStream s = physical.owner();
+        if (s == null) return sb.append(" activeStream=none").toString();
+        long h = s.handle;
+        sb.append(" device=").append(s.deviceName)
+                .append(" rate=").append(s.sampleRate).append('x').append(s.channels)
+                .append(" lease=").append(s.leaseState)
+                .append(" playing=").append(s.playing)
+                .append(" paused=").append(s.paused)
+                .append(" started=").append(s.started)
+                .append(" ready=").append(s.ready)
+                .append(" failed=").append(s.failed)
+                .append(" waitingForInput=").append(s.health.waitingForInput())
+                .append(" queueTargetMs=").append(s.queueTargetMs)
+                .append(" accepted=").append(s.acceptedFrames)
+                .append(" base=").append(s.health.base())
+                .append(" head=").append(s.head())
+                .append(" underruns=").append(s.underruns())
+                .append(" hwVol=").append(s.hardwareVolumeActive)
+                .append(" gain=").append(s.systemGain);
+        if (h != 0) {
+            try { sb.append("\n  nativeReport: ").append(NeriSession.USB.runtimeReport(h)); }
+            catch (Throwable error) { sb.append("\n  nativeReportError: ").append(error.getMessage()); }
+        }
+        return sb.toString();
+    }
+
     @Override public synchronized void close() {
         if (closed || closing) return;
         closing = true;

@@ -38,6 +38,7 @@ public final class SingBadgeTransitionStateMachine {
     public static final float SHADOW_PEAK_OPACITY = 0.6f;
     public static final float EXIT_TARGET_SCALE = 0.9f;
     public static final int DEFAULT_BASE_ALPHA = 115;
+    public static final long NO_SESSION = -1L;
 
     private static final Object DEFAULT_SLOT = new Object();
 
@@ -71,21 +72,25 @@ public final class SingBadgeTransitionStateMachine {
             float exitSweepProgress,
             float exitSweepAlpha,
             float exitShadowOpacity,
-            boolean nativeGlowHandled) {
-        static final State IDLE = new State(Phase.IDLE, -1L, 0L, 0f, 0f, 0f, 0f, false);
+            boolean nativeGlowHandled,
+            long sessionSeq) {
+        static final State IDLE = new State(Phase.IDLE, -1L, 0L, 0f, 0f, 0f, 0f, false, NO_SESSION);
     }
 
     private final Set<Object> visibleSlots = new HashSet<>();
+    private final Set<Object> yieldingSlots = new HashSet<>();
     private State state = State.IDLE;
 
     public void reset() {
         visibleSlots.clear();
+        yieldingSlots.clear();
         state = State.IDLE;
     }
 
     public void detachSlot(Object slotToken) {
         if (slotToken != null) {
             visibleSlots.remove(slotToken);
+            yieldingSlots.remove(slotToken);
         }
     }
 
@@ -114,6 +119,29 @@ public final class SingBadgeTransitionStateMachine {
             boolean animationsEnabled) {
         return sync(
                 DEFAULT_SLOT,
+                NO_SESSION,
+                singEnabled,
+                avoidanceActive,
+                nativeGlowVisible,
+                containerShown,
+                qualityYielding,
+                nowMs,
+                animationsEnabled);
+    }
+
+    /** Multi-slot overload without an explicit session sequence token. */
+    public Frame sync(
+            Object slotToken,
+            boolean singEnabled,
+            boolean avoidanceActive,
+            boolean nativeGlowVisible,
+            boolean containerShown,
+            boolean qualityYielding,
+            long nowMs,
+            boolean animationsEnabled) {
+        return sync(
+                slotToken,
+                NO_SESSION,
                 singEnabled,
                 avoidanceActive,
                 nativeGlowVisible,
@@ -125,10 +153,14 @@ public final class SingBadgeTransitionStateMachine {
 
     /**
      * Reconciles the shared Sing badge session against current level-triggered facts for
-     * {@code slotToken} at {@code nowMs}.
+     * {@code slotToken} at {@code nowMs}. Passing {@code sessionSeq} (constant throughout one
+     * continuous Sing ON session and strictly incremented across any OFF -> ON cycle) ensures
+     * a brand-new Sing session always replays the opening sweep even if every view was detached
+     * during the OFF -> ON toggle.
      */
     public Frame sync(
             Object slotToken,
+            long sessionSeq,
             boolean singEnabled,
             boolean avoidanceActive,
             boolean nativeGlowVisible,
@@ -142,68 +174,81 @@ public final class SingBadgeTransitionStateMachine {
         } else {
             visibleSlots.remove(token);
         }
+        if (containerShown && qualityYielding) {
+            yieldingSlots.add(token);
+        } else {
+            yieldingSlots.remove(token);
+        }
         boolean anyShown = !visibleSlots.isEmpty();
+        boolean anyYielding = !yieldingSlots.isEmpty();
 
         // Fallback mode safety: if the host's native Android glow pill is visible, yield immediately
         // and mark this Sing session as already having shown a glow so we settle cleanly afterward.
         if (nativeGlowVisible) {
             state = singEnabled
-                    ? new State(Phase.IDLE, -1L, 0L, 0f, 0f, 0f, 0f, true)
+                    ? new State(Phase.IDLE, -1L, 0L, 0f, 0f, 0f, 0f, true, sessionSeq)
                     : State.IDLE;
             return Frame.HIDDEN;
         }
 
         if (singEnabled) {
-            return syncEnabled(containerShown, anyShown, qualityYielding, nowMs, animationsEnabled);
+            return syncEnabled(sessionSeq, containerShown, anyShown, anyYielding, nowMs, animationsEnabled);
         }
         return syncDisabled(avoidanceActive, containerShown, anyShown, nowMs, animationsEnabled);
     }
 
     private Frame syncEnabled(
+            long sessionSeq,
             boolean containerShown,
             boolean anyShown,
-            boolean qualityYielding,
+            boolean anyYielding,
             long nowMs,
             boolean animationsEnabled) {
         State cur = state;
+        boolean sessionChanged = sessionSeq != NO_SESSION
+                && cur.sessionSeq() != NO_SESSION
+                && sessionSeq != cur.sessionSeq();
+        long resolvedSeq = sessionSeq != NO_SESSION ? sessionSeq : cur.sessionSeq();
 
-        if (cur.phase() == Phase.IDLE || cur.phase() == Phase.EXITING) {
-            if (!animationsEnabled || cur.nativeGlowHandled()) {
-                state = new State(Phase.STEADY, nowMs, ACTIVE_ANIM_MS, 0f, 1f, 0f, 0f, cur.nativeGlowHandled());
+        if (cur.phase() == Phase.IDLE || cur.phase() == Phase.EXITING || sessionChanged) {
+            boolean handled = cur.phase() == Phase.IDLE && cur.nativeGlowHandled() && !sessionChanged;
+            if (!animationsEnabled || handled) {
+                state = new State(Phase.STEADY, nowMs, ACTIVE_ANIM_MS, 0f, 1f, 0f, 0f, handled, resolvedSeq);
                 return frameForSteady(containerShown);
             }
-            if (qualityYielding && anyShown) {
-                state = new State(Phase.YIELDING, nowMs, 0L, 0f, 0f, 0f, 0f, false);
+            if (anyYielding && anyShown) {
+                state = new State(Phase.YIELDING, nowMs, 0L, 0f, 0f, 0f, 0f, false, resolvedSeq);
                 return new Frame(Phase.YIELDING, 0f, 1f, 0f, 0f, 0f, false, containerShown, false);
             }
-            state = new State(Phase.SWEEPING, nowMs, 0L, 0f, 0f, 0f, 0f, false);
+            state = new State(Phase.SWEEPING, nowMs, 0L, 0f, 0f, 0f, 0f, false, resolvedSeq);
             return frameForActive(state, containerShown);
         }
 
         if (cur.phase() == Phase.YIELDING) {
             if (!animationsEnabled) {
-                state = new State(Phase.STEADY, nowMs, ACTIVE_ANIM_MS, 0f, 1f, 0f, 0f, false);
+                state = new State(Phase.STEADY, nowMs, ACTIVE_ANIM_MS, 0f, 1f, 0f, 0f, false, resolvedSeq);
                 return frameForSteady(containerShown);
             }
             long yieldElapsed = advanceElapsed(cur.originMs(), cur.elapsedMs(), nowMs);
-            if (!qualityYielding || !anyShown || yieldElapsed >= QUALITY_YIELD_MS) {
-                state = new State(Phase.SWEEPING, nowMs, 0L, 0f, 0f, 0f, 0f, false);
+            if (!anyYielding || !anyShown || yieldElapsed >= QUALITY_YIELD_MS) {
+                state = new State(Phase.SWEEPING, nowMs, 0L, 0f, 0f, 0f, 0f, false, resolvedSeq);
                 return frameForActive(state, containerShown);
             }
-            state = new State(Phase.YIELDING, cur.originMs(), yieldElapsed, 0f, 0f, 0f, 0f, false);
+            state = new State(Phase.YIELDING, cur.originMs(), yieldElapsed, 0f, 0f, 0f, 0f, false, resolvedSeq);
             return new Frame(Phase.YIELDING, 0f, 1f, 0f, 0f, 0f, false, containerShown, false);
         }
 
         // SWEEPING, DECAYING, or STEADY
         if (!animationsEnabled) {
-            state = new State(Phase.STEADY, cur.originMs(), ACTIVE_ANIM_MS, 0f, 1f, 0f, 0f, cur.nativeGlowHandled());
+            state = new State(
+                    Phase.STEADY, cur.originMs(), ACTIVE_ANIM_MS, 0f, 1f, 0f, 0f, cur.nativeGlowHandled(), resolvedSeq);
             return frameForSteady(containerShown);
         }
         long elapsed = advanceElapsed(cur.originMs(), cur.elapsedMs(), nowMs);
         Phase nextPhase = elapsed >= ACTIVE_ANIM_MS
                 ? Phase.STEADY
                 : (elapsed >= SWEEP_MS ? Phase.DECAYING : Phase.SWEEPING);
-        state = new State(nextPhase, cur.originMs(), elapsed, 0f, 0f, 0f, 0f, cur.nativeGlowHandled());
+        state = new State(nextPhase, cur.originMs(), elapsed, 0f, 0f, 0f, 0f, cur.nativeGlowHandled(), resolvedSeq);
         return frameForActive(state, containerShown);
     }
 
@@ -239,7 +284,8 @@ public final class SingBadgeTransitionStateMachine {
                     snapshot.sweepProgress(),
                     snapshot.sweepAlpha(),
                     snapshot.shadowOpacity(),
-                    false);
+                    false,
+                    cur.sessionSeq());
             return frameForExiting(state, containerShown);
         }
 
@@ -261,7 +307,8 @@ public final class SingBadgeTransitionStateMachine {
                 cur.exitSweepProgress(),
                 cur.exitSweepAlpha(),
                 cur.exitShadowOpacity(),
-                false);
+                false,
+                cur.sessionSeq());
         return frameForExiting(state, containerShown);
     }
 

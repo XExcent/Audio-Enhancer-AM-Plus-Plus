@@ -8,7 +8,8 @@ import java.nio.ByteBuffer;
 public final class UsbExclusiveNativeBridge {
     public static final UsbExclusiveNativeBridge INSTANCE = new UsbExclusiveNativeBridge();
     public final ByteArrayOutputStream pcm = new ByteArrayOutputStream();
-    public volatile long handle, completed, queued;
+    public volatile long handle, completed, queued, dropped;
+    public volatile long rawDroppedBytes = -1;
     public volatile int drains;
     public volatile long confirmedTail;
     public volatile boolean holdDrain, amplifiedDrain;
@@ -32,7 +33,7 @@ public final class UsbExclusiveNativeBridge {
     public volatile long underrunBytes;
     public volatile int bufferMs, plays;
     public volatile boolean dropOnPause;
-    private int bits, slot, frameBytes;
+    private int bits, slot, outChannels = 2, frameBytes;
 
     public boolean ensureLoaded() { return loaded; }
     public String lastOpenError() { return "sample_rate_negotiation_failed:uac2_sample_rate_unsupported_by_range"; }
@@ -42,6 +43,7 @@ public final class UsbExclusiveNativeBridge {
         rate = hz;
         bits = depth;
         slot = subslot;
+        outChannels = channels;
         frameBytes = hz == 44100 ? 4 : 8;
         level = firstGain = gainAtPrepare = gainAtReport = -1;
         clear();
@@ -51,7 +53,8 @@ public final class UsbExclusiveNativeBridge {
         if (h == 0 || h != handle) throw new AssertionError("stale handle " + h);
     }
     private void clear() {
-        completed = queued = writes = maxRequest = 0;
+        completed = queued = dropped = writes = maxRequest = 0;
+        rawDroppedBytes = -1;
         underrunBytes = 0;
         pcm.reset();
     }
@@ -60,20 +63,23 @@ public final class UsbExclusiveNativeBridge {
         gainAtReport = level;
         duringReport.run();
         if (invalidReport) return "synthetic invalid report";
+        String droppedField = rawDroppedBytes == -2 ? ""
+                : " playerDroppedBytes=" + (rawDroppedBytes >= 0 ? rawDroppedBytes : dropped * outChannels * slot);
         return "reportVersion=2 feedbackMode=Disabled feedbackState=Disabled "
                 + "recommendedAction=None actionOwner=None nativeStreamGeneration=2 candidateId=2 recoveryEpoch=0 actionGeneration=2 actionId=0 "
                 + "transportRunning=true feedbackReady=true realPcmReleased=true canAcceptPcm=true "
                 + "playbackReady=true feedbackReusable=true terminalFailure=false actionLatched=false "
-                + "transportFailed=false deviceOnline=true running=true playerUnderrunBytes=" + underrunBytes + " "
-                + "uacVersion=2.0 rateControl=active_alt_get_cur_verified pcmLevel=" + queued * 2 * slot + "/" + rate * 2L * slot * bufferMs / 1000
-                + " sampleRate=" + rate + " negotiatedRate=" + rate + " channels=2 bits=" + bits + " subslotBytes=" + slot;
+                + "transportFailed=false deviceOnline=true running=true playerUnderrunBytes=" + underrunBytes + droppedField + " "
+                + "uacVersion=2.0 rateControl=active_alt_get_cur_verified pcmLevel=" + queued * outChannels * slot + "/" + rate * (long) outChannels * slot * bufferMs / 1000
+                + " sampleRate=" + rate + " negotiatedRate=" + rate + " channels=" + outChannels + " bits=" + bits + " subslotBytes=" + slot;
     }
     public volatile boolean hardwareSupported;
     public volatile int hardwareSets;
     public volatile float hardwareRatio;
+    public volatile Runnable duringHardwareSet = () -> {};
     public boolean hasHardwareVolume(long h) { check(h); return hardwareSupported; }
     public float hardwareFloorGain(long h) { check(h); return hardwareSupported ? .01f : 0f; }
-    public boolean setHardwareVolume(long h,float fraction) { check(h); hardwareSets++; hardwareRatio=fraction; return hardwareSupported; }
+    public boolean setHardwareVolume(long h,float fraction) { check(h); duringHardwareSet.run(); hardwareSets++; hardwareRatio=fraction; return hardwareSupported; }
     public boolean restoreHardwareVolume(long h) { check(h); hardwareRatio=0f; return hardwareSupported; }
     public boolean setPlayerFocusMuted(long h, boolean muted) { check(h); return true; }
     public boolean setPlayerBitPerfect(long h, boolean exact) { check(h); return true; }

@@ -369,6 +369,23 @@ public final class UsbOutputChecks {
         check(!UsbAudioDeviceController.emptyEpoch(1000, 0, 1000, 1), "even a single replay frame prevents restoration");
         check(!UsbAudioDeviceController.emptyEpoch(1000, 0, 1000, -1), "failed queue readback is not empty");
         check(!UsbAudioDeviceController.emptyEpoch(1000, 400, 1000, 0), "stale completed counter fails closed");
+        check(com.excent.audioenhancer.usb.model.UsbVolumeSafetyStateMachine.emptyEpoch(67_584, 0, 67_540, 44, 0),
+                "verified dropped frames plus completed frames equal empty epoch");
+        check(com.excent.audioenhancer.usb.model.UsbVolumeSafetyStateMachine.emptyEpoch(1000, 400, 556, 44, 0),
+                "reopened handle empty epoch counts base, completed and dropped frames");
+        check(!com.excent.audioenhancer.usb.model.UsbVolumeSafetyStateMachine.emptyEpoch(67_584, 0, 67_539, 44, 0),
+                "even one unaccounted frame prevents gain restoration");
+        check(!com.excent.audioenhancer.usb.model.UsbVolumeSafetyStateMachine.emptyEpoch(67_584, 0, 67_540, 44, 1),
+                "queued frame with dropped history still prevents gain restoration");
+        check(!com.excent.audioenhancer.usb.model.UsbVolumeSafetyStateMachine.emptyEpoch(67_584, 0, 67_540, -1, 0),
+                "unverified negative dropped frame count fails closed");
+        check(!com.excent.audioenhancer.usb.model.UsbVolumeSafetyStateMachine.emptyEpoch(Long.MAX_VALUE, 0, Long.MAX_VALUE, 1, 0),
+                "dropped frame accounting never overflows");
+        check(com.excent.audioenhancer.usb.model.UsbFrameAccounting.verifiedDroppedFrames(true, 352, 8, 2, 4) == 44L
+                && com.excent.audioenhancer.usb.model.UsbFrameAccounting.verifiedDroppedFrames(true, 353, 8, 2, 4) == -1L
+                && com.excent.audioenhancer.usb.model.UsbFrameAccounting.verifiedDroppedFrames(false, 352, 8, 2, 4) == -1L
+                && com.excent.audioenhancer.usb.model.UsbFrameAccounting.verifiedDroppedFrames(true, 352, 4, 2, 4) == -1L,
+                "verifiedDroppedFrames enforces validity, alignment, and channel width");
         check(UsbAudioDeviceController.softwareVolume(0, 15) == 0, "mute fallback");
         check(UsbAudioDeviceController.softwareVolume(1, 0) == 0, "unknown volume range");
         check(UsbAudioDeviceController.softwareVolume(5, 10) == .25f, "software gain follows volume");
@@ -798,6 +815,56 @@ public final class UsbOutputChecks {
         media.value = 2; media.writable = true;
         volume.beginTrack(Long.MIN_VALUE, false);
         view = volume.update(media, null, 0, () -> true);
+
+        // API 26 FileInputStream ALSA /proc usbbus probe (no Path.of / Files.readString).
+        try {
+            var tmpBus = java.nio.file.Files.createTempFile("ae-usbbus-", ".txt");
+            try {
+                java.nio.file.Files.writeString(tmpBus, "001/007\n", java.nio.charset.StandardCharsets.US_ASCII);
+                check(Boolean.TRUE.equals(com.excent.audioenhancer.usb.UsbBroadcastHelper.probeAlsaUsbBusMatch(
+                        1, "/dev/bus/usb/001/007", tmpBus.toString())), "API-26 usbbus probe matches");
+                check(Boolean.FALSE.equals(com.excent.audioenhancer.usb.UsbBroadcastHelper.probeAlsaUsbBusMatch(
+                        1, "/dev/bus/usb/001/008", tmpBus.toString())), "API-26 usbbus probe rejects mismatch");
+                check(com.excent.audioenhancer.usb.UsbBroadcastHelper.probeAlsaUsbBusMatch(
+                        1, "/dev/bus/usb/001/007", tmpBus + ".missing") == null, "missing usbbus returns null");
+            } finally {
+                java.nio.file.Files.deleteIfExists(tmpBus);
+            }
+        } catch (java.io.IOException ioe) {
+            throw new AssertionError("temp usbbus probe setup failed", ioe);
+        }
+
+        // Independent USB volume mode must stay immune to unrelated Android system media-route churn.
+        UsbVolume.SystemVolume indepSys = new UsbVolume.SystemVolume() {
+            @Override public UsbVolume.Reading read() { return UsbVolume.Reading.independent(); }
+            @Override public void write(int idx, java.util.function.BooleanSupplier cur) {
+                throw new AssertionError("independent mode must never write system AudioManager");
+            }
+        };
+        UsbVolume indepRouteVol = new UsbVolume(time::get);
+        indepRouteVol.beginTrack(900L);
+        indepRouteVol.observeMediaEpoch(1L);
+        var indepView = indepRouteVol.update(indepSys, null, 0, () -> true);
+        check(indepView.value == 1 && indepView.max == 100 && !indepView.following, "independent unseen starts at 1%");
+        indepView = indepRouteVol.update(indepSys, indepView, 40, () -> true);
+        check(indepView.value == 40, "independent set to 40%");
+        indepRouteVol.observeMediaEpoch(2L);
+        indepView = indepRouteVol.update(indepSys, indepView, 39, () -> true);
+        check(indepView.value == 39, "route epoch churn does not drop independent drag to 1%");
+        indepRouteVol.observeMediaEpoch(3L);
+        indepView = indepRouteVol.update(indepSys, indepView, 0, () -> true);
+        check(indepView.value == 0 && indepView.muted, "route epoch churn does not block independent mute");
+        indepView = indepRouteVol.update(indepSys, indepView, 40, () -> true);
+        indepRouteVol.observeMediaEpoch(4L);
+        indepView = indepRouteVol.update(indepSys, null, 0, () -> true);
+        check(indepView.value == 40 && !indepView.muted, "route epoch churn + poll keeps independent 40%");
+        // Switching from independent back to an unknown linked route still fails closed safely.
+        UsbVolume.SystemVolume unknownLinked = new UsbVolume.SystemVolume() {
+            @Override public UsbVolume.Reading read() { return new UsbVolume.Reading(null, null, 0, 15, 10, false, false); }
+            @Override public void write(int idx, java.util.function.BooleanSupplier cur) {}
+        };
+        indepView = indepRouteVol.update(unknownLinked, indepView, 40, () -> true);
+        check(indepView.value == 0 && indepView.muted, "leaving independent for unknown linked route fails closed");
         check(view.value == 2, "same lease successor keeps actual successful tail attenuation");
         volume.beginTrack(Long.MIN_VALUE, true);
         view = volume.update(media, null, 0, () -> true);

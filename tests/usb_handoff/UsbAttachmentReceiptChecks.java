@@ -518,6 +518,53 @@ public final class UsbAttachmentReceiptChecks {
             await(()->s.volume!=null&&s.volume.value==1&&s.hardwareVolumeActive&&s.started);
             check(INSTANCE.pauses>pauses&&!s.failed&&c.owner()==s&&!c.explicitUsbMuteIntent(),
                     "validated raw zero-to-one step survives intentional native pause and clears mute");
+            // Toggling systemVolumeLink mid-hardware-volume write must serialize onto lane without killing the stream.
+            var entered = new java.util.concurrent.CountDownLatch(1);
+            var resume = new java.util.concurrent.CountDownLatch(1);
+            INSTANCE.duringHardwareSet = () -> {
+                entered.countDown();
+                try { resume.await(3, TimeUnit.SECONDS); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            };
+            try {
+                c.setVolume(s.volume, 2);
+                check(entered.await(2, TimeUnit.SECONDS), "entered hardware volume write");
+                c.syncLiveSystemVolumeLink(false);
+                resume.countDown();
+                await(() -> s.volume != null && !s.volume.following && s.volume.max == 100);
+                check(!s.failed && c.owner() == s && s.playing,
+                        "live systemVolumeLink toggle during hardware volume write keeps USB stream alive");
+                // Switching back to linked mode while running must also serialize cleanly without dropping playback.
+                c.syncLiveSystemVolumeLink(true);
+                await(() -> s.volume != null && s.volume.following && s.volume.max == 15);
+                check(!s.failed && c.owner() == s && s.playing,
+                        "live systemVolumeLink re-enable keeps USB stream alive");
+                // After verified dropped frames drain to queued=0 at a nonzero level, disabling hardware volume may safely restore DAC gain.
+                c.setVolume(s.volume, 2);
+                await(() -> s.volume != null && s.volume.value == 2 && s.hardwareVolumeActive && s.gain.dirty());
+                var extra = java.nio.ByteBuffer.allocateDirect(4096);
+                check(s.write(extra, extra.remaining(), false) == 4096, "write before dropped hardware restore");
+                INSTANCE.completed += 980;
+                INSTANCE.dropped += 44;
+                INSTANCE.queued = 0;
+                c.syncLiveHardwareVolume(false);
+                await(() -> !s.hardwareVolumeActive && !s.gain.dirty());
+                check(!s.failed && c.owner() == s && s.playing,
+                        "hardware volume restore succeeds when completed+dropped==accepted and queued==0");
+                // Re-enabling hardware volume then disabling while queued frames remain MUST still fail closed.
+                c.syncLiveHardwareVolume(true);
+                await(() -> s.hardwareVolumeActive && s.gain.dirty());
+                extra.clear();
+                check(s.write(extra, extra.remaining(), false) == 4096 && INSTANCE.queued == 1024,
+                        "queued frames present before unsafe hardware restore");
+                c.syncLiveHardwareVolume(false);
+                await(() -> s.failed);
+                check(s.failed && s.gain.dirty(),
+                        "hardware volume restore still refuses non-empty queue after prior drops");
+            } finally {
+                INSTANCE.duringHardwareSet = () -> {};
+                resume.countDown();
+            }
         } finally {c.close();lane.awaitTermination(5,TimeUnit.SECONDS);INSTANCE.hardwareSupported=false;}
     }
 
@@ -726,6 +773,23 @@ public final class UsbAttachmentReceiptChecks {
             deliverVolumeBroadcast(app, volumeChanged(9, 0));
             lane.submit(() -> {}).get(3, TimeUnit.SECONDS);
             check(capped.volume.value == 40 && !capped.volume.muted, "unlinked mode ignores system volume broadcasts");
+            // Unrelated STREAM_DEVICES_CHANGED_ACTION while unlinked must never drop volume to 1% or block gestures/mute.
+            plugin.setUsbExclusiveVolume(capped.volume, 41);
+            await(() -> capped.volume.value == 41);
+            deliverVolumeBroadcast(app, new android.content.Intent("android.media.STREAM_DEVICES_CHANGED_ACTION"));
+            lane.submit(() -> {}).get(3, TimeUnit.SECONDS);
+            check(capped.volume.value == 41 && !capped.volume.muted, "unlinked route broadcast preserves 41%");
+            plugin.setUsbExclusiveVolume(capped.volume, 39);
+            await(() -> capped.volume.value == 39);
+            deliverVolumeBroadcast(app, new android.content.Intent("android.media.STREAM_DEVICES_CHANGED_ACTION"));
+            plugin.setUsbExclusiveVolume(capped.volume, 0);
+            await(() -> capped.volume.value == 0 && capped.volume.muted && capped.systemGain == 0f);
+            plugin.setUsbExclusiveVolume(capped.volume, 40);
+            await(() -> capped.volume.value == 40 && !capped.volume.muted);
+            deliverVolumeBroadcast(app, new android.content.Intent("android.media.STREAM_DEVICES_CHANGED_ACTION"));
+            pollVolume(c, lane);
+            check(capped.volume.value == 40 && !capped.volume.muted && manager.streamWrites == writesBeforeUnlinked,
+                    "unlinked route broadcast + poll preserves 40% without system writes");
             hot.unplug();
             // Replugging while still unlinked restores remembered 40/100 directly (under 60% cap) without system writes.
             app.usb.replacement = a;

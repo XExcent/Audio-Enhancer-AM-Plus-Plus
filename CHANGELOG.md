@@ -1,5 +1,35 @@
 # 更新日志
 
+## 1.7.5 · 2026-12-30
+
+### USB 独占帧记账、旧版 Android 兼容与音量联动稳定性修复
+
+- **统一 USB 四态帧生命周期记账（修复非致命丢帧后断供永久失声）**：新增纯 JVM 不可变记账模型 `usb/model/UsbFrameAccounting`，在不改动 NeriPlayer 上游原生驱动且保持真实播放时钟 `head()` / `positionUs()` 仅计已确认播放帧的前提下，将单句柄帧守恒方程统一为 `accepted - base == completed + dropped + queued`（其中 `dropped` 解析自 `nativeRuntimeReport` 的 `playerDroppedBytes`，对无效报告、缺失字段、负值、帧宽不匹配与非整帧对齐字节全部 fail-closed 返回 `-1`）。同步更新 `UsbTransportHealthStateMachine`、`UsbVolumeSafetyStateMachine`、`NeriPolicy.Report`、`NeriSession` 与 `UsbAudioDeviceController` 全部 6 处检查（`sample`、`pauseEmptyTransport`、`recoverStall`、`drain`、`canRestore`、`claimFreshOpen`）：消除非致命 ISO 丢包（即使仅 1 帧）或 `SameHandleRearm` 取消在途帧后在后台/前台断供超 3 秒时误触发「USB 队列与播放进度不一致，已停止」的问题，同时避免曲末 `drain()` 误卡 2.5 秒超时并允许排空后安全切回软件音量；未记账丢帧与异常报告仍 fail-closed 拦截。
+- **修复 Android 8–13/14–16 ALSA 识别接口兼容问题**：将 `usb/UsbBroadcastHelper` 读取 `/proc/asound/cardX/usbbus` 的实现从 `Path.of()`（API 34）与 `Files.readString()`（API 36.1）改为全版本兼容的 `File` + 有界 `FileInputStream`（64 B 上限），并在 `tests/run.py` 增加 D8 与打包后 R8 DEX 的 `min-api 26` 文件接口静态门禁，防止高版本 JDK 标准库接口再次漏入发布包。
+- **修复独立 USB 音量路由误触发降音与联动切换竞态**：
+  - 在 `usb/model/UsbVolumeRoutePolicy` 补齐路由变更判定边界，关闭「系统音量联动」后不再因系统媒体路由广播误递增 `mediaVolumeEpoch` 或将独立音量重置为 `1%`（保留真实插拔 DAC 的音量安全保护）；
+  - `UsbAudioDeviceController.syncLiveSystemVolumeLink()` 改由 USB 单线程控制队列 `lane` 串行切换（搭配 `UsbMediaVolume.markLiveLinkConfigured()` 防止在途 `openStream` 覆盖实时切换），移除调用线程直接递增 `mediaVolumeEpoch` 的竞态，避免在硬件音量写入或 ~1 秒周期复核期间切换开关误判过期并中断当前 USB 流。
+
+### Sing 音质标识位接管与跨页过渡修复
+
+- **徽标绑定失败时安全放行原生提示**：`host/SingBadgeHost` 在拦截宿主 `PlayerLyricsViewFragment.C2` 前校验 `bindSingSlot` 是否成功绑定目标徽标控件，未识别新布局时 fail-open 交还宿主原生提示，避免静默丢失提示。
+- **离窗重开会话重播扫光与隐藏页不抢跑**：`ui/chrome/SingBadgeTransitionStateMachine` 接入会话序号 `sessionSeq`（所有视图离窗期间经历 `OFF → ON` 新会话后重新挂载必重播完整入场扫光），并按槽位令牌追踪 `yieldingSlots`，修复封面页与歌词页同时挂载时隐藏页提前结束可见页 250 ms 音质缩退导致短暂重叠的问题。
+
+### 新增「关于」页面与诊断日志录制（`.txt`）
+
+- **「关于」页面与持续日志录制**：在 AE 设置首页最下方新增「关于」入口（`ui/settings/AboutModulePage.kt` + `core/DiagnosticRecorderStateMachine` / `DiagnosticLogBuffer` / `DiagnosticLogRecorder` / `DiagnosticLogExporter` / `DiagnosticReportFormatter` / `DiagnosticMetadata`），展示插件/宿主版本、设备环境与开源仓库，提供 **「开始录制」 / 「停止录制」** 并排主按钮及兜底 **「直接导出当前日志（.txt）」**、**「分享最近导出的日志」**、**「复制诊断摘要」**。
+- **覆盖全链路且安全有界**：通过包装 `PluginContext` 保留内存事件环（500 条）并在录制期间实时合流本进程免 Root `logcat --pid`（含原生 C++ `NeriUsbExclusive`、JNI 与宿主 AudioTrack/ExoPlayer 日志）以及起止快照（含实时 USB 链路与原始 `nativeRuntimeReport`）；单次录制严格限制 4 MB 上限（整行截断不破坏 UTF-8），Android 10+ 经 `MediaStore.Downloads` 免存储权限导出至 `Download/AudioEnhancer/AudioEnhancer-log-YYYYMMDD-HHmmss.txt`（Android 8–9 自动回退至外部文档目录），插件关闭时强制终止 `logcat` 子进程并清理临时文件。
+
+### 架构门禁与验证
+
+- 根包零新增文件；`QualityPlugin.java`（640→635）与 `SingPipelineHooks.kt`（1157→1156）基线进一步向下收紧；新增纯状态机 `DiagnosticRecorderStateMachine` 与更新后的 `UsbTransportHealthStateMachine` / `UsbVolumeSafetyStateMachine` 均纳入运行时 `>= 2,000` 序列随机不变式覆盖门禁，新增 DEX `min-api 26` 与 `plugin.json ↔ DiagnosticMetadata` 版本一致性检查。
+
+### 安装与验证
+
+下载 `AudioEnhancer-1.7.5.zip`，在 AM++ 中覆盖导入并重启 Apple Music。首次连接或切换 DAC 试用时请先断开耳机或调低功放音量。
+
+1,630,040 项本地自动化检查通过（含 2,286 项源码/字节码/全模型模糊覆盖门禁、1,573,684 项随机状态机不变式、49,045 项 Sing 集成检查、411 项 Sing 1635 真矢量视觉模拟宿主检查、530 项 USB 输出检查、529 项 USB 连接/硬件音量/ALSA 检查、520 项选轨检查、493 项 NeriPlayer 报告与策略检查、352 项路由权威检查、318 项菜单与徽标检查、273 项 USB 交接与丢帧 5 组对照复现检查、117 项配置与诊断日志录制集成检查、54 项宿主兼容检查，以及 Apple Music 1635 实包合约与双架构 R8 发布包 `min-api 26` DEX 校验）。实体手机后台长时间 USB 播放、真机 `logcat --pid` / `MediaStore.Downloads` 导出与物理 DAC 实测仍待真机验收。
+
 ## 1.7.4 · 2026-12-30
 
 ### Sing 动效与音质标识位 iOS 17.7 规格重构

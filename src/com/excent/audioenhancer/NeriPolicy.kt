@@ -1,6 +1,7 @@
 package com.excent.audioenhancer
 
 import android.media.AudioFormat
+import com.excent.audioenhancer.usb.model.UsbFrameAccounting
 import moe.ouom.neriplayer.core.player.policy.usb.usbExclusiveRunningQueueTargetMs
 import moe.ouom.neriplayer.data.model.settings.usb.DEFAULT_USB_EXCLUSIVE_BACKGROUND_BUFFER_MS
 import moe.ouom.neriplayer.data.model.settings.usb.DEFAULT_USB_EXCLUSIVE_FOREGROUND_BUFFER_MS
@@ -87,13 +88,18 @@ internal object NeriPolicy {
         val bitDepth: Int,
         val subslotBytes: Int,
         val underrunBytes: Long,
+        val droppedBytes: Long,
         val error: String,
         val reusable: Boolean,
         val rateControl: String,
         val uacVersion: Int,
         val pcmCapacityBytes: Long,
         internal val metrics: UsbExclusiveRuntimeMetrics
-    )
+    ) {
+        fun droppedFrames(outputFrameBytes: Int): Long = UsbFrameAccounting.verifiedDroppedFrames(
+            valid, droppedBytes, outputFrameBytes, channelCount, subslotBytes
+        )
+    }
 
     @JvmStatic
     fun parseReport(raw: String): Report {
@@ -119,6 +125,7 @@ internal object NeriPolicy {
             bitDepth = raw.valueAfter("bits")?.toIntOrNull() ?: 0,
             subslotBytes = metrics.subslotBytes ?: 0,
             underrunBytes = metrics.playerUnderrunBytes ?: 0L,
+            droppedBytes = metrics.playerDroppedBytes ?: -1L,
             error = metrics.reportInvalidReason ?: firstError,
             reusable = valid && metrics.canReuseNativePlayerSession,
             rateControl = raw.valueAfter("rateControl").orEmpty(),

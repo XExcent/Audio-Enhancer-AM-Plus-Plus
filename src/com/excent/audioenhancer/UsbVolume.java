@@ -213,11 +213,16 @@ final class UsbVolume {
      * both media-route reads are unknown, an observed route change invalidates
      * old local UI gestures; do not deduce identity from two null snapshots. */
     void observeMediaEpoch(long epoch) {
-        if (observedMediaEpoch != Long.MIN_VALUE && observedMediaEpoch != epoch && initialized) {
+        if (observedMediaEpoch != Long.MIN_VALUE && observedMediaEpoch != epoch && initialized
+                && UsbVolumeRoutePolicy.shouldInvalidateOnMediaEpochChange(last != null && last.independent)) {
             mediaRouteInvalidated = true;
             token = new Object();
         }
         observedMediaEpoch = epoch;
+    }
+
+    private static Reading rememberBaseline(Reading r) {
+        return r != null && (r.usable() || r.independent) ? r : null;
     }
 
     private static boolean usable(Reading r) { return r != null && r.usable(); }
@@ -281,7 +286,7 @@ final class UsbVolume {
         token = new Object();
         echo.clear();
         lastIncreaseNs = Long.MIN_VALUE;
-        last = usable(now) ? now : null;
+        last = rememberBaseline(now);
         previousSystemMute = now != null && now.mute;
     }
 
@@ -298,7 +303,7 @@ final class UsbVolume {
         value = decision.level();
         pendingFirstProof = decision.pendingFirstProof();
         muteIntent = actualMute || decision.restoredMuted();
-        last = usable(now) ? now : null;
+        last = rememberBaseline(now);
         previousSystemMute = now != null && now.mute;
         initialized = true;
         return decision;
@@ -437,10 +442,14 @@ final class UsbVolume {
         }
 
         boolean same = usable(now) && now.sameRoute(last);
-        if (mediaRouteInvalidated || !same && (usable(now) || usable(last))) {
+        boolean curIndep = now != null && now.independent;
+        boolean prevIndep = last != null && last.independent;
+        if (UsbVolumeRoutePolicy.shouldResetRoute(
+                mediaRouteInvalidated, usable(now), usable(last), same, curIndep, prevIndep)) {
             mediaRouteInvalidated = false;
             changeRoute(now); // Also makes a delivered old gesture/step stale.
         } else {
+            mediaRouteInvalidated = false;
             boolean absorbedEcho = same && echo.observeSameRoute(
                     lease, now.route, now.min, now.max, last.level(), now.index, now.mute).kind()
                     == ObservationKind.ABSORB_BASELINE_ONLY;
@@ -457,7 +466,7 @@ final class UsbVolume {
                     if (value > 0) muteIntent = false;
                 }
             }
-            last = usable(now) ? now : null;
+            last = rememberBaseline(now);
             previousSystemMute = now != null && now.mute;
         }
 

@@ -52,6 +52,10 @@ final class UsbMediaVolume implements UsbVolume.SystemVolume {
         if (!liveLinkConfigured.get()) linkEnabled.set(enabled);
     }
 
+    void markLiveLinkConfigured() {
+        liveLinkConfigured.set(true);
+    }
+
     void setLinkEnabled(boolean enabled) {
         liveLinkConfigured.set(true);
         linkEnabled.set(enabled);

@@ -137,6 +137,34 @@ public final class UsbVolumeRoutePolicy {
         return Math.max(1, streamMax / 15);
     }
 
+    /**
+     * Unrelated Android system media-route changes must not invalidate an already established
+     * independent USB volume baseline (physical DAC replugs still rotate the USB lease).
+     */
+    public static boolean shouldInvalidateOnMediaEpochChange(boolean previousWasIndependent) {
+        return !previousWasIndependent;
+    }
+
+    /**
+     * Pure level-triggered policy deciding whether a volume observation represents a route or
+     * linkage-mode boundary that must rescale safely and rotate the gesture token.
+     */
+    public static boolean shouldResetRoute(
+            boolean mediaRouteInvalidated,
+            boolean currentUsable,
+            boolean previousUsable,
+            boolean sameRoute,
+            boolean currentIndependent,
+            boolean previousIndependent) {
+        if (currentIndependent && previousIndependent) {
+            return false;
+        }
+        if (currentIndependent != previousIndependent) {
+            return true;
+        }
+        return mediaRouteInvalidated || (!sameRoute && (currentUsable || previousUsable));
+    }
+
     /** Pure level-triggered resolution of media-volume linkage authority. */
     public static Resolution resolve(Facts facts) {
         if (facts == null) return Resolution.REJECT;

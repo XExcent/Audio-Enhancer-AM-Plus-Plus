@@ -9,6 +9,7 @@ import com.excent.audioenhancer.coordinator.PluginPolicyReducer;
 import com.excent.audioenhancer.coordinator.PluginPolicyReducer.CapabilityPolicyFacts;
 import com.excent.audioenhancer.coordinator.PluginPolicyReducer.EffectivePolicy;
 import com.excent.audioenhancer.coordinator.PluginPolicyReducer.TrackPolicyFacts;
+import com.excent.audioenhancer.core.DiagnosticLogRecorder;
 import com.excent.audioenhancer.usb.UsbDacVolumeStore;
 import dev.amenhancer.plugin.api.*;
 import java.io.IOException;
@@ -42,6 +43,7 @@ public final class QualityPlugin extends AmppPlugin {
     private SettingsStore store;
     private volatile Settings config = Settings.defaults();
     private final EnumMap<Settings.Feature, String> errors = new EnumMap<>(Settings.Feature.class);
+    private final DiagnosticLogRecorder diagnostics = new DiagnosticLogRecorder();
     private volatile QualityTakeover quality;
     private volatile AudioOutputController usb;
     private AudioRouteAuthority routeAuthority;
@@ -62,9 +64,9 @@ public final class QualityPlugin extends AmppPlugin {
         if (!"com.apple.android.music".equals(context.getHostPackageName())) {
             throw new PluginUnsupportedException("仅支持 Apple Music");
         }
-        runtime = context;
-        hostResolver = new HostResolver(context);
-        dolbyCapability = new DolbyCapabilityManager(context);
+        runtime = diagnostics.wrap(context);
+        hostResolver = new HostResolver(runtime);
+        dolbyCapability = new DolbyCapabilityManager(runtime);
         store = new SettingsStore(runtime.getDataDirectory());
         try {
             config = store.read();
@@ -75,7 +77,7 @@ public final class QualityPlugin extends AmppPlugin {
         // Host scope is still PREPARING during onLoad: callbacks registered
         // here are not alive yet. Do not acquire a USB route or manufacture an
         // observation window before AM++ calls onStart on its active scope.
-        spatialBadgeBridge = new SpatialBadgeBridge(context, this::onExternalSpatialBadgeChanged);
+        spatialBadgeBridge = new SpatialBadgeBridge(runtime, this::onExternalSpatialBadgeChanged);
         for (Settings.Feature module : new Settings.Feature[]{QUALITY, MENU, TOAST, SING, KEEP_LYRICS_CONTROLS})
             startSavedModule(module);
         spatialBadgeBridge.start(capture(spatialBadgeBridge).outbound());
@@ -233,6 +235,10 @@ public final class QualityPlugin extends AmppPlugin {
     }
 
     Settings currentSettings() { return config; }
+    DiagnosticLogRecorder diagnostics() { return diagnostics; }
+    String hostVersionLabel() { PluginContext c = runtime; return c == null ? "unknown" : c.getHostVersionName() + " (" + c.getHostVersionCode() + ")"; }
+    String usbDiagnosticDetail() { AudioOutputController o = usb; return o == null ? "audioOutput=off" : o.diagnosticDetail(); }
+    PlaybackSession.Snapshot playbackSnapshot() { StreamSelection s = selection; return s == null ? null : s.snapshot(); }
     synchronized String moduleStatus(Settings.Feature module) { return errors.getOrDefault(module, ""); }
 
     synchronized DolbyCapabilityManager.Snapshot dolbyCapabilitySnapshot() {
@@ -240,16 +246,11 @@ public final class QualityPlugin extends AmppPlugin {
                 : new DolbyCapabilityManager.Snapshot(DolbyCapabilityManager.Status.UNKNOWN, "uninitialized", "plugin not loaded", 0L, 0L);
     }
 
-    synchronized DolbyCapabilityManager.Snapshot refreshDolbyCapability() {
-        return dolbyCapability == null ? dolbyCapabilitySnapshot() : dolbyCapability.refresh();
-    }
-
+    synchronized DolbyCapabilityManager.Snapshot refreshDolbyCapability() { return dolbyCapability == null ? dolbyCapabilitySnapshot() : dolbyCapability.refresh(); }
     synchronized AutoCloseable observeDolbyCapability(Consumer<DolbyCapabilityManager.Snapshot> observer) {
         if (dolbyCapability != null) return dolbyCapability.observe(observer);
-        observer.accept(dolbyCapabilitySnapshot());
-        return () -> {};
+        observer.accept(dolbyCapabilitySnapshot()); return () -> {};
     }
-
     synchronized UsbOutput.Status usbStatus() { return usb == null ? new UsbOutput.Status(false, "音频输出已关闭") : usb.bitPerfectStatus(); }
     synchronized AutoCloseable observeUsbStatus(Consumer<UsbOutput.Status> observer) {
         if (usb != null) return usb.observeBitPerfectStatus(observer);
@@ -261,8 +262,7 @@ public final class QualityPlugin extends AmppPlugin {
         observer.accept(usbExclusiveStatus()); return () -> {};
     }
     synchronized UsbExclusiveConfig usbExclusiveConfig() {
-        return usb != null ? usb.exclusiveConfig()
-                : runtime == null ? UsbExclusiveConfig.defaults() : new UsbExclusiveConfig.Store(runtime.getDataDirectory()).read();
+        return usb != null ? usb.exclusiveConfig() : runtime == null ? UsbExclusiveConfig.defaults() : new UsbExclusiveConfig.Store(runtime.getDataDirectory()).read();
     }
 
     synchronized String updateUsbExclusiveConfig(UsbExclusiveConfig next) {
@@ -284,20 +284,14 @@ public final class QualityPlugin extends AmppPlugin {
         }
     }
 
-    synchronized int rememberedDacVolumeCount() {
-        if (usb != null) return usb.rememberedDacVolumeCount();
-        return runtime == null ? 0 : new UsbDacVolumeStore(runtime.getDataDirectory()).count();
-    }
+    synchronized int rememberedDacVolumeCount() { return usb != null ? usb.rememberedDacVolumeCount() : runtime == null ? 0 : new UsbDacVolumeStore(runtime.getDataDirectory()).count(); }
 
     synchronized String clearRememberedDacVolumes() {
         if (closed) return "设置页面已关闭";
         if (usb != null) return UsbDacVolumeStore.clearToast(usb.clearRememberedDacVolumes());
         if (runtime == null) return "设置尚未就绪";
         try { return UsbDacVolumeStore.clearToast(new UsbDacVolumeStore(runtime.getDataDirectory()).clear()); }
-        catch (IOException | RuntimeException error) {
-            runtime.log("清除 USB DAC 音量记忆失败", error);
-            return "清除失败，请重试";
-        }
+        catch (IOException | RuntimeException error) { runtime.log("清除 USB DAC 音量记忆失败", error); return "清除失败，请重试"; }
     }
 
     synchronized void setUsbExclusiveVolume(UsbVolume.View origin, int index) { if (!closed && usb != null) usb.setExclusiveVolume(origin, index); }
@@ -624,7 +618,8 @@ public final class QualityPlugin extends AmppPlugin {
                 () -> { if (quality != null) quality.close(); },
                 this::disconnectSelection,
                 () -> { if (notifications != null) notifications.close(); },
-                () -> { if (dolbyCapability != null) dolbyCapability.close(); });
+                () -> { if (dolbyCapability != null) dolbyCapability.close(); },
+                diagnostics::close);
         externalSpatialBadge = SpatialBadgeBridge.ExternalSpatialState.INACTIVE;
         sing = null;
         menu = null;

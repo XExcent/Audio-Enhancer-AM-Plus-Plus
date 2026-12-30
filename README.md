@@ -1,5 +1,7 @@
 # AM++ 音质增强
 
+> **[1.7.5 · USB 帧记账与兼容性修复、Sing 跨页过渡修复及「关于／日志录制」](https://github.com/XExcent/Audio-Enhancer-AM-Plus-Plus/releases/tag/v1.7.5)** 统一 USB 独占四态帧生命周期记账（`UsbFrameAccounting`，计入 `playerDroppedBytes` 且保持真实播放时钟不变，修复非致命丢帧后断供超 3 秒误停与曲末 2.5 秒排空超时），修复旧版 Android `Path.of`/`Files.readString` 兼容性缺陷、关闭系统音量联动后路由变化降音至 1% 及硬件音量写入期间切换联动中断播放的竞态；修复 Sing 徽标绑定失败静默吞提示、离窗重开跳过扫光及隐藏页提前结束 250 ms 音质缩退的问题；在设置首页新增「关于」页面与免 Root「开始录制 / 停止录制」单文件 `.txt` 诊断日志导出（含起止 USB 原生 `runtimeReport` 快照与 4 MB 安全上限）。覆盖导入后请重启 Apple Music，首次测试 DAC 前请先调低音量或断开耳机。
+
 > **[1.7.4 · iOS 17.7 规格 Sing 动效／标识全周期重构与 USB 音量联动修复](https://github.com/XExcent/Audio-Enhancer-AM-Plus-Plus/releases/tag/v1.7.4)** 按官方 iOS 17.7（`21H16`）`Microphone.caar` 与 `SingIndicatorView` 完整重构歌词页麦克风动效（点击即播 1 秒脉冲入场 + 3 秒呼吸与 2 秒错相三星 `DST_OUT` 实时绘制）及音质标识位「唱歌」标识全周期（原音质 250 ms 缩退 → 同字形 3 秒扫光 + 2 秒回落无缝常显 → 关闭 250 ms 缩退直返原音质 1 秒淡入，去掉安卓延迟闪没断层与「唱歌功能已关」3.5 秒等待）；新增 USB 独占「系统音量联动」开关并修复真机 ALSA 地址匹配、Android 13/14+ 广播接收及 150 级细粒度步进，精简默认常开的 DAC 音量记忆设置项。覆盖导入后请重启 Apple Music，首次测试 DAC 前请先调低音量或断开耳机。
 
 > **[1.7.3 · 跨模块策略协调与 Sing／选轨边界修复](https://github.com/XExcent/Audio-Enhancer-AM-Plus-Plus/releases/tag/v1.7.3)** 统一 `PluginPolicyReducer.plan` 切歌策略决策与 `OrderedPublisher` 锁外有序快照派发，新增 `PolicyReconciliationStateMachine` 按播放器合并重复策略回调并在快照失效后保证补算收敛；修复旧播放器弱引用干扰交叉淡出、宿主恢复后沿用过期可切换状态、过期版本消耗 Sing 唯一纠正机会、`reset()` 后旧淡出重锁、`FADE_OUT → IDLE → seek` 持续锁麦及 Sing 进入 `TRANSITION` 后旧切轨继续提交等问题。覆盖导入后请重启 Apple Music，首次测试 DAC 前请先调低音量或断开耳机。
@@ -45,6 +47,7 @@
 | 使用外接 USB DAC 绕过 SRC 或开启实验性逐比特输出 | 音频输出 | 启用「USB 独占直出（UAC 1.0 / 2.0）」或开启「逐比特输出（Bit-perfect · 实验性）」 |
 | 切歌时查看实际音质 | 其他设置 | 开启「音轨提示」 |
 | 操作翻译菜单或 Sing 滑块时保留播放面板 | 其他设置 | 开启「操作时保持播放控件显示」 |
+| 查看版本信息或录制排查日志（`.txt`） | 关于 | 点「开始录制」复现问题后点「停止录制」自动导出，或直接导出当前日志／复制诊断摘要 |
 
 ### 设置自动选轨
 

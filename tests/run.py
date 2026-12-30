@@ -777,6 +777,22 @@ def elf_exports(data: bytes, bits: int) -> set[str]:
     return exported
 
 
+FORBIDDEN_POST_API26_DEX_METHODS = {
+    ("Ljava/nio/file/Path;", "of"),
+    ("Ljava/nio/file/Files;", "readString"),
+    ("Ljava/nio/file/Files;", "writeString"),
+    ("Ljava/nio/file/Files;", "mismatch"),
+}
+
+
+def verify_dex_min_api26(raw: bytes, label: str, method_refs=None):
+    if method_refs is None:
+        _, _, _, _, _, _, method_refs, _ = parse_dex(raw)
+    bad = sorted({(o, n, p) for o, n, p in method_refs if (o, n) in FORBIDDEN_POST_API26_DEX_METHODS})
+    if bad:
+        raise AssertionError(f"DEX {label} references non-desugared post-API-26 file APIs: {bad}")
+
+
 def verify_plugin_zip(zip_path: Path):
     print(f"==> Verifying plugin package (PluginStore.validateCode/validateDex rules): {zip_path.name}...")
     expected_libs = {
@@ -867,6 +883,7 @@ def verify_plugin_zip(zip_path: Path):
                 if (zlib.adler32(raw[12:]) & 0xFFFFFFFF) != struct.unpack_from("<I", raw, 8)[0]:
                     raise AssertionError(f"Invalid DEX Adler-32 checksum in {cn}")
                 defined, _, _, def_methods, _, _, method_refs, _ = parse_dex(raw)
+                verify_dex_min_api26(raw, f"{zip_path.name}:{cn}", method_refs)
                 uses_interceptor |= any(owner == "Ldev/amenhancer/plugin/api/PluginHooks;" and name == "intercept"
                                         for owner, name, _ in method_refs)
                 bundled_sdk = [d for d in defined if d.startswith("Ldev/amenhancer/plugin/api/")]
@@ -1042,6 +1059,10 @@ def main():
              "--output", str(out / "code.jar"), str(plugin_jar)],
             "d8",
         )
+        with zipfile.ZipFile(out / "code.jar") as d8z:
+            for d8n in d8z.namelist():
+                if d8n.endswith(".dex"):
+                    verify_dex_min_api26(d8z.read(d8n), f"d8:{d8n}")
 
         # Compile fake host stubs (q8.pb, q8.qb, Y0, e1) + MenuAndPlayerBadgeTest into test_classes
         print("==> Compiling & running MenuAndPlayerBadgeTest...")
@@ -1176,7 +1197,12 @@ def main():
         if args.apk_1635:
             verify_1635_sing_tablet_badge(args.apk_1635, aapt2)
 
-        manifest_ver = json.loads((repo / "plugin.json").read_text(encoding="utf8"))["versionName"]
+        manifest = json.loads((repo / "plugin.json").read_text(encoding="utf8"))
+        manifest_ver = manifest["versionName"]
+        manifest_code = manifest["versionCode"]
+        meta_src = (repo / "src/com/excent/audioenhancer/core/DiagnosticMetadata.java").read_text(encoding="utf8")
+        if f'PLUGIN_VERSION_NAME = "{manifest_ver}"' not in meta_src or f"PLUGIN_VERSION_CODE = {manifest_code};" not in meta_src:
+            raise AssertionError("DiagnosticMetadata version constants disagree with plugin.json")
         cand_zip = repo / f"AudioEnhancer-{manifest_ver}.zip"
         default_zip = args.plugin_zip or (cand_zip if manifest_ver != "1.5.5" and cand_zip.is_file() else None)
         if default_zip:

@@ -11,10 +11,10 @@ import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
 import android.os.Build;
 import com.excent.audioenhancer.usb.model.UsbVolumeRoutePolicy;
+import java.io.File;
+import java.io.FileInputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.Map;
 import java.util.Objects;
 
@@ -75,17 +75,30 @@ public final class UsbBroadcastHelper {
     /**
      * Reads {@code /proc/asound/card<N>/usbbus} when permitted by SELinux and compares it against
      * {@code directDevicePath}. Returns {@code null} when unreadable (standard non-root Android).
+     * Uses API-1 {@link FileInputStream} so Android 8–15 (API 26–35) never fails with
+     * {@code NoSuchMethodError} on Java 11+ {@code Path.of}/{@code Files.readString}.
      */
     public static Boolean probeAlsaUsbBusMatch(int alsaCard, String directDevicePath) {
-        if (alsaCard < 0 || directDevicePath == null || directDevicePath.isEmpty()) return null;
-        try {
-            Path path = Path.of("/proc/asound/card" + alsaCard + "/usbbus");
-            if (!Files.isReadable(path)) return null;
-            String content = Files.readString(path, StandardCharsets.US_ASCII);
-            return UsbVolumeRoutePolicy.kernelUsbBusMatchesPath(content, directDevicePath);
-        } catch (IOException | RuntimeException ignored) {
+        return probeAlsaUsbBusMatch(alsaCard, directDevicePath, "/proc/asound/card" + alsaCard + "/usbbus");
+    }
+
+    public static Boolean probeAlsaUsbBusMatch(int alsaCard, String directDevicePath, String procPath) {
+        if (alsaCard < 0 || directDevicePath == null || directDevicePath.isEmpty()
+                || procPath == null || procPath.isEmpty()) return null;
+        File file = new File(procPath);
+        if (!file.canRead()) return null;
+        byte[] buf = new byte[64];
+        int total = 0;
+        try (FileInputStream in = new FileInputStream(file)) {
+            int n;
+            while (total < buf.length && (n = in.read(buf, total, buf.length - total)) > 0) {
+                total += n;
+            }
+        } catch (IOException | RuntimeException | LinkageError ignored) {
             return null;
         }
+        String content = new String(buf, 0, total, StandardCharsets.US_ASCII);
+        return UsbVolumeRoutePolicy.kernelUsbBusMatchesPath(content, directDevicePath);
     }
 
     /**

@@ -441,7 +441,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
                     || ACTION_ROUTE_CHANGED.equals(action)) {
                 // A numeric event is a bounded relative hint only. Its arrival
                 // stream/token does NOT prove where the event was generated.
-                if (ACTION_ROUTE_CHANGED.equals(action)) {
+                if (ACTION_ROUTE_CHANGED.equals(action) && system.isLinkEnabled()) {
                     synchronized (stateLock) { mediaVolumeEpoch.incrementAndGet(); }
                 }
                 volumeBroadcast(intent, action);
@@ -1529,7 +1529,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
         }
         long deadline = System.nanoTime() + (NeriPolicy.BACKGROUND_MS + 1000L) * 1_000_000L;
         long nextPoll = 0;
-        while (USB.queuedPlayerFrames(h) > 0 || USB.completedAudioFrames(h) + s.health.base() < s.acceptedFrames) {
+        while (!s.isDrained(s.health)) {
             if (closed || disabled.get() || s.detached || s.cancelDrain || Thread.currentThread().isInterrupted()) return;
             if (System.nanoTime() >= deadline) {
                 runtime.log("USB drain timed out; some queued frames unconfirmed", null); return;
@@ -1806,7 +1806,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
                 fail(s, "USB 需要重开，已请求播放器重建音轨"); return;
             }
             long queued = USB.queuedPlayerFrames(s.handle);
-            if (!s.health.claimFreshOpen(s.acceptedFrames, queued == 0 ? s.head() : -1, queued)) {
+            if (!s.health.claimFreshOpen(s.acceptedFrames, queued == 0 ? s.head() : -1, queued == 0 ? s.droppedFrames() : -1, queued)) {
                 fail(s, "USB 需要重开，已请求播放器重建音轨"); return;
             }
             if (!closeHandle(s)) {
@@ -1820,7 +1820,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
         } else if ("StopPreserveIntent".equals(action) || !r.getValid() || r.getTransportFailed()) {
             fail(s, "USB 传输中断，保留独占设置，请重播"); return;
         }
-        long head = s.head();
+        long queued = USB.queuedPlayerFrames(s.handle), head = s.head();
         if (s.health.announceTransfer(s.transferred)) notifyStateChanged();
         long now = System.nanoTime();
         if (episodes != s.underruns()) {
@@ -1830,7 +1830,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
             notifyStateChanged();
         }
 
-        Decision decision = s.health.sample(now, s.started, head, s.acceptedFrames, underrun);
+        Decision decision = s.health.sample(now, s.started, head, s.acceptedFrames, s.droppedFrames(r), queued, underrun);
         switch (decision) {
             case PAUSE_DRY, WAIT -> {
                 runtime.log("USB waiting for PCM, confirmed=" + head + " underruns=" + s.underruns(), null);
@@ -1854,7 +1854,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
         }
         if (!owns(s) || !s.playing) return false;
         // A producer may have refilled between the monitor sample and the gate.
-        if (s.head() == s.acceptedFrames && USB.queuedPlayerFrames(s.handle) == 0) {
+        if (USB.queuedPlayerFrames(s.handle) == 0 && s.health.isDrainedAtHead(s.acceptedFrames, s.head(), s.droppedFrames(), 0)) {
             if (!USB.pausePlayerPcm(s.handle)) {
                 fail(s, "USB 空队列暂停失败"); return false;
             }
@@ -1880,7 +1880,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
             s.started = false;
             long completed = USB.completedAudioFrames(s.handle);
             long queued = USB.queuedPlayerFrames(s.handle);
-            if (!s.health.consistentQueue(s.acceptedFrames, completed, queued)) {
+            if (!s.health.consistentQueue(s.acceptedFrames, completed, s.droppedFrames(), queued)) {
                 fail(s, "USB 队列与播放进度不一致，已停止"); return false;
             }
             if (!owns(s) || !s.playing) return false;
@@ -2032,7 +2032,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
             // A new AudioTrack starts empty and may safely use software attenuation.
             if (!UsbVolumeSafetyStateMachine.canRestore(wasHardware, s.acceptedFrames, s.health.base(),
                     wasHardware ? USB.completedAudioFrames(s.handle) : 0,
-                    wasHardware ? USB.queuedPlayerFrames(s.handle) : 0)) return false;
+                    wasHardware ? s.droppedFrames() : 0, wasHardware ? USB.queuedPlayerFrames(s.handle) : 0)) return false;
             if (!USB.restoreHardwareVolume(s.handle) || !s.gain.restoreConfirmed(ratio)) return false;
         }
         if (!gainAuthority(s, commitEpoch, raw)) return staleGain(s);
@@ -2097,7 +2097,7 @@ final class UsbAudioDeviceController implements AutoCloseable {
         volumeHint();
     }
 
-    void syncLiveSystemVolumeLink(boolean enabled) { system.setLinkEnabled(enabled); volumeHint(); }
+    void syncLiveSystemVolumeLink(boolean enabled) { system.markLiveLinkConfigured(); if (lane.isShutdown()) { system.setLinkEnabled(enabled); return; } try { lane.execute(() -> { system.setLinkEnabled(enabled); volumeHint(); }); } catch (RuntimeException ignored) { system.setLinkEnabled(enabled); } }
 
     private void updateLevel(ActiveStream s, UsbVolume.View gesture, int value, UsbVolume.Step step) {
         if (!owns(s) || !s.ready || !s.playing) return;

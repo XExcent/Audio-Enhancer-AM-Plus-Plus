@@ -47,15 +47,40 @@ public final class UsbTransportHealthStateMachine {
 
     public boolean freshOpenUsed() { return freshOpenUsed; }
 
-    /** Check after suspending writers. A nonempty queue also exhausts this stream's budget. */
-    public boolean claimFreshOpen(long accepted, long head, long queued) {
+    /**
+     * Check after suspending writers. A nonempty queue, any dropped frames on the terminal
+     * handle, or an unverified report exhausts this stream's in-place reopen budget.
+     */
+    public boolean claimFreshOpen(long accepted, long head, long dropped, long queued) {
         if (freshOpenUsed) return false;
         freshOpenUsed = true;
-        return empty(accepted, head, queued);
+        return isLosslesslyDrainedAtHead(accepted, head, dropped, queued);
+    }
+
+    public boolean claimFreshOpen(long accepted, long head, long queued) {
+        return claimFreshOpen(accepted, head, 0L, queued);
     }
 
     public static boolean empty(long accepted, long head, long queued) {
-        return accepted == head && queued == 0;
+        return accepted >= 0 && accepted == head && queued == 0;
+    }
+
+    public boolean isDrained(long accepted, long completed, long dropped, long queued) {
+        return new UsbFrameAccounting(accepted, base, completed, dropped, queued).isDrained();
+    }
+
+    public boolean isLosslesslyDrained(long accepted, long completed, long queued) {
+        return new UsbFrameAccounting(accepted, base, completed, 0L, queued).isLosslesslyDrained();
+    }
+
+    public boolean isDrainedAtHead(long accepted, long head, long dropped, long queued) {
+        if (base < 0 || head < base) return false;
+        return isDrained(accepted, head - base, dropped, queued);
+    }
+
+    public boolean isLosslesslyDrainedAtHead(long accepted, long head, long dropped, long queued) {
+        if (base < 0 || head < base) return false;
+        return new UsbFrameAccounting(accepted, base, head - base, dropped, queued).isLosslesslyDrained();
     }
 
     public void reopened(long accepted) {
@@ -65,7 +90,19 @@ public final class UsbTransportHealthStateMachine {
     }
 
     public Decision sample(long nowNs, boolean started, long head, long accepted, boolean underrun) {
-        boolean empty = head == accepted;
+        long inferredQueued = head <= accepted ? accepted - head : -1L;
+        return sample(nowNs, started, head, accepted, 0L, inferredQueued, underrun);
+    }
+
+    public Decision sample(
+            long nowNs,
+            boolean started,
+            long head,
+            long accepted,
+            long dropped,
+            long queued,
+            boolean underrun) {
+        boolean empty = isDrainedAtHead(accepted, head, dropped, queued);
         Decision decision = Decision.NONE;
         if (started && empty && underrun && unchanged(head)) {
             if (starvation == null) starvation = new Starvation(nowNs, false);
@@ -96,9 +133,13 @@ public final class UsbTransportHealthStateMachine {
 
     public void dryPauseConfirmed(long nowNs) { dryPauseNs = nowNs; }
 
+    public boolean consistentQueue(long accepted, long completed, long dropped, long queued) {
+        return new UsbFrameAccounting(accepted, base, completed, dropped, queued)
+                .isConsistentWithHead(progress.head);
+    }
+
     public boolean consistentQueue(long accepted, long completed, long queued) {
-        return completed >= 0 && base + completed >= progress.head && queued >= 0
-                && accepted - base - completed == queued;
+        return consistentQueue(accepted, completed, 0L, queued);
     }
 
     public void rearmed(long nowNs) { recovery = new Recovery(progress.head, nowNs); }

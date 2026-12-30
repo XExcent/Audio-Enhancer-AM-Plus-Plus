@@ -2,6 +2,7 @@ package com.excent.audioenhancer;
 
 import android.media.AudioFormat;
 import android.media.AudioTrack;
+import com.excent.audioenhancer.usb.model.UsbTransportHealthStateMachine;
 import java.nio.ByteBuffer;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.LockSupport;
@@ -254,6 +255,23 @@ class NeriSession {
             }
             return frozenHead;
         }
+    }
+
+    long droppedFrames(NeriPolicy.Report report) {
+        return report == null ? -1L : report.droppedFrames(outputFrameBytes);
+    }
+
+    long droppedFrames() {
+        long h = handle;
+        return h == 0 ? -1L : droppedFrames(NeriPolicy.parseReport(USB.runtimeReport(h)));
+    }
+
+    boolean isDrained(UsbTransportHealthStateMachine health) {
+        long h = handle;
+        if (h == 0 || USB.queuedPlayerFrames(h) != 0) return false;
+        long completed = USB.completedAudioFrames(h);
+        return health.isLosslesslyDrained(acceptedFrames, completed, 0)
+                || health.isDrained(acceptedFrames, completed, droppedFrames(), 0);
     }
 
     synchronized void resetClock(boolean preserve) {

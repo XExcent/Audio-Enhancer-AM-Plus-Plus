@@ -45,7 +45,7 @@ public static int badgeColor=0x73FFFFFF;
 public int getIdentifier(String n,String t,String p){
  return switch(n){case "vocal_on"->42;case "ic_nowplaying_vocal"->43;case "vocal_off"->44;
   case "karaoke_badge"->50;case "audio_badge_with_text"->51;case "audio_badge_no_text"->52;
-  case "audio_badge_color"->53;default->0;};
+  case "audio_badge_color"->53;case "karaoke_badge_text"->54;default->0;};
 }
 public int getColor(int id,Theme t){return id==53?badgeColor:0;}
 public XmlResourceParser getXml(int id){return new XmlResourceParser(){
@@ -239,13 +239,26 @@ public class SingChromeAdapterChecks {
    target[0]=(Method)args[0];installed[0]=(PluginHook)args[2];return (PluginRegistration)()->installed[0]=null;
   });
   int[] toggled={0};
+  boolean[] bindOk={true};
   PluginRegistration reg=SingBadgeHost.installNativeBadgeTakeover(
-    Host.class.getClassLoader(),hooks,"com.apple.android.music",v->toggled[0]++);
+    Host.class.getClassLoader(),hooks,"com.apple.android.music",v->{toggled[0]++;return bindOk[0];});
   check(reg!=null&&installed[0]!=null&&target[0].getName().equals("C2"),"hooks PlayerLyricsViewFragment.C2");
   PlayerLyricsViewFragment frag=new PlayerLyricsViewFragment();
-  ViewGroup root=new ViewGroup();View karaoke=new View();karaoke.id=50;karaoke.vis=View.VISIBLE;karaoke.alpha=1f;
-  root.add(karaoke);frag.root=root;
-  // ON is suppressed and clears stale host karaoke_badge visibility.
+  // Missing karaoke_badge / karaoke_badge_text must fail open so host keeps native C2 animation.
+  ViewGroup missing=new ViewGroup();frag.root=missing;
+  PluginCall noSlot=new PluginCall(target[0],frag,new Object[]{VocalAttenuationControl.d.ON},null,null);
+  installed[0].before(noSlot);
+  check(!noSlot.isOutcomeChanged()&&toggled[0]==0,"fails open when root lacks bindable badge views");
+  ViewGroup root=new ViewGroup();ViewGroup karaoke=new ViewGroup();karaoke.id=50;karaoke.vis=View.VISIBLE;karaoke.alpha=1f;
+  TextView label=new TextView();label.id=54;karaoke.add(label);root.add(karaoke);frag.root=root;
+  // Failed slot bind callback must also fail open without hiding host karaoke_badge.
+  bindOk[0]=false;
+  PluginCall bindFail=new PluginCall(target[0],frag,new Object[]{VocalAttenuationControl.d.ON},null,null);
+  installed[0].before(bindFail);
+  check(!bindFail.isOutcomeChanged()&&karaoke.vis==View.VISIBLE&&karaoke.alpha==1f&&toggled[0]==1,
+    "fails open when bind callback returns false");
+  bindOk[0]=true;toggled[0]=0;
+  // ON is suppressed and clears stale host karaoke_badge visibility once bound.
   PluginCall onCall=new PluginCall(target[0],frag,new Object[]{VocalAttenuationControl.d.ON},null,null);
   installed[0].before(onCall);
   check(onCall.isOutcomeChanged()&&karaoke.vis==View.INVISIBLE&&karaoke.alpha==0f&&toggled[0]==1,"suppresses C2(ON)");
@@ -278,6 +291,18 @@ public class SingChromeAdapterChecks {
   lyricsSlot.refresh();
   // Serial handoff: while sibling Lossless badge is still fading out, Sing stays invisible (YIELDING).
   check(lyricsGroup.overlay.ink.isEmpty()&&lyricsGroup.jobs.size()==1&&!timer.held,"yields invisibly while sibling quality fades");
+  // A hidden second page syncing while the visible page is yielding must NOT prematurely start SWEEPING.
+  ViewGroup hiddenOther=new ViewGroup();hiddenOther.w=280;hiddenOther.h=28;hiddenOther.vis=View.INVISIBLE;
+  View hiddenBadge=new View();hiddenBadge.id=50;hiddenBadge.vis=View.INVISIBLE;hiddenBadge.y=2;hiddenBadge.h=24;
+  hiddenOther.add(hiddenBadge);
+  SingBadgeSlot hiddenSlot=new SingBadgeSlot(hiddenBadge,text,"唱歌",()->timer,shared,pkg);
+  hiddenSlot.refresh();
+  check(shared.phase()==SingBadgeTransitionStateMachine.Phase.YIELDING&&lyricsGroup.overlay.ink.isEmpty(),
+    "hidden sibling page refresh cannot prematurely end YIELDING");
+  tick(lyricsGroup,1125);
+  check(shared.phase()==SingBadgeTransitionStateMachine.Phase.YIELDING&&lyricsGroup.overlay.ink.isEmpty(),
+    "no overlap at 125ms while quality badge is still fading out");
+  hiddenSlot.close();
   tick(lyricsGroup,1150);
   check(lyricsGroup.overlay.ink.isEmpty()&&lyricsGroup.jobs.size()==1,"still yielding before sibling finishes");
   // Quality badge finishes 250ms fade-out -> Sing enters SWEEPING at t=0.
@@ -322,29 +347,41 @@ public class SingChromeAdapterChecks {
   lyricsGroup.vis=View.INVISIBLE;lyricsSlot.onPreDraw();
   SystemClock.now=6800;coverSlot.refresh();
   check(coverGroup.overlay.ink.size()==1&&coverGroup.jobs.isEmpty(),"cover page inherits STEADY without sweep replay");
+  // Detaching all slots during OFF -> ON must start a fresh opening sweep when reattached.
+  lyricsSlot.onViewDetachedFromWindow(lyricsBadge);
+  coverSlot.onViewDetachedFromWindow(coverBadge);
+  SingBadgeState.INSTANCE.enabled=false;SingBadgeState.INSTANCE.avoid=false;SingBadgeState.INSTANCE.seq=11;
+  SystemClock.now=6900;
+  SingBadgeState.INSTANCE.enabled=true;SingBadgeState.INSTANCE.avoid=true;SingBadgeState.INSTANCE.seq=12;
+  coverSlot.onViewAttachedToWindow(coverBadge);
+  check(shared.phase()==SingBadgeTransitionStateMachine.Phase.SWEEPING&&coverGroup.jobs.size()==1,
+    "detached OFF->ON restarts fresh sweep on reattach");
+  tick(coverGroup,11900);
+  check(shared.phase()==SingBadgeTransitionStateMachine.Phase.STEADY&&coverGroup.jobs.isEmpty(),
+    "fresh session converges back to STEADY");
   // Turning Sing OFF: 250ms shrink (1.0 -> 0.9) + fade -> completeExit notifies quality restore immediately.
-  SingBadgeState.INSTANCE.enabled=false;SingBadgeState.INSTANCE.avoid=true;SingBadgeState.INSTANCE.seq=11;
-  SystemClock.now=7000;coverSlot.refresh();
+  SingBadgeState.INSTANCE.enabled=false;SingBadgeState.INSTANCE.avoid=true;SingBadgeState.INSTANCE.seq=13;
+  SystemClock.now=12000;coverSlot.refresh();
   check(coverGroup.overlay.ink.size()==1&&coverGroup.jobs.size()==1&&SingBadgeState.INSTANCE.completedExitSeq==-1,"starts 250ms exit");
-  tick(coverGroup,7125);
+  tick(coverGroup,12125);
   Canvas cExitMid=new Canvas();coverGroup.overlay.ink.get(0).draw(cExitMid);
   check(cExitMid.layers==0&&cExitMid.alpha>45&&cExitMid.alpha<70&&cExitMid.lastScaleX<0.96f&&cExitMid.lastScaleX>0.9f,
     "125ms exit shrinks toward 0.9 and fades smoothly");
-  tick(coverGroup,7250);
+  tick(coverGroup,12250);
   empty(coverGroup,"250ms exit clears overlay and callbacks");
-  check(SingBadgeState.INSTANCE.completedExitSeq==11,"250ms exit signals completeExit for immediate quality restore");
+  check(SingBadgeState.INSTANCE.completedExitSeq==13,"250ms exit signals completeExit for immediate quality restore");
   // Plain AAC (no visible sibling quality badge) skips YIELDING and starts SWEEPING immediately.
-  SingBadgeState.INSTANCE.enabled=true;SingBadgeState.INSTANCE.avoid=true;SingBadgeState.INSTANCE.seq=12;
-  SystemClock.now=8000;coverSlot.refresh();
+  SingBadgeState.INSTANCE.enabled=true;SingBadgeState.INSTANCE.avoid=true;SingBadgeState.INSTANCE.seq=14;
+  SystemClock.now=13000;coverSlot.refresh();
   check(coverGroup.overlay.ink.size()==1&&coverGroup.jobs.size()==1,"plain AAC starts SWEEPING immediately");
   // Reduced motion snaps straight to STEADY on ON and immediately completes exit on OFF.
   ValueAnimator.animations=false;
-  SystemClock.now=8050;coverSlot.refresh();
+  SystemClock.now=13050;coverSlot.refresh();
   check(coverGroup.overlay.ink.size()==1&&coverGroup.jobs.isEmpty(),"reduced motion snaps to STEADY with zero callbacks");
-  SingBadgeState.INSTANCE.enabled=false;SingBadgeState.INSTANCE.avoid=true;SingBadgeState.INSTANCE.seq=13;
-  SystemClock.now=8100;coverSlot.refresh();
+  SingBadgeState.INSTANCE.enabled=false;SingBadgeState.INSTANCE.avoid=true;SingBadgeState.INSTANCE.seq=15;
+  SystemClock.now=13100;coverSlot.refresh();
   empty(coverGroup,"reduced motion exits immediately");
-  check(SingBadgeState.INSTANCE.completedExitSeq==13,"reduced motion calls completeExit immediately");
+  check(SingBadgeState.INSTANCE.completedExitSeq==15,"reduced motion calls completeExit immediately");
   ValueAnimator.animations=true;
   lyricsSlot.close();coverSlot.close();
   check(lyricsBadge.ls.isEmpty()&&coverBadge.ls.isEmpty()&&lyricsBadge.tree.draws.isEmpty()&&coverBadge.tree.draws.isEmpty(),

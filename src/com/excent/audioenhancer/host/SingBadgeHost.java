@@ -5,13 +5,14 @@ import android.os.Looper;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewParent;
+import android.widget.TextView;
 import dev.amenhancer.plugin.api.PluginCall;
 import dev.amenhancer.plugin.api.PluginHook;
 import dev.amenhancer.plugin.api.PluginHooks;
 import dev.amenhancer.plugin.api.PluginRegistration;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
-import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 /**
  * Host Anti-Corruption Layer for suppressing Apple Music Android's standalone {@code karaoke_badge}
@@ -30,14 +31,15 @@ public final class SingBadgeHost {
 
     /**
      * Installs a non-exclusive before-hook on {@code PlayerLyricsViewFragment.C2} for ON/OFF state
-     * notifications only (leaving DRAGGING and unknown states untouched). Returns {@code null} when
-     * the host target cannot be verified so callers gracefully fall back to native Android behavior.
+     * notifications only (leaving DRAGGING and unknown states untouched). Fails open (never blocks
+     * the host's native reminder) when the root view lacks bindable {@code karaoke_badge} /
+     * {@code karaoke_badge_text} controls or {@code onTakeoverToggle} returns {@code false}.
      */
     public static PluginRegistration installNativeBadgeTakeover(
             ClassLoader loader,
             PluginHooks hooks,
             String hostPackage,
-            Consumer<View> onSuppressedToggle) {
+            Predicate<View> onTakeoverToggle) {
         try {
             Class<?> fragment = Class.forName(LYRICS_FRAGMENT, false, loader);
             Class<?> stateEnum = Class.forName(SING_STATE, false, loader);
@@ -66,14 +68,16 @@ public final class SingBadgeHost {
                         if (v instanceof View view) root = view;
                     } catch (ReflectiveOperationException | RuntimeException ignored) {}
 
-                    if (root != null) {
-                        clearHostKaraokeBadge(root, hostPackage);
-                        if (onSuppressedToggle != null) {
-                            try {
-                                onSuppressedToggle.accept(root);
-                            } catch (RuntimeException ignored) {}
-                        }
+                    if (root == null || onTakeoverToggle == null || !hasBindableBadgeViews(root, hostPackage)) {
+                        return;
                     }
+                    boolean bound = false;
+                    try {
+                        bound = onTakeoverToggle.test(root);
+                    } catch (RuntimeException ignored) {}
+                    if (!bound) return;
+
+                    clearHostKaraokeBadge(root, hostPackage);
                     // Suppress only the standalone ON/OFF karaoke_badge animation; the surrounding
                     // click/controller path still updates vocals, tips, and telemetry normally.
                     call.returnResult(null);
@@ -81,6 +85,22 @@ public final class SingBadgeHost {
             });
         } catch (ReflectiveOperationException | LinkageError | RuntimeException ignored) {
             return null;
+        }
+    }
+
+    /** Returns {@code true} only when {@code root} holds a bindable karaoke badge and label. */
+    public static boolean hasBindableBadgeViews(View root, String hostPackage) {
+        if (root == null || hostPackage == null) return false;
+        try {
+            Resources res = root.getResources();
+            int badgeId = res.getIdentifier("karaoke_badge", "id", hostPackage);
+            int textId = res.getIdentifier("karaoke_badge_text", "id", hostPackage);
+            if (badgeId == 0 || textId == 0) return false;
+            View badge = root.findViewById(badgeId);
+            if (badge == null || !(badge.getParent() instanceof ViewGroup)) return false;
+            return badge.findViewById(textId) instanceof TextView;
+        } catch (RuntimeException ignored) {
+            return false;
         }
     }
 

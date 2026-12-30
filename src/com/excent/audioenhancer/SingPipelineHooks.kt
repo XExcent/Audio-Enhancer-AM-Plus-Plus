@@ -226,6 +226,7 @@ internal class SingPipelineHooks(
                 mainHandler?.post {
                     if (!installed || seq != SingBadgeState.transitionSeq) return@post
                     val slots = badgeSlots.values.mapNotNull { it.get() }.sortedByDescending { it.isContainerShown }
+                    if (!active && !SingBadgeState.isSingEnabled && slots.none { it.isContainerShown }) badgeTransition.reset()
                     slots.forEach { it.refresh() }
                     if (seq != SingBadgeState.transitionSeq) return@post
                     applyBadgeAvoidanceToTrackedViews(active, transition, seq, fromHostBind = false)
@@ -899,20 +900,22 @@ internal class SingPipelineHooks(
         }
     }
 
-    private fun bindSingSlot(root: View?, resolved: View? = null) {
-        if (!installed || Looper.myLooper() != Looper.getMainLooper()) return
-        val res = (resolved ?: root)?.resources ?: return
+    private fun bindSingSlot(root: View?, resolved: View? = null): Boolean {
+        if (!installed || Looper.myLooper() != Looper.getMainLooper()) return false
+        val res = (resolved ?: root)?.resources ?: return false
         val pkg = runtime.hostPackageName
-        val badge = resolved ?: root?.findViewById<View>(res.getIdentifier("karaoke_badge", "id", pkg)) ?: return
+        val badge = resolved ?: root?.findViewById<View>(res.getIdentifier("karaoke_badge", "id", pkg)) ?: return false
+        if (badge.parent !is ViewGroup) return false
         var slot = badgeSlots[badge]?.get()
         if (slot == null) {
-            val text = badge.findViewById<android.widget.TextView>(res.getIdentifier("karaoke_badge_text", "id", pkg)) ?: return
+            val text = badge.findViewById<android.widget.TextView>(res.getIdentifier("karaoke_badge_text", "id", pkg)) ?: return false
             val titleId = res.getIdentifier("karaoke_badge_on", "string", pkg)
             val title = if (res.configuration.locales[0]?.language == "zh") "唱歌" else if (titleId != 0) res.getString(titleId) else "Sing"
             slot = SingBadgeSlot(badge, text, title, { lyricsTimer }, badgeTransition, pkg)
             badgeSlots[badge] = WeakReference(slot)
         }
         slot.refresh()
+        return true
     }
 
     private fun trackBadgeViewsByIdentity(
@@ -1035,18 +1038,14 @@ internal class SingPipelineHooks(
             }
 
             // Suppress Android's standalone karaoke_badge ON/OFF glow (PlayerLyricsViewFragment.C2)
-            // so the iOS 17.7 full-lifecycle Sing badge owns the slot cleanly; fail open if absent.
+            // only when target badge views bind cleanly; fail open to native C2 otherwise.
             val takeoverReg = SingBadgeHost.installNativeBadgeTakeover(cl, runtime.hooks, runtime.hostPackageName) { root ->
-                if (!installed) return@installNativeBadgeTakeover
-                runCatching { bindSingSlot(root) }.onFailure { runtime.log("唱歌标识绑定失败", it) }
-                if (SingBadgeState.isSingBadgeAvoidanceActive) {
-                    applyBadgeAvoidanceToTrackedViews(
-                        active = true,
-                        transition = SingBadgeState.lastTransition,
-                        transitionSeq = SingBadgeState.transitionSeq,
-                        fromHostBind = true
-                    )
+                if (!installed) return@installNativeBadgeTakeover false
+                val bound = runCatching { bindSingSlot(root) }.onFailure { runtime.log("唱歌标识绑定失败", it) }.getOrDefault(false)
+                if (bound && SingBadgeState.isSingBadgeAvoidanceActive) {
+                    applyBadgeAvoidanceToTrackedViews(true, SingBadgeState.lastTransition, SingBadgeState.transitionSeq, true)
                 }
+                bound
             }
             if (takeoverReg != null) {
                 hooks.add(takeoverReg)

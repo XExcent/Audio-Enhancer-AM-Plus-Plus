@@ -115,10 +115,13 @@ public final class UsbVolumeSafetyStateMachine {
 
     // nativeGetQueuedPlayerFrames includes ring, staged USB transfers and paused replay.
     // Releasing an attenuated hardware control is only safe after all three have
-    // emptied and all pre-existing audio has independently completed on the bus.
+    // emptied and every admitted frame has settled as completed or explicitly dropped.
+    public static boolean emptyEpoch(long accepted, long base, long completed, long dropped, long queued) {
+        return new UsbFrameAccounting(accepted, base, completed, dropped, queued).isDrained();
+    }
+
     public static boolean emptyEpoch(long accepted, long base, long completed, long queued) {
-        return queued == 0 && base >= 0 && completed >= 0 && accepted >= base
-                && accepted - base == completed;
+        return emptyEpoch(accepted, base, completed, 0L, queued);
     }
 
     // The hardware already attenuates to the requested step, except below its
@@ -141,7 +144,17 @@ public final class UsbVolumeSafetyStateMachine {
         return ratio * ratio;
     }
 
+    public static boolean canRestore(
+            boolean previouslyDirty,
+            long accepted,
+            long base,
+            long completed,
+            long dropped,
+            long queued) {
+        return !previouslyDirty || emptyEpoch(accepted, base, completed, dropped, queued);
+    }
+
     public static boolean canRestore(boolean previouslyDirty, long accepted, long base, long completed, long queued) {
-        return !previouslyDirty || emptyEpoch(accepted, base, completed, queued);
+        return canRestore(previouslyDirty, accepted, base, completed, 0L, queued);
     }
 }
