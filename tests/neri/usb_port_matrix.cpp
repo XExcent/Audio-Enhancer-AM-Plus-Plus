@@ -150,6 +150,25 @@ void errorAccounting() {
     assert(shouldFailForIsoPacketErrors(updateIsoPacketErrorScore(score,1)));
     score = updateIsoPacketErrorScore(score,0);
     assert(score==6);
+
+    // High-Speed microframe-normalized burst scoring (e.g. 8000 intervals/s, 64 pkts = 8 ms).
+    int hs = updateIsoPacketErrorScore(0, 8, 64, 8000);
+    assert(hs == 1 && !shouldFailForIsoPacketErrors(hs));
+    hs = updateIsoPacketErrorScore(0, 17, 64, 8000);
+    assert(hs == 2 && !shouldFailForIsoPacketErrors(hs));
+    for (int i = 0; i < 2; ++i) hs = updateIsoPacketErrorScore(hs, 0, 64, 8000);
+    assert(hs == 0);
+    for (int i = 0; i < 3; ++i) {
+        hs = updateIsoPacketErrorScore(hs, 16, 64, 8000);
+        assert(!shouldFailForIsoPacketErrors(hs));
+    }
+    assert(shouldFailForIsoPacketErrors(updateIsoPacketErrorScore(hs, 16, 64, 8000)));
+    int dead = 0;
+    for (int i = 0; i < 2; ++i) {
+        dead = updateIsoPacketErrorScore(dead, 64, 64, 8000);
+        assert(!shouldFailForIsoPacketErrors(dead));
+    }
+    assert(shouldFailForIsoPacketErrors(updateIsoPacketErrorScore(dead, 64, 64, 8000)));
 }
 
 int main() {

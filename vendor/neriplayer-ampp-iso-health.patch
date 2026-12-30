@@ -1,0 +1,161 @@
+diff --git a/modules/native/src/main/cpp/tests/usb/iso/usb_iso_transfer_health_test.cpp b/modules/native/src/main/cpp/tests/usb/iso/usb_iso_transfer_health_test.cpp
+index 9fc062a..5605205 100644
+--- a/modules/native/src/main/cpp/tests/usb/iso/usb_iso_transfer_health_test.cpp
++++ b/modules/native/src/main/cpp/tests/usb/iso/usb_iso_transfer_health_test.cpp
+@@ -6,6 +6,7 @@
+ int main() {
+     using neri::usb::kIsoPacketErrorFailureScore;
+     using neri::usb::completedIsoPacketBytes;
++    using neri::usb::isoPacketErrorPenalty;
+     using neri::usb::shouldFailForIsoPacketErrors;
+     using neri::usb::updateIsoPacketErrorScore;
+ 
+@@ -25,6 +26,47 @@ int main() {
+     score = updateIsoPacketErrorScore(kIsoPacketErrorFailureScore, 0);
+     assert(score == kIsoPacketErrorFailureScore - 1);
+ 
++    // High-Speed interval=1 (8000 intervals/s, 64 packets = 8 ms per transfer):
++    // a 1 ms (8-packet) or 2 ms (16-packet) partial jitter must not kill a healthy stream.
++    assert(isoPacketErrorPenalty(0, 64, 8000) == 0);
++    assert(isoPacketErrorPenalty(1, 64, 8000) == 1);
++    assert(isoPacketErrorPenalty(8, 64, 8000) == 1);
++    assert(isoPacketErrorPenalty(9, 64, 8000) == 2);
++    assert(isoPacketErrorPenalty(63, 64, 8000) == 2);
++    assert(isoPacketErrorPenalty(64, 64, 8000) == 3);
++
++    int hsScore = updateIsoPacketErrorScore(0, 16, 64, 8000);
++    assert(hsScore == 2 && !shouldFailForIsoPacketErrors(hsScore));
++    hsScore = updateIsoPacketErrorScore(hsScore, 0, 64, 8000);
++    assert(hsScore == 1);
++    hsScore = updateIsoPacketErrorScore(hsScore, 0, 64, 8000);
++    assert(hsScore == 0);
++
++    // 4 consecutive severe partial High-Speed transfers (32 ms storm) fail fast.
++    for (int i = 0; i < 3; ++i) {
++        hsScore = updateIsoPacketErrorScore(hsScore, 16, 64, 8000);
++        assert(!shouldFailForIsoPacketErrors(hsScore));
++    }
++    hsScore = updateIsoPacketErrorScore(hsScore, 16, 64, 8000);
++    assert(shouldFailForIsoPacketErrors(hsScore));
++
++    // 3 consecutive completely dead 8 ms transfers (24 ms) fail fast.
++    int deadScore = 0;
++    deadScore = updateIsoPacketErrorScore(deadScore, 64, 64, 8000);
++    assert(deadScore == 3 && !shouldFailForIsoPacketErrors(deadScore));
++    deadScore = updateIsoPacketErrorScore(deadScore, 64, 64, 8000);
++    assert(deadScore == 6 && !shouldFailForIsoPacketErrors(deadScore));
++    deadScore = updateIsoPacketErrorScore(deadScore, 64, 64, 8000);
++    assert(deadScore == kIsoPacketErrorFailureScore && shouldFailForIsoPacketErrors(deadScore));
++
++    // Full-Speed (1000 intervals/s) and extreme integer bounds stay overflow-safe.
++    assert(isoPacketErrorPenalty(1, 8, 1000) == 1);
++    assert(isoPacketErrorPenalty(4, 8, 1000) == 2);
++    assert(isoPacketErrorPenalty(8, 8, 1000) == 3);
++    assert(isoPacketErrorPenalty(std::numeric_limits<int>::max(), 64, 8000) == 3);
++    assert(isoPacketErrorPenalty(1, 0, 0) == 1);
++    assert(updateIsoPacketErrorScore(-5, 0, 64, 8000) == 0);
++
+     assert(completedIsoPacketBytes(true, 192, 192) == 192);
+     assert(completedIsoPacketBytes(true, 192, 96) == 96);
+     assert(completedIsoPacketBytes(true, 192, 384) == 192);
+diff --git a/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_transfer_run.cpp b/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_transfer_run.cpp
+index 0192d7f..6fe13fa 100644
+--- a/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_transfer_run.cpp
++++ b/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_transfer_run.cpp
+@@ -931,17 +931,21 @@ void LIBUSB_CALL transferCallback(libusb_transfer* transfer) noexcept {
+                 failedPacketCount;
+             const int errorScore = neri::usb::updateIsoPacketErrorScore(
+                 handle->transfer.isoPacketErrorScore.load(),
+-                failedPacketCount
++                failedPacketCount,
++                transfer->num_iso_packets,
++                handle->transfer.intervalsPerSecond
+             );
+             handle->transfer.isoPacketErrorScore.store(errorScore);
+             const bool fatalPacketBurst = neri::usb::shouldFailForIsoPacketErrors(errorScore);
+             if (errorTransfers <= 3 || (errorTransfers & (errorTransfers - 1)) == 0 ||
+                 fatalPacketBurst) {
+                 LOGW(
+-                    "USB isochronous packet error: failedPackets=%d firstPacket=%d "
+-                    "firstStatus=%d score=%d/%d errorTransfers=%d totalPacketErrors=%d "
++                    "USB isochronous packet error: failedPackets=%d totalPackets=%d intervals=%d "
++                    "firstPacket=%d firstStatus=%d score=%d/%d errorTransfers=%d totalPacketErrors=%d "
+                     "completed=%d inFlight=%d actual=%d fatal=%d",
+                     failedPacketCount,
++                    transfer->num_iso_packets,
++                    handle->transfer.intervalsPerSecond,
+                     firstFailedPacketIndex,
+                     firstFailedPacketStatus,
+                     errorScore,
+diff --git a/modules/native/src/main/cpp/usb/iso/usb_iso_transfer_health.h b/modules/native/src/main/cpp/usb/iso/usb_iso_transfer_health.h
+index 3c1a9d1..7a27743 100644
+--- a/modules/native/src/main/cpp/usb/iso/usb_iso_transfer_health.h
++++ b/modules/native/src/main/cpp/usb/iso/usb_iso_transfer_health.h
+@@ -5,8 +5,57 @@
+ namespace neri::usb {
+ 
+ constexpr int kIsoPacketErrorFailureScore = 8;
++constexpr int kMaxPartialTransferIsoErrorPenalty = 2;
++constexpr int kMaxCompleteTransferIsoErrorPenalty = 3;
+ 
+-inline int updateIsoPacketErrorScore(
++constexpr int isoPacketErrorPenalty(
++    int failedPacketCount,
++    int totalPacketCount,
++    int intervalsPerSecond
++) {
++    if (failedPacketCount <= 0) {
++        return 0;
++    }
++    const int packetsPerMs = intervalsPerSecond > 0
++        ? std::max(1, (intervalsPerSecond - 1) / 1000 + 1)
++        : 1;
++    const int failedMs = (failedPacketCount - 1) / packetsPerMs + 1;
++    const bool completeTransferFailed =
++        totalPacketCount > 0 && failedPacketCount >= totalPacketCount;
++    if (completeTransferFailed) {
++        return std::min(
++            kMaxCompleteTransferIsoErrorPenalty,
++            std::max(2, failedMs)
++        );
++    }
++    return std::min(kMaxPartialTransferIsoErrorPenalty, std::max(1, failedMs));
++}
++
++constexpr int updateIsoPacketErrorScore(
++    int currentScore,
++    int failedPacketCount,
++    int totalPacketCount,
++    int intervalsPerSecond
++) {
++    const int clampedScore = std::clamp(
++        currentScore,
++        0,
++        kIsoPacketErrorFailureScore
++    );
++    if (failedPacketCount <= 0) {
++        return std::max(0, clampedScore - 1);
++    }
++    return std::min(
++        kIsoPacketErrorFailureScore,
++        clampedScore + isoPacketErrorPenalty(
++            failedPacketCount,
++            totalPacketCount,
++            intervalsPerSecond
++        )
++    );
++}
++
++constexpr int updateIsoPacketErrorScore(
+     int currentScore,
+     int failedPacketCount
+ ) {
+@@ -19,7 +68,7 @@ inline int updateIsoPacketErrorScore(
+     );
+ }
+ 
+-inline bool shouldFailForIsoPacketErrors(int errorScore) {
++constexpr bool shouldFailForIsoPacketErrors(int errorScore) {
+     return errorScore >= kIsoPacketErrorFailureScore;
+ }
+ 

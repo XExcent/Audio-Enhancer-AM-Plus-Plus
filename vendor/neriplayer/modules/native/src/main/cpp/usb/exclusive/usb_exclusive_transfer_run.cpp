@@ -931,17 +931,21 @@ void LIBUSB_CALL transferCallback(libusb_transfer* transfer) noexcept {
                 failedPacketCount;
             const int errorScore = neri::usb::updateIsoPacketErrorScore(
                 handle->transfer.isoPacketErrorScore.load(),
-                failedPacketCount
+                failedPacketCount,
+                transfer->num_iso_packets,
+                handle->transfer.intervalsPerSecond
             );
             handle->transfer.isoPacketErrorScore.store(errorScore);
             const bool fatalPacketBurst = neri::usb::shouldFailForIsoPacketErrors(errorScore);
             if (errorTransfers <= 3 || (errorTransfers & (errorTransfers - 1)) == 0 ||
                 fatalPacketBurst) {
                 LOGW(
-                    "USB isochronous packet error: failedPackets=%d firstPacket=%d "
-                    "firstStatus=%d score=%d/%d errorTransfers=%d totalPacketErrors=%d "
+                    "USB isochronous packet error: failedPackets=%d totalPackets=%d intervals=%d "
+                    "firstPacket=%d firstStatus=%d score=%d/%d errorTransfers=%d totalPacketErrors=%d "
                     "completed=%d inFlight=%d actual=%d fatal=%d",
                     failedPacketCount,
+                    transfer->num_iso_packets,
+                    handle->transfer.intervalsPerSecond,
                     firstFailedPacketIndex,
                     firstFailedPacketStatus,
                     errorScore,

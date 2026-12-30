@@ -18,5 +18,8 @@ fi
 if [[ -f "$repo/vendor/neriplayer-ampp-close-contract.patch" ]]; then
     patch -d "$tmp" -p1 < "$repo/vendor/neriplayer-ampp-close-contract.patch"
 fi
+if [[ -f "$repo/vendor/neriplayer-ampp-iso-health.patch" ]]; then
+    patch -d "$tmp" -p1 < "$repo/vendor/neriplayer-ampp-iso-health.patch"
+fi
 mkdir -p "$repo/vendor/neriplayer"
 cp -a "$tmp/." "$repo/vendor/neriplayer/"

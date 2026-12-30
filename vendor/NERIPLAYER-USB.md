@@ -14,8 +14,9 @@ LGPL-2.1 licence text are packaged with the plugin.
 1. Clone the public upstream into a separate checkout and fetch the recorded commit.
    From the plugin checkout run `vendor/sync-neriplayer-usb.sh /path/to/NeriPlayer`.
 2. This restores the source files from the pinned tree and reapplies
-   `vendor/neriplayer-ampp-safety.patch`, followed by
-   `vendor/neriplayer-ampp-close-contract.patch`. The checked-in libusb COPYING text and
+   `vendor/neriplayer-ampp-safety.patch`,
+   `vendor/neriplayer-ampp-close-contract.patch`, and
+   `vendor/neriplayer-ampp-iso-health.patch`. The checked-in libusb COPYING text and
    separately adapted Kotlin bridge/small policies are not changed by the script.
 3. To upgrade, compare the USB, libusb, tests, licences and Kotlin portions between
    pinned versions. Start with a clean vendored directory for the new snapshot
@@ -69,6 +70,22 @@ re-proving the route; no cached route is inherited across that change.
 `tests/neri/close/run.sh` exercises the actual registry and close finalizer with
 mocked USB interface operations/cancellation completion on Linux; no physical
 USB driver calls or audio playback occur in this harness.
+
+## High-Speed ISO burst error scoring (`neriplayer-ampp-iso-health.patch`)
+
+On High-Speed UAC2 `interval=1` DACs (`intervalsPerSecond=8000`, 125 µs per
+microframe packet, 64 packets = 8 ms per URB), upstream's raw per-packet count
+(`kIsoPacketErrorFailureScore = 8`) tripped `IsoPacketErrorBurst` (`FreshOpen`)
+on a single 1 ms background scheduling hiccup even when the remaining 56 packets
+and subsequent in-flight transfers succeeded with explicit feedback locked.
+`neriplayer-ampp-iso-health.patch` normalizes per-transfer ISO packet penalties
+by `intervalsPerSecond` (milliseconds-equivalent, overflow-safe) and caps a
+single partial-error transfer at 2 points and a 100%-failed transfer at 3 points
+(still decaying `-1` per clean transfer): transient 1–7 ms partial jitters drop
+only the failed microframes while 3 consecutive completely dead transfers (24 ms)
+or 4 consecutive severe partial transfers (32 ms) still fail fast to `FreshOpen`.
+Upstream `LIBUSB_TRANSFER_NO_DEVICE`, non-completed transfer status, explicit
+feedback clock failure, and 1500 ms completion-stall checks remain unchanged.
 
 ## Building with a replacement LGPL library
 

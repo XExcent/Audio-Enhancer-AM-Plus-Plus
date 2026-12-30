@@ -1,5 +1,22 @@
 # 更新日志
 
+## 1.7.7 · 2026-12-30
+
+### High-Speed UAC2 原生 ISO 突发错包计分修复
+
+- **修复 High-Speed UAC2 后台 1 ms 微帧抖动误触发 `IsoPacketErrorBurst` 重连**：结合 `v1.7.6` 真机诊断日志（小米 Android 17 + FIIO KA13 `interval=1` / `intervalsPerSecond=8000` / 64 包 = 8 ms 每批传输）定位到原生 `usb_iso_transfer_health.h` 原先按单个 ISO 包累加并硬编码 `kIsoPacketErrorFailureScore = 8`——在 High-Speed `125 µs/包` 下仅 **1 毫秒** 后台调度抖动（8 个微帧包失败）就会打满 8 分并触发 `markTransportFailed → FreshOpen` 杀掉健康流（即使显式异步反馈全程 `Locked` 且紧跟其后的 6 批在途传输全部成功）。
+- **新增可复现原生补丁 `vendor/neriplayer-ampp-iso-health.patch`**：在 `usb_iso_transfer_health.h` 与 `usb_exclusive_transfer_run.cpp` 中保留 `kIsoPacketErrorFailureScore = 8` 及旧 2 参接口完全兼容，新增按 `intervalsPerSecond` 换算等效毫秒且溢出安全的 `constexpr` 计分：
+  - 局部错包传输（该批仍有音频包正常完成）：≤ 1 ms 计 `+1` 分、> 1 ms 封顶计 `+2` 分（紧跟 1~2 批健康传输即 `-1` 归零，不再误杀健康流；连续 4 批严重局部错包 = 32 ms 仍快速熔断 `FreshOpen`）；
+  - 100% 全错传输（该批 0 音频包完成）：封顶计 `+3` 分（可承受单次 8~16 ms 后台唤醒尖峰；连续 3 批全错 = 24 ms 仍立即熔断 `FreshOpen`）；
+  - `LIBUSB_TRANSFER_NO_DEVICE`、非 `COMPLETED` 传输错误、显式异步反馈时钟失效、1500 ms 传输停滞超时以及 `playerDroppedBytes` / `UsbFrameAccounting` 记账与 `v1.7.6` 自动重建音轨闭环均保持原样严格生效。
+- **GPL-3.0 溯源与同步脚本**：同步更新 `vendor/sync-neriplayer-usb.sh`、`vendor/NERIPLAYER-USB.md` 及 C++ 单测 `usb_iso_transfer_health_test.cpp`、`tests/neri/usb_port_matrix.cpp`。
+
+### 安装与验证
+
+下载 `AudioEnhancer-1.7.7.zip`，在 AM++ 中覆盖导入并**重启 Apple Music**（确保加载新版双架构原生库 `libaudioenhancer_usb.so`）。首次连接或切换 DAC 试用时请先断开耳机或调低功放音量。
+
+NDK Clang 19（`aarch64-linux-android26` `-std=c++17 -Wall -Wextra -Werror`）编译通过全部 C++ 单测并以编译器原生 `constexpr static_assert` 验证 High-Speed/Full-Speed、真机 17 错包回放及 `INT_MAX`/`INT_MIN` 零溢出；1,688,770 项本地自动化检查通过（含 2,350 项源码/字节码/全模型模糊覆盖门禁、1,632,314 项随机状态机不变式、Apple Music 1635 实包合约及双架构 R8 发布包 `min-api 26` DEX 校验）。本次修复由 `v1.7.6` 真机日志锁定根因，`1.7.7` 后台实测表现仍待真机验收。
+
 ## 1.7.6 · 2026-12-30
 
 ### USB 独占自动恢复闭环、硬件音量故障恢复与原生触发摘要日志
