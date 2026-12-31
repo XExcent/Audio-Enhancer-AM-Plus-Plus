@@ -1,4 +1,6 @@
 package com.excent.audioenhancer;
+import com.excent.audioenhancer.coordinator.SpatialStartReducer.Plans;
+import com.excent.audioenhancer.coordinator.SpatialStartReducer;
 
 import android.app.Application;
 import android.content.Context;
@@ -33,12 +35,19 @@ final class SpatialBadgeBridge implements AutoCloseable {
 
     static final class AeOutboundState {
         final Map<String, Object> values;
+        final Plans plans;
         final String policy, trackId;
         final long queueId, cmdSeq;
         final boolean usbExclusive;
 
         AeOutboundState(boolean quality, boolean menu, boolean sing, boolean usb, boolean toast,
                         long sessionId, PlaybackSession.Item item, String policy, long cmdSeq) {
+            this(quality, menu, sing, usb, toast, sessionId, item, policy, cmdSeq, Plans.EMPTY);
+        }
+
+        AeOutboundState(boolean quality, boolean menu, boolean sing, boolean usb, boolean toast,
+                        long sessionId, PlaybackSession.Item item, String policy, long cmdSeq, Plans plans) {
+            this.plans = plans;
             this.policy = sing ? SING : policy;
             this.cmdSeq = cmdSeq;
             usbExclusive = usb;
@@ -56,6 +65,14 @@ final class SpatialBadgeBridge implements AutoCloseable {
             map.put("ae_downloaded", item != null && item.downloaded);
             map.put("ae_policy", this.policy);
             map.put("ae_cmd_seq", cmdSeq);
+            // Null removes the optional version in the same edit when only v2 can authorize playback.
+            boolean fallback = FOLLOW.equals(this.policy) || plans.commit().isEmpty() &&
+                    (PREFER.equals(this.policy) || ATMOS.equals(this.policy));
+            map.put("ae_start_version", fallback ? null : 1);
+            // SE yields its capability AND variant hooks together. AE only owns selection.
+            map.put("ae_owns_variants", false);
+            map.put("ae_prepare_plan", fallback ? "" : plans.prepare());
+            map.put("ae_commit_plan", fallback ? "" : plans.commit());
             values = Collections.unmodifiableMap(map);
         }
 
@@ -140,7 +157,29 @@ final class SpatialBadgeBridge implements AutoCloseable {
         }
     }
 
+    record Receipts(long seq, String buffered, String ready) {
+        static final Receipts NONE = new Receipts(0, "", "");
+        static Receipts read(Map<String, ?> packet, ExternalSpatialState se, Plans plans) {
+            if (se.version != 2 || se.seq <= 0 || !Integer.valueOf(1).equals(packet.get("se_start_version"))
+                    || number(packet.get("se_start_seq")) != se.seq) return NONE;
+            return new Receipts(se.seq,
+                    se.ready && plans.prepare().equals(packet.get("se_buffered_plan")) ? plans.prepare() : "",
+                    se.active && plans.commit().equals(packet.get("se_ready_plan")) ? plans.commit() : "");
+        }
+    }
+    private Receipts receipts = Receipts.NONE;
     private final Backend backend;
+    private final Consumer<String> trace;
+
+    synchronized Plans plans(SpatialStartReducer.Facts facts) {
+        return SpatialStartReducer.plan(outbound == null ? Plans.EMPTY : outbound.plans, facts, nextSequence());
+    }
+
+    private long nextSequence() { return seq <= 0 || seq == Long.MAX_VALUE ? 1 : seq + 1; }
+    private void log(String stage) {
+        try { trace.accept("SE start " + stage + " tNs=" + System.nanoTime() + " seq=" + seq); }
+        catch (RuntimeException | LinkageError ignored) {}
+    }
     private final IntSupplier pidSupplier;
     private final Consumer<ExternalSpatialState> onChange;
     private AutoCloseable subscription;
@@ -152,16 +191,23 @@ final class SpatialBadgeBridge implements AutoCloseable {
     private boolean closed;
 
     SpatialBadgeBridge(PluginContext runtime, Consumer<ExternalSpatialState> listener) {
-        this(open(runtime), () -> android.os.Process.myPid(), listener);
+        this(open(runtime), () -> android.os.Process.myPid(), listener, line -> runtime.log(line, null));
     }
 
     SpatialBadgeBridge(Backend backend, IntSupplier pidSupplier, Consumer<ExternalSpatialState> listener) {
+        this(backend, pidSupplier, listener, ignored -> {});
+    }
+
+    SpatialBadgeBridge(Backend backend, IntSupplier pidSupplier, Consumer<ExternalSpatialState> listener,
+                       Consumer<String> trace) {
+        this.trace = trace;
         this.backend = backend;
         this.pidSupplier = pidSupplier;
         this.onChange = listener;
         if (backend != null) {
             try {
                 Map<String, ?> saved = backend.snapshot();
+                seq = number(saved.get(AE_SEQ));
                 commands.set(Math.max(number(saved.get("ae_cmd_seq")), number(saved.get("se_ack_cmd_seq"))));
             } catch (Exception | LinkageError ignored) {}
         }
@@ -185,7 +231,6 @@ final class SpatialBadgeBridge implements AutoCloseable {
         try {
             pid = pidSupplier.getAsInt();
             if (pid <= 0) return;
-            if (backend.snapshot().get(AE_SEQ) instanceof Long previous) seq = previous;
             subscription = backend.registerListener(key -> {
                 if (key == null || key.startsWith("se_")) refresh();
             });
@@ -208,11 +253,20 @@ final class SpatialBadgeBridge implements AutoCloseable {
         fields.put(AE_VERSION, PROTOCOL_VERSION);
         fields.put(AE_PID, pid);
         fields.put(AE_ACTIVE, active);
-        fields.put(AE_SEQ, ++seq);
+        seq = nextSequence();
+        fields.put(AE_SEQ, seq);
+        fields.put("ae_start_seq", seq);
+        if (!active) fields.put("ae_start_version", 1);
         AeOutboundState previous = outbound;
         outbound = state; // apply() may synchronously provoke a reply.
         try {
             backend.writeAeState(fields);
+            if (outbound != state) return;
+            Plans prior = previous == null ? Plans.EMPTY : previous.plans;
+            if (!prior.prepare().equals(state.plans.prepare()))
+                log(state.plans.prepare().isEmpty() ? "cancel" : "prepare");
+            if (!prior.commit().equals(state.plans.commit()))
+                log(state.plans.commit().isEmpty() ? "revoke" : "commit");
         } catch (RuntimeException | LinkageError failed) {
             if (outbound == state) outbound = previous;
             throw failed;
@@ -223,7 +277,16 @@ final class SpatialBadgeBridge implements AutoCloseable {
         if (closed || subscription == null) return ExternalSpatialState.INACTIVE;
         try {
             // getAll() gives a consistent copy of a single multi-key apply().
-            return ExternalSpatialState.read(backend.snapshot(), pid);
+            Map<String, ?> packet = backend.snapshot();
+            ExternalSpatialState se = ExternalSpatialState.read(packet, pid);
+            Receipts ack = Receipts.read(packet, se, outbound == null ? Plans.EMPTY : outbound.plans);
+            if (ack.seq > receipts.seq) {
+                Receipts prior = receipts;
+                receipts = ack;
+                if (!ack.buffered.isEmpty() && !ack.buffered.equals(prior.buffered)) log("buffered");
+                if (!ack.ready.isEmpty() && !ack.ready.equals(prior.ready)) log("ready");
+            }
+            return se;
         } catch (Exception | LinkageError unavailable) {
             return ExternalSpatialState.INACTIVE;
         }
@@ -235,6 +298,7 @@ final class SpatialBadgeBridge implements AutoCloseable {
             if (closed) return;
             next = currentState();
             if (next.equals(last)) return;
+            if (next.active != last.active) log(next.active ? "active" : "native");
             last = next;
         }
         onChange.accept(next);

@@ -370,6 +370,7 @@ public final class StreamSelectionChecks {
         public static int runFullSuite(ClassLoader loader) throws Throwable {
             HostSuiteRunner r = new HostSuiteRunner();
             r.testConfigureLifecycleAndRollback(loader);
+            r.testPeriodCompletionRace(loader);
             r.testCommittedPolicyRace(loader);
             r.testNativeInteractiveDiscoveryWithoutPreferenceMutation(loader);
             r.testSelectableRatesAndExactReload(loader);
@@ -470,6 +471,45 @@ public final class StreamSelectionChecks {
                 ok(threw, "fault injection threw at index " + failAt);
                 ok(failRt.activeCount() == 0, "rollback left 0 active registrations for failAt=" + failAt);
                 ok(failRt.closedInReverseOrder(), "rollback closed registrations in reverse order for failAt=" + failAt);
+            }
+        }
+
+        private void testPeriodCompletionRace(ClassLoader loader) throws Throwable {
+            FakeRuntime rt = new FakeRuntime(loader);
+            HostWorld world = new HostWorld(loader, rt);
+            world.setNativePrefs("HIGH_QUALITY", "OFF", false);
+            world.setDeviceCapabilities(true, true);
+            Settings base = Settings.defaults().withSwitch(Settings.Feature.QUALITY, true)
+                    .withSwitch(Settings.Feature.MENU, true).withSwitch(Settings.Feature.QUICK_MENU, true);
+            Settings cfg = base.withRoute(Settings.Scene.WIFI, base.stored(Settings.Scene.WIFI).toggle(Mode.HI_RES, true));
+            try (StreamSelection ss = new StreamSelection(rt.contextProxy(), () -> cfg)) {
+                ss.start();
+                Object a = world.newSongItem("701","A","",false);
+                Object b = world.newSongItem("702","B","",false);
+                Object c = world.newSongItem("703","C","",false);
+                Object d = world.newSongItem("704","D","",false);
+                world.playSong(701L,a,world.allFiveFormats());
+                world.drainEventHandler();
+                int count = world.reloadPrepareCount();
+                world.afterDefinitions = () -> {
+                    world.switchCurrentItemWithoutReselect(702L,b,0);
+                    return null;
+                };
+                world.preloadPeriod(702L,72,b,world.allFiveFormats());
+                ok(ss.snapshot().item.queueId == 702L && ss.snapshot().availableModes.contains(Mode.HI_RES)
+                        && ss.snapshot().automaticApplied, "host promotion during B selection receives candidates");
+                world.preloadPeriod(703L,73,c,world.allFiveFormats());
+                world.afterDefinitions = () -> {
+                    world.switchCurrentItemWithoutReselect(703L,c,0);
+                    return null;
+                };
+                world.preloadPeriod(704L,74,d,world.allFiveFormats());
+                ok(ss.snapshot().item.queueId == 703L, "D completion cannot take the active session from C");
+                world.switchCurrentItemWithoutReselect(704L,d,0);
+                world.drainEventHandler();
+                ok(ss.snapshot().item.queueId == 704L && ss.snapshot().availableModes.contains(Mode.HI_RES)
+                        && ss.snapshot().automaticApplied, "D survives an intermediate host transition");
+                ok(world.reloadPrepareCount() == count, "accepted preload does not schedule corrective host prepare");
             }
         }
 
@@ -787,7 +827,20 @@ public final class StreamSelectionChecks {
             ok(ss.selectMode(sid, Mode.LOSSLESS, 44100).status == PlaybackSession.SwitchResult.Status.MODE_UNAVAILABLE,
                     "stale child rejected against refreshed choices");
             Object next = world.newSongItem("1802", "Next", "Artist", false);
+            var nextEntry = world.cls(HostWorld.PLAY + "model.PlayerQueueItem")
+                    .getDeclaredConstructor(long.class, world.cls(HostWorld.PLAY + "model.PlayerMediaItem")).newInstance(182L, next);
+            HostWorld.setField(world.exoMediaPlayer, "nextItem", nextEntry);
+            int[] wakes = {0};
+            ss.queueProbe.listen(() -> wakes[0]++);
+            long queue = ss.snapshot().item.queueId;
             world.preloadPeriod(182L, 50L, next, formats);
+            world.preloadPeriod(183L, 51L, world.newSongItem("1803","Third","Artist",false), formats);
+            ok(wakes[0] == 0, "preload never blocks for queue scan");
+            world.drainEventHandler();
+            var order = ss.queueProbe.current(sid,queue);
+            ok(wakes[0] > 0 && order != null && order.next() == 182 && order.track().equals("1802"),
+                    "host successor beats last preloaded item");
+            ss.queueProbe.listen(null);
             world.switchCurrentItemWithoutReselect(182L, next, 0);
             ok(ss.snapshot().rateFormats.get(Mode.LOSSLESS).size() == 2 && ss.snapshot().manualMode == null,
                     "preloaded period hydrates full rate list without leaking old override");
@@ -3434,7 +3487,9 @@ public final class StreamSelectionChecks {
               + "  public long playbackQueueId = -1L;\n"
               + "  public int playbackWindowIndex = 0, playbackWindowCount = 0, playbackState = 1;\n"
               + "  public boolean playWhenReady = false, currentWindowDynamic = false;\n"
-              + "  public PlayerQueueItem currentQueueItem;\n"
+              + "  public PlayerQueueItem currentQueueItem, nextItem;\n"
+              + "  public int getNextItemIndex() { return nextItem == null ? -1 : 5; }\n"
+              + "  public PlayerQueueItem getQueueItemAtIndex(int i) { return i == 5 ? nextItem : null; }\n"
               + "  public ExoPlayer player;\n"
               + "  public Object mediaSource;\n"
               + "  public Handler eventHandler;\n"

@@ -1,4 +1,6 @@
 package com.excent.audioenhancer;
+import com.excent.audioenhancer.coordinator.PluginPolicyReducer.CapabilityPolicyFacts;
+import com.excent.audioenhancer.coordinator.SpatialStartReducer;
 
 import android.app.Application;
 import android.content.Context;
@@ -51,6 +53,7 @@ public final class MenuAndPlayerBadgeTest {
         testExtendedBadgePolicy();
         testSpatialBadgeLinkage();
         testCompanionV2();
+        testPeriodBoundaries();
         testQuickActionsGestureStateMachine();
         testRateDwellAndSlide();
         testRatePanelGeometry();
@@ -740,7 +743,166 @@ public final class MenuAndPlayerBadgeTest {
         }
     }
 
+    private static void completePeriod(PlaybackSession s, PlaybackSession.Item item, long window) {
+        var pass = s.planSelection(item, item.queueId, window);
+        s.onSelectionCompleted(pass, item, item.queueId, window, List.of(Mode.LOSSLESS), Map.of(),
+                PlaybackSession.ControlMode.AUTOMATIC, true, Mode.LOSSLESS,
+                new PlaybackSession.FormatInfo(Mode.LOSSLESS, "audio/alac", "", 44100, 16, 0, 2), "ok");
+    }
+
+    private static void testPeriodBoundaries() throws Exception {
+        ClassLoader loader = MenuAndPlayerBadgeTest.class.getClassLoader();
+        var runtime = (PluginContext) java.lang.reflect.Proxy.newProxyInstance(loader,
+                new Class[]{PluginContext.class}, (p,m,a) -> null);
+        var probe = (DolbyCapabilityManager.NativeProbe) java.lang.reflect.Proxy.newProxyInstance(loader,
+                new Class[]{DolbyCapabilityManager.NativeProbe.class}, (p,m,a) -> null);
+        var selection = new StreamSelection(runtime,Settings::defaults,DolbyCapabilityManager.forTesting(probe));
+        var plugin = new QualityPlugin();
+        var bound = QualityPlugin.class.getDeclaredField("selection"); bound.setAccessible(true);
+        bound.set(plugin,selection);
+        var subscription = QualityPlugin.class.getDeclaredField("networkSubscription");
+        subscription.setAccessible(true); subscription.set(plugin,(AutoCloseable) () -> {});
+        var network = QualityPlugin.class.getDeclaredMethod("networkChanged"); network.setAccessible(true);
+        var field = StreamSelection.class.getDeclaredField("session"); field.setAccessible(true);
+        var s = (PlaybackSession)field.get(selection);
+        s.setConfiguration(true,true,true);
+        s.setHostSwitchAvailability(true,null);
+        var a = new PlaybackSession.Item(1,"101","A","",1,0,false);
+        var b = new PlaybackSession.Item(2,"102","B","",1,0,false);
+        var route = Settings.defaults().effective(Settings.Scene.WIFI);
+        for (boolean sing : List.of(false,true)) {
+            s.onExternalQueueReset();
+            completePeriod(s,a,11); completePeriod(s,b,12);
+            if (sing) {
+                s.requestSingStereoMode(true,route);
+                s.requestSingStereoMode(false,route);
+            } else network.invoke(plugin);
+            s.onPlaybackPositionEvent(2,b,0,false);
+            assertTrue(!s.snapshot().stalePeriod && s.requestPolicyCorrection(s.snapshot().sessionId,2)==null,
+                    "same stereo preload needs no corrective reload, sing=" + sing);
+        }
+        s.onExternalQueueReset(); completePeriod(s,a,11);
+        s.onSelectionCompleted(s.planSelection(a,1,11),a,1,11,List.of(Mode.HIGH,Mode.LOSSLESS),Map.of(),
+                PlaybackSession.ControlMode.AUTOMATIC,true,Mode.LOSSLESS,s.snapshot().selectedFormat,null);
+        var manual = s.requestManualMode(s.snapshot().sessionId,Mode.HIGH);
+        network.invoke(plugin);
+        assertTrue(manual.needsHostReload && s.isReloadIdentityCurrent(manual)
+                && s.snapshot().manualMode == Mode.HIGH,"network wake preserves pending manual change");
+        s.onExternalQueueReset(); completePeriod(s,a,11);
+        var wrong = s.planSelection(b,2,12);
+        s.onPlaybackPositionEvent(2,new PlaybackSession.Item(2,"999","different","",1,0,false),0,false);
+        assertTrue(!s.isSelectionPolicyCurrent(wrong),"queue id reused for different store");
+        s.onExternalQueueReset(); completePeriod(s,a,11);
+        var first = s.planSelection(b,2,12);
+        var latest = s.planSelection(b,2,12);
+        assertTrue(!s.isSelectionPolicyCurrent(first) && s.isSelectionPolicyCurrent(latest),"superseded pass");
+        s.onPlaybackPositionEvent(2,b,0,false);
+        s.onPlaybackPositionEvent(1,a,0,false);
+        s.onPlaybackPositionEvent(2,b,0,false);
+        assertTrue(!s.isSelectionPolicyCurrent(latest),"old pass cannot claim a replay");
+        s.onExternalQueueReset(); completePeriod(s,a,11);
+        var cold = s.planSelection(b,2,12);
+        s.onPlaybackPositionEvent(2,b,0,false);
+        completePeriod(s,b,13);
+        assertTrue(!s.isSelectionPolicyCurrent(cold),"host-selected active window wins");
+    }
+
+    private static void testStartBridge() {
+        var s = new PlaybackSession();
+        s.setConfiguration(true, true, true);
+        var a = new PlaybackSession.Item(8, "123", "A", "", 1, 0, false);
+        var b = new PlaybackSession.Item(9, "456", "B", "", 1, 0, false);
+        var c = new PlaybackSession.Item(10, "789", "C", "", 1, 0, false);
+        var route = new Settings.Route(List.of(Mode.ATMOS, Mode.LOSSLESS, Mode.HIGH, Mode.HI_RES, Mode.EFFICIENT), 2);
+        var cap = new CapabilityPolicyFacts(true, false, false, false, true, route);
+        var prefs = new BadgePrefs();
+        var log = new ArrayList<String>();
+        try (var bridge = new SpatialBadgeBridge(prefs, () -> 80, event -> {}, log::add)) {
+            bridge.start();
+            completePeriod(s, a, 87);
+            var snap = s.snapshot();
+            completePeriod(s, b, 88);
+            completePeriod(s, c, 89);
+            assertTrue(s.isCurrent(snap) && s.snapshot().item == a, "preload never promoted or notified");
+            assertTrue(s.startFacts(snap, "AUTO_DEFER", cap, -1, "").next() == null, "no queue proof");
+            assertTrue(s.startFacts(snap, "AUTO_DEFER", cap, 9, "789").next() == null, "wrong target");
+            var facts = s.startFacts(snap, "AUTO_DEFER", cap, 9, "456");
+            var plans = bridge.plans(facts);
+            assertTrue(plans.commit().isEmpty() && plans.prepare().endsWith(":9:88:456"), "stereo A prepares B before C");
+            var out = new SpatialBadgeBridge.AeOutboundState(true,false,false,false,false,
+                    snap.sessionId, a, "AUTO_DEFER", 0, plans);
+            bridge.publishAeState(out);
+            assertEquals(1, prefs.values.get("ae_start_version"), "exact Int version");
+            assertEquals(prefs.values.get("ae_seq"), prefs.values.get("ae_start_seq"), "transaction seq");
+            assertEquals(Boolean.FALSE, prefs.values.get("ae_owns_variants"), "variant hooks alone cannot claim capability ownership");
+            int writes = prefs.writes;
+            prefs.publish(Map.of("se_pid",80,"se_version",2,"se_ready",true,"se_seq",5L,
+                    "se_start_version",1,"se_start_seq",5L,"se_buffered_plan",plans.prepare()));
+            assertTrue(log.stream().anyMatch(v -> v.contains("buffered")), "buffered while not active");
+            bridge.publishAeState(out);
+            assertEquals(writes, prefs.writes, "receipts never trigger publication");
+            s.onPlaybackPositionEvent(9, b, 0, false);
+            var now = s.snapshot();
+            var promoted = bridge.plans(s.startFacts(now, "AUTO_PREFER", cap, -1, ""));
+            assertEquals(plans.prepare(), promoted.commit(), "promote without READY, even on stereo host");
+            bridge.publishAeState(new SpatialBadgeBridge.AeOutboundState(true,false,false,false,false,
+                    now.sessionId,b,"AUTO_PREFER",0,promoted));
+            assertEquals("",prefs.values.get("ae_prepare_plan"),"consumed");
+            prefs.publish(Map.of("se_active",true,"se_seq",6L,"se_start_seq",6,"se_ready_plan",promoted.commit()));
+            assertTrue(log.stream().noneMatch(v -> v.contains(" ready ")), "wrong seq type");
+            prefs.publish(Map.of("se_seq",7L,"se_start_seq",7L,"se_ready_plan",promoted.commit()+"0"));
+            assertTrue(log.stream().noneMatch(v -> v.contains(" ready ")), "wrong plan");
+            prefs.publish(Map.of("se_seq",8L,"se_start_seq",8L,"se_ready_plan",promoted.commit()));
+            assertTrue(log.stream().anyMatch(v -> v.contains(" ready ")), "matching receipt");
+            for (String policy : List.of("SING_BLOCKED","NATIVE_BYPASS","MANUAL_STEREO")) {
+                var stopped = bridge.plans(s.startFacts(now,policy,cap,10,"789"));
+                assertTrue(stopped.prepare().isEmpty() && stopped.commit().isEmpty(), "blocked " + policy);
+            }
+            s.onPlaybackPositionEvent(9,b,0,false);
+            var repeated = bridge.plans(s.startFacts(s.snapshot(),"AUTO_PREFER",cap,-1,""));
+            assertTrue(!repeated.commit().equals(promoted.commit()) && !repeated.commit().isEmpty(),"repeat identity");
+            var pin = s.snapshot();
+            for (var disabled : List.of(new CapabilityPolicyFacts(true,false,false,false,false,route),
+                    new CapabilityPolicyFacts(true,true,false,true,false,route))) {
+                var blocked = bridge.plans(s.startFacts(pin,"MANUAL_ATMOS",disabled,10,"789"));
+                assertTrue(blocked.prepare().isEmpty() && blocked.commit().isEmpty(), "native and USB veto");
+            }
+            var stereoFirst = new CapabilityPolicyFacts(true,false,false,false,true,
+                    new Settings.Route(List.of(Mode.LOSSLESS, Mode.ATMOS, Mode.HIGH, Mode.HI_RES, Mode.EFFICIENT), 2));
+            assertTrue(s.startFacts(pin,"AUTO_DEFER",stereoFirst,10,"789").next() == null,
+                    "lossless outranks spatial for the prepared item");
+            var download = new PlaybackSession.Item(11,"999","D","",1,1,true);
+            completePeriod(s,download,91);
+            assertTrue(s.startFacts(pin,"AUTO_DEFER",cap,11,"999").next() == null,"no automatic download takeover");
+            var old = s.planSelection(c, 10, 90);
+            s.onExternalQueueReset();
+            assertTrue(!s.isSelectionPolicyCurrent(old), "discard late pre-reset pass");
+            assertTrue(!s.planSelection(c,10,90,false,false).activeSession, "cold preload cannot bootstrap");
+            s.onPlaybackPositionEvent(10,c,0,false);
+            var cold = bridge.plans(s.startFacts(s.snapshot(),"AUTO_PREFER",cap,-1,""));
+            assertTrue(cold.commit().matches("[0-9]+:10:[0-9]+:789"),"unknown window cold start");
+            bridge.publishAeState(new SpatialBadgeBridge.AeOutboundState(true,false,false,false,false,
+                    s.snapshot().sessionId,c,"AUTO_PREFER",0,cold));
+            completePeriod(s,c,93);
+            var confirmed = bridge.plans(s.startFacts(s.snapshot(),"AUTO_PREFER",cap,-1,""));
+            assertEquals(cold.commit(),confirmed.commit(),"late window does not restart a cold authorization");
+            var coldSnap = s.snapshot();
+            s.onPlayerStateChanged(false,3);
+            assertTrue(s.isCurrent(coldSnap),"pause preserves current authorization");
+            s.onPlayerStopped(true);
+            assertTrue(s.startFacts(coldSnap,"AUTO_PREFER",cap,9,"456") == SpatialStartReducer.Facts.OFF,
+                    "late callback after release");
+            bridge.publishAeState(new SpatialBadgeBridge.AeOutboundState(true,false,false,false,false,
+                    99,new PlaybackSession.Item(10,"bad","C","",1,0,false),"AUTO_PREFER",0));
+            assertTrue(prefs.values.get("ae_start_version") == null && "".equals(prefs.values.get("ae_commit_plan")),
+                    "unrepresentable authorization falls back to v2");
+        }
+        assertEquals("", prefs.values.get("ae_commit_plan"), "close cancels");
+        assertEquals(false, prefs.values.get("ae_owns_variants"), "close yields");
+    }
+
     private static void testCompanionV2() {
+        testStartBridge();
         var prefs = new BadgePrefs();
         prefs.values.put("ae_cmd_seq", 15L);
         var events = new ArrayList<SpatialBadgeBridge.ExternalSpatialState>();
@@ -757,7 +919,7 @@ public final class MenuAndPlayerBadgeTest {
             bridge.publishAeState(out);
             bridge.publishAeState(out);
             assertEquals(2, prefs.writes, "deduplicate identical AE payloads");
-            assertEquals(15, prefs.values.size(), "all AE keys in one edit");
+            assertEquals(20, prefs.values.size(), "all AE keys in one edit");
             assertEquals(10L, prefs.values.get("ae_session_id"), "session ID long");
             assertEquals(36L, prefs.values.get("ae_queue_id"), "queue ID long");
             assertEquals("888", prefs.values.get("ae_track_id"), "Adam ID");

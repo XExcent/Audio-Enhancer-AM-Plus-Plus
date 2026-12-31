@@ -1,4 +1,6 @@
 package com.excent.audioenhancer;
+import com.excent.audioenhancer.coordinator.PluginPolicyReducer.CapabilityPolicyFacts;
+import com.excent.audioenhancer.coordinator.SpatialStartReducer;
 
 import com.excent.audioenhancer.selection.model.SelectionTypes;
 import com.excent.audioenhancer.selection.model.SelectionOverrideStateMachine;
@@ -23,18 +25,13 @@ import java.util.concurrent.atomic.AtomicLong;
 final class PlaybackSession implements SelectionTypes {
     static final long NO_SESSION = 0L;
     static final long UNSET_WINDOW_SEQ = Long.MIN_VALUE;
-    private static final int MAX_PREPARED_PERIODS = 16;
-    private static final int MAX_RECENT_FORMATS = 16;
+    private static final int MAX_PREPARED_PERIODS = 16, MAX_RECENT_FORMATS = 16;
     static final String DEFAULT_RECORD = "播放下一首在线歌曲时生效";
 
     static final class FormatInfo {
         final Mode mode;
-        final String mimeType;
-        final String codecs;
-        final int sampleRate;
-        final int bitDepth;
-        final int bitrate;
-        final int channelCount;
+        final String mimeType, codecs;
+        final int sampleRate, bitDepth, bitrate, channelCount;
 
         FormatInfo(Mode mode, String mimeType, String codecs,
                    int sampleRate, int bitDepth, int bitrate, int channelCount) {
@@ -91,11 +88,8 @@ final class PlaybackSession implements SelectionTypes {
 
     static final class Item {
         final long queueId;
-        final String storeId;
-        final String title;
-        final String artist;
-        final int mediaType;
-        final int downloadAssetType;
+        final String storeId, title, artist;
+        final int mediaType, downloadAssetType;
         final boolean downloaded;
 
         Item(long queueId, String storeId, String title, String artist,
@@ -132,8 +126,7 @@ final class PlaybackSession implements SelectionTypes {
     }
 
     static final class Snapshot {
-        final long sessionId;
-        final long revision;
+        final long sessionId, revision;
         final Item item;
         final List<Mode> availableModes;
         final Map<Mode, FormatInfo> candidateFormats;
@@ -142,13 +135,11 @@ final class PlaybackSession implements SelectionTypes {
         final boolean automaticApplied;
         final Mode automaticMode;
         final Mode manualMode;
-        final boolean nativeBypassed;
-        final boolean switching;
+        final boolean nativeBypassed, switching;
         final FormatInfo actualFormat;
         final FormatInfo selectedFormat;
         final boolean switchable;
-        final String switchUnavailableReason;
-        final String lastSelectionRecord;
+        final String switchUnavailableReason, lastSelectionRecord;
         final boolean singStereoOnly;
         final boolean failedSpatial, stalePeriod;
         final long command;
@@ -259,8 +250,7 @@ final class PlaybackSession implements SelectionTypes {
 
     static final class SelectionPlan {
         final boolean activeSession;
-        final long sessionId;
-        final long reloadToken;
+        final long sessionId, reloadToken;
         final ControlMode decision;
         final Mode manualTarget;
         final int manualRateHz; // Zero preserves the original tier-only policy.
@@ -268,12 +258,15 @@ final class PlaybackSession implements SelectionTypes {
         final Mode singPreferredStereo;
 
         final long configurationEpoch;
+        final SelectionPeriodCache.Preload preload;
         final long queueId, windowSeq, windowAtPlan;
 
         SelectionPlan(boolean activeSession, long sessionId, long reloadToken,
                       ControlMode decision, Mode manualTarget,
                       boolean excludeAtmos, Mode singPreferredStereo, int manualRateHz,
-                      long configurationEpoch, long queueId, long windowSeq, long windowAtPlan) {
+                      long configurationEpoch, long queueId, long windowSeq, long windowAtPlan,
+                      SelectionPeriodCache.Preload preload) {
+            this.preload = preload;
             this.configurationEpoch = configurationEpoch;
             this.queueId = queueId;
             this.windowSeq = windowSeq;
@@ -290,9 +283,7 @@ final class PlaybackSession implements SelectionTypes {
     }
 
     static final class ReloadRequest {
-        final long sessionId;
-        final long reloadToken;
-        final long queueId;
+        final long sessionId, reloadToken, queueId;
         final boolean needsHostReload;
         final SwitchResult result;
         final OverrideSnapshot rollbackState;
@@ -322,7 +313,12 @@ final class PlaybackSession implements SelectionTypes {
             PeriodKey key, Item item, List<Mode> availableModes,
             Map<Mode, FormatInfo> candidateFormats, Map<Mode, List<FormatInfo>> rateFormats,
             ControlMode controlMode, boolean automaticApplied, Mode automaticMode,
-            FormatInfo selectedFormat, long configurationEpoch, boolean singStereoOnly) {}
+            FormatInfo selectedFormat, long configurationEpoch, boolean singStereoOnly) {
+        boolean conflictsWithSing(boolean sing) {
+            boolean dolby = selectedFormat != null && selectedFormat.isDolby();
+            return sing ? dolby : singStereoOnly && availableModes.contains(Mode.ATMOS) && !dolby;
+        }
+    }
 
     private final Object lock = new Object();
     // The companion override is layered over the real host clock. Decoder callbacks and
@@ -332,10 +328,16 @@ final class PlaybackSession implements SelectionTypes {
     private final SelectionOverrideStateMachine selection = new SelectionOverrideStateMachine();
 
     PlaybackSession() { this(new AtomicLong()); }
-    PlaybackSession(AtomicLong commands) { this.commands = commands; }
+    private final Consumer<Boolean> recorded;
+    PlaybackSession(AtomicLong commands) { this(commands, ignored -> {}); }
+    PlaybackSession(AtomicLong commands, Consumer<Boolean> recorded) {
+        this.commands = commands;
+        this.recorded = recorded;
+    }
 
     private void changeSingLocked(boolean enable) {
         if (selection.sing() == enable) return;
+        periodCache.cancelPending();
         selection.changeSing(enable);
         commands.incrementAndGet();
         spatial.singChanged(enable);
@@ -406,9 +408,25 @@ final class PlaybackSession implements SelectionTypes {
     private boolean hostSwitchAvailable;
     private String hostSwitchUnavailableReason = "播放器尚未就绪";
 
-    private long sessionSequence = 0L;
-    private long revision = 0L;
-    private long configurationEpoch;
+    private long sessionSequence, revision, configurationEpoch;
+    private final Object periodOwner = new Object();
+
+    SpatialStartReducer.Facts startFacts(Snapshot snap, String policy, CapabilityPolicyFacts cap,
+                                         long nextQueue, String nextTrack) {
+        synchronized (lock) {
+            if (!active || !isCurrent(snap) || currentItem == null || currentItem != snap.item
+                    || currentItem.queueId != activeQueueId) return SpatialStartReducer.Facts.OFF;
+            PreparedPeriod p = nextQueue < 0 ? null :
+                    periodCache.findPrepared(nextQueue, UNSET_WINDOW_SEQ, UNSET_WINDOW_SEQ);
+            boolean valid = p != null && p.configurationEpoch == configurationEpoch && !p.conflictsWithSing(selection.sing())
+                    && p.item != null && p.item.isStreamingAutoEligible() && p.item.storeId.equals(nextTrack)
+                    && p.item.queueId == nextQueue && p.key.windowSeq() >= 0 && !periodCache.isStale(p.key);
+            return SpatialStartReducer.eligible(periodOwner, configurationEpoch, sessionId,
+                    new SpatialStartReducer.Period(activeQueueId, activeWindowSeq, currentItem.storeId), policy,
+                    valid ? new SpatialStartReducer.Period(nextQueue, p.key.windowSeq(), nextTrack) : null,
+                    valid ? p.availableModes : List.of(), cap);
+        }
+    }
 
     private long sessionId = NO_SESSION;
     private long activeQueueId = -1L;
@@ -466,8 +484,9 @@ final class PlaybackSession implements SelectionTypes {
         if (!active || plan == null || plan.configurationEpoch != configurationEpoch
                 || plan.excludeAtmos != selection.sing()) return false;
         if (!plan.activeSession) {
-            // A preloaded period may become current while its definition is still being built.
-            return plan.queueId != activeQueueId || plan.windowSeq != activeWindowSeq;
+            return periodCache.accepts(plan.preload, plan.sessionId == sessionId, activeQueueId, activeWindowSeq,
+                    currentItem == null ? null : currentItem.storeId, selection.overrideState() == ControlMode.NATIVE
+                            && !selection.switching() && !selection.awaiting() && !spatial.manual());
         }
         return plan.sessionId == sessionId && plan.reloadToken == selection.token()
                 && plan.queueId == activeQueueId
@@ -488,6 +507,7 @@ final class PlaybackSession implements SelectionTypes {
     void noteStaleHostMutation(SelectionPlan plan, long queueId, long windowSeq) {
         synchronized (lock) {
             if (!active || plan == null || queueId < 0 || isSelectionPolicyCurrentLocked(plan)) return;
+            if (!plan.activeSession && !periodCache.pending(plan.preload)) return;
             if (plan.activeSession && (plan.sessionId != sessionId || queueId != activeQueueId
                     || (windowSeq != activeWindowSeq && plan.windowAtPlan != activeWindowSeq))) return;
             // A canceled explicit reload may have created a new window not yet published
@@ -647,9 +667,14 @@ final class PlaybackSession implements SelectionTypes {
     }
 
     SelectionPlan planSelection(Item item, long queueId, long windowSeq, boolean fromPreReplacementTimeline) {
+        return planSelection(item, queueId, windowSeq, fromPreReplacementTimeline, true);
+    }
+
+    SelectionPlan planSelection(Item item, long queueId, long windowSeq, boolean fromPreReplacementTimeline,
+                                boolean bootstrap) {
         synchronized (lock) {
             boolean isActive;
-            if (queueId < 0) {
+            if (queueId < 0 || activeQueueId < 0 && !bootstrap) {
                 isActive = false;
             } else if (activeQueueId == -1L) {
                 startNewSessionLocked(queueId, item, windowSeq);
@@ -671,25 +696,15 @@ final class PlaybackSession implements SelectionTypes {
             }
 
             boolean excludeAtmos = selection.sing();
-            Mode singStereo = isActive && selection.sing() ? selection.target() : null;
-            if (isActive) {
-                if (selection.overrideState() == ControlMode.MANUAL && selection.manualMode() != null) {
-                    return new SelectionPlan(true, sessionId, selection.token(),
-                            ControlMode.MANUAL, selection.manualMode(), excludeAtmos, singStereo, selection.manualRateHz(), configurationEpoch, queueId, windowSeq, activeWindowSeq);
-                }
-                if (selection.overrideState() == ControlMode.NATIVE_BYPASS) {
-                    return new SelectionPlan(true, sessionId, selection.token(),
-                            ControlMode.NATIVE_BYPASS, null, excludeAtmos, singStereo, 0, configurationEpoch, queueId, windowSeq, activeWindowSeq);
-                }
-            }
-            if (automaticEnabled && item != null && item.isStreamingAutoEligible()) {
-                return new SelectionPlan(isActive, isActive ? sessionId : NO_SESSION,
-                        isActive ? selection.token() : 0L, ControlMode.AUTOMATIC, null,
-                        excludeAtmos, singStereo, 0, configurationEpoch, queueId, windowSeq, activeWindowSeq);
-            }
-            return new SelectionPlan(isActive, isActive ? sessionId : NO_SESSION,
-                    isActive ? selection.token() : 0L, ControlMode.NATIVE, null,
-                    excludeAtmos, singStereo, 0, configurationEpoch, queueId, windowSeq, activeWindowSeq);
+            ControlMode override = isActive ? selection.overrideState() : ControlMode.NATIVE;
+            boolean manual = override == ControlMode.MANUAL && selection.manualMode() != null;
+            ControlMode decision = manual || override == ControlMode.NATIVE_BYPASS ? override
+                    : automaticEnabled && item != null && item.isStreamingAutoEligible()
+                    ? ControlMode.AUTOMATIC : ControlMode.NATIVE;
+            return new SelectionPlan(isActive, sessionId, isActive ? selection.token() : 0L, decision,
+                    manual ? selection.manualMode() : null, excludeAtmos, isActive && excludeAtmos ? selection.target() : null,
+                    manual ? selection.manualRateHz() : 0, configurationEpoch, queueId, windowSeq, activeWindowSeq,
+                    isActive ? null : periodCache.begin(queueId, windowSeq, item == null ? "" : item.storeId));
         }
     }
 
@@ -716,27 +731,26 @@ final class PlaybackSession implements SelectionTypes {
         boolean matchesActive;
         synchronized (lock) {
             // A stale policy pass must not overwrite either active or preloaded decisions.
-            if (!isSelectionPolicyCurrentLocked(plan)) return false;
-            // Do not let late reloads replace the active choices or the cached period for a repeat.
-            matchesActive = plan != null && plan.activeSession && plan.sessionId == this.sessionId
-                    && queueId == this.activeQueueId && plan.reloadToken == selection.token();
-            if (plan != null && plan.activeSession && !matchesActive) return false;
-            List<Mode> cleanModes = Collections.unmodifiableList(new ArrayList<>(discoveredModes));
-            Map<Mode, FormatInfo> cleanFormats = discoveredFormats.isEmpty()
-                    ? Collections.emptyMap()
+            if (!isSelectionPolicyCurrentLocked(plan) || plan.queueId != queueId || plan.windowSeq != windowSeq
+                    || item != null && item.queueId != queueId) return false;
+            if (!plan.activeSession && !plan.preload.track().equals(item == null ? "" : item.storeId)) return false;
+            matchesActive = plan.activeSession || queueId == activeQueueId && plan.sessionId != sessionId;
+            List<Mode> cleanModes = List.copyOf(discoveredModes);
+            Map<Mode, FormatInfo> cleanFormats = discoveredFormats.isEmpty() ? Collections.emptyMap()
                     : Collections.unmodifiableMap(new EnumMap<>(discoveredFormats));
             EnumMap<Mode, List<FormatInfo>> rates = new EnumMap<>(Mode.class);
-            for (Map.Entry<Mode, List<FormatInfo>> entry : discoveredRates.entrySet()) {
-                rates.put(entry.getKey(), Collections.unmodifiableList(new ArrayList<>(entry.getValue())));
-            }
+            discoveredRates.forEach((mode, formats) -> rates.put(mode, List.copyOf(formats)));
             Map<Mode, List<FormatInfo>> cleanRates = Collections.unmodifiableMap(rates);
             PeriodKey key = new PeriodKey(queueId, windowSeq);
             PreparedPeriod prepared = new PreparedPeriod(key, item, cleanModes, cleanFormats, cleanRates,
                     effectiveControl, effectiveAutomatic, effectiveAutomaticMode, chosenFormat,
-                    configurationEpoch, plan != null && plan.excludeAtmos);
+                    configurationEpoch, plan.excludeAtmos);
             periodCache.putPrepared(key, prepared);
 
-            if (matchesActive) {
+            if (matchesActive && !plan.activeSession) {
+                hydrateFromPreparedLocked(prepared);
+                notify = commitLocked();
+            } else if (matchesActive) {
                 this.activeWindowSeq = windowSeq;
                 if (item != null) this.currentItem = item;
                 this.availableModes = cleanModes;
@@ -758,12 +772,9 @@ final class PlaybackSession implements SelectionTypes {
                     lastSelectionRecord = selectionRecordUpdate;
                 }
                 notify = commitLocked();
-            } else if (selectionRecordUpdate != null && !selectionRecordUpdate.isEmpty()
-                    && (activeQueueId == -1L || queueId == activeQueueId)) {
-                lastSelectionRecord = selectionRecordUpdate;
-                notify = commitLocked();
             }
         }
+        recorded.accept(matchesActive);
         if (notify != null) events.drain();
         return matchesActive;
     }
@@ -840,33 +851,17 @@ final class PlaybackSession implements SelectionTypes {
                     resetSessionLocked(true);
                     notify = commitLocked();
                 }
-            } else if (activeQueueId != queueId) {
-                long prevQueue = activeQueueId;
-                PreparedPeriod prepared = periodCache.findPrepared(queueId, UNSET_WINDOW_SEQ, UNSET_WINDOW_SEQ);
-                startNewSessionLocked(queueId, item != null ? item : (prepared != null ? prepared.item() : null),
-                        prepared != null ? prepared.key().windowSeq() : UNSET_WINDOW_SEQ);
-                if (prepared != null) {
-                    hydrateFromPreparedLocked(prepared);
-                }
-                FormatInfo cachedFmt = periodCache.recentFormat(queueId);
-                if (cachedFmt != null && prevQueue != queueId) {
-                    actualFormat = cachedFmt;
-                }
-                notify = commitLocked();
-            } else if (discontinuityReason == 0) {
-                // Same queueId with DISCONTINUITY_REASON_PERIOD_TRANSITION: repeat-one next play!
-                // Clear per-play override, bump sessionId, and promote the preloaded next iteration if available.
-                long previousWindowSeq = activeWindowSeq;
-                PreparedPeriod nextIteration = periodCache.findPreparedExcluding(queueId, previousWindowSeq, UNSET_WINDOW_SEQ);
-                if (nextIteration == null) {
-                    nextIteration = periodCache.findPrepared(queueId, UNSET_WINDOW_SEQ, UNSET_WINDOW_SEQ);
-                }
-                Item effectiveItem = item != null ? item : (nextIteration != null ? nextIteration.item() : currentItem);
-                startNewSessionLocked(queueId, effectiveItem,
-                        nextIteration != null ? nextIteration.key().windowSeq() : UNSET_WINDOW_SEQ);
-                if (nextIteration != null) {
-                    hydrateFromPreparedLocked(nextIteration);
-                }
+            } else if (activeQueueId != queueId || discontinuityReason == 0) {
+                boolean repeat = activeQueueId == queueId;
+                PreparedPeriod prepared = repeat
+                        ? periodCache.findPreparedExcluding(queueId, activeWindowSeq, UNSET_WINDOW_SEQ) : null;
+                if (prepared == null) prepared = periodCache.findPrepared(queueId, UNSET_WINDOW_SEQ, UNSET_WINDOW_SEQ);
+                if (prepared != null && item != null && prepared.item != null &&
+                        (!item.storeId.equals(prepared.item.storeId) || item.downloaded != prepared.item.downloaded)) prepared = null;
+                Item target = item != null ? item : prepared != null ? prepared.item : repeat ? currentItem : null;
+                startNewSessionLocked(queueId, target, prepared == null ? UNSET_WINDOW_SEQ : prepared.key.windowSeq());
+                if (prepared != null) hydrateFromPreparedLocked(prepared);
+                if (!repeat) actualFormat = periodCache.recentFormat(queueId);
                 notify = commitLocked();
             } else {
                 // Seek (reason 1/2), internal reselect (4), or same-item timeline refresh (-1):
@@ -888,6 +883,7 @@ final class PlaybackSession implements SelectionTypes {
         Snapshot notify = null;
         synchronized (lock) {
             // Bump sessionId and clear override & active binding so re-tapping the same song starts fresh.
+            configurationEpoch++;
             resetSessionLocked(true);
             periodCache.clearAll();
             notify = commitLocked();
@@ -901,8 +897,10 @@ final class PlaybackSession implements SelectionTypes {
     void onPlayerStopped(boolean released) {
         Snapshot notify = null;
         synchronized (lock) {
-            if (activeQueueId != -1L || currentItem != null || selection.overrideState() != ControlMode.NATIVE || selection.switching()) {
+            periodCache.cancelPending();
+            if (released || activeQueueId != -1L || currentItem != null || selection.overrideState() != ControlMode.NATIVE || selection.switching()) {
                 resetSessionLocked(true);
+                configurationEpoch++;
                 if (released) {
                     periodCache.clearAll();
                     hostSwitchAvailable = false;
@@ -1286,17 +1284,14 @@ final class PlaybackSession implements SelectionTypes {
     }
 
     private void startNewSessionLocked(long queueId, Item item, long windowSeq) {
-        spatial.clear();
-        this.sessionId = ++sessionSequence;
-        this.activeQueueId = queueId; this.activeWindowSeq = windowSeq; this.currentItem = item;
-        this.availableModes = Collections.emptyList();
-        this.candidateFormats = Collections.emptyMap(); this.rateFormats = Collections.emptyMap();
-        selection.reset(); this.selectedFormat = null; this.actualFormat = null;
+        resetSessionLocked(true);
+        activeQueueId = queueId; activeWindowSeq = windowSeq; currentItem = item;
     }
 
     private void resetSessionLocked(boolean bumpSessionId) {
+        periodCache.retire(activeQueueId);
         spatial.clear();
-        this.sessionId = bumpSessionId ? ++sessionSequence : NO_SESSION;
+        sessionId = bumpSessionId ? ++sessionSequence : NO_SESSION;
         this.activeQueueId = -1L; this.activeWindowSeq = UNSET_WINDOW_SEQ; this.currentItem = null;
         this.availableModes = Collections.emptyList();
         this.candidateFormats = Collections.emptyMap(); this.rateFormats = Collections.emptyMap();
@@ -1304,14 +1299,12 @@ final class PlaybackSession implements SelectionTypes {
     }
 
     private void hydrateFromPreparedLocked(PreparedPeriod prepared) {
-        this.activeWindowSeq = prepared.key().windowSeq();
-        if (prepared.item() != null) this.currentItem = prepared.item();
+        activeWindowSeq = prepared.key().windowSeq();
+        if (currentItem == null) currentItem = prepared.item();
         this.availableModes = prepared.availableModes();
         this.candidateFormats = prepared.candidateFormats();
         this.rateFormats = prepared.rateFormats();
-        boolean singStale = (prepared.singStereoOnly() && !selection.sing() && prepared.availableModes().contains(Mode.ATMOS)
-                && (prepared.selectedFormat() == null || !prepared.selectedFormat().isDolby()))
-                || (selection.sing() && prepared.selectedFormat() != null && prepared.selectedFormat().isDolby());
+        boolean singStale = prepared.conflictsWithSing(selection.sing());
         boolean currentPolicy = prepared.configurationEpoch() == configurationEpoch && !singStale;
         if (currentItem != null && currentItem.isStreamingAutoEligible()
                 && (!currentPolicy && prepared.automaticApplied() || singStale)) periodCache.markStale(prepared.key());

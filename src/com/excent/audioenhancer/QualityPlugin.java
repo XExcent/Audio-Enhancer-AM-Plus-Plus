@@ -1,10 +1,8 @@
 package com.excent.audioenhancer;
+import com.excent.audioenhancer.coordinator.SpatialStartReducer;
 
 import android.content.Context;
-import android.net.ConnectivityManager;
-import android.net.Network;
-import android.os.Handler;
-import android.os.Looper;
+import com.excent.audioenhancer.host.NetworkSubscription;
 import com.excent.audioenhancer.coordinator.PluginPolicyReducer;
 import com.excent.audioenhancer.coordinator.PluginPolicyReducer.CapabilityPolicyFacts;
 import com.excent.audioenhancer.coordinator.PluginPolicyReducer.EffectivePolicy;
@@ -29,9 +27,7 @@ public final class QualityPlugin extends AmppPlugin {
         return EffectTiming.IMMEDIATE;
     }
 
-    static String saveToast(Settings.Feature feature, boolean checked) {
-        return saveToast(effectTiming(feature), checked);
-    }
+    static String saveToast(Settings.Feature feature, boolean checked) { return saveToast(effectTiming(feature), checked); }
 
     static String saveToast(EffectTiming timing, boolean checked) {
         return timing == EffectTiming.RESTART_REQUIRED ? SAVED_RESTART : (checked ? SAVED_ON : SAVED_OFF);
@@ -125,33 +121,20 @@ public final class QualityPlugin extends AmppPlugin {
             networkSubscription = null;
         }
         if (!needed || networkSubscription != null) return;
-        try {
-            ConnectivityManager manager = runtime.getApplication().getSystemService(ConnectivityManager.class);
-            if (manager == null) return;
-            ConnectivityManager.NetworkCallback callback = new ConnectivityManager.NetworkCallback() {
-                @Override public void onAvailable(Network network) { networkChanged(); }
-                @Override public void onLost(Network network) { networkChanged(); }
-            };
-            manager.registerDefaultNetworkCallback(callback, new Handler(Looper.getMainLooper()));
-            networkSubscription = () -> manager.unregisterNetworkCallback(callback);
-        } catch (RuntimeException | LinkageError ignored) {
-            // The host may lack ACCESS_NETWORK_STATE. Selection events still refresh the scene.
-        }
+        networkSubscription = NetworkSubscription.watch(runtime.getApplication(), this::networkChanged);
     }
 
     private synchronized void networkChanged() {
         if (closed || networkSubscription == null) return;
+        // Observing the default network does not revoke an in-progress user command.
         publishSpatial();
         if (menu != null) menu.refresh();
     }
 
     private CapabilityPolicyFacts idleCapabilityFacts() {
-        DolbyCapabilityManager.Snapshot dSnap = dolbyCapability != null ? dolbyCapability.currentSnapshot() : null;
-        return new CapabilityPolicyFacts(
-                quality != null, exclusiveActive,
-                dSnap != null && dSnap.systemFallback(),
-                dSnap != null && dSnap.deferSpatialForUsb(),
-                dSnap != null && dSnap.isSoftwareDolbySupported(),
+        var d = dolbyCapability == null ? null : dolbyCapability.currentSnapshot();
+        return new CapabilityPolicyFacts(quality != null, exclusiveActive, d != null && d.systemFallback(),
+                d != null && d.deferSpatialForUsb(), d != null && d.isSoftwareDolbySupported(),
                 config.effective(Settings.Scene.WIFI));
     }
 
@@ -170,7 +153,9 @@ public final class QualityPlugin extends AmppPlugin {
                 config != null && (config.shortPressMenuEnabled || config.longPressMenuEnabled),
                 snap != null && snap.singStereoOnly, cap.usbExclusiveActive(), notifications != null,
                 snap == null ? 0 : snap.sessionId, snap == null ? null : snap.item,
-                policy.spatialPolicy(), snap == null ? bridge.commands.get() : snap.command);
+                policy.spatialPolicy(), snap == null ? bridge.commands.get() : snap.command,
+                bridge.plans(current == null ? SpatialStartReducer.Facts.OFF
+                        : current.startFacts(snap, policy.spatialPolicy(), cap)));
         return new Publication(policy, outbound, externalSpatialBadge);
     }
 
@@ -477,6 +462,13 @@ public final class QualityPlugin extends AmppPlugin {
                 candidate.configure(automatic, interactive, singGuard);
                 candidate.start();
                 selection = candidate;
+                candidate.queueProbe.listen(() -> {
+                    var bridge = spatialBadgeBridge;
+                    if (bridge != null) synchronized (bridge) {
+                        if (!closed && candidate == selection && bridge == spatialBadgeBridge)
+                            bridge.publishAeState(capture(bridge).outbound());
+                    }
+                });
                 spatialSelectionListener = candidate.addListener(s -> {
                     if (candidate == selection && candidate.isCurrent(s)) publishSpatial();
                 });

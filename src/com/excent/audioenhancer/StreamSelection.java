@@ -1,4 +1,6 @@
 package com.excent.audioenhancer;
+import com.excent.audioenhancer.host.SpatialQueueProbe;
+import com.excent.audioenhancer.coordinator.SpatialStartReducer;
 
 import com.excent.audioenhancer.coordinator.PluginPolicyReducer;
 import com.excent.audioenhancer.coordinator.PluginPolicyReducer.Correction;
@@ -38,6 +40,20 @@ final class StreamSelection implements AutoCloseable {
     private final DolbyCapabilityManager dolbyCapability;
     private final boolean ownsDolbyCapability;
     private final PlaybackSession session;
+    final SpatialQueueProbe queueProbe = new SpatialQueueProbe();
+
+    SpatialStartReducer.Facts startFacts(PlaybackSession.Snapshot snap, String policy, CapabilityPolicyFacts cap) {
+        var order = snap.item == null ? null : queueProbe.current(snap.sessionId, snap.item.queueId);
+        return session.startFacts(snap, policy, cap, order == null ? -1 : order.next(),
+                order == null ? "" : order.track());
+    }
+
+    private void refreshNext() {
+        if (!started || !installed) return;
+        var snap = snapshot();
+        queueProbe.refresh(targets, activePlayer(), snap.sessionId, snap.item == null ? -1 : snap.item.queueId);
+    }
+
     private final Supplier<SingState> singState;
 
     private final Object lifecycleLock = new Object();
@@ -79,7 +95,11 @@ final class StreamSelection implements AutoCloseable {
     StreamSelection(PluginContext runtime, Supplier<Settings> settings, DolbyCapabilityManager dolbyCapability,
                     AtomicLong commands, Supplier<SingState> singState) {
         this.singState = singState;
-        session = new PlaybackSession(commands);
+        session = new PlaybackSession(commands, current -> {
+            try { runtime.log("SE start selected current=" + current + " tNs=" + System.nanoTime(), null); }
+            catch (RuntimeException | LinkageError ignored) {}
+            if (!current) queueProbe.request(targets, activePlayer(), this::refreshNext);
+        });
         session.addListener(ignored -> { syncSpatialTimeout(); cancelResolvedHostReloadWatchdog(); });
         this.runtime = Objects.requireNonNull(runtime, "runtime");
         sharedRegistrations = new HookGroup(runtime);
@@ -153,6 +173,7 @@ final class StreamSelection implements AutoCloseable {
     @Override public void close() {
         synchronized (lifecycleLock) {
             started = false;
+            queueProbe.listen(null);
             syncSpatialTimeout();
             closeAllLocked();
         }
@@ -161,9 +182,7 @@ final class StreamSelection implements AutoCloseable {
         }
     }
 
-    PlaybackSession.Snapshot snapshot() {
-        return session.snapshot();
-    }
+    PlaybackSession.Snapshot snapshot() { return session.snapshot(); }
 
     boolean isCurrent(PlaybackSession.Snapshot snap) { return session.isCurrent(snap); }
 
@@ -217,9 +236,7 @@ final class StreamSelection implements AutoCloseable {
         return format != null && (format.mode == Mode.ATMOS || AudioFormatUtil.isDolby(format.mimeType, format.codecs));
     }
 
-    void reconcilePolicy() {
-        reconcileActivePolicy(targets, activePlayer());
-    }
+    void reconcilePolicy() { reconcileActivePolicy(targets, activePlayer()); }
 
     boolean bypassUsbForNativeDolby(PlaybackSession.Snapshot snap) {
         return plan(snap, toCapabilityFacts()).policy().bypassUsbForNativeDolby();
@@ -272,17 +289,14 @@ final class StreamSelection implements AutoCloseable {
         reconcilePolicy();
     }
 
-    String selectionRecord() {
-        return session.selectionRecord();
-    }
+    String selectionRecord() { return session.selectionRecord(); }
 
     PluginRegistration observeCurrent(Consumer<PlaybackSession.Snapshot> listener) {
         return session.observeCurrent(listener)::run;
     }
 
     PluginRegistration addListener(Consumer<PlaybackSession.Snapshot> listener) {
-        Runnable remove = session.addListener(listener);
-        return remove::run;
+        return session.addListener(listener)::run;
     }
 
     PlaybackSession.SwitchResult selectMode(long expectedSessionId, Mode mode) {
@@ -880,7 +894,7 @@ final class StreamSelection implements AutoCloseable {
                 else passes.remove();
                 if (completed != null && completed.plan.activeSession && !completed.finalized) {
                     session.releaseReplacementWindow(
-                            completed.plan.sessionId, completed.plan.reloadToken, completed.windowSeq);
+                            completed.plan.sessionId, completed.plan.reloadToken, completed.plan.windowSeq);
                 }
                 if (completed != null && completed.hostMutated
                         && !session.isSelectionPolicyCurrent(completed.plan)) {
@@ -888,7 +902,7 @@ final class StreamSelection implements AutoCloseable {
                     // Wait for the active format/timeline/READY observer to prove a usable host.
                     try {
                         if (t.selectorPlayer.get(completed.selector) == activePlayer())
-                            session.noteStaleHostMutation(completed.plan, completed.queueId, completed.windowSeq);
+                            session.noteStaleHostMutation(completed.plan, completed.plan.queueId, completed.plan.windowSeq);
                     } catch (Throwable failure) {
                         runtime.log("无法确认过期选轨所属播放器", failure);
                     }
@@ -1323,7 +1337,8 @@ final class StreamSelection implements AutoCloseable {
 
         WeakReference<Object> preRef = preReplacementTimelineRef.get();
         boolean fromPreTimeline = timeline != null && preRef != null && timeline == preRef.get();
-        PlaybackSession.SelectionPlan plan = session.planSelection(item, queueId, windowSeq, fromPreTimeline);
+        boolean currentPeriod = t.exoPlaybackQueueId.getLong(t.selectorPlayer.get(selector)) == queueId;
+        PlaybackSession.SelectionPlan plan = session.planSelection(item, queueId, windowSeq, fromPreTimeline, currentPeriod);
         if (plan.activeSession && timeline != null) lastActiveTimelineRef.set(new WeakReference<>(timeline));
         if (plan.activeSession && pc != null) lastPlayerContextRef.set(new WeakReference<>(pc));
         EnumMap<Mode, TrackCandidate> candidates = new EnumMap<>(Mode.class);
@@ -1483,7 +1498,7 @@ final class StreamSelection implements AutoCloseable {
             }
         }
 
-        return new SelectionFrame(selector, periodId, pc, songObj, item, queueId, windowSeq, plan,
+        return new SelectionFrame(selector, pc, songObj, item, plan,
                 effectiveDecision, autoRoute, discoveredModes, discoveredFormats, discoveredRates,
                 plannedMode, plannedCandidate, excludeAtmos, stereoEnforced, deviceAtmos, stereoFallback);
     }
@@ -1710,7 +1725,7 @@ final class StreamSelection implements AutoCloseable {
                     rejectNoTrack(t, call, frame);
                     return;
                 }
-                session.onSelectionCompleted(frame.plan, frame.item, frame.queueId, frame.windowSeq,
+                session.onSelectionCompleted(frame.plan, frame.item, frame.plan.queueId, frame.plan.windowSeq,
                         frame.discoveredModes, frame.discoveredFormats, frame.discoveredRates,
                         PlaybackSession.ControlMode.NATIVE, false, null,
                         effective == null ? null : toFormatInfo(t, owner, effective), null);
@@ -1719,7 +1734,7 @@ final class StreamSelection implements AutoCloseable {
             commitTargetedFormat(t, frame, owner, effective);
             PlaybackSession.FormatInfo fmtInfo = toFormatInfo(t, owner, effective);
             String record = "最近一次选轨：" + formatDetail(frame.selectedTier, fmtInfo);
-            session.onSelectionCompleted(frame.plan, frame.item, frame.queueId, frame.windowSeq,
+            session.onSelectionCompleted(frame.plan, frame.item, frame.plan.queueId, frame.plan.windowSeq,
                     frame.discoveredModes, frame.discoveredFormats, frame.discoveredRates,
                     PlaybackSession.ControlMode.AUTOMATIC, true, frame.selectedTier, fmtInfo, record);
             return;
@@ -1732,7 +1747,7 @@ final class StreamSelection implements AutoCloseable {
                 commitTargetedFormat(t, frame, owner, effective);
                 PlaybackSession.FormatInfo fmtInfo = toFormatInfo(t, owner, effective);
                 String record = "手动选轨：" + formatDetail(frame.selectedTier, fmtInfo);
-                session.onSelectionCompleted(frame.plan, frame.item, frame.queueId, frame.windowSeq,
+                session.onSelectionCompleted(frame.plan, frame.item, frame.plan.queueId, frame.plan.windowSeq,
                         frame.discoveredModes, frame.discoveredFormats, frame.discoveredRates,
                         PlaybackSession.ControlMode.MANUAL, false, null, fmtInfo, record);
                 return;
@@ -1752,7 +1767,7 @@ final class StreamSelection implements AutoCloseable {
                 ? "本次已恢复原生：" + observed.summary() : null);
         boolean missedRate = frame.plan.manualRateHz > 0 && !frame.stereoEnforced;
         String warning = "所选采样率已不可用，已恢复原生选轨";
-        boolean current = session.onSelectionCompleted(frame.plan, frame.item, frame.queueId, frame.windowSeq,
+        boolean current = session.onSelectionCompleted(frame.plan, frame.item, frame.plan.queueId, frame.plan.windowSeq,
                 frame.discoveredModes, frame.discoveredFormats, frame.discoveredRates,
                 frame.effectiveDecision, false, null, observed, missedRate ? warning : record);
         if (current && missedRate) warnRateChange(frame.plan.sessionId, warning);
@@ -1773,7 +1788,7 @@ final class StreamSelection implements AutoCloseable {
                 ? (Throwable) t.makeSourceError.invoke(null, new NoTrackException(NO_TRACK_MESSAGE), 2000)
                 : (Throwable) t.makeSourceError.invoke(null, new NoTrackException(NO_TRACK_MESSAGE));
         commitSelectionMutation(frame, () -> call.throwException(error));
-        if (session.isSelectionPolicyCurrent(frame.plan)) session.setSelectionRecord(NO_TRACK_MESSAGE);
+        if (frame.plan.activeSession && session.isSelectionPolicyCurrent(frame.plan)) session.setSelectionRecord(NO_TRACK_MESSAGE);
     }
 
     private void syncPlayerPositionEvent(SelectionHostTargets t, Object player, int discontinuityReason,
@@ -1781,37 +1796,29 @@ final class StreamSelection implements AutoCloseable {
         long queueId = t.exoPlaybackQueueId.getLong(player);
         Object queueItem = t.exoCurrentQueueItem.get(player);
         Object mediaItem = queueItem == null ? null : t.queueItemGetItem.invoke(queueItem);
-        if (queueId < 0 && queueItem != null) {
-            queueId = (long) t.queueItemGetPlaybackQueueId.invoke(queueItem);
+        if (queueItem != null) {
+            long bound = (long) t.queueItemGetPlaybackQueueId.invoke(queueItem);
+            if (queueId < 0) queueId = bound;
+            else if (bound >= 0 && bound != queueId) mediaItem = null;
         }
+        Object selector = t.exoTrackSelector.get(player);
+        if (selector != null) lastPlayerContextRef.set(new WeakReference<>(t.selectorPlayerContext.get(selector)));
         PlaybackSession.Item item = buildItem(t, queueId, mediaItem);
         session.onPlaybackPositionEvent(queueId, item, discontinuityReason, isTimelineRefresh);
+        queueProbe.request(t, player, this::refreshNext);
         reconcileActivePolicy(t, player);
     }
 
     private PlaybackSession.Item buildItem(SelectionHostTargets t, long queueId, Object mediaItem) throws Exception {
         if (mediaItem == null) return null;
-        int mediaType = (int) t.itemGetType.invoke(mediaItem);
-        int dlType = (int) t.itemGetDownloadMediaAssetType.invoke(mediaItem);
-        // Trust actual on-disk asset presence rather than LibraryMediaItem.isDownloadedAsset(),
-        // which only checks non-empty downloadLocation and produces false positives on un-downloaded items.
-        boolean downloaded = dlType == 1 || dlType == 2;
-        String subId = SelectionTrackClassifier.resolveStoreId(t, mediaItem);
-        String title = (String) t.itemGetTitle.invoke(mediaItem);
-        String artist = (String) t.itemGetArtistName.invoke(mediaItem);
-        return new PlaybackSession.Item(queueId, subId, title, artist, mediaType, dlType, downloaded);
+        var m = SelectionTrackClassifier.media(t, queueId, mediaItem);
+        return new PlaybackSession.Item(m.queue(), m.id(), m.title(), m.artist(), m.type(), m.asset(), m.downloaded());
     }
 
     private PlaybackSession.FormatInfo toFormatInfo(SelectionHostTargets t, Object selector, Object format) throws Exception {
-        if (format == null) return null;
-        Mode mode = SelectionTrackClassifier.classifyFormat(t, selector, format);
-        String mime = (String) t.formatSampleMimeType.get(format);
-        String codecs = (String) t.formatCodecs.get(format);
-        int hz = t.formatSampleRate.getInt(format);
-        int bits = t.formatBitDepth == null ? 0 : t.formatBitDepth.getInt(format);
-        int bps = t.formatBitrate.getInt(format);
-        int ch = t.formatChannelCount.getInt(format);
-        return new PlaybackSession.FormatInfo(mode, mime, codecs, hz, bits, bps, ch);
+        var a = SelectionTrackClassifier.format(t, selector, format);
+        return a == null ? null : new PlaybackSession.FormatInfo(a.mode(), a.mime(), a.codecs(),
+                a.rate(), a.bits(), a.bitrate(), a.channels());
     }
 
     private static String formatDetail(Mode mode, PlaybackSession.FormatInfo info) {
@@ -1819,13 +1826,8 @@ final class StreamSelection implements AutoCloseable {
     }
 
     private static final class SelectionFrame {
-        final Object selector;
-        final Object periodId;
-        final Object playerContext;
-        final Object songObj;
+        final Object selector, playerContext, songObj;
         final PlaybackSession.Item item;
-        final long queueId;
-        final long windowSeq;
         final PlaybackSession.SelectionPlan plan;
         PlaybackSession.ControlMode effectiveDecision;
         final Settings.Route autoRoute;
@@ -1834,20 +1836,17 @@ final class StreamSelection implements AutoCloseable {
         final Map<Mode, List<PlaybackSession.FormatInfo>> discoveredRates;
         final Mode plannedMode;
         final TrackCandidate plannedCandidate;
-        final boolean excludeAtmos;
-        final boolean stereoEnforced;
-        final boolean deviceAtmos, stereoFallback;
+        final boolean excludeAtmos, stereoEnforced, deviceAtmos, stereoFallback;
         Mode selectedTier;
-        boolean hostMutated;
-        boolean finalized;
+        boolean hostMutated, finalized;
 
         boolean requiresExactRate() {
             return effectiveDecision == PlaybackSession.ControlMode.MANUAL
                     && !stereoEnforced && plan.manualRateHz > 0;
         }
 
-        SelectionFrame(Object selector, Object periodId, Object playerContext, Object songObj,
-                       PlaybackSession.Item item, long queueId, long windowSeq,
+        SelectionFrame(Object selector, Object playerContext, Object songObj,
+                       PlaybackSession.Item item,
                        PlaybackSession.SelectionPlan plan,
                        PlaybackSession.ControlMode effectiveDecision,
                        Settings.Route autoRoute,
@@ -1857,12 +1856,9 @@ final class StreamSelection implements AutoCloseable {
                        Mode plannedMode, TrackCandidate plannedCandidate,
                        boolean excludeAtmos, boolean stereoEnforced, boolean deviceAtmos, boolean stereoFallback) {
             this.selector = selector;
-            this.periodId = periodId;
             this.playerContext = playerContext;
             this.songObj = songObj;
             this.item = item;
-            this.queueId = queueId;
-            this.windowSeq = windowSeq;
             this.plan = plan;
             this.effectiveDecision = effectiveDecision;
             this.autoRoute = autoRoute;

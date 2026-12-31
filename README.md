@@ -1,5 +1,7 @@
 # AM++ 音质增强
 
+> **[1.7.9 · 空间音频预加载与切歌选轨修复](https://github.com/XExcent/Audio-Enhancer-AM-Plus-Plus/releases/tag/v1.7.9)** 与 [SpatialEnhancer 联调](docs/AE-START.md)，在确认下一首后预取，切到该曲目再提交。修复快速切歌时音轨列表可能为空、旧回调覆盖新选择以及网络通知中断手动选轨的问题。覆盖导入后请彻底退出并重启 Apple Music。
+
 > **[1.7.8 · USB 独占后台抗低功耗抖动、真实 PCM 丢帧预算与直接双向绝对音量联动](https://github.com/XExcent/Audio-Enhancer-AM-Plus-Plus/releases/tag/v1.7.8)** 默认启用 USB 事件线程 ADPF 性能提示，目标周期取 OUT 传输窗口与显式异步反馈周期中的较小值（如 FIIO KA13 从 `8 ms` 收紧至 `1 ms`），并同时汇总事件线程上成功重提交的 OUT 音频与 IN 反馈回调工作耗时，使后台每 `1 ms` 唤醒都能持续保活，同时将平稳播放期间后台跨线程 EP0 硬件音量复核周期从 `1 s` 放宽至 `15 s`；引入 [usbdac 风格的真实 PCM 丢帧预算](docs/USB-PERFORMANCE.md)（`24 ms` 连续断流 + 10 秒线性恢复 `100 ms` 音乐帧预算）与绑定连接世代的严格 30 秒 3 次重建滑窗，并在 `aeUsb` 中保留未熔断非致命丢包的最大间隔现场（`badOut` / `badIn`）与最近 4 条异常批次（`recentBadOut`）；提取 `UsbAbsoluteVolumeStateMachine` 恢复 `v1.5.5` 风格直接双向绝对系统音量联动（移除启动 `1/15` 强制降音、单步步进门控与 60% 上限），修复后台仅能下调无法上调及调至 `0` 静音后无法恢复的问题。覆盖导入后请彻底退出并重启 Apple Music 以加载新版 `.so`。
 
 > **[1.7.7 · High-Speed UAC2 原生 ISO 突发错包计分修复](https://github.com/XExcent/Audio-Enhancer-AM-Plus-Plus/releases/tag/v1.7.7)** 依据 `v1.7.6` 真机日志定位并修复 `vendor/neriplayer` 原生 ISO 突发错包计分（新增可复现补丁 `vendor/neriplayer-ampp-iso-health.patch`）：按 `intervalsPerSecond` 换算等效毫秒并区分局部错包（封顶 `+2`）与整批全错（封顶 `+3`），避免 High-Speed `interval=1`（125 µs/微帧）DAC 在后台仅 1 ms 调度抖动即误触发 `IsoPacketErrorBurst → FreshOpen` 重连卡顿，同时保持连续 24–32 ms 故障快速熔断、`NO_DEVICE`、显式反馈超时与 `v1.7.6` 自动重建音轨闭环不变。覆盖导入后请重启 Apple Music 以加载新版 `.so`，首次测试 DAC 前请先调低音量或断开耳机。

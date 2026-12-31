@@ -13,6 +13,32 @@ import java.util.Objects;
 public final class SelectionTrackClassifier {
     private SelectionTrackClassifier() {}
 
+    public record Media(long queue, String id, String title, String artist, int type, int asset, boolean downloaded) {}
+    public record AudioFormat(Mode mode, String mime, String codecs, int rate, int bits, int bitrate, int channels) {}
+    public static Media media(SelectionHostTargets t, long queueId, Object mediaItem) throws Exception {
+        int mediaType = (int) t.itemGetType.invoke(mediaItem);
+        int dlType = (int) t.itemGetDownloadMediaAssetType.invoke(mediaItem);
+        // Trust actual on-disk asset presence rather than LibraryMediaItem.isDownloadedAsset(),
+        // which only checks non-empty downloadLocation and produces false positives on un-downloaded items.
+        boolean downloaded = dlType == 1 || dlType == 2;
+        String subId = SelectionTrackClassifier.resolveStoreId(t, mediaItem);
+        String title = (String) t.itemGetTitle.invoke(mediaItem);
+        String artist = (String) t.itemGetArtistName.invoke(mediaItem);
+        return new Media(queueId, subId, title, artist, mediaType, dlType, downloaded);
+    }
+
+    public static AudioFormat format(SelectionHostTargets t, Object selector, Object format) throws Exception {
+        if (format == null) return null;
+        Mode mode = SelectionTrackClassifier.classifyFormat(t, selector, format);
+        String mime = (String) t.formatSampleMimeType.get(format);
+        String codecs = (String) t.formatCodecs.get(format);
+        int hz = t.formatSampleRate.getInt(format);
+        int bits = t.formatBitDepth == null ? 0 : t.formatBitDepth.getInt(format);
+        int bps = t.formatBitrate.getInt(format);
+        int ch = t.formatChannelCount.getInt(format);
+        return new AudioFormat(mode, mime, codecs, hz, bits, bps, ch);
+    }
+
     public static final class TrackCandidate {
         public final int renderer;
         public final Object group;

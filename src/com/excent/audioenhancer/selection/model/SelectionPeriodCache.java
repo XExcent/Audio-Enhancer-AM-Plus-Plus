@@ -12,6 +12,44 @@ import java.util.Set;
 public final class SelectionPeriodCache<P, F> {
     public record PeriodKey(long queueId, long windowSeq) {}
 
+    /** Identity is per invocation, even when the host reuses a key. A session change
+     * on a different item does not invalidate a pass for this queue entry. */
+    public record Preload(PeriodKey key, String track) {}
+    private final LinkedHashMap<PeriodKey, Preload> pending = new LinkedHashMap<>();
+
+    public Preload begin(long queue, long window, String track) {
+        PeriodKey key = new PeriodKey(queue, window);
+        Preload pass = new Preload(key, track);
+        pending.remove(key);
+        pending.put(key, pass);
+        if (pending.size() > maxPrepared) pending.remove(pending.keySet().iterator().next());
+        return pass;
+    }
+
+    public boolean pending(Preload pass) {
+        return pass != null && pending.get(pass.key) == pass;
+    }
+
+    public void retire(long queue) {
+        pending.keySet().removeIf(key -> key.queueId == queue);
+    }
+
+    public void cancelPending() { pending.clear(); }
+
+    public boolean accepts(Preload pass, boolean sameSession, long activeQueue, long activeWindow,
+                           String activeTrack, boolean unclaimed) {
+        if (!pending(pass)) return false;
+        if (pass.key.queueId != activeQueue) return true;
+        if (sameSession) return pass.key.windowSeq != activeWindow; // future repeat
+        // Host advanced before selection finished. Never replace a bound window or a user's pin.
+        if (!unclaimed || activeWindow != Long.MIN_VALUE || pass.key.windowSeq < 0
+                || pass.track.isEmpty() || activeTrack != null && !pass.track.equals(activeTrack)) return false;
+        for (Preload other : pending.values()) {
+            if (other != pass && other.key.queueId == activeQueue) return false;
+        }
+        return true;
+    }
+
     private final int maxPrepared;
     private final int maxRecent;
     private final LinkedHashMap<PeriodKey, P> prepared = new LinkedHashMap<>();
@@ -24,12 +62,14 @@ public final class SelectionPeriodCache<P, F> {
     }
 
     public void clearAll() {
+        pending.clear();
         prepared.clear();
         stale.clear();
         recent.clear();
     }
 
     public void putPrepared(PeriodKey key, P entry) {
+        pending.remove(key);
         stale.remove(key);
         prepared.remove(key);
         prepared.put(key, entry);

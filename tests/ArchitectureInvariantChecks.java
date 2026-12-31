@@ -1,4 +1,6 @@
 package com.excent.audioenhancer;
+import com.excent.audioenhancer.coordinator.SpatialStartReducer.*;
+import com.excent.audioenhancer.coordinator.SpatialStartReducer;
 
 import android.media.AudioFormat;
 import com.excent.audioenhancer.InvariantFuzzRunner.DeterministicRng;
@@ -114,6 +116,8 @@ public final class ArchitectureInvariantChecks {
         testDiagnosticRecorderStateMachine();
         testIndependentUsbObservations();
         testIndependentReceipts();
+        sequences("host and selection interleavings", 0xAE1536L, PeriodTrace::new);
+        sequences("spatial period plans", 0xA1536L, StartTrace::new, SpatialStartReducer.class);
         sequences("spatial commands", 0x53E1L, SpatialTrace::new, SpatialTakeoverStateMachine.class);
         sequences("override tokens", 0x53E2L, OverrideTrace::new, SelectionOverrideStateMachine.class);
         sequences("reload watchdog", 0x53EAL, WatchdogTrace::new, HostReloadWatchdogStateMachine.class);
@@ -1644,6 +1648,152 @@ public final class ArchitectureInvariantChecks {
                     public void checkLiveness(Trace state, List<Integer> history) { state.settle(); }
                 },
                 coveredModels);
+    }
+
+    // Run a real publication between independent events. A delivery can change both
+    // the session and the previously published plan, unlike swapping local assignments.
+    private static final class PeriodTrace implements Trace {
+        static final PlaybackSession.Item A = song(1), B = song(2), C = song(3);
+        static PlaybackSession.Item song(long q) {
+            return new PlaybackSession.Item(q, "" + (100 + q), "", "", 1, 0, false);
+        }
+        static final List<Mode> MODES = List.of(Mode.HIGH, Mode.LOSSLESS);
+        static final PlaybackSession.FormatInfo AUDIO =
+                new PlaybackSession.FormatInfo(Mode.LOSSLESS, "audio/alac", "", 44100, 16, 0, 2);
+        static final Settings.Route ROUTE = new Settings.Route(
+                List.of(Mode.ATMOS, Mode.LOSSLESS, Mode.HIGH, Mode.HI_RES, Mode.EFFICIENT), 2);
+        static final CapabilityPolicyFacts CAP = new CapabilityPolicyFacts(true,false,false,false,true,ROUTE);
+        final PlaybackSession s = new PlaybackSession();
+        final PlaybackSession.SelectionPlan pass;
+        final PlaybackSession.Item target;
+        Plans last = Plans.EMPTY;
+        long sequence;
+        int action;
+        PeriodTrace() { this(C); }
+        PeriodTrace(PlaybackSession.Item target) {
+            this.target = target;
+            s.setConfiguration(true,true,true);
+            s.setHostSwitchAvailability(true,null);
+            complete(s.planSelection(A,1,11), A);
+            if (target == C) complete(s.planSelection(B,2,12), B);
+            pass = s.planSelection(target,target.queueId,10+target.queueId);
+            publish();
+        }
+        void complete(PlaybackSession.SelectionPlan plan, PlaybackSession.Item item) {
+            s.onSelectionCompleted(plan,item,item.queueId,plan.windowSeq,MODES,Map.of(Mode.LOSSLESS,AUDIO),
+                    PlaybackSession.ControlMode.AUTOMATIC,true,Mode.LOSSLESS,AUDIO,"selected");
+        }
+        void publish() {
+            var snap = s.snapshot();
+            long q = snap.item == null ? -1 : snap.item.queueId;
+            var track = new TrackPolicyFacts(true, snap.item != null, snap.item != null, snap.singStereoOnly,
+                    snap.nativeBypassed, snap.switching, snap.failedSpatial, false, snap.selectedFormat != null,
+                    snap.manualMode, snap.availableModes, false);
+            var policy = PluginPolicyReducer.deriveSpatialPolicy(track,CAP);
+            var facts = s.startFacts(snap,policy,CAP,q+1,""+(101+q));
+            Plans next = SpatialStartReducer.plan(last,facts,sequence+1);
+            if (!next.commit().equals(last.commit()) || !next.prepare().equals(last.prepare())) sequence++;
+            last = next;
+        }
+        void deliver(boolean host) {
+            if (host) s.onPlaybackPositionEvent(2,B,0,false);
+            else complete(pass,target);
+            publish();
+        }
+        public void step(int a) {
+            if (action++ == 0) {
+                for (var item : List.of(B,C)) {
+                    var left = new PeriodTrace(item);
+                    var right = new PeriodTrace(item);
+                    boolean host = (a & 1) == 0;
+                    left.deliver(host); right.deliver(!host);
+                    left.s.onPlayerStateChanged(false,3);
+                    left.deliver(!host); right.deliver(host);
+                    var x = left.s.snapshot(); var y = right.s.snapshot();
+                    check(x.item == B && y.item == B && x.availableModes.equals(MODES)
+                            && x.availableModes.equals(y.availableModes), "host-first and selector-first candidates");
+                    check(left.last.facts().current().equals(right.last.facts().current())
+                            && java.util.Objects.equals(left.last.facts().next(), right.last.facts().next()),
+                            "equivalent active and future periods after intermediate publication");
+                    if (item == C) {
+                        String wire = left.last.prepare();
+                        left.s.onPlaybackPositionEvent(3,C,0,false); left.publish();
+                        check(!wire.isEmpty() && wire.equals(left.last.commit()), "C survives A to B");
+                    }
+                }
+            }
+            switch (a % 11) {
+                case 0 -> complete(pass,C);
+                case 1 -> s.onPlaybackPositionEvent(2,B,0,false);
+                case 2 -> s.onPlaybackPositionEvent(3,C,0,false);
+                case 3 -> s.onExternalQueueReset();
+                case 4 -> s.invalidateSelectionPolicy();
+                case 5 -> s.onPlayerStopped(true);
+                case 6 -> s.requestSingStereoMode((a & 16) != 0, ROUTE);
+                case 7 -> s.requestManualMode(s.snapshot().sessionId, Mode.HIGH);
+                case 8 -> s.onPlayerStateChanged(false,3);
+                case 9 -> s.onPlaybackPositionEvent(1,A,1,false);
+                default -> complete(s.planSelection(C,3,14),C);
+            }
+            publish();
+        }
+        public void verify() {
+            var snap = s.snapshot();
+            if (snap.item == null) check(last.prepare().isEmpty() && last.commit().isEmpty(),"reset revokes");
+            if (!last.prepare().isEmpty()) check(last.facts().next().queue() == snap.item.queueId+1,"verified next");
+            if (!last.commit().isEmpty()) check(last.facts().current().queue() == snap.item.queueId,"active identity");
+            if (snap.singStereoOnly || snap.manualMode == Mode.HIGH)
+                check(last.commit().isEmpty() && last.prepare().isEmpty(), "blocked route never authorizes SE");
+        }
+        public void settle() {
+            s.onExternalQueueReset(); complete(pass,C); publish();
+            check(s.snapshot().item == null && last.prepare().isEmpty(),"late completion after reset");
+            complete(s.planSelection(A,1,21),A);
+            check(s.snapshot().availableModes.equals(MODES),"new playback after arbitrary events");
+        }
+    }
+
+    private static final class StartTrace implements Trace {
+        final Object player = new Object();
+        long session = 1, epoch, seq = 1;
+        Period current = new Period(8, 87, "123"), next = new Period(9, 88, "456");
+        boolean allow = true, ordered = true;
+        Plans plans = SpatialStartReducer.plan(Plans.EMPTY, facts(), seq);
+        Facts facts() {
+            return new Facts(player, epoch, session, allow ? current : null,
+                    ordered && allow ? next : null);
+        }
+        public void step(int action) {
+            Plans old = plans;
+            int kind = action % 9;
+            switch (kind) {
+                case 0 -> allow = !allow;
+                case 1 -> ordered = !ordered;
+                case 2 -> epoch++;
+                case 3 -> { current = next; session++; next = new Period(session+10,session+91,"9"+session); }
+                case 4 -> session++;
+                case 5 -> next = new Period(next.queue(), -1, next.track());
+                case 6 -> next = new Period(current.queue(), 89, current.track());
+                case 7 -> next = new Period(7, 99, "x");
+                default -> { }
+            }
+            plans = SpatialStartReducer.plan(old, facts(), ++seq);
+            if (kind == 3 && !old.prepare().isEmpty())
+                check(old.prepare().equals(plans.commit()), "promote the complete wire identity");
+            if (kind == 4 || kind == 2)
+                check(old.commit().isEmpty() || !old.commit().equals(plans.commit()), "new iteration");
+        }
+        public void verify() {
+            check((allow && current.track().matches("[0-9]+")) == !plans.commit().isEmpty(), "current authorization");
+            check(plans.prepare().isEmpty() || allow && ordered && next.window() >= 0
+                    && !next.track().equals(current.track()) && next.track().matches("[0-9]+"), "safe next");
+            check(plans.equals(SpatialStartReducer.plan(plans, facts(), seq+1)), "idempotent publication");
+        }
+        public void settle() {
+            Plans stopped = SpatialStartReducer.plan(plans, Facts.OFF, ++seq);
+            check(stopped.commit().isEmpty() && stopped.prepare().isEmpty(),
+                    "release all authorizations");
+        }
     }
 
     private static final class SpatialTrace implements Trace {
