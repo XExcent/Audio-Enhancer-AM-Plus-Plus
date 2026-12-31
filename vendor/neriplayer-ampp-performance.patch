@@ -1,0 +1,478 @@
+diff --git a/modules/native/src/main/cpp/tests/usb/feedback/usb_explicit_feedback_runtime_test.cpp b/modules/native/src/main/cpp/tests/usb/feedback/usb_explicit_feedback_runtime_test.cpp
+--- a/modules/native/src/main/cpp/tests/usb/feedback/usb_explicit_feedback_runtime_test.cpp
++++ b/modules/native/src/main/cpp/tests/usb/feedback/usb_explicit_feedback_runtime_test.cpp
+@@ -414,9 +414,53 @@
+     assert(snapshot.longGapReacquisitions == 0U);
+ }
+
++// Same observations and payload availability must give identical per-packet plans.
++void batchMatchesSinglePacketScheduling() {
++    using neri::usb::feedback::StreamGatePacket;
++    uint32_t seed = 0x7417c0de;
++    for (int trial = 0; trial < 2048; ++trial) {
++        ExplicitFeedbackRuntime reference, batched;
++        configureRuntime(&reference);
++        configureRuntime(&batched);
++        assert(reference.start(0) && batched.start(0));
++        std::array<StreamGatePacket, 128> packets;
++        assert(!batched.nextBatch(true, nullptr, 1));
++        assert(!batched.nextBatch(true, packets.data(), 0));
++        assert(!batched.nextBatch(true, packets.data(), 129));
++        for (int step = 0; step < 10; ++step) {
++            seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
++            if (step != 0 && step != 9) {
++                const std::array<uint8_t, 4> raw{static_cast<uint8_t>(seed), 0, 12, 0};
++                const auto input = completion(7, step, step * 500'000LL, raw.data(), raw.size());
++                assert(reference.onFeedbackInCompletion(input) == batched.onFeedbackInCompletion(input));
++            }
++            if (step == 9) { reference.stop(); batched.stop(); }
++            const bool available = (seed & 256) != 0;
++            const int count = 1 + static_cast<int>(seed % packets.size());
++            const bool ok = batched.nextBatch(available, packets.data(), count);
++            bool expected = true;
++            for (int i = 0; i < count; ++i) {
++                const auto single = reference.nextPacket(available);
++                const auto& actual = packets[i];
++                assert(single.status == actual.status && single.packet.status == actual.packet.status);
++                assert(single.allZero == actual.allZero && single.clockState == actual.clockState);
++                assert(single.packet.frames == actual.packet.frames && single.packet.bytes == actual.packet.bytes);
++                if (single.status != StreamGatePacketStatus::ZeroBootstrap &&
++                    single.status != StreamGatePacketStatus::PlayerPacket) {
++                    expected = false;
++                    break;
++                }
++            }
++            assert(ok == expected);
++            assert(reference.snapshot().state == batched.snapshot().state);
++        }
++    }
++}
++
+ } // namespace
+
+ int main() {
++    batchMatchesSinglePacketScheduling();
+     blocksPlayerUntilFeedbackLocks();
+     stoppingBeforeFeedbackLockIsNotReusable();
+     toleratesShortErrorsThenFailsClosed();
+diff --git a/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_runtime_report.cpp b/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_runtime_report.cpp
+--- a/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_runtime_report.cpp
++++ b/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_runtime_report.cpp
+@@ -511,6 +511,7 @@
+             " inFlight=" + std::to_string(holder->transfer.inFlightTransfers.load()) +
+             " completedTransfers=" + std::to_string(holder->transfer.completedTransfers.load()) +
+             " submitErrors=" + std::to_string(holder->transfer.submitErrors.load()) +
++            holder->transfer.timing.summary(holder->transfer.packetsPerTransfer, holder->transfer.transferCount) +
+             " isoPacketErrors=" + std::to_string(holder->transfer.isoPacketErrors.load()) +
+             " isoPacketErrorTransfers=" +
+                 std::to_string(holder->transfer.isoPacketErrorTransfers.load()) +
+diff --git a/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_session_state.h b/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_session_state.h
+--- a/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_session_state.h
++++ b/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_session_state.h
+@@ -1,5 +1,6 @@
+ #pragma once
+
++#include "usb/exclusive/usb_transfer_timing.h"
+ #include <atomic>
+ #include <cstdint>
+ #include <limits>
+@@ -96,6 +97,7 @@
+ };
+
+ struct UsbTransferState {
++    neri::usb::exclusive::UsbTransferTiming timing;
+     neri::usb::feedback::FeedbackRateQ32 feedbackNominalRateQ32 = 0;
+     int intervalsPerSecond = 1000;
+     int bytesPerUsbFrame = 0;
+diff --git a/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_transfer_run.cpp b/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_transfer_run.cpp
+--- a/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_transfer_run.cpp
++++ b/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_transfer_run.cpp
+@@ -1,4 +1,6 @@
+ #include <jni.h>
++#include <sched.h>
++#include "usb/exclusive/usb_work_hint.h"
+ #include <android/log.h>
+ #include <unistd.h>
+ #include <fcntl.h>
+@@ -86,6 +88,13 @@
+     transfer.transferCount = device.explicitFeedbackEnabled
+         ? transfer.baseTransferCount
+         : transferWindow.reserveTransferCount;
++#if AE_OUT_PACKETS > 0
++    // A/B only. Do not change Full-Speed, adaptive or other service intervals.
++    if (device.explicitFeedbackEnabled && transfer.intervalsPerSecond == 8000) {
++        transfer.packetsPerTransfer = AE_OUT_PACKETS;
++        transfer.baseTransferCount = transfer.transferCount = AE_OUT_REQUESTS;
++    }
++#endif
+     transfer.targetTransferCount.store(transfer.baseTransferCount);
+     const int frameBytes = device.frameBytes.load(std::memory_order_acquire);
+     transfer.bytesPerUsbFrame = computeMaxPacketBytes(
+@@ -161,14 +170,18 @@
+         handle->recovery.transportFailed.load();
+ }
+
+-void configureUsbEventThreadPriority() {
++void configureUsbEventThreadPriority(UsbTransferTiming& timing) {
+     errno = 0;
+     const int rc = setpriority(PRIO_PROCESS, 0, kUrgentAudioThreadPriority);
++    const int error = errno;
++    timing.priorityError = rc == 0 ? 0 : error;
++    timing.nice = getpriority(PRIO_PROCESS, 0);
++    timing.policy = sched_getscheduler(0);
+     if (rc == 0) {
+         LOGI("USB event thread priority raised for audio stability");
+         return;
+     }
+-    LOGW("USB event thread priority unchanged: errno=%d %s", errno, strerror(errno));
++    LOGW("USB event thread priority unchanged: errno=%d %s", error, strerror(error));
+ }
+
+ int64_t steadyClockMillis() {
+@@ -433,6 +446,7 @@
+     handle->transfer.isoPacketErrorTransfers.store(0);
+     handle->transfer.isoPacketErrorScore.store(0);
+     handle->transfer.isoPacketLossDebtScaled.store(0);
++    handle->transfer.timing.reset();
+     handle->transfer.scheduledPackets.store(0);
+     handle->transfer.scheduledFrames.store(0);
+     handle->transfer.packetFramesMin.store(std::numeric_limits<int>::max());
+@@ -710,6 +724,17 @@
+     int totalAssigned = 0;
+     const bool explicitFeedback = handle->device.explicitFeedbackEnabled;
+     bool allowRealPayload = false;
++    if (packetCount <= 0 || packetCount > neri::usb::kMaximumIsoPacketsPerTransfer) {
++        setError(handle, "invalid_iso_packet_count");
++        markTransportFailed(handle);
++        return -1;
++    }
++#if AE_USB_BATCH
++    std::array<neri::usb::feedback::StreamGatePacket, neri::usb::kMaximumIsoPacketsPerTransfer> plans;
++#endif
++    int totalFrames = 0;
++    int minimumFrames = std::numeric_limits<int>::max();
++    int maximumFrames = 0;
+     if (explicitFeedback) {
+         const auto snapshot = handle->transfer.feedbackRuntime.snapshot();
+         const auto clockState = snapshot.gate.clock.state;
+@@ -726,11 +751,20 @@
+         if (userData != nullptr) {
+             userData->forceSilence = !allowRealPayload;
+         }
++#if AE_USB_BATCH
++        if (!handle->transfer.feedbackRuntime.nextBatch(allowRealPayload, plans.data(), packetCount)) {
++            failForExplicitFeedbackRuntime(handle);
++            return -1;
++        }
++#endif
+     }
+     for (int packetIndex = 0; packetIndex < packetCount; ++packetIndex) {
+         int packetBytes = 0;
+         int packetFrames = 0;
+         if (explicitFeedback) {
++#if AE_USB_BATCH
++            const auto& plan = plans[packetIndex];
++#else
+             const auto plan = handle->transfer.feedbackRuntime.nextPacket(allowRealPayload);
+             if (plan.status ==
+                     neri::usb::feedback::StreamGatePacketStatus::TerminalFailure ||
+@@ -746,6 +780,7 @@
+                 markTransportFailed(handle);
+                 return -1;
+             }
++#endif
+             if (plan.allZero && userData != nullptr) {
+                 userData->forceSilence = true;
+             }
+@@ -763,11 +798,14 @@
+         }
+         transfer->iso_packet_desc[packetIndex].length = packetBytes;
+         totalAssigned += packetBytes;
+-        handle->transfer.scheduledPackets.fetch_add(1);
+-        handle->transfer.scheduledFrames.fetch_add(packetFrames);
+-        updateAtomicMinimum(handle->transfer.packetFramesMin, packetFrames);
+-        updateAtomicMaximum(handle->transfer.packetFramesMax, packetFrames);
+-    }
++        totalFrames += packetFrames;
++        minimumFrames = std::min(minimumFrames, packetFrames);
++        maximumFrames = std::max(maximumFrames, packetFrames);
++    }
++    handle->transfer.scheduledPackets.fetch_add(packetCount, std::memory_order_relaxed);
++    handle->transfer.scheduledFrames.fetch_add(totalFrames, std::memory_order_relaxed);
++    updateAtomicMinimum(handle->transfer.packetFramesMin, minimumFrames);
++    updateAtomicMaximum(handle->transfer.packetFramesMax, maximumFrames);
+     transfer->length = totalAssigned;
+     handle->transfer.lastTransferBytes.store(totalAssigned);
+     return totalAssigned;
+@@ -838,6 +876,9 @@
+     ) {
+         handle->transfer.transferStatuses[static_cast<size_t>(userData->slot)] = transfer->status;
+     }
++    auto& timing = handle->transfer.timing;
++    const int64_t callbackNs = steadyClockNanoseconds();
++    if (!staleGeneration && !shouldStopTransferSubmission(handle)) timing.callback(callbackNs);
+     TransferCallbackCompletion completion { handle, userData->slot, false };
+     try {
+         const bool transferCompleted = transfer->status == LIBUSB_TRANSFER_COMPLETED;
+@@ -965,6 +1006,8 @@
+                 );
+             }
+             if (fatalPacketBurst) {
++                timing.capture(health.burstScore, firstFailedPacketStatus, failedPacketCount,
++                               neri::usb::isoLossDebtUs(health.lossDebtScaled));
+                 handle->transfer.submitErrors.fetch_add(1);
+                 markTransportFailed(handle);
+                 setError(handle, "iso_packet_status_failed");
+@@ -1016,6 +1059,15 @@
+                     completion.resubmitted = true;
+                 }
+             }
++        }
++        if (rc == LIBUSB_SUCCESS) {
++            const int64_t elapsed = steadyClockNanoseconds() - callbackNs;
++            UsbTransferTiming::recordMax(timing.maxSubmitUs, elapsed);
++#if AE_USB_ADPF
++            if (gettid() == timing.eventTid.load(std::memory_order_relaxed)) {
++                timing.loopAudioWorkNs += elapsed;
++            }
++#endif
+         }
+         if (rc != LIBUSB_SUCCESS) {
+             settlePreparedPlayerFrames(handle, userData, false);
+@@ -1147,10 +1199,23 @@
+
+ void eventLoopThread(UsbExclusiveHandle* handle) noexcept {
+     try {
+-        configureUsbEventThreadPriority();
++        auto& timing = handle->transfer.timing;
++        configureUsbEventThreadPriority(timing);
++#if AE_USB_ADPF
++        timing.eventTid = gettid();
++        UsbWorkHint hint(timing.hintStatus, handle->transfer.packetsPerTransfer,
++                         handle->transfer.intervalsPerSecond);
++#endif
++        int64_t lastLoopNs = steadyClockNanoseconds();
+         int consecutiveErrors = 0;
+         LOGI("USB event loop entered");
+         while (handle->recovery.deviceOnline.load() && !handle->recovery.stopRequested.load()) {
++            const int64_t now = steadyClockNanoseconds();
++            UsbTransferTiming::recordMax(timing.maxLoopUs, now - lastLoopNs);
++            lastLoopNs = now;
++#if AE_USB_ADPF
++            timing.loopAudioWorkNs = 0;
++#endif
+             int eventWaitTimeoutMs = kEventLoopWaitTimeoutMs;
+             if (handle->device.explicitFeedbackEnabled &&
+                 handle->device.feedbackTimingProfile.feedbackExpectedPeriodNanoseconds > 0) {
+@@ -1166,6 +1231,12 @@
+             }
+             timeval timeout = timeoutFromMilliseconds(eventWaitTimeoutMs);
+             const int rc = libusb_handle_events_timeout_completed(handle->device.ctx, &timeout, nullptr);
++#if AE_USB_ADPF
++            // Return to the event loop before calling Android. No libusb or transfer lock here.
++            if (rc == LIBUSB_SUCCESS && !shouldStopTransferSubmission(handle)) {
++                hint.report(timing.loopAudioWorkNs);
++            }
++#endif
+             if (rc != LIBUSB_SUCCESS && rc != LIBUSB_ERROR_INTERRUPTED) {
+                 const int totalErrors = handle->transfer.submitErrors.fetch_add(1) + 1;
+                 if (rc == LIBUSB_ERROR_NO_DEVICE) {
+diff --git a/modules/native/src/main/cpp/usb/exclusive/usb_transfer_timing.h b/modules/native/src/main/cpp/usb/exclusive/usb_transfer_timing.h
+new file mode 100644
+--- /dev/null
++++ b/modules/native/src/main/cpp/usb/exclusive/usb_transfer_timing.h
+@@ -0,0 +1,80 @@
++#pragma once
++
++#include <algorithm>
++#include <atomic>
++#include <cstdint>
++#include <string>
++
++// Defaults for non-AE consumers of the patched source.
++#ifndef AE_USB_BATCH
++#define AE_USB_BATCH 1
++#endif
++#ifndef AE_USB_ADPF
++#define AE_USB_ADPF 0
++#endif
++#ifndef AE_OUT_PACKETS
++#define AE_OUT_PACKETS 0
++#define AE_OUT_REQUESTS 0
++#endif
++
++namespace neri::usb::exclusive {
++
++// One instance per handle. Reset only between joined event-thread generations.
++// The audio thread never formats strings or performs IPC to publish diagnostics.
++struct UsbTransferTiming {
++    std::atomic<int64_t> lastCallbackNs{0};
++    std::atomic<int> maxLoopUs{0}, maxCallbackUs{0}, maxSubmitUs{0};
++    std::atomic<int> nice{0}, policy{-1}, priorityError{0};
++    std::atomic<int> hintStatus{0}, eventTid{0};
++    std::atomic<int> fatalScore{-1}, fatalStatus{-1}, fatalPackets{0}, fatalDebtUs{0};
++    // Only the event thread touches this accumulator, even when a synchronous
++    // libusb control transfer dispatches audio completions from another thread.
++    int64_t loopAudioWorkNs = 0;
++
++    void reset() {
++        lastCallbackNs = 0;
++        maxLoopUs = maxCallbackUs = maxSubmitUs = 0;
++        eventTid = 0;
++        nice = priorityError = hintStatus = 0;
++        policy = fatalScore = fatalStatus = -1;
++        fatalPackets = fatalDebtUs = 0;
++        loopAudioWorkNs = 0;
++    }
++
++    static void recordMax(std::atomic<int>& peak, int64_t elapsedNs) {
++        if (elapsedNs <= 0) return;
++        int value = static_cast<int>(std::min<int64_t>(elapsedNs / 1000, INT32_MAX));
++        int prev = peak.load(std::memory_order_relaxed);
++        while (prev < value && !peak.compare_exchange_weak(prev, value, std::memory_order_relaxed)) {}
++    }
++
++    void callback(int64_t now) {
++        const int64_t prev = lastCallbackNs.exchange(now, std::memory_order_relaxed);
++        if (prev > 0) recordMax(maxCallbackUs, now - prev);
++    }
++
++    // First fatal callback only. Subsequent completions still settle their frames.
++    void capture(int score, int status, int packets, int64_t debtUs) {
++        int empty = -1;
++        if (!fatalScore.compare_exchange_strong(empty, -2)) return;
++        fatalStatus = status;
++        fatalPackets = packets;
++        fatalDebtUs = static_cast<int>(std::min<int64_t>(debtUs, INT32_MAX));
++        fatalScore.store(score, std::memory_order_release);
++    }
++
++    std::string summary(int packets, int count) const {
++        const int fatal = fatalScore.load(std::memory_order_acquire);
++        return " aeUsb=win:" + std::to_string(packets) + "x" + std::to_string(count)
++            + ",batch:" + std::to_string(AE_USB_BATCH)
++            + ",adpf:" + std::to_string(AE_USB_ADPF) + "/" + std::to_string(hintStatus.load())
++            + ",nice:" + std::to_string(nice.load()) + ",policy:" + std::to_string(policy.load())
++            + ",prioErr:" + std::to_string(priorityError.load())
++            + ",loopUs:" + std::to_string(maxLoopUs.load())
++            + ",cbUs:" + std::to_string(maxCallbackUs.load())
++            + ",submitUs:" + std::to_string(maxSubmitUs.load())
++            + ",fatal:" + std::to_string(fatal) + "/" + std::to_string(fatalStatus.load())
++            + "/" + std::to_string(fatalPackets.load()) + "/" + std::to_string(fatalDebtUs.load());
++    }
++};
++} // namespace neri::usb::exclusive
+diff --git a/modules/native/src/main/cpp/usb/exclusive/usb_work_hint.h b/modules/native/src/main/cpp/usb/exclusive/usb_work_hint.h
+new file mode 100644
+--- /dev/null
++++ b/modules/native/src/main/cpp/usb/exclusive/usb_work_hint.h
+@@ -0,0 +1,56 @@
++#pragma once
++#include "usb/exclusive/usb_transfer_timing.h"
++#if AE_USB_ADPF
++#include <dlfcn.h>
++#include <unistd.h>
++#include <android/performance_hint.h>
++
++namespace neri::usb::exclusive {
++// Owned by the USB event thread. No hard dependency on API 31 symbols.
++// Only actual successful OUT callback work is reported, never poll sleep.
++class UsbWorkHint {
++    void* lib_ = nullptr;
++    APerformanceHintSession* session_ = nullptr;
++    int (*report_)(APerformanceHintSession*, int64_t) = nullptr;
++    void (*close_)(APerformanceHintSession*) = nullptr;
++    std::atomic<int>& status_;
++
++    void finish() {
++        if (session_) close_(session_);
++        session_ = nullptr;
++    }
++public:
++    UsbWorkHint(std::atomic<int>& status, int packets, int intervals) : status_(status) {
++        status_ = -1;
++        if (intervals <= 0 || packets <= 0) return;
++        lib_ = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
++        if (!lib_) return;
++        using Manager = APerformanceHintManager* (*)();
++        using Create = APerformanceHintSession* (*)(APerformanceHintManager*, const int32_t*, size_t, int64_t);
++        auto get = reinterpret_cast<Manager>(dlsym(lib_, "APerformanceHint_getManager"));
++        auto create = reinterpret_cast<Create>(dlsym(lib_, "APerformanceHint_createSession"));
++        report_ = reinterpret_cast<decltype(report_)>(dlsym(lib_, "APerformanceHint_reportActualWorkDuration"));
++        close_ = reinterpret_cast<decltype(close_)>(dlsym(lib_, "APerformanceHint_closeSession"));
++        if (!get || !create || !report_ || !close_) return;
++        auto* manager = get();
++        if (!manager) return;
++        const int32_t tid = gettid();
++        session_ = create(manager, &tid, 1, 1'000'000'000LL * packets / intervals);
++        status_ = session_ ? 1 : -2;
++    }
++    UsbWorkHint(const UsbWorkHint&) = delete;
++    UsbWorkHint& operator=(const UsbWorkHint&) = delete;
++    ~UsbWorkHint() {
++        finish();
++        if (lib_) dlclose(lib_);
++    }
++    void report(int64_t workNs) {
++        if (!session_ || workNs <= 0) return;
++        if (report_(session_, workNs) != 0) {
++            status_ = -3;
++            finish();
++        } else if (status_.load(std::memory_order_relaxed) == 1) status_ = 2;
++    }
++};
++} // namespace neri::usb::exclusive
++#endif
+diff --git a/modules/native/src/main/cpp/usb/feedback/usb_explicit_feedback_runtime.cpp b/modules/native/src/main/cpp/usb/feedback/usb_explicit_feedback_runtime.cpp
+--- a/modules/native/src/main/cpp/usb/feedback/usb_explicit_feedback_runtime.cpp
++++ b/modules/native/src/main/cpp/usb/feedback/usb_explicit_feedback_runtime.cpp
+@@ -1,4 +1,6 @@
+ #include "usb/feedback/usb_explicit_feedback_runtime.h"
++
++#include "usb/iso/usb_iso_transfer_window.h"
+
+ #include <algorithm>
+ #include <limits>
+@@ -174,6 +176,22 @@
+
+ StreamGatePacket ExplicitFeedbackRuntime::nextPacket(bool playerPcmAvailable) {
+     std::lock_guard<std::mutex> guard(mutex_);
++    return nextPacketLocked(playerPcmAvailable);
++}
++
++bool ExplicitFeedbackRuntime::nextBatch(bool available, StreamGatePacket* output, int count) {
++    if (!output || count < 1 || count > kMaximumIsoPacketsPerTransfer) return false;
++    std::lock_guard<std::mutex> guard(mutex_);
++    for (int i = 0; i < count; ++i) {
++        output[i] = nextPacketLocked(available);
++        if ((output[i].status != StreamGatePacketStatus::ZeroBootstrap &&
++             output[i].status != StreamGatePacketStatus::PlayerPacket) ||
++            output[i].packet.status != FeedbackMathStatus::Ok) return false;
++    }
++    return true;
++}
++
++StreamGatePacket ExplicitFeedbackRuntime::nextPacketLocked(bool playerPcmAvailable) {
+     if (!running_ || state_ == ExplicitFeedbackRuntimeState::Failed) {
+         StreamGatePacket result;
+         result.status = state_ == ExplicitFeedbackRuntimeState::Failed
+diff --git a/modules/native/src/main/cpp/usb/feedback/usb_explicit_feedback_runtime.h b/modules/native/src/main/cpp/usb/feedback/usb_explicit_feedback_runtime.h
+--- a/modules/native/src/main/cpp/usb/feedback/usb_explicit_feedback_runtime.h
++++ b/modules/native/src/main/cpp/usb/feedback/usb_explicit_feedback_runtime.h
+@@ -71,6 +71,8 @@
+     bool start(int64_t startedAtNs);
+     bool tick(int64_t nowNs);
+     StreamGatePacket nextPacket(bool playerPcmAvailable);
++    // The caller owns count slots. No allocation, I/O or caller callbacks under mutex_.
++    [[nodiscard]] bool nextBatch(bool available, StreamGatePacket* output, int count);
+     void stop();
+
+     bool onFeedbackInCompletion(
+@@ -80,6 +82,7 @@
+     [[nodiscard]] ExplicitFeedbackRuntimeSnapshot snapshot() const;
+
+ private:
++    StreamGatePacket nextPacketLocked(bool playerPcmAvailable);
+     bool failLocked(ExplicitFeedbackRuntimeFailure failure);
+     bool shouldReacquireAfterLongGapLocked(int64_t receivedAtNs) const;
+     bool restartAcquisitionLocked(int64_t startedAtNs);

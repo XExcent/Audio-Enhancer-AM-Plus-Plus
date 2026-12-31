@@ -5,6 +5,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /** Lease and mute preference are serialized by the owner lock. Each stream has a separate channel. */
 public final class UsbVolumeSafetyStateMachine {
+    public static final long HARDWARE_VERIFY_INTERVAL_NS = 15_000_000_000L;
     private record Attachment(int id, String path, long epoch) {}
     public record Level(Object token, int value, int max, boolean muted) {}
     private record TailRequest(Object token, long mediaEpoch, long memoryEpoch) {}
@@ -103,7 +104,7 @@ public final class UsbVolumeSafetyStateMachine {
         public void handleClosed() { dirty = false; }
 
         public boolean verificationDue(boolean wanted, boolean active, long nowNs) {
-            return wanted && active && nowNs - lastVerifiedNs >= 1_000_000_000L;
+            return wanted && active && nowNs - lastVerifiedNs >= HARDWARE_VERIFY_INTERVAL_NS;
         }
 
         public boolean needsRestore(float ratio, boolean hardwareApplied) {

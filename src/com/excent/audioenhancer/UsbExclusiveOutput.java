@@ -604,7 +604,7 @@ final class UsbExclusiveOutput implements UsbOutput {
         this.config = configStore.read();
         this.observers = new UsbOutput.Observers(runtime, new UsbOutput.Status(false, "正在检测 USB DAC"));
         this.devices = new UsbAudioDeviceController(runtime, this::refresh);
-        this.devices.syncVolumeMemoryConfig(true, this.config.capRememberedDacVolume);
+        this.devices.syncVolumeMemoryConfig(true, false);
         this.devices.syncLiveSystemVolumeLink(this.config.systemVolumeLink);
         refresh();
     }
@@ -623,7 +623,6 @@ final class UsbExclusiveOutput implements UsbOutput {
             config = next;
             if (previous.hardwareVolume != next.hardwareVolume) devices.syncLiveHardwareVolume(next.hardwareVolume);
             if (previous.systemVolumeLink != next.systemVolumeLink) devices.syncLiveSystemVolumeLink(next.systemVolumeLink);
-            if (previous.capRememberedDacVolume != next.capRememberedDacVolume) devices.syncVolumeMemoryConfig(true, next.capRememberedDacVolume);
             refresh();
             return true;
         } catch (Exception | LinkageError error) {
@@ -1512,7 +1511,7 @@ final class UsbExclusiveOutput implements UsbOutput {
         UsbSignalPathPolicy.InputFacts facts = buildSignalFacts(
                 hostAvailable, nativeLoaded, quarantined, closeNotice, snap, stream, tail, liveStream, dolbyNote, err);
         UsbSignalPathPolicy.StatusPresentation p =
-                UsbSignalPathPolicy.evaluatePresentation(facts, devices.outputPending());
+                UsbSignalPathPolicy.evaluatePresentation(facts, devices.outputPending(), liveStream && stream.health.hasMusicLoss());
         observers.publish(new UsbOutput.Status(
                 p.supported(), p.message(), liveStream ? stream.volume : null, p.active(), p.signalPath()));
     }

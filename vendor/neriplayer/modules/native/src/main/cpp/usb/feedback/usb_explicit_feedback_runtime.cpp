@@ -1,5 +1,7 @@
 #include "usb/feedback/usb_explicit_feedback_runtime.h"
 
+#include "usb/iso/usb_iso_transfer_window.h"
+
 #include <algorithm>
 #include <limits>
 
@@ -174,6 +176,22 @@ bool ExplicitFeedbackRuntime::tick(int64_t nowNs) {
 
 StreamGatePacket ExplicitFeedbackRuntime::nextPacket(bool playerPcmAvailable) {
     std::lock_guard<std::mutex> guard(mutex_);
+    return nextPacketLocked(playerPcmAvailable);
+}
+
+bool ExplicitFeedbackRuntime::nextBatch(bool available, StreamGatePacket* output, int count) {
+    if (!output || count < 1 || count > kMaximumIsoPacketsPerTransfer) return false;
+    std::lock_guard<std::mutex> guard(mutex_);
+    for (int i = 0; i < count; ++i) {
+        output[i] = nextPacketLocked(available);
+        if ((output[i].status != StreamGatePacketStatus::ZeroBootstrap &&
+             output[i].status != StreamGatePacketStatus::PlayerPacket) ||
+            output[i].packet.status != FeedbackMathStatus::Ok) return false;
+    }
+    return true;
+}
+
+StreamGatePacket ExplicitFeedbackRuntime::nextPacketLocked(bool playerPcmAvailable) {
     if (!running_ || state_ == ExplicitFeedbackRuntimeState::Failed) {
         StreamGatePacket result;
         result.status = state_ == ExplicitFeedbackRuntimeState::Failed

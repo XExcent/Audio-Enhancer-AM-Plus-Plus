@@ -13,6 +13,21 @@ public final class UsbTransportHealthStateMachine {
     private Long dryPauseNs;
     private boolean extendedBuffer, freshOpenUsed, transferAnnounced;
     private long lastUnderrun, base;
+    private volatile boolean musicLoss;
+
+    public boolean hasMusicLoss() { return musicLoss; }
+
+    // Sticky for this host stream, including native rearm. No coupling to gain.
+    public boolean observeMusicLoss(long lostFrames) {
+        if (lostFrames <= 0 || musicLoss) return false;
+        musicLoss = true;
+        return true;
+    }
+
+    public boolean observeTransfer(boolean transferred, long lostFrames) {
+        boolean changed = observeMusicLoss(lostFrames);
+        return announceTransfer(transferred) || changed;
+    }
 
     public enum Decision { NONE, WAIT, PAUSE_DRY, RESUMED, REARM, STOP }
 

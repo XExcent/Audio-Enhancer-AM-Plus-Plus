@@ -1,5 +1,26 @@
 # 更新日志
 
+## 1.7.8 · 2026-12-31
+
+### USB 独占后台抗低功耗抖动、帧损失预算与直接双向绝对音量联动
+
+- **收紧 USB 事件线程 ADPF 性能提示目标并补齐每毫秒反馈工作量保活**：默认启用 Android ADPF 性能提示，目标周期取 OUT 传输窗口与显式异步反馈周期中的较小值（如 FIIO KA13 High-Speed UAC2 从 `8 ms` 收紧至 `1 ms`，在诊断快照显示 `targetUs:1000`），并同时汇总事件线程上成功重提交的 OUT 音频与 IN 反馈回调工作耗时，使后台每 `1 ms` 唤醒都能持续续期 ADPF 会话；同时将平稳播放期间后台跨线程同步 EP0 `GET_CUR` 硬件音量复核周期从 `1 s` 放宽至 `15 s`（音量调节、解静音、重开与恢复仍即时读写核验），减少普通优先级线程争抢 `libusb` 事件锁及打断 DAC EP0。
+- **引入 [usbdac 风格的真实 PCM 丢帧预算](docs/USB-PERFORMANCE.md) 与严格重建滑窗**：
+  - 原生 ISO 完成回执仅对真实音乐区间按完整帧逐包核算缺额，分开处理静音填充、跨批 `24 ms` 连续断流与 10 秒线性恢复的 `100 ms` 累计音乐帧预算，确认丢帧后撤销当前播放会话的逐比特标识；
+  - `UsbTrackRecoveryStateMachine` 收敛为绑定物理连接世代的严格 30 秒 3 次不可变时间戳滑动窗口（150 ms 退避），移除提前清零漏洞。
+- **保留非致命丢包现场与批量显式反馈规划**：减少显式反馈逐包规划中的重复加锁与统计写入，精简原生库导出与未使用代码；`aeUsb` 除首次触发 ISO 熔断的完整时间线与按包长度异常统计（`shape`）外，在未熔断的非致命丢包场景下亦保留最大回调间隔异常现场（`badOut` / `badIn`，优先记录真错包而非零长反馈包）及最近 4 条异常音频批次（`recentBadOut`），不会被后续正常传输挤掉。
+- **恢复 `v1.5.5` 风格直接双向绝对音量联动，修复后台无法上调与调到 `0` 后无法恢复**：提取纯 JVM 电平触发状态机 `usb/model/UsbAbsoluteVolumeStateMachine`，在「系统音量联动」开启时对 `USB`、`有线耳机` 与 `扬声器`（含 `libusb` 解绑内核 `snd-usb-audio` 后的本地媒体路由及小米 HyperOS 150 级精细音量）统一执行 1:1 双向绝对同步，移除启动 `1/15` 强制降音、单步步进门控与 60% 重插恢复上限；修复后台周期轮询仅允许降音以及 `0` 静音后受 `STREAM_MUTE_CHANGED_ACTION` / 锁存静音标记影响无法回调的问题，保留关闭联动时的按 DAC 独立 `0–100%` 音量记忆。
+
+### 架构门禁与验证
+
+- 根包零新增文件；`UsbVolume` 遗留可变实例字段豁免清零移除（12→0），`UsbAudioDeviceController.java`（2296→2262）、`SettingsModulePage.kt`（878→874）与 `UsbExclusiveOutput.java`（1564→1563）基线进一步向下收紧；新增纯状态机 `UsbAbsoluteVolumeStateMachine`（2,500 序列）及收敛后的 `UsbTrackRecoveryStateMachine` / `UsbVolumeSafetyStateMachine` 均纳入运行时 `>= 2,000` 序列随机不变式覆盖门禁。
+
+### 安装与验证
+
+下载 `AudioEnhancer-1.7.8.zip`，在 AM++ 中覆盖导入并**彻底退出重启 Apple Music**（确保加载新版双架构原生库 `libaudioenhancer_usb.so`）。首次连接或切换 DAC 试用时请先留意当前系统媒体音量。
+
+NDK Clang 19（`aarch64-linux-android26` 与 `armv7a-linux-androideabi26`，`-std=c++17 -Wall -Wextra -Werror` 及 `constexpr static_assert`）完整编译链接通过全部 27 个核心对象与 34 个原生 C++ 测试；1,750,384 项本地自动化检查通过（含 2,376 项源码/字节码/全模型模糊覆盖门禁、1,694,105 项随机状态机不变式、49,045 项 Sing 集成检查、1,137 项 USB 生命周期检查、520 项选轨检查、497 项 NeriPlayer 策略与报告检查、440 项 USB 挂载回执与音量检查、422 项 USB 输出检查、411 项 Sing 1635 真矢量视觉模拟宿主检查、352 项路由权威检查、318 项菜单与徽标检查、299 项 USB 交接与自动重建闭环检查、117 项配置检查、55 项渲染接缝检查、54 项宿主兼容检查，以及 Apple Music 1635 实包合约与双架构 R8 发布包 `min-api 26` DEX 校验）。本次改进结合真机后台低功耗抖动日志完成，`1.7.8` 合入版在实体手机与物理 DAC 上的后台长时播放及双向绝对音量表现仍待真机实测验收。
+
 ## 1.7.7 · 2026-12-30
 
 ### High-Speed UAC2 原生 ISO 突发错包计分修复

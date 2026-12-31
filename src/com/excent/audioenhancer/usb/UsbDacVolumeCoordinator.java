@@ -13,7 +13,6 @@ import com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine.Restore
 import com.excent.audioenhancer.usb.model.UsbDacVolumeSyncStateMachine;
 import com.excent.audioenhancer.usb.model.UsbDacVolumeSyncStateMachine.CommitPlan;
 import com.excent.audioenhancer.usb.model.UsbDacVolumeSyncStateMachine.LoadStatus;
-import com.excent.audioenhancer.usb.model.UsbVolumeRoutePolicy;
 import com.excent.audioenhancer.usb.model.UsbVolumeSafetyStateMachine.Level;
 import java.io.File;
 import java.io.IOException;
@@ -136,7 +135,7 @@ public final class UsbDacVolumeCoordinator {
         int stepDelta = Math.abs(next.value() - prior.value());
         if (gesture == null && raw && stepToken == prior.token()
                 && next.max() == prior.max()
-                && stepDelta >= 1 && stepDelta <= UsbVolumeRoutePolicy.maxAuthorizedStepDelta(prior.max())) {
+                && stepDelta >= 1) {
             return recordCommittedVolume(
                     identity, CommitSource.CONFIRMED_USER_STEP, commandEpoch, next.value(), next.max(), next.muted(), onError);
         }

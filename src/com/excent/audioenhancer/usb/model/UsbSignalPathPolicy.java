@@ -84,7 +84,11 @@ public final class UsbSignalPathPolicy {
     }
 
     public static StatusPresentation evaluatePresentation(InputFacts f, boolean outputPending) {
-        SignalPathSnapshot sp = evaluate(f);
+        return evaluatePresentation(f, outputPending, false);
+    }
+
+    public static StatusPresentation evaluatePresentation(InputFacts f, boolean outputPending, boolean musicLoss) {
+        SignalPathSnapshot sp = evaluate(f, musicLoss);
         if (f == null || !f.usbHostAvailable()) {
             return new StatusPresentation(false, false, "系统不支持 USB Host 模式", sp);
         }
@@ -106,7 +110,7 @@ public final class UsbSignalPathPolicy {
                     : active ? "独占直出中 · " : "正在准备 USB 独占 · ";
             if (f.draining()) prefix = "当前音轨停止后退出独占 · " + prefix;
             String path = !active ? "" : " · 已绕过 Android SRC"
-                    + fidelityLabel(f.spatialRendering(), f.perfect() && !f.processed());
+                    + fidelityLabel(f.spatialRendering(), f.perfect() && !f.processed() && !musicLoss);
             String format = f.streamReady() ? " (UAC " + f.uacVersion() + ".0) · "
                     + f.inputSampleRateHz() + " Hz / " + f.targetBits() + "-bit" : "";
             String buf = f.queueTargetMs() > f.baseDurationMs()
@@ -153,6 +157,10 @@ public final class UsbSignalPathPolicy {
     }
 
     public static SignalPathSnapshot evaluate(InputFacts f) {
+        return evaluate(f, false);
+    }
+
+    private static SignalPathSnapshot evaluate(InputFacts f, boolean musicLoss) {
         if (f == null || !f.usbHostAvailable()) {
             return nonLiveSnapshot(Stage.UNSUPPORTED, "不支持", "未连接", UNCONFIRMED, "系统不支持 USB Host 模式");
         }
@@ -163,7 +171,7 @@ public final class UsbSignalPathPolicy {
         }
         if ((f.enabled() || f.draining()) && !f.hookFailed() && f.hasLiveStream()
                 && f.authorized() && f.nativeLoaded()) {
-            return evaluateLiveStream(f);
+            return evaluateLiveStream(f, musicLoss);
         }
         if (f.closeInProgress()) {
             String note = firstNonBlank(sanitizeNote(f.closeNotice()),
@@ -228,7 +236,7 @@ public final class UsbSignalPathPolicy {
                 "USB 独占监听未能启用，详情见插件日志");
     }
 
-    private static SignalPathSnapshot evaluateLiveStream(InputFacts f) {
+    private static SignalPathSnapshot evaluateLiveStream(InputFacts f, boolean musicLoss) {
         String dev = sanitizeDeviceName(f.deviceName());
         boolean transferring = f.streamReady() && f.streamStarted()
                 && f.streamTransferred() && f.streamPlaying();
@@ -272,10 +280,11 @@ public final class UsbSignalPathPolicy {
                 && effectiveBits >= inputBits && containerBits >= inputBits;
         boolean exactNow = !f.spatialRendering() && isInt && f.perfect() && !attenuatedNow
                 && (sameIntFormat || losslessWidening);
-        boolean bitExactSegment = liveTransfer && exactNow && !f.processed();
+        boolean bitExactSegment = liveTransfer && exactNow && !f.processed() && !musicLoss;
 
         String processing = formatProcessing(f.spatialRendering(), isFloat, isInt, inputBits,
                 containerBits, sameIntFormat, losslessWidening, attenuatedNow, exactNow, f.processed());
+        if (musicLoss) processing += "，本会话发生过 USB 丢帧";
         String note = f.draining() ? "当前音轨停止后将退出 USB 独占"
                 : stage == Stage.DRAINING ? "正在排空当前曲尾，完成后释放 USB 独占" : "";
         return new SignalPathSnapshot(stage, badge, dev, inputPcm, dacLine, processing,

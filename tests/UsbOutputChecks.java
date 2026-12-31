@@ -422,79 +422,65 @@ public final class UsbOutputChecks {
         UsbVolume volume = new UsbVolume(time::get);
         volume.beginTrack(10);
         UsbVolume.View view = volume.update(media, null, 0, () -> true);
-        check(view.following && view.verified && view.value == 1 && view.max == 15
-                        && media.value == 1 && media.writes == 1,
-                "new exact writable DAC starts at first nonzero step, not stale 13/15");
-        check(view.matches(volume.update(media, null, 0, () -> true)) && media.writes == 1,
-                "startup sync echo/poll never writes or raises");
-        var first = view;
-        media.value = 2;
-        view = volume.update(media, null, 0, () -> true,
-                new UsbVolume.Step(first, 1, 2, time.get()));
-        check(view.value == 2 && view.verified && media.writes == 1, "stable key +1 restores exact linked level");
-        time.addAndGet(50_000_000L);
-        media.value = 3;
-        var suppressed = new UsbVolume.Step(view, 2, 3, time.get());
-        view = volume.update(media, null, 0, () -> true, suppressed);
-        check(view.value == 2, "rate limit cannot stack fast untrusted increases");
-        time.addAndGet(150_000_000L);
-        view = volume.update(media, null, 0, () -> true, suppressed);
-        check(view.value == 2, "duplicate step debt is not replayed");
+        check(view.following && view.verified && view.value == 13 && view.max == 15
+                        && media.value == 13 && media.writes == 0,
+                "direct bidirectional linkage adopts current STREAM_MUSIC level 13/15 without startup clamp");
+        check(view.matches(volume.update(media, null, 0, () -> true)) && media.writes == 0,
+                "unchanged poll never writes");
+
+        // Passive background poll & multi-step jumps work identically UP and DOWN (no step receipt required).
+        media.value = 15;
+        view = volume.update(media, null, 0, () -> true);
+        check(view.value == 15 && view.verified && !view.muted, "background poll raises to 15/15");
         media.value = 4;
-        view = volume.update(media, null, 0, () -> true,
-                new UsbVolume.Step(view, 3, 4, time.get()));
-        check(view.value == 3 && !view.verified && media.writes == 1,
-                "fresh next key adds one local step, never snaps to skipped absolute index");
-        for (int i = 5; i <= 7; i++) {
-            time.addAndGet(120_000_000L);
-            media.value = i;
-            int prior = view.value;
-            view = volume.update(media, null, 0, () -> true,
-                    new UsbVolume.Step(view, i - 1, i, time.get()));
-            check(view.value == prior + 1 && media.writes == 1, "normal continuous keys each step once");
-        }
-        int chosen = view.value;
-        media.value = 15;
-        view = volume.update(media, null, 0, () -> true,
-                new UsbVolume.Step(view, 7, 15, time.get()));
-        check(view.value == chosen, "raw 7→15 jump never authorizes absolute gain");
-        time.addAndGet(200_000_000L);
-        view = volume.update(media, null, 0, () -> true,
-                new UsbVolume.Step(view, 7, 15, time.get()));
-        check(view.value == chosen, "repeating a numeric jump cannot amplify");
-        media.value = 14;
         view = volume.update(media, null, 0, () -> true);
-        check(view.value == chosen - 1, "passive downward change applies immediately");
-        media.value = 15;
+        check(view.value == 4 && view.verified, "background poll lowers to 4/15");
+
+        // Background drop to 0 (mute) and recovery back up from 0 (0 -> 1 and 0 -> 12) never gets stuck.
+        media.value = 0;
+        media.mute = true;
         view = volume.update(media, null, 0, () -> true);
-        check(view.value == chosen - 1, "passive read cannot raise at all");
+        check(view.value == 0 && view.muted && view.ratio() == 0f, "background drop to 0 mutes cleanly");
+        media.value = 1;
+        media.mute = false;
+        view = volume.update(media, null, 0, () -> true);
+        check(view.value == 1 && !view.muted && view.verified && view.ratio() > 0f,
+                "background 0 -> 1 unmutes cleanly without step receipt");
+        media.value = 0;
+        view = volume.update(media, null, 0, () -> true);
+        check(view.value == 0 && view.muted, "index 0 mutes even without separate streamMute flag");
+        media.value = 12;
+        view = volume.update(media, null, 0, () -> true);
+        check(view.value == 12 && !view.muted && view.verified, "background 0 -> 12 multi-step jump recovers cleanly");
+
+        // Bidirectional AE UI slider drag writes directly to SystemVolume and updates DAC.
         view = volume.update(media, view, 9, () -> true);
-        check(view.value == 9 && view.verified && media.value == 9 && media.writes == 2,
-                "explicit exact USB slider sets actual index once");
+        check(view.value == 9 && view.verified && media.value == 9 && media.writes == 1,
+                "explicit slider writes STREAM_MUSIC to 9/15 once");
+        view = volume.update(media, view, 0, () -> true);
+        check(view.value == 0 && view.muted && media.value == 0 && media.writes == 2,
+                "explicit slider 0 mutes STREAM_MUSIC");
+        view = volume.update(media, view, 6, () -> true);
+        check(view.value == 6 && !view.muted && view.verified && media.value == 6 && media.writes == 3,
+                "explicit slider 0 -> 6 unmutes STREAM_MUSIC");
+
+        // Same lease track switch preserves level, rotates gesture token, and rejects stale slider token.
         int oldWrites = media.writes;
         var previousTrack = view;
         volume.beginTrack(10);
         view = volume.update(media, previousTrack, 15, () -> true);
-        check(view.value == 9 && media.writes == oldWrites && view.token != previousTrack.token,
-                "same actual output lease retains level across tracks/seek and rejects old slider token");
-        check(volume.update(media, null, 0, () -> true).matches(view), "ordinary pause/resume poll does not reset");
+        check(view.value == 6 && media.writes == oldWrites && view.token != previousTrack.token,
+                "same lease retains level across tracks and rejects stale slider token");
+
+        // System mute flag with nonzero index mutes; clearing mute flag restores nonzero index directly.
         media.mute = true;
         view = volume.update(media, null, 0, () -> true);
-        check(view.muted && view.ratio() == 0, "system mute with nonzero index wins");
-        volume.beginTrack(10);
-        view = volume.update(media, null, 0, () -> true);
-        check(view.muted, "same connection next track retains mute");
+        check(view.muted && view.value == 0 && view.ratio() == 0f, "system mute flag mutes output");
         media.mute = false;
         view = volume.update(media, null, 0, () -> true);
-        check(view.muted, "unmute read alone is not an authorization to increase");
-        view = volume.update(media, view, 4, () -> true);
-        check(view.verified && view.value == 4 && media.writes == oldWrites + 1,
-                "explicit unmute confirmed by same USB route");
-        var retiredView = view;
-        volume.beginTrack(11);
-        view = volume.update(media, retiredView, 15, () -> true);
-        check(view.value == 1 && view.token != retiredView.token && media.value == 1,
-                "true new direct lease starts at first step and rejects retired gesture");
+        check(!view.muted && view.value == 6 && view.verified, "clearing system mute flag restores 6/15 directly");
+
+        // Detach during read cancels explicit gesture before writing Android AudioManager.
         check(volume.update(media, view, 12, () -> false) == null, "retired physical owner cannot update");
         boolean[] live = {true};
         int beforeDetachWrites = media.writes;
@@ -503,318 +489,65 @@ public final class UsbOutputChecks {
                 "detach during read cancels explicit gesture before write");
         media.onRead = () -> {};
 
-        // Preserve original same-ID/path-replaced and delayed 3→15 failure conditions.
-        view = volume.update(media, null, 0, () -> true);
-        view = volume.update(media, view, 3, () -> true);
-        var aView = view;
-        media.route++; media.value = 3;
-        view = volume.update(media, null, 0, () -> true);
-        check(view.value <= 1 && view.token != aView.token, "new media route resets before authorizing keys");
-        media.value = 15;
-        time.addAndGet(200_000_000L);
-        view = volume.update(media, null, 0, () -> true,
-                new UsbVolume.Step(view, 3, 15, time.get()));
-        check(view.value <= 1, "late A 3→15 numeric broadcast delivered on B never raises B");
-        check(volume.update(media, aView, 15, () -> true).value <= 1, "old route explicit gesture refused");
-        check(volume.update(media, null, 0, () -> true).value <= 1, "fixed high saved B volume cannot bypass step limit");
-        media.value = 11;
-        view = volume.update(media, null, 0, () -> true);
-        check(view.muted, "relative system drop to below local first step mutes");
-        media.value = 12;
-        time.addAndGet(200_000_000L);
-        view = volume.update(media, null, 0, () -> true,
-                new UsbVolume.Step(view, 11, 12, time.get() - 500_000_000L));
-        check(view.muted, "expired one-step receipt may not increase");
-        media.value = 13;
-        view = volume.update(media, null, 0, () -> true,
-                new UsbVolume.Step(view, 12, 13, time.get() + 1));
-        check(view.muted, "future/invalid step timestamp not accepted");
-
-        // Stable observed non-USB route is a relative controller only. Do not
-        // alter an unrelated speaker/other media volume when DAC is selected.
-        media = new MediaVolume();
-        media.writable = false; media.value = 13;
-        volume = new UsbVolume(time::get);
-        view = volume.update(media, null, 0, () -> true);
-        check(view.following && !view.verified && view.value == 1 && media.writes == 0 && media.value == 13,
-                "relative mode starts one step without modifying unrelated speaker");
-        media.value = 14; time.addAndGet(200_000_000L);
-        view = volume.update(media, null, 0, () -> true, new UsbVolume.Step(view, 13, 14, time.get()));
-        check(view.value == 2 && media.value == 14 && media.writes == 0, "relative key moves actual USB by one");
-        media.value = 13;
-        view = volume.update(media, null, 0, () -> true, new UsbVolume.Step(view, 14, 13, time.get()));
-        check(view.value == 1, "relative decrease subtracts one, not speaker absolute level");
-        view = volume.update(media, view, 7, () -> true);
-        check(view.value == 7 && media.writes == 0 && media.value == 13,
-                "explicit relative DAC slider never writes speaker");
-        media.mute = true;
-        view = volume.update(media, null, 0, () -> true);
-        check(view.muted && media.writes == 0, "mute timely without writing unrelated output");
-        volume.beginTrack(1);
-        view = volume.update(media, null, 0, () -> true);
-        check(view.muted, "a new lease still honors actual current system mute");
-        media.mute = false;
-        view = volume.update(media, null, 0, () -> true);
-        check(view.muted, "passive unmute on the same lease cannot lift level");
-        view = volume.update(media, view, 4, () -> true);
-        check(view.value == 4 && media.writes == 0, "explicit USB unmute through relative slider");
-        var oldLocal = view;
+        // Route change rotates gesture token, rejects stale gesture, and adopts new route's absolute level.
+        var oldRouteView = view;
         media.route++;
-        view = volume.update(media, oldLocal, 15, () -> true);
-        check(view.value <= 1, "old local gesture cannot increase new route");
+        media.value = 11;
+        view = volume.update(media, oldRouteView, 15, () -> true);
+        check(view.value == 11 && view.token != oldRouteView.token && media.writes == beforeDetachWrites,
+                "route switch adopts new route's 11/15 and rejects pre-switch slider gesture");
 
-        // First step preserves current zero and fails closed on invalid/unknown source.
-        for (int problem = 0; problem < 6; problem++) {
-            media = new MediaVolume();
-            media.value = 13;
-            volume = new UsbVolume(time::get);
-            if (problem == 0) media.route = 0;
-            if (problem == 1) media.value = media.max;
-            if (problem == 2) media.max = 0;
-            if (problem == 3) media.readError = true;
-            if (problem == 4) media.min = 2;
-            if (problem == 5) media.value = -1;
-            view = volume.update(media, null, 0, () -> true);
-            check(view.ratio() <= 1f/15 && (problem == 1 ? view.verified && media.value == 1 : !view.following),
-                    "invalid/unknown or high startup never inherits high setting");
-            int target = problem == 1 ? 4 : 23;
-            view = volume.update(media, view, target, () -> true);
-            check(problem == 1 ? view.verified && view.value == 4 && media.writes == 2
-                    : Math.abs(view.ratio() - .23f) < .0001f && media.writes == 0,
-                    "explicit slider remains usable on unconfirmed media route");
-        }
-        for (int coarse : new int[]{1, 2, 4}) {
-            media = new MediaVolume(); media.max = media.value = coarse;
-            volume = new UsbVolume(time::get);
-            view = volume.update(media, null, 0, () -> true);
-            check(!view.following && view.value == 1 && view.max == 100 && media.writes == 0,
-                    "coarse system scale cannot turn first nonzero into high/full gain");
-        }
-        media = new MediaVolume(); media.route = 0; media.value = 13;
-        volume = new UsbVolume(time::get);
-        view = volume.update(media, null, 0, () -> true);
-        check(view.muted && !view.following && media.writes == 0,
-                "unconfirmed initial media route remains quiet; no old saved gain");
-        volume.observeMediaEpoch(40);
-        view = volume.update(media, view, 8, () -> true);
-        check(view.value == 8 && !view.muted && media.writes == 0, "current local explicit slider unlocks unknown route");
-        var unknownOld = view;
-        volume.observeMediaEpoch(41);
-        view = volume.update(media, unknownOld, 100, () -> true);
-        check(view.muted && view.token != unknownOld.token && media.writes == 0,
-                "observed unknown→unknown route invalidates old local gesture and remutes");
-        media.route = 1; media.writable = false;
-        volume.beginTrack(37, false);
-        view = volume.update(media, null, 0, () -> true);
-        check(view.value == 1 && view.following,
-                "new actual lease with verified unmuted route need not inherit an inferred safety-zero preference");
-        media = new MediaVolume(); media.value = 13;
-        volume = new UsbVolume(time::get); volume.beginTrack(12, true);
-        view = volume.update(media, null, 0, () -> true);
-        check(view.muted && media.writes == 0, "new exact attachment respects current committed user mute");
-        view = volume.update(media, view, 1, () -> true);
-        check(view.value == 1 && view.verified && media.value == 1, "explicit user action can unlock");
-        media = new MediaVolume(); media.readError = true;
-        volume = new UsbVolume(time::get);
-        view = volume.update(media, null, 0, () -> true);
-        check(view.muted && media.writes == 0, "unreadable initial mute state cannot be overridden");
-        // User approved one deferred quiet→first-step initialization if the
-        // original zero was only a missing-proof guard (never an actual mute).
-        media = new MediaVolume(); media.route = 0; media.value = 13;
-        volume = new UsbVolume(time::get);
-        view = volume.update(media, null, 0, () -> true);
-        check(view.muted && media.writes == 0, "initial unresolved proof awaits at zero");
-        media.route = 1;
-        volume.observeMediaEpoch(100);
-        view = volume.update(media, null, 0, () -> true);
-        check(view.value == 1 && view.verified && media.value == 1 && media.writes == 1,
-                "first verified unmuted snapshot spends deferred first-step once, not old 13/15");
-        media.value = 13;
-        view = volume.update(media, null, 0, () -> true);
-        check(view.value == 1 && media.writes == 1, "no second first-step write or absolute adoption");
-        media.route = 0;
-        volume.observeMediaEpoch(101);
-        view = volume.update(media, null, 0, () -> true);
-        check(view.muted, "established lease route loss is quiet");
-        media.route = 1;
-        volume.observeMediaEpoch(102);
-        view = volume.update(media, null, 0, () -> true);
-        check(view.muted && media.writes == 1, "established lease cannot spend deferred-first budget again");
-        media = new MediaVolume(); media.route = 0; media.value = 13;
-        volume = new UsbVolume(time::get); volume.beginTrack(13,true);
-        view = volume.update(media, null, 0, () -> true);
-        media.route = 1;
-        view = volume.update(media, null, 0, () -> true);
-        check(view.muted && media.writes == 0, "explicit committed mute cannot be mistaken for pending-first");
-        media = new MediaVolume(); media.readError = true;
-        volume = new UsbVolume(time::get);
-        view = volume.update(media, null, 0, () -> true);
-        media.readError = false; media.mute = true;
-        view = volume.update(media, null, 0, () -> true);
-        media.mute = false;
-        view = volume.update(media, null, 0, () -> true);
-        check(view.muted && media.writes == 0, "actual mute before first proof ends pending, passive unmute no auto");
-        media = new MediaVolume(); media.route = 0;
-        volume = new UsbVolume(time::get);
-        view = volume.update(media, null, 0, () -> true);
-        view = volume.update(media, view, 0, () -> true);
-        media.route = 1;
-        view = volume.update(media, null, 0, () -> true);
-        check(view.muted && media.writes == 0, "explicit zero while unresolved ends pending-first");
-        media = new MediaVolume(); media.route = 0; media.value = 13;
-        volume = new UsbVolume(time::get);
-        view = volume.update(media, null, 0, () -> true);
-        var pendingMuteOrigin = view;
-        media.route = 1;
-        view = volume.update(media, pendingMuteOrigin, 0, () -> true);
-        check(view.muted && view.token == pendingMuteOrigin.token && view.max == pendingMuteOrigin.max
-                        && media.writes == 0,
-                "current explicit zero wins concurrent first proof, preserves commit receipt");
-        view = volume.update(media, null, 0, () -> true);
-        check(view.muted && media.writes == 0, "subsequent route reconciliation never lifts the user zero");
-        media = new MediaVolume(); media.route = 0;
-        volume = new UsbVolume(time::get);
-        view = volume.update(media, null, 0, () -> true);
-        media.mute = true;
-        check(volume.tailCeiling(media.read()) == 0, "already silent pending tail observes actual mute");
-        media.mute = false; media.route = 1;
-        volume.beginTrack(Long.MIN_VALUE, false);
-        view = volume.update(media, null, 0, () -> true);
-        check(view.muted && media.writes == 0, "actual tail mute ends pending-first in same lease");
-
-        media = new MediaVolume(); media.route = 0;
-        volume = new UsbVolume(time::get);
-        view = volume.update(media, null, 0, () -> true);
-        view = volume.update(media, view, 25, () -> true);
-        media.route = 1;
-        view = volume.update(media, null, 0, () -> true);
-        check(view.value <= 1 && media.writes == 0, "explicit local unlock ends pending; later route only reconciles down");
-        for (boolean refusal : new boolean[]{true, false}) {
-            media = new MediaVolume();
-            media.value = 1;
-            volume = new UsbVolume(time::get);
-            view = volume.update(media, null, 0, () -> true);
-            media.refuse = refusal;
-            media.swapOnWrite = !refusal;
-            view = volume.update(media, view, 12, () -> true);
-            check(!view.verified && view.ratio() <= 1f/15,
-                    "denied write or changed route cannot covertly raise");
-            volume.update(media, null, 0, () -> true);
-            check(media.writes == 1, "failed exact route write not retried by background hint");
-        }
+        // Async delayed readback (< 250 ms) holds requested target without bouncing, then settles on echo.
         media = new MediaVolume();
-        media.value = 1; volume = new UsbVolume(time::get);
-        view = volume.update(media, null, 0, () -> true);
+        media.value = 5;
         media.ignore = true;
-        view = volume.update(media, view, 11, () -> true);
-        check(!view.verified && view.value == 1, "ignored readback holds established safe level");
-        view = volume.update(media, view, 6, () -> true);
-        check(view.value == 6 && media.writes == 1 && !view.verified,
-                "subsequent explicit local choice usable after unverified write");
-        media.readError = true;
-        view = volume.update(media, view, 99, () -> true);
-        check(view.ratio() <= .01f, "failed current route read invalidates prior slider");
-
-        // P1-3: Delayed echo tests on UsbVolume (upward echo, downward echo, unseen 2->1 echo,
-        // real key press before echo, local slider before echo, route change, explicit >60% after echo).
-        // 1. Upward capped restore 8 -> 9 delayed echo + real 9 -> 10 after echo
-        media = new MediaVolume();
-        media.value = 8;
-        media.ignore = true;
-        UsbVolume echoVol = new UsbVolume(time::get,
-                (m, known, muted) -> new com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine.RestoreDecision(
-                        9, m, false, true, false, true));
-        echoVol.beginTrack(50);
-        view = echoVol.update(media, null, 0, () -> true);
-        check(view.value == 9 && !view.verified && media.value == 8, "P1-3 unit: restore 9 with delayed readback 8");
-        time.addAndGet(200_000_000L);
-        media.value = 9;
-        var echoStep = new UsbVolume.Step(view, 8, 9, time.get());
-        view = echoVol.update(media, null, 0, () -> true, echoStep);
-        check(view.value == 9 && view.verified && !echoStep.confirmed,
-                "P1-3 unit: delayed 8->9 echo absorbed baseline-only, step NOT confirmed");
-        time.addAndGet(200_000_000L);
+        UsbVolume asyncVol = new UsbVolume(time::get);
+        asyncVol.beginTrack(50);
+        view = asyncVol.update(media, null, 0, () -> true);
+        check(view.value == 5 && view.verified, "async test initial 5/15");
+        view = asyncVol.update(media, view, 10, () -> true);
+        check(view.value == 10 && !view.verified && media.writes == 1,
+                "delayed readback holds slider target 10/15 immediately");
+        time.addAndGet(50_000_000L);
+        view = asyncVol.update(media, null, 0, () -> true);
+        check(view.value == 10 && !view.verified, "poll inside 250 ms settle window does not bounce back to 5/15");
+        time.addAndGet(50_000_000L);
         media.value = 10;
-        var realUp = new UsbVolume.Step(view, 9, 10, time.get());
-        view = echoVol.update(media, null, 0, () -> true, realUp);
-        check(view.value == 10 && realUp.confirmed,
-                "P1-3 unit: real user 9->10 after echo exceeds 60% cap and confirms");
+        view = asyncVol.update(media, null, 0, () -> true);
+        check(view.value == 10 && view.verified, "delayed AudioService commit at 10/15 marks verified");
 
-        // 2. Downward restore 10 -> 9 delayed echo must NOT double-subtract to 8 or confirm
+        // DND SecurityException refusal keeps user's slider choice locally, then resumes tracking on external key press.
         media = new MediaVolume();
-        media.value = 10;
-        media.ignore = true;
-        echoVol.beginTrack(51);
-        view = echoVol.update(media, null, 0, () -> true);
-        check(view.value == 9 && !view.verified && media.value == 10, "P1-3 unit: downward restore 10->9 delayed");
-        time.addAndGet(200_000_000L);
-        media.value = 9;
-        var downEcho = new UsbVolume.Step(view, 10, 9, time.get());
-        view = echoVol.update(media, null, 0, () -> true, downEcho);
-        check(view.value == 9 && view.verified && !downEcho.confirmed,
-                "P1-3 unit: downward 10->9 echo does not drop DAC to 8 or confirm");
-        time.addAndGet(200_000_000L);
-        media.value = 8;
-        var realDown = new UsbVolume.Step(view, 9, 8, time.get());
-        view = echoVol.update(media, null, 0, () -> true, realDown);
-        check(view.value == 8 && realDown.confirmed, "P1-3 unit: real 9->8 after downward echo attenuates & confirms");
-
-        // 3. Unseen DAC 2 -> 1 delayed echo must NOT mute DAC to 0
-        media = new MediaVolume();
-        media.value = 2;
-        media.ignore = true;
-        UsbVolume unseenEcho = new UsbVolume(time::get);
-        unseenEcho.beginTrack(52);
-        view = unseenEcho.update(media, null, 0, () -> true);
-        check(view.value == 1 && !view.verified, "P1-3 unit: unseen 2->1 delayed");
-        time.addAndGet(200_000_000L);
-        media.value = 1;
-        var unseenStep = new UsbVolume.Step(view, 2, 1, time.get());
-        view = unseenEcho.update(media, null, 0, () -> true, unseenStep);
-        check(view.value == 1 && !view.muted && view.verified && !unseenStep.confirmed,
-                "P1-3 unit: unseen 2->1 delayed echo keeps 1/15 without muting or committing");
-
-        // 4. Real user Volume DOWN before upward echo arrives (8 -> 7) attenuates & confirms;
-        //    and local slider 9 -> 2 before 8 -> 9 echo keeps 2!
-        media = new MediaVolume();
-        media.value = 8;
-        media.ignore = true;
-        echoVol.beginTrack(53);
-        view = echoVol.update(media, null, 0, () -> true);
-        view = echoVol.update(media, view, 2, () -> true);
-        check(view.value == 2, "P1-3 unit: local slider lowered to 2 while writeSuppressed");
-        time.addAndGet(200_000_000L);
-        media.value = 9;
-        var lateAfterSlider = new UsbVolume.Step(view, 8, 9, time.get());
-        view = echoVol.update(media, null, 0, () -> true, lateAfterSlider);
-        check(view.value == 2 && !lateAfterSlider.confirmed,
-                "P1-3 unit: delayed 8->9 echo after local slider 2 keeps DAC at 2");
-        echoVol.beginTrack(54);
-        media.value = 8;
-        view = echoVol.update(media, null, 0, () -> true);
-        time.addAndGet(200_000_000L);
+        media.value = 4;
+        media.refuse = true;
+        UsbVolume dndVol = new UsbVolume(time::get);
+        dndVol.beginTrack(51);
+        view = dndVol.update(media, null, 0, () -> true);
+        view = dndVol.update(media, view, 11, () -> true);
+        check(view.value == 11 && !view.verified && media.writes == 1,
+                "DND SecurityException applies user slider 11/15 locally");
+        view = dndVol.update(media, null, 0, () -> true);
+        check(view.value == 11, "unchanged poll under DND keeps user's 11/15");
         media.value = 7;
-        var downBeforeEcho = new UsbVolume.Step(view, 8, 7, time.get());
-        view = echoVol.update(media, null, 0, () -> true, downBeforeEcho);
-        check(view.value == 8 && downBeforeEcho.confirmed,
-                "P1-3 unit: real Volume DOWN 8->7 before upward echo attenuates 9->8 and confirms");
+        view = dndVol.update(media, null, 0, () -> true);
+        check(view.value == 7 && view.verified, "subsequent hardware volume key press 7/15 resumes 1:1 tracking");
 
-        // Tail only decreases even if read-only route no longer permits writes.
+        // Draining tail ceiling only attenuates or mutes, never amplifies retiring track.
         media = new MediaVolume();
-        media.value = 1;
+        media.value = 6;
         volume = new UsbVolume(time::get);
+        volume.beginTrack(60);
         view = volume.update(media, null, 0, () -> true);
-        view = volume.update(media, view, 6, () -> true);
+        check(view.value == 6, "tail baseline 6/15");
         media.writable = false;
         media.value = 2;
-        check(volume.tailCeiling(media.read()) == 2, "same physical tail route still decreases");
+        check(volume.tailCeiling(media.read()) == 2, "same physical tail route attenuates to 2/15");
         volume.retainTailAttenuation(view.attenuated(2), media.read());
-        check(volume.tailCeiling(media.read()) == 2, "committed tail baseline not attenuated twice");
-        media.value = 8;
-        check(volume.tailCeiling(media.read()) == 2, "tail ceiling cannot increase");
-        media.value = 2; media.writable = true;
-        volume.beginTrack(Long.MIN_VALUE, false);
-        view = volume.update(media, null, 0, () -> true);
+        check(volume.tailCeiling(media.read()) == 2, "retained tail attenuation is idempotent");
+        media.value = 10;
+        check(volume.tailCeiling(media.read()) == 2, "tail ceiling never amplifies above retained 2/15");
+        media.mute = true;
+        check(volume.tailCeiling(media.read()) == 0, "tail mute applies immediately");
 
         // API 26 FileInputStream ALSA /proc usbbus probe (no Path.of / Files.readString).
         try {
@@ -834,87 +567,61 @@ public final class UsbOutputChecks {
             throw new AssertionError("temp usbbus probe setup failed", ioe);
         }
 
-        // Independent USB volume mode must stay immune to unrelated Android system media-route churn.
+        // Independent mode (systemVolumeLink=false): unseen starts at 20% (v1.5.5 SAFE_START), immune to route churn,
+        // and toggling Linked <-> Independent preserves listening percentage smoothly.
         UsbVolume.SystemVolume indepSys = new UsbVolume.SystemVolume() {
             @Override public UsbVolume.Reading read() { return UsbVolume.Reading.independent(); }
             @Override public void write(int idx, java.util.function.BooleanSupplier cur) {
                 throw new AssertionError("independent mode must never write system AudioManager");
             }
         };
-        UsbVolume indepRouteVol = new UsbVolume(time::get);
-        indepRouteVol.beginTrack(900L);
-        indepRouteVol.observeMediaEpoch(1L);
-        var indepView = indepRouteVol.update(indepSys, null, 0, () -> true);
-        check(indepView.value == 1 && indepView.max == 100 && !indepView.following, "independent unseen starts at 1%");
-        indepView = indepRouteVol.update(indepSys, indepView, 40, () -> true);
-        check(indepView.value == 40, "independent set to 40%");
-        indepRouteVol.observeMediaEpoch(2L);
-        indepView = indepRouteVol.update(indepSys, indepView, 39, () -> true);
-        check(indepView.value == 39, "route epoch churn does not drop independent drag to 1%");
-        indepRouteVol.observeMediaEpoch(3L);
-        indepView = indepRouteVol.update(indepSys, indepView, 0, () -> true);
-        check(indepView.value == 0 && indepView.muted, "route epoch churn does not block independent mute");
-        indepView = indepRouteVol.update(indepSys, indepView, 40, () -> true);
-        indepRouteVol.observeMediaEpoch(4L);
-        indepView = indepRouteVol.update(indepSys, null, 0, () -> true);
-        check(indepView.value == 40 && !indepView.muted, "route epoch churn + poll keeps independent 40%");
-        // Switching from independent back to an unknown linked route still fails closed safely.
-        UsbVolume.SystemVolume unknownLinked = new UsbVolume.SystemVolume() {
-            @Override public UsbVolume.Reading read() { return new UsbVolume.Reading(null, null, 0, 15, 10, false, false); }
-            @Override public void write(int idx, java.util.function.BooleanSupplier cur) {}
-        };
-        indepView = indepRouteVol.update(unknownLinked, indepView, 40, () -> true);
-        check(indepView.value == 0 && indepView.muted, "leaving independent for unknown linked route fails closed");
-        check(view.value == 2, "same lease successor keeps actual successful tail attenuation");
-        volume.beginTrack(Long.MIN_VALUE, true);
-        view = volume.update(media, null, 0, () -> true);
-        check(view.muted, "same lease also honors actual committed explicit tail mute");
-        media.route++;
-        check(volume.tailCeiling(media.read()) == Integer.MAX_VALUE, "unrelated tail route never retargets");
-        media.mute = true;
-        check(volume.tailCeiling(media.read()) == 0, "tail mute immediate");
+        UsbVolume indep = new UsbVolume(time::get);
+        indep.beginTrack(900L);
+        var indepView = indep.update(indepSys, null, 0, () -> true);
+        check(indepView.value == 20 && indepView.max == 100 && !indepView.following && !indepView.muted,
+                "independent unseen DAC starts at 20% (v1.5.5 default)");
+        indepView = indep.update(indepSys, indepView, 40, () -> true);
+        check(indepView.value == 40, "independent slider set to 40%");
+        indepView = indep.update(indepSys, indepView, 0, () -> true);
+        check(indepView.value == 0 && indepView.muted, "independent slider mutes to 0%");
+        indepView = indep.update(indepSys, indepView, 42, () -> true);
+        check(indepView.value == 42 && !indepView.muted, "independent slider recovers from 0% to 42%");
+        // Live toggle from Linked (6/15 = 40%) -> Independent keeps 40% seamlessly; back to Linked adopts STREAM_MUSIC!
+        MediaVolume linkedMedia = new MediaVolume();
+        linkedMedia.value = 6;
+        UsbVolume toggleVol = new UsbVolume(time::get);
+        toggleVol.beginTrack(901L);
+        var tv = toggleVol.update(linkedMedia, null, 0, () -> true);
+        check(tv.following && tv.value == 6 && tv.max == 15, "linked at 6/15");
+        tv = toggleVol.update(indepSys, null, 0, () -> true);
+        check(!tv.following && tv.value == 40 && tv.max == 100, "live unlink preserves 40% listening ratio");
+        linkedMedia.value = 11;
+        tv = toggleVol.update(linkedMedia, null, 0, () -> true);
+        check(tv.following && tv.value == 11 && tv.max == 15, "re-enabling link adopts current STREAM_MUSIC 11/15");
+
         check(UsbMediaVolume.localTarget(android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) != null
+                && UsbMediaVolume.localTarget(android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET) != null
                 && UsbMediaVolume.localTarget(android.media.AudioDeviceInfo.TYPE_USB_HEADSET) != null,
-                "single local media route may be observed as relative control");
+                "local speaker, wired, and USB media routes are valid linkage targets");
         check(UsbMediaVolume.localTarget(android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP) == null
                 && UsbMediaVolume.localTarget(android.media.AudioDeviceInfo.TYPE_REMOTE_SUBMIX) == null
                 && UsbMediaVolume.localTarget(android.media.AudioDeviceInfo.TYPE_UNKNOWN) == null,
                 "exclude remote, Bluetooth and unknown routes");
 
-        // Independent mode (systemVolumeLink=false): never stuck in provisional mute, restores remembered level locally.
-        UsbVolume.SystemVolume independentSystem = new UsbVolume.SystemVolume() {
-            @Override public UsbVolume.Reading read() { return UsbVolume.Reading.independent(); }
-            @Override public void write(int index, java.util.function.BooleanSupplier current) {
-                throw new AssertionError("independent mode must never write system volume");
-            }
-        };
-        UsbVolume indep = new UsbVolume(time::get);
-        indep.beginTrack(70);
-        UsbVolume.View iv = indep.update(independentSystem, null, 0, () -> true);
-        check(iv.value == 1 && iv.max == 100 && !iv.following && !iv.verified && !iv.muted,
-                "independent unseen DAC starts at safe 1% without blocking in pendingFirstProof");
-        iv = indep.update(independentSystem, iv, 42, () -> true);
-        check(iv.value == 42 && iv.max == 100 && !iv.following && !iv.muted,
-                "independent slider updates local USB volume cleanly");
-
-        // 150-step OEM fine-volume scale (e.g. HyperOS/MIUI/Samsung): single key press steps by 10, large jump blocked.
+        // 150-step OEM fine-volume scale (e.g. Xiaomi HyperOS / Samsung): full bidirectional & large jump support.
         MediaVolume fine = new MediaVolume();
         fine.max = 150;
-        fine.value = 10;
+        fine.value = 80;
         UsbVolume fineVol = new UsbVolume(time::get);
         fineVol.beginTrack(71);
         UsbVolume.View fv = fineVol.update(fine, null, 0, () -> true);
-        check(fv.value == 1 && fv.max == 150 && fine.value == 1, "fine-volume unseen starts at 1/150");
-        time.addAndGet(200_000_000L);
-        fine.value = 11;
-        var fineStep = new UsbVolume.Step(fv, 1, 11, time.get());
-        fv = fineVol.update(fine, null, 0, () -> true, fineStep);
-        check(fineStep.confirmed && fv.value == 11, "150-step OEM single key press (+10) raises DAC volume cleanly");
-        time.addAndGet(200_000_000L);
-        fine.value = 150;
-        var blastStep = new UsbVolume.Step(fv, 11, 150, time.get());
-        fv = fineVol.update(fine, null, 0, () -> true, blastStep);
-        check(!blastStep.confirmed && fv.value == 11, "150-step large route jump (+139) remains blocked");
+        check(fv.value == 80 && fv.max == 150 && fv.verified, "150-step scale starts directly at 80/150");
+        fine.value = 0;
+        fv = fineVol.update(fine, null, 0, () -> true);
+        check(fv.value == 0 && fv.muted, "150-step background mute to 0/150");
+        fine.value = 135;
+        fv = fineVol.update(fine, null, 0, () -> true);
+        check(fv.value == 135 && !fv.muted && fv.verified, "150-step background jump 0 -> 135 succeeds");
     }
 
     private static void checkLiveVolume() throws Exception {
@@ -975,42 +682,6 @@ public final class UsbOutputChecks {
             gate.countDown();
             lane.shutdownNow();
         }
-
-        var stepLane = new java.util.concurrent.ScheduledThreadPoolExecutor(1);
-        var trace = new java.util.concurrent.CopyOnWriteArrayList<String>();
-        var mailbox = new UsbVolumeUpdates(stepLane, (origin, index, step) ->
-                trace.add(origin != null ? "drag:" + index : step != null ? "step:" + step.current : "poll"));
-        var ms = java.util.concurrent.TimeUnit.MILLISECONDS;
-        try {
-            var gate1 = new java.util.concurrent.CountDownLatch(1);
-            stepLane.execute(() -> { try { gate1.await(); } catch (InterruptedException ignored) {} });
-            for (int i = 2; i <= 15; i++)
-                mailbox.step(new UsbVolume.Step(view, i - 1, i, System.nanoTime()));
-            gate1.countDown();
-            stepLane.schedule(() -> {}, 40, ms).get(3000, ms);
-            check(trace.equals(List.of("step:15")), "raw burst coalesced, never replayed as many key commands");
-            var gate2 = new java.util.concurrent.CountDownLatch(1);
-            stepLane.execute(() -> { try { gate2.await(); } catch (InterruptedException ignored) {} });
-            mailbox.step(new UsbVolume.Step(view, 1, 2, System.nanoTime()));
-            mailbox.gesture(view, 0);
-            mailbox.step(new UsbVolume.Step(view, 2, 3, System.nanoTime()));
-            mailbox.gesture(view, 4);
-            mailbox.step(new UsbVolume.Step(view, 3, 4, System.nanoTime()));
-            gate2.countDown();
-            stepLane.schedule(() -> {}, 40, ms).get(3000, ms);
-            check(trace.equals(List.of("step:15", "drag:0", "drag:4")),
-                    "explicit mute/slider supersede queued raw events and prevent feedback replay");
-            var gate3 = new java.util.concurrent.CountDownLatch(1);
-            stepLane.execute(() -> { try { gate3.await(); } catch (InterruptedException ignored) {} });
-            mailbox.step(new UsbVolume.Step(view, 4, 5, System.nanoTime()));
-            mailbox.invalidateStep();
-            gate3.countDown();
-            stepLane.schedule(() -> {}, 40, ms).get(3000, ms);
-            check(trace.equals(List.of("step:15", "drag:0", "drag:4", "poll")),
-                    "route/mute invalidation discards pending numeric authorization");
-        } finally {
-            stepLane.shutdownNow();
-        }
     }
 
     private static void checkExclusiveConfig() throws IOException {
@@ -1040,160 +711,80 @@ public final class UsbOutputChecks {
                 "volume and buffer settings preserve route policy");
         check(UsbExclusiveConfig.decode("spatialAudioPolicy=INVALID".getBytes()).spatialAudioPolicy == block,
                 "invalid policy fails closed");
-        check(def.systemVolumeLink && def.capRememberedDacVolume, "system volume link & 60% cap default true");
-        UsbExclusiveConfig linkOff = def.withSystemVolumeLink(false).withCapRememberedDacVolume(false);
+        check(def.systemVolumeLink, "system volume link defaults true");
+        UsbExclusiveConfig linkOff = def.withSystemVolumeLink(false);
         UsbExclusiveConfig linkReload = UsbExclusiveConfig.decode(linkOff.encode());
-        check(linkReload.equals(linkOff) && !linkReload.systemVolumeLink && !linkReload.capRememberedDacVolume,
-                "systemVolumeLink & capRememberedDacVolume round-trip");
-        UsbExclusiveConfig partialCapOff = def.withCapRememberedDacVolume(false);
-        check(UsbExclusiveConfig.decode(partialCapOff.encode()).equals(partialCapOff)
-                        && !partialCapOff.equals(def),
-                "capRememberedDacVolume independent toggle round-trip");
+        check(linkReload.equals(linkOff) && !linkReload.systemVolumeLink, "systemVolumeLink round-trip");
         UsbExclusiveConfig legacyMemOff = UsbExclusiveConfig.decode(
-                "rememberDacVolume=false\nsystemVolumeLink=bogus\ncapRememberedDacVolume=invalid\n"
+                "rememberDacVolume=false\nsystemVolumeLink=bogus\ncapRememberedDacVolume=true\n"
                         .getBytes(java.nio.charset.StandardCharsets.US_ASCII));
-        check(legacyMemOff.systemVolumeLink && legacyMemOff.capRememberedDacVolume
-                        && !new String(legacyMemOff.encode(), java.nio.charset.StandardCharsets.US_ASCII).contains("rememberDacVolume"),
-                "retired rememberDacVolume ignored & corrupt flags fail safe to defaults");
+        String encodedLegacy = new String(legacyMemOff.encode(), java.nio.charset.StandardCharsets.US_ASCII);
+        check(legacyMemOff.systemVolumeLink
+                        && !encodedLegacy.contains("rememberDacVolume")
+                        && !encodedLegacy.contains("capRememberedDacVolume"),
+                "retired rememberDacVolume and capRememberedDacVolume ignored & not written back");
         check(UsbExclusiveConfig.updateToast(def, def.withSystemVolumeLink(false)).contains("联动"),
                 "toast reflects systemVolumeLink change");
-        check(UsbExclusiveConfig.updateToast(def, def.withCapRememberedDacVolume(false)).contains("上限保护"),
-                "toast reflects capRememberedDacVolume change");
     }
 
-    private static void checkUsbVolumeMemoryRestore() {
-        var time = new java.util.concurrent.atomic.AtomicLong(1_000_000_000L);
-        var memory = new UsbDacVolumeMemoryStateMachine();
-        DacIdentity dac = DacIdentity.of(0x18D1, 0x5026, "PIXEL-DAC-1", "Google", "USB-C Audio");
-        check(dac != null && dac.storageKey().startsWith("sn:"), "identified DAC key");
-        check(memory.recordUserCommittedVolume(dac, CommitSource.EXPLICIT_SLIDER, true, true, 13, 15, false, 100L),
-                "remember 13/15 for DAC");
+    private static void checkUsbVolumeMemoryRestore() throws IOException {
+        java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("ae-indep-vol-mem-");
+        try {
+            var coord = new com.excent.audioenhancer.usb.UsbDacVolumeCoordinator(dir.toFile(), true, false, () -> 100L);
+            DacIdentity dac = DacIdentity.of(0x18D1, 0x5026, "PIXEL-DAC-1", "Google", "USB-C Audio");
+            check(dac != null && dac.storageKey().startsWith("sn:"), "identified DAC key");
 
-        // 1. Writable route with 60% cap enabled: restores 9/15 and syncs system volume; saved 13/15 stays unpolluted
-        MediaVolume media = new MediaVolume();
-        media.value = 15;
-        UsbVolume vol = new UsbVolume(time::get,
-                (max, known, muted) -> memory.resolveInitialLevel(dac, max, known, muted, true, true));
-        vol.beginTrack(1);
-        UsbVolume.View view = vol.update(media, null, 0, () -> true);
-        check(view.value == 9 && view.max == 15 && view.following && view.verified
-                        && media.value == 9 && media.writes == 1,
-                "writable route restores 60%-capped 9/15 and syncs system volume");
-        check(memory.lookup(dac).value() == 13, "capped restore does not overwrite saved 13/15");
+            UsbVolume.SystemVolume indepSys = new UsbVolume.SystemVolume() {
+                @Override public UsbVolume.Reading read() { return UsbVolume.Reading.independent(); }
+                @Override public void write(int idx, java.util.function.BooleanSupplier cur) {
+                    throw new AssertionError("independent mode never writes AudioManager");
+                }
+            };
 
-        // 2. Writable route with 60% cap disabled and system lower than restored: restores 13/15
-        media = new MediaVolume();
-        media.value = 3;
-        vol = new UsbVolume(time::get,
-                (max, known, muted) -> memory.resolveInitialLevel(dac, max, known, muted, true, false));
-        vol.beginTrack(2);
-        view = vol.update(media, null, 0, () -> true);
-        check(view.value == 13 && view.verified && media.value == 13 && media.writes == 1,
-                "writable route restores uncapped 13/15 even when system started lower");
+            // 1. Unseen DAC in independent mode starts at 20%, whereas linked mode always follows STREAM_MUSIC 1:1.
+            UsbVolume unseen = new UsbVolume(coord, dac);
+            unseen.beginTrack(1L);
+            var iv = unseen.update(indepSys, null, 0, () -> true);
+            check(iv.value == 20 && iv.max == 100 && !iv.following, "unseen independent DAC starts at 20%");
 
-        // 3. Writable route refuses or ignores write: still applies restored level locally with writeSuppressed=true
-        for (boolean refuse : new boolean[]{true, false}) {
-            media = new MediaVolume();
-            media.value = 15;
-            media.refuse = refuse;
-            media.ignore = !refuse;
-            vol = new UsbVolume(time::get,
-                    (max, known, muted) -> memory.resolveInitialLevel(dac, max, known, muted, true, true));
-            vol.beginTrack(3);
-            view = vol.update(media, null, 0, () -> true);
-            check(view.value == 9 && view.following && !view.verified && media.writes == 1 && media.value == 15,
-                    "refused/ignored restore write keeps capped 9/15 locally without raising above restored");
+            // 2. Saved 85% restores uncapped (no 60% cap) in independent mode, while linked mode still follows STREAM_MUSIC!
+            check(coord.recordCommittedVolume(dac, CommitSource.EXPLICIT_SLIDER, coord.epoch(), 85, 100, false, null),
+                    "remember 85% for DAC");
+            UsbVolume restoredIndep = new UsbVolume(coord, dac);
+            restoredIndep.beginTrack(2L);
+            iv = restoredIndep.update(indepSys, null, 0, () -> true);
+            check(iv.value == 85 && iv.max == 100 && !iv.following && !iv.muted,
+                    "independent mode restores full uncapped 85%");
+            MediaVolume media = new MediaVolume();
+            media.value = 5;
+            UsbVolume linked = new UsbVolume(coord, dac);
+            linked.beginTrack(3L);
+            var lv = linked.update(media, null, 0, () -> true);
+            check(lv.value == 5 && lv.max == 15 && lv.following && lv.verified && media.writes == 0,
+                    "linked mode follows STREAM_MUSIC 5/15 directly without overwriting from DAC memory");
+
+            // 3. Remembered explicit 0% mute restores muted in independent mode.
+            check(coord.recordCommittedVolume(dac, CommitSource.EXPLICIT_TAIL_MUTE, coord.epoch(), 0, 100, true, null),
+                    "remember explicit 0% mute");
+            UsbVolume mutedIndep = new UsbVolume(coord, dac);
+            mutedIndep.beginTrack(4L);
+            iv = mutedIndep.update(indepSys, null, 0, () -> true);
+            check(iv.value == 0 && iv.muted && !iv.following, "remembered muted DAC starts at 0% in independent mode");
+
+            // 4. Serial-less DAC+ (85%) must never leak volume to distinct serial-less DAC in independent mode.
+            DacIdentity dacPlus = DacIdentity.of(0x1234, 0x5678, null, "Acme", "DAC+");
+            DacIdentity dacPlain = DacIdentity.of(0x1234, 0x5678, null, "Acme", "DAC");
+            check(coord.recordCommittedVolume(dacPlus, CommitSource.EXPLICIT_SLIDER, coord.epoch(), 85, 100, false, null),
+                    "remember 85% for DAC+");
+            UsbVolume plainIndep = new UsbVolume(coord, dacPlain);
+            plainIndep.beginTrack(5L);
+            check(plainIndep.update(indepSys, null, 0, () -> true).value == 20,
+                    "distinct serial-less DAC starts at unseen 20%, never inherits DAC+'s 85%");
+        } finally {
+            java.nio.file.Files.deleteIfExists(dir.resolve(UsbDacVolumeStore.FILENAME));
+            java.nio.file.Files.deleteIfExists(dir.resolve(UsbDacVolumeStore.FILENAME + ".tmp"));
+            java.nio.file.Files.deleteIfExists(dir);
         }
-
-        // 4. Writable route swaps during restore write: drops safely <= 1
-        media = new MediaVolume();
-        media.value = 15;
-        media.swapOnWrite = true;
-        vol = new UsbVolume(time::get,
-                (max, known, muted) -> memory.resolveInitialLevel(dac, max, known, muted, true, false));
-        vol.beginTrack(4);
-        view = vol.update(media, null, 0, () -> true);
-        check(view.value <= 1, "route swap during restore write drops safely <= 1");
-
-        // 5. Non-writable relative route: restores locally without writing system volume
-        media = new MediaVolume();
-        media.writable = false;
-        media.value = 15;
-        vol = new UsbVolume(time::get,
-                (max, known, muted) -> memory.resolveInitialLevel(dac, max, known, muted, true, true));
-        vol.beginTrack(5);
-        view = vol.update(media, null, 0, () -> true);
-        check(view.value == 9 && view.following && !view.verified && media.writes == 0 && media.value == 15,
-                "non-writable route restores 9/15 locally without touching speaker");
-
-        // 6. Unknown initial route -> provisional 0 -> first verified unmuted route restores remembered level
-        media = new MediaVolume();
-        media.route = 0;
-        media.value = 14;
-        vol = new UsbVolume(time::get,
-                (max, known, muted) -> memory.resolveInitialLevel(dac, max, known, muted, true, true));
-        vol.beginTrack(6);
-        view = vol.update(media, null, 0, () -> true);
-        check(view.muted && media.writes == 0, "unknown route stays provisionally muted before first proof");
-        media.route = 1;
-        view = vol.update(media, null, 0, () -> true);
-        check(view.value == 9 && view.verified && media.value == 9 && media.writes == 1,
-                "first verified unmuted route resolves remembered 9/15");
-
-        // 7. Remembered explicit mute stays muted even if system volume is high
-        check(memory.recordUserCommittedVolume(dac, CommitSource.EXPLICIT_TAIL_MUTE, true, true, 0, 15, true, 200L),
-                "remember explicit mute");
-        media = new MediaVolume();
-        media.value = 12;
-        vol = new UsbVolume(time::get,
-                (max, known, muted) -> memory.resolveInitialLevel(dac, max, known, muted, true, true));
-        vol.beginTrack(7);
-        view = vol.update(media, null, 0, () -> true);
-        check(view.muted && view.value == 0 && media.writes == 0,
-                "remembered muted DAC starts muted without writing system volume");
-
-        // 8. Issue #2: explicit non-zero user drag while route recovers concurrently beats 9/15 auto-restore
-        check(memory.recordUserCommittedVolume(dac, CommitSource.EXPLICIT_SLIDER, true, true, 12, 15, false, 300L),
-                "save 12/15 before concurrent drag/route recovery race");
-        media = new MediaVolume();
-        media.route = 0;
-        media.value = 15;
-        vol = new UsbVolume(time::get,
-                (max, known, muted) -> memory.resolveInitialLevel(dac, max, known, muted, true, true));
-        vol.beginTrack(8);
-        UsbVolume.View provisional = vol.update(media, null, 0, () -> true);
-        check(provisional.muted && provisional.max == 100, "starts provisional unknown-route silent");
-        // Route becomes readable right as user's 10% drag is processed
-        media.route = 1;
-        UsbVolume.View afterDrag = vol.update(media, provisional, 10, () -> true);
-        check(afterDrag.token == provisional.token && afterDrag.max == 100 && afterDrag.value == 10
-                        && !afterDrag.muted && media.writes == 0,
-                "explicit non-zero 10% drag supersedes deferred 9/15 auto-restore and keeps commit receipt");
-        UsbVolume.View afterPoll = vol.update(media, null, 0, () -> true);
-        check(afterPoll.max == 15 && afterPoll.value == 1 && media.writes == 0,
-                "subsequent route reconciliation maps 10% drag safely down to 1/15, never 9/15");
-        // Compare against Order A (drag first, route recovers later): identical final 1/15!
-        media = new MediaVolume();
-        media.route = 0;
-        media.value = 15;
-        vol = new UsbVolume(time::get,
-                (max, known, muted) -> memory.resolveInitialLevel(dac, max, known, muted, true, true));
-        vol.beginTrack(9);
-        provisional = vol.update(media, null, 0, () -> true);
-        UsbVolume.View dragBeforeRoute = vol.update(media, provisional, 10, () -> true);
-        check(dragBeforeRoute.value == 10 && dragBeforeRoute.max == 100, "drag before route recovery applies 10%");
-        media.route = 1;
-        UsbVolume.View orderAFinal = vol.update(media, null, 0, () -> true);
-        check(orderAFinal.max == 15 && orderAFinal.value == 1, "drag-then-route and concurrent drag converge to 1/15");
-
-        // 9. Issue #1: serial-less DAC+ (12/15) must never leak volume to distinct serial-less DAC
-        DacIdentity dacPlus = DacIdentity.of(0x1234, 0x5678, null, "Acme", "DAC+");
-        DacIdentity dacPlain = DacIdentity.of(0x1234, 0x5678, null, "Acme", "DAC");
-        check(memory.recordUserCommittedVolume(dacPlus, CommitSource.EXPLICIT_SLIDER, true, true, 12, 15, false, 400L),
-                "remember 12/15 for DAC+");
-        check(memory.resolveInitialLevel(dacPlain, 15, true, false, true, true).level() == 1
-                        && memory.resolveInitialLevel(dacPlain, 15, true, false, true, false).level() == 1,
-                "first plug of DAC gets 1/15 regardless of 60% cap when DAC+ saved 12/15");
     }
 
     private static void checkDacVolumeStore() throws IOException {
@@ -1475,13 +1066,18 @@ public final class UsbOutputChecks {
 
     private static void checkSignalPathPolicy() {
         // 1. Same-format integer copy vs. lossless integer container widening + UAC2 GET_CUR vs UAC1 fixed descriptor
-        SignalPathSnapshot exact16 = UsbSignalPathPolicy.evaluate(new InputFacts(
+        InputFacts live16 = new InputFacts(
                 true, true, true, false, false, false, false, null,
                 true, true, true, "CX31993 DAC", false, null, false, null, 0, false, false,
                 true, false, true, true, true, true, false, false,
                 44100, 2, UsbSignalPathPolicy.PCM_16BIT,
                 44100, 16, 2, 2, "active_alt_get_cur_verified",
-                true, false, true, true, false, 8, 1f, 1f, 0, 120, 120));
+                true, false, true, true, false, 8, 1f, 1f, 0, 120, 120);
+        SignalPathSnapshot exact16 = UsbSignalPathPolicy.evaluate(live16);
+        var interrupted = UsbSignalPathPolicy.evaluatePresentation(live16, false, true);
+        check(interrupted.signalPath().liveTransfer() && !interrupted.signalPath().bitExactSegment()
+                && interrupted.signalPath().processingLine().contains("丢帧")
+                && !interrupted.message().contains("USB 段逐比特"), "first missing frame breaks exactness");
         check(exact16.stage() == Stage.TRANSFERRING && exact16.liveTransfer() && exact16.bitExactSegment(),
                 "SignalPath 1a: 44.1/16 same-format integer exact");
         check(exact16.headerBadge().equals("已在传输 · 44.1 kHz")

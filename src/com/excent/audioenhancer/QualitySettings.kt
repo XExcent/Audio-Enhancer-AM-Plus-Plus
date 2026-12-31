@@ -437,7 +437,6 @@ private fun buildDiagnosticSnapshot(plugin: QualityPlugin, sectionTitle: String,
         if (usbCfg != null) {
             append(" hwVol=").append(usbCfg.hardwareVolume)
                 .append(" sysLink=").append(usbCfg.systemVolumeLink)
-                .append(" cap60=").append(usbCfg.capRememberedDacVolume)
                 .append(" spatial=").append(usbCfg.spatialAudioPolicy)
         }
     }

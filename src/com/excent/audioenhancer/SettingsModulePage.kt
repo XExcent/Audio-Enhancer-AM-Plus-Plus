@@ -567,13 +567,9 @@ internal fun UsbModulePage(
             )
             UsbVolumeMemorySection(
                 systemVolumeLink = exclusiveConfig.systemVolumeLink,
-                capRememberedDacVolume = exclusiveConfig.capRememberedDacVolume,
                 controlsEnabled = usbEnabled && exclusiveChecked && !runner.busy,
                 onSystemVolumeLinkChanged = { next ->
                     if (usbEnabled && exclusiveChecked && !runner.busy) saveExclusiveConfig(exclusiveConfig.withSystemVolumeLink(next))
-                },
-                onCapChanged = { next ->
-                    if (usbEnabled && exclusiveChecked && !runner.busy) saveExclusiveConfig(exclusiveConfig.withCapRememberedDacVolume(next))
                 },
             )
             SwitchPreference(

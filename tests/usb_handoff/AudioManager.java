@@ -1,6 +1,12 @@
 package android.media;
 
 public class AudioManager {
+    public static final int STREAM_MUSIC = 3;
+    public static final int MODE_NORMAL = 0;
+    public static final int GET_DEVICES_OUTPUTS = 2;
+    public static final int ADJUST_MUTE = -100;
+    public static final int ADJUST_UNMUTE = 100;
+
     public AudioMixerAttributes preference;
     public int sets, clears;
     public boolean refuseMixer, throwMixer, ignoreMixer;
@@ -20,9 +26,17 @@ public class AudioManager {
         if (throwMixer) throw new SecurityException("synthetic clear failed after effect");
         return !refuseMixer;
     }
-    public volatile int streamWrites;
-    public volatile boolean ignoreStreamWrite;
+    public volatile int streamWrites, unmuteAdjusts;
+    public volatile boolean ignoreStreamWrite, stickyMute;
     public void setStreamVolume(int stream,int value,int flags) {streamWrites++; if (!ignoreStreamWrite) level=value;}
+    public void adjustStreamVolume(int stream,int direction,int flags) {
+        if (direction == ADJUST_UNMUTE) {
+            unmuteAdjusts++;
+            stickyMute = false;
+        } else if (direction == ADJUST_MUTE) {
+            stickyMute = true;
+        }
+    }
 
     public static class AudioPlaybackCallback { public void onPlaybackConfigChanged(java.util.List<AudioPlaybackConfiguration> entries){} }
     public java.util.List<AudioPlaybackConfiguration> activeConfigs=java.util.List.of();
@@ -41,7 +55,7 @@ public class AudioManager {
     public int getStreamVolume(int stream) { reads++; if (readVolumeError) throw new SecurityException("synthetic volume read failure"); return level; }
     public boolean isVolumeFixed() { return false; }
     public int getMode() { return 0; }
-    public boolean isStreamMute(int stream) { return level == 0; }
+    public boolean isStreamMute(int stream) { return stickyMute || level == 0; }
     public int getStreamMinVolume(int stream) { return 0; }
     public int getStreamMaxVolume(int stream) { return maxVolume; }
     public java.util.List<AudioDeviceInfo> getAudioDevicesForAttributes(AudioAttributes a) {

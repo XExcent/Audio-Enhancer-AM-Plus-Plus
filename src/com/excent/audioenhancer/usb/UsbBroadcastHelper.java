@@ -167,18 +167,23 @@ public final class UsbBroadcastHelper {
             String directPath,
             AudioDeviceInfo port,
             int alsaCard) {
-        if (Build.VERSION.SDK_INT < 28 || app == null || usbManager == null
-                || port == null || alsaCard < 0 || directPath == null) return false;
+        if (Build.VERSION.SDK_INT < 26 || app == null || usbManager == null
+                || port == null || directPath == null) return false;
+        String targetAddr = Build.VERSION.SDK_INT >= 28 ? port.getAddress() : "";
+        if (alsaCard < 0 && targetAddr != null && !targetAddr.isEmpty()) return false;
         try {
             AudioManager manager = (AudioManager) app.getSystemService(Context.AUDIO_SERVICE);
             AudioDeviceInfo[] outputs = manager == null ? null : manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
             if (outputs == null) return false;
             boolean portVisible = false;
-            String targetAddr = port.getAddress();
             for (AudioDeviceInfo out : outputs) {
                 if (out == null || !out.isSink() || !isUsbAudioSinkType(out.getType())) continue;
-                String outAddr = out.getAddress();
-                if (UsbVolumeRoutePolicy.parseAlsaCard(outAddr) != alsaCard) return false;
+                String outAddr = Build.VERSION.SDK_INT >= 28 ? out.getAddress() : "";
+                if (alsaCard >= 0) {
+                    if (UsbVolumeRoutePolicy.parseAlsaCard(outAddr) != alsaCard) return false;
+                } else if (outAddr != null && !outAddr.isEmpty()) {
+                    return false;
+                }
                 if (out.getId() == port.getId() && Objects.equals(outAddr, targetAddr)) portVisible = true;
             }
             if (!portVisible) return false;

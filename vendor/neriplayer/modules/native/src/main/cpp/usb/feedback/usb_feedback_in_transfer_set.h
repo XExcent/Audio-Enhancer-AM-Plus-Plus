@@ -8,6 +8,8 @@
 #include <string>
 #include <vector>
 
+namespace neri::usb { class IsoTrace; }
+
 namespace neri::usb::feedback {
 
 enum class FeedbackInTransferSetState {
@@ -35,6 +37,9 @@ struct FeedbackInTransferConfig {
     uint32_t packetCapacityBytes = 0;
     uint32_t transferCount = 0;
     uint64_t generation = 0;
+    IsoTrace* trace = nullptr; // owned by the enclosing transfer state
+    void* workContext = nullptr;
+    void (*onResubmittedWork)(void* context, int64_t elapsedNs) noexcept = nullptr;
 };
 
 struct FeedbackInCompletion {

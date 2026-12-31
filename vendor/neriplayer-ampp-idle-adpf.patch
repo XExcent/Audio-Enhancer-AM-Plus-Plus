@@ -1,0 +1,323 @@
+diff --git a/modules/native/src/main/cpp/tests/usb/feedback/usb_feedback_in_transfer_set_test.cpp b/modules/native/src/main/cpp/tests/usb/feedback/usb_feedback_in_transfer_set_test.cpp
+--- a/modules/native/src/main/cpp/tests/usb/feedback/usb_feedback_in_transfer_set_test.cpp
++++ b/modules/native/src/main/cpp/tests/usb/feedback/usb_feedback_in_transfer_set_test.cpp
+@@ -229,15 +229,31 @@ void submitsCompletesAndResubmitsIndependently() {
+ void rejectsInvalidLengthsWithoutResubmit() {
+     neri::usb::IsoTrace trace;
+     trace.reset(9);
++    int workCalls = 0;
+     auto cfg = config(1);
+     cfg.trace = &trace;
++    cfg.workContext = &workCalls;
++    cfg.onResubmittedWork = [](void* ctx, int64_t elapsedNs) noexcept {
++        *static_cast<int*>(ctx) += (elapsedNs >= 0 ? 1 : 100);
++    };
+     FakeBackend backend;
+     RecordingConsumer consumer;
+-    consumer.allowResubmit = false;
++    consumer.allowResubmit = true;
+     FeedbackInTransferSet transfers(&backend);
+     std::string error;
+     assert(transfers.allocate(cfg, &consumer, &error));
+     assert(transfers.submitAll(&error));
++    const uint8_t okPayload[4] = {1, 0, 12, 0};
++    backend.complete(
++        0,
++        LIBUSB_TRANSFER_COMPLETED,
++        LIBUSB_TRANSFER_COMPLETED,
++        okPayload,
++        4,
++        4
++    );
++    assert(workCalls == 1);
++    consumer.allowResubmit = false;
+     backend.complete(
+         0,
+         LIBUSB_TRANSFER_COMPLETED,
+@@ -246,11 +262,12 @@ void rejectsInvalidLengthsWithoutResubmit() {
+         0,
+         5
+     );
++    assert(workCalls == 1);
+     const auto state = transfers.snapshot();
+     assert(state.invalidLengths == 1U);
+     assert(trace.summary(true).find(",in:") != std::string::npos);
+     assert(state.inFlight == 0U);
+-    assert(consumer.completions.front().status ==
++    assert(consumer.completions.back().status ==
+         FeedbackInCompletionStatus::InvalidLength);
+     assert(transfers.beginStop(&error));
+     assert(transfers.freeDrained(&error));
+diff --git a/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_transfer_run.cpp b/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_transfer_run.cpp
+--- a/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_transfer_run.cpp
++++ b/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_transfer_run.cpp
+@@ -299,7 +299,20 @@ bool configureExplicitFeedbackRuntime(
+         static_cast<uint32_t>(std::max(1, handle->device.feedbackEndpointMaxPacketBytes)),
+         kExplicitFeedbackTransferCount,
+         generation,
+-        &handle->transfer.trace
++        &handle->transfer.trace,
++#if AE_USB_ADPF
++        handle,
++        [](void* context, int64_t elapsedNs) noexcept {
++            auto* h = static_cast<UsbExclusiveHandle*>(context);
++            if (h != nullptr && elapsedNs > 0 &&
++                gettid() == h->transfer.timing.eventTid.load(std::memory_order_relaxed)) {
++                h->transfer.timing.loopAudioWorkNs += elapsedNs;
++            }
++        }
++#else
++        nullptr,
++        nullptr
++#endif
+     };
+     std::string transferError;
+     if (!handle->transfer.feedbackInTransferSet.allocate(
+@@ -1178,8 +1191,11 @@ void eventLoopThread(UsbExclusiveHandle* handle) noexcept {
+         configureUsbEventThreadPriority(timing);
+ #if AE_USB_ADPF
+         timing.eventTid = gettid();
+-        UsbWorkHint hint(timing.hintStatus, handle->transfer.packetsPerTransfer,
+-                         handle->transfer.intervalsPerSecond);
++        const auto targetNs = usbWorkTargetNs(handle->transfer.packetsPerTransfer,
++            handle->transfer.intervalsPerSecond, handle->device.explicitFeedbackEnabled
++                ? handle->device.feedbackTimingProfile.feedbackExpectedPeriodNanoseconds : 0);
++        timing.hintTargetNs = targetNs;
++        UsbWorkHint hint(timing.hintStatus, targetNs);
+ #endif
+         int64_t lastLoopNs = steadyClockNanoseconds();
+         int consecutiveErrors = 0;
+diff --git a/modules/native/src/main/cpp/usb/exclusive/usb_transfer_timing.h b/modules/native/src/main/cpp/usb/exclusive/usb_transfer_timing.h
+--- a/modules/native/src/main/cpp/usb/exclusive/usb_transfer_timing.h
++++ b/modules/native/src/main/cpp/usb/exclusive/usb_transfer_timing.h
+@@ -19,10 +19,19 @@
+ 
+ namespace neri::usb::exclusive {
+ 
++// The same worker services feedback between OUT completions. Budget the
++// successful refill work against the next service interval, without polling faster.
++constexpr int64_t usbWorkTargetNs(int packets, int intervals, uint64_t feedbackNs) noexcept {
++    if (packets <= 0 || intervals <= 0) return 0;
++    const int64_t outNs = 1'000'000'000LL * packets / intervals;
++    return feedbackNs && feedbackNs < static_cast<uint64_t>(outNs)
++        ? static_cast<int64_t>(feedbackNs) : outNs;
++}
++
+ // One instance per handle. Reset only between joined event-thread generations.
+ // The audio thread never formats strings or performs IPC to publish diagnostics.
+ struct UsbTransferTiming {
+-    std::atomic<int64_t> lastCallbackNs{0};
++    std::atomic<int64_t> lastCallbackNs{0}, hintTargetNs{0};
+     std::atomic<int> maxLoopUs{0}, maxCallbackUs{0}, maxSubmitUs{0};
+     std::atomic<int> nice{0}, policy{-1}, priorityError{0};
+     std::atomic<int> hintStatus{0}, eventTid{0};
+@@ -32,7 +41,7 @@ struct UsbTransferTiming {
+     int64_t loopAudioWorkNs = 0;
+ 
+     void reset() {
+-        lastCallbackNs = 0;
++        lastCallbackNs = hintTargetNs = 0;
+         maxLoopUs = maxCallbackUs = maxSubmitUs = 0;
+         eventTid = 0;
+         nice = priorityError = hintStatus = 0;
+@@ -68,6 +77,7 @@ struct UsbTransferTiming {
+         return " aeUsb=win:" + std::to_string(packets) + "x" + std::to_string(count)
+             + ",batch:" + std::to_string(AE_USB_BATCH)
+             + ",adpf:" + std::to_string(AE_USB_ADPF) + "/" + std::to_string(hintStatus.load())
++            + ",targetUs:" + std::to_string(hintTargetNs.load() / 1000)
+             + ",nice:" + std::to_string(nice.load()) + ",policy:" + std::to_string(policy.load())
+             + ",prioErr:" + std::to_string(priorityError.load())
+             + ",loopUs:" + std::to_string(maxLoopUs.load())
+diff --git a/modules/native/src/main/cpp/usb/exclusive/usb_work_hint.h b/modules/native/src/main/cpp/usb/exclusive/usb_work_hint.h
+--- a/modules/native/src/main/cpp/usb/exclusive/usb_work_hint.h
++++ b/modules/native/src/main/cpp/usb/exclusive/usb_work_hint.h
+@@ -7,7 +7,7 @@
+ 
+ namespace neri::usb::exclusive {
+ // Owned by the USB event thread. No hard dependency on API 31 symbols.
+-// Only actual successful OUT callback work is reported, never poll sleep.
++// Only actual successful OUT/IN callback work on the event thread is reported, never poll sleep.
+ class UsbWorkHint {
+     void* lib_ = nullptr;
+     APerformanceHintSession* session_ = nullptr;
+@@ -20,9 +20,9 @@ class UsbWorkHint {
+         session_ = nullptr;
+     }
+ public:
+-    UsbWorkHint(std::atomic<int>& status, int packets, int intervals) : status_(status) {
++    UsbWorkHint(std::atomic<int>& status, int64_t targetNs) : status_(status) {
+         status_ = -1;
+-        if (intervals <= 0 || packets <= 0) return;
++        if (targetNs <= 0) return;
+         lib_ = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+         if (!lib_) return;
+         using Manager = APerformanceHintManager* (*)();
+@@ -35,7 +35,7 @@ public:
+         auto* manager = get();
+         if (!manager) return;
+         const int32_t tid = gettid();
+-        session_ = create(manager, &tid, 1, 1'000'000'000LL * packets / intervals);
++        session_ = create(manager, &tid, 1, targetNs);
+         status_ = session_ ? 1 : -2;
+     }
+     UsbWorkHint(const UsbWorkHint&) = delete;
+diff --git a/modules/native/src/main/cpp/usb/feedback/usb_feedback_in_transfer_set.cpp b/modules/native/src/main/cpp/usb/feedback/usb_feedback_in_transfer_set.cpp
+--- a/modules/native/src/main/cpp/usb/feedback/usb_feedback_in_transfer_set.cpp
++++ b/modules/native/src/main/cpp/usb/feedback/usb_feedback_in_transfer_set.cpp
+@@ -333,7 +333,13 @@ void FeedbackInTransferSet::onTransferCompletion(
+             userData->generation == config_.generation &&
+             userData->slot < slots_.size()) {
+             std::string ignoredError;
+-            submitSlotLocked(&slots_[userData->slot], &ignoredError);
++            if (submitSlotLocked(&slots_[userData->slot], &ignoredError) &&
++                config_.onResubmittedWork != nullptr) {
++                config_.onResubmittedWork(
++                    config_.workContext,
++                    steadyClockNanoseconds() - completion.receivedAtNs
++                );
++            }
+         }
+         if (state_ == FeedbackInTransferSetState::Stopping && inFlight_ == 0 &&
+             callbacksInProgress_ == 0) {
+diff --git a/modules/native/src/main/cpp/usb/feedback/usb_feedback_in_transfer_set.h b/modules/native/src/main/cpp/usb/feedback/usb_feedback_in_transfer_set.h
+--- a/modules/native/src/main/cpp/usb/feedback/usb_feedback_in_transfer_set.h
++++ b/modules/native/src/main/cpp/usb/feedback/usb_feedback_in_transfer_set.h
+@@ -38,6 +38,8 @@ struct FeedbackInTransferConfig {
+     uint32_t transferCount = 0;
+     uint64_t generation = 0;
+     IsoTrace* trace = nullptr; // owned by the enclosing transfer state
++    void* workContext = nullptr;
++    void (*onResubmittedWork)(void* context, int64_t elapsedNs) noexcept = nullptr;
+ };
+ 
+ struct FeedbackInCompletion {
+diff --git a/modules/native/src/main/cpp/usb/iso/usb_iso_trace.h b/modules/native/src/main/cpp/usb/iso/usb_iso_trace.h
+--- a/modules/native/src/main/cpp/usb/iso/usb_iso_trace.h
++++ b/modules/native/src/main/cpp/usb/iso/usb_iso_trace.h
+@@ -53,7 +53,14 @@ public:
+         if (!guard) { ++missed_; return; }
+         if (generation == 0 || generation != generation_ || frozen_) return;
+         auto& d = data_;
+-        d.out.push({ns, gap(ns, d.lastOut), flight, transfer, batch, submitUs});
++        const Out event{ns, gap(ns, d.lastOut), flight, transfer, batch, submitUs};
++        d.out.push(event);
++        // Preserve both the longest-interval anomalous callback and a bounded 4-slot
++        // recent anomaly ring even after the normal 12-slot ring wraps.
++        if (batch.index >= 0 || transfer != 0) {
++            d.recentBadOut.push(event);
++            if (!d.badOut.ns || event.interval >= d.badOut.interval) d.badOut = event;
++        }
+         if (batch.zero) zero_ += batch.zero;
+         if (batch.shortNonzero) short_ += batch.shortNonzero;
+         if (batch.unaligned) unaligned_ += batch.unaligned;
+@@ -69,8 +76,17 @@ public:
+         auto& d = data_;
+         const auto interval = gap(ns, d.lastIn);
+         // A valid feedback payload can be shorter than endpoint capacity.
+-        if (transfer || packet || actual > requested || !actual) {
+-            d.in.push({ns, interval, flight, transfer, packet, requested, actual});
++        // Prioritize real transfer/packet/overrun errors over zero-length packets.
++        const bool hardError = transfer != 0 || packet != 0 || actual > requested;
++        if (hardError || !actual) {
++            const In event{ns, interval, flight, transfer, packet, requested, actual};
++            d.in.push(event);
++            const bool prevHard = d.badIn.ns != 0 &&
++                (d.badIn.transfer != 0 || d.badIn.packet != 0 || d.badIn.actual > d.badIn.requested);
++            if (!d.badIn.ns || (hardError && !prevHard) ||
++                (hardError == prevHard && interval >= d.badIn.interval)) {
++                d.badIn = event;
++            }
+         }
+     }
+ 
+@@ -80,7 +96,30 @@ public:
+         std::string text = ",shape:" + to_string(zero_.load()) + "/" + to_string(short_.load())
+             + "/" + to_string(unaligned_.load()) + "/" + to_string(over_.load())
+             + ",miss:" + to_string(missed_.load());
+-        if (!terminal) return text;
++        if (!terminal) {
++            Out worstOut{};
++            Ring<Out, 4> recentOut{};
++            In worstIn{};
++            {
++                std::lock_guard<std::mutex> guard(lock_);
++                worstOut = data_.badOut;
++                recentOut = data_.recentBadOut;
++                worstIn = data_.badIn;
++            }
++            if (worstOut.ns) {
++                text += ",badOut:";
++                appendOut(text, worstOut, 0);
++            }
++            recentOut.each([&](const Out& o, bool first) {
++                text += first ? ",recentBadOut:" : "|";
++                appendOut(text, o, 0);
++            });
++            if (worstIn.ns) {
++                text += ",badIn:";
++                appendIn(text, worstIn, 0);
++            }
++            return text;
++        }
+         History d;
+         {
+             std::lock_guard<std::mutex> guard(lock_);
+@@ -90,21 +129,12 @@ public:
+         text += ",atUs:" + to_string(base / 1000);
+         text += ",lastIn:" + to_string(d.lastIn ? (d.lastIn - base) / 1000 : INT64_MIN);
+         d.out.each([&](const Out& o, bool first) {
+-            const auto& b = o.batch;
+             text += first ? ",out:" : "|";
+-            text += to_string((o.ns-base)/1000) + "/" + to_string(o.interval) + "/"
+-                + to_string(o.submitUs) + "/" + to_string(o.flight) + "/" + to_string(o.transfer)
+-                + "/" + to_string(b.status) + "/" + to_string(b.index) + "/"
+-                + to_string(b.requested) + "/" + to_string(b.actual) + "/";
+-            if (b.mask[1]) appendHex(text, b.mask[1]);
+-            if (b.mask[0] || b.mask[1]) appendHex(text, b.mask[0]);
+-            else text += '0';
++            appendOut(text, o, base);
+         });
+         d.in.each([&](const In& i, bool first) {
+             text += first ? ",in:" : "|";
+-            text += to_string((i.ns-base)/1000) + "/" + to_string(i.interval) + "/"
+-                + to_string(i.flight) + "/" + to_string(i.transfer) + "/"
+-                + to_string(i.packet) + "/" + to_string(i.requested) + "/" + to_string(i.actual);
++            appendIn(text, i, base);
+         });
+         return text;
+     }
+@@ -135,7 +165,10 @@ private:
+     };
+     struct History {
+         Ring<Out, 12> out;
++        Ring<Out, 4> recentBadOut;
+         Ring<In, 8> in;
++        Out badOut{};
++        In badIn{};
+         int64_t lastOut = 0, lastIn = 0;
+     };
+     static int64_t gap(int64_t now, int64_t& previous) {
+@@ -146,6 +179,23 @@ private:
+     static void appendHex(std::string& text, uint64_t bits) {
+         for (int i = 60; i >= 0; i -= 4) text += "0123456789abcdef"[(bits >> i) & 15];
+     }
++    static void appendOut(std::string& text, const Out& o, int64_t base) {
++        using std::to_string;
++        const auto& b = o.batch;
++        text += to_string((o.ns - base) / 1000) + "/" + to_string(o.interval) + "/"
++            + to_string(o.submitUs) + "/" + to_string(o.flight) + "/" + to_string(o.transfer)
++            + "/" + to_string(b.status) + "/" + to_string(b.index) + "/"
++            + to_string(b.requested) + "/" + to_string(b.actual) + "/";
++        if (b.mask[1]) appendHex(text, b.mask[1]);
++        if (b.mask[0] || b.mask[1]) appendHex(text, b.mask[0]);
++        else text += '0';
++    }
++    static void appendIn(std::string& text, const In& i, int64_t base) {
++        using std::to_string;
++        text += to_string((i.ns - base) / 1000) + "/" + to_string(i.interval) + "/"
++            + to_string(i.flight) + "/" + to_string(i.transfer) + "/"
++            + to_string(i.packet) + "/" + to_string(i.requested) + "/" + to_string(i.actual);
++    }
+ 
+     mutable std::mutex lock_;
+     uint64_t generation_ = 0;

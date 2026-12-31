@@ -10,10 +10,15 @@ import com.excent.audioenhancer.usb.model.UsbVolumeRoutePolicy.Facts;
 import com.excent.audioenhancer.usb.model.UsbVolumeRoutePolicy.Resolution;
 import com.excent.audioenhancer.usb.model.UsbVolumeRoutePolicy.RouteKind;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
-/** The Android media route is the slider's target, not necessarily the USB transport. */
+/**
+ * Bridges Android {@link AudioManager#STREAM_MUSIC} with {@link UsbVolume} for direct
+ * bidirectional absolute volume linkage across USB, wired, and built-in speaker media routes.
+ */
 final class UsbMediaVolume implements UsbVolume.SystemVolume {
     private static final int MUSIC = AudioManager.STREAM_MUSIC;
     private final AudioManager audio;
@@ -23,29 +28,51 @@ final class UsbMediaVolume implements UsbVolume.SystemVolume {
     private final AtomicBoolean liveLinkConfigured = new AtomicBoolean(false);
 
     static final class Fingerprint {
-        final UsbAudioDeviceController.Attachment owner, usb;
+        final UsbAudioDeviceController.Attachment owner;
+        final boolean writableRoute;
         final int type, id;
         final long mediaEpoch;
         final String address;
-        Fingerprint(UsbAudioDeviceController.Attachment owner, UsbAudioDeviceController.Attachment usb, AudioDeviceInfo port, long mediaEpoch) {
-            this.owner = owner; this.usb = usb; this.mediaEpoch = mediaEpoch; type = port.getType(); id = port.getId(); address = port.getAddress();
+
+        Fingerprint(
+                UsbAudioDeviceController.Attachment owner,
+                boolean writableRoute,
+                AudioDeviceInfo port,
+                long mediaEpoch) {
+            this.owner = owner;
+            this.writableRoute = writableRoute;
+            this.mediaEpoch = mediaEpoch;
+            this.type = port.getType();
+            this.id = port.getId();
+            this.address = Build.VERSION.SDK_INT >= 28 ? port.getAddress() : "";
         }
+
         @Override public boolean equals(Object other) {
-            if (!(other instanceof Fingerprint)) return false;
-            Fingerprint fp = (Fingerprint) other;
-            return mediaEpoch == fp.mediaEpoch && java.util.Objects.equals(owner, fp.owner) && java.util.Objects.equals(usb, fp.usb)
-                    && type == fp.type && id == fp.id && java.util.Objects.equals(address, fp.address);
+            if (!(other instanceof Fingerprint fp)) return false;
+            return mediaEpoch == fp.mediaEpoch
+                    && writableRoute == fp.writableRoute
+                    && Objects.equals(owner, fp.owner)
+                    && type == fp.type
+                    && id == fp.id
+                    && Objects.equals(address, fp.address);
         }
-        @Override public int hashCode() { return java.util.Objects.hash(owner, usb, type, id, address, mediaEpoch); }
+
+        @Override public int hashCode() {
+            return Objects.hash(owner, writableRoute, type, id, address, mediaEpoch);
+        }
     }
 
     private Fingerprint observedRoute;
     private final UsbAudioDeviceController physical;
-    private final java.util.function.Supplier<UsbAudioDeviceController.Attachment> owner;
+    private final Supplier<UsbAudioDeviceController.Attachment> owner;
 
-    UsbMediaVolume(AudioManager audio, UsbAudioDeviceController physical,
-                   java.util.function.Supplier<UsbAudioDeviceController.Attachment> owner) {
-        this.audio = audio; this.physical = physical; this.owner = owner;
+    UsbMediaVolume(
+            AudioManager audio,
+            UsbAudioDeviceController physical,
+            Supplier<UsbAudioDeviceController.Attachment> owner) {
+        this.audio = audio;
+        this.physical = physical;
+        this.owner = owner;
     }
 
     void configureLink(boolean enabled) {
@@ -106,35 +133,50 @@ final class UsbMediaVolume implements UsbVolume.SystemVolume {
                 || type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE
                 || type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
                 || type == AudioDeviceInfo.TYPE_TELEPHONY
+                || type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+                || type == AudioDeviceInfo.TYPE_WIRED_HEADSET
                 || UsbExclusiveOutput.SystemTrack.usb(device)) {
             return false;
         }
         return true;
     }
 
-    private AudioDeviceInfo legacyUsbRoute() {
+    private AudioDeviceInfo legacyMediaRoute() {
         AudioDeviceInfo[] outputs = audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
         if (outputs == null) return null;
         AudioDeviceInfo usb = null;
+        AudioDeviceInfo wired = null;
+        AudioDeviceInfo speaker = null;
         int card = -1;
         for (AudioDeviceInfo out : outputs) {
             if (out == null || !out.isSink()) continue;
             if (isCompetingExternalSink(out)) return null;
-            if (!UsbExclusiveOutput.SystemTrack.usb(out)) continue;
-            if (usb == null) {
-                usb = out;
-                card = UsbVolumeRoutePolicy.parseAlsaCard(out.getAddress());
-            } else {
-                int nextCard = UsbVolumeRoutePolicy.parseAlsaCard(out.getAddress());
-                if (card < 0 || nextCard != card) return null;
+            if (UsbExclusiveOutput.SystemTrack.usb(out)) {
+                String outAddr = Build.VERSION.SDK_INT >= 28 ? out.getAddress() : "";
+                if (usb == null) {
+                    usb = out;
+                    card = UsbVolumeRoutePolicy.parseAlsaCard(outAddr);
+                } else {
+                    int nextCard = UsbVolumeRoutePolicy.parseAlsaCard(outAddr);
+                    if (card >= 0 && nextCard != card) return null;
+                    if (card < 0 && (!Objects.equals(outAddr, Build.VERSION.SDK_INT >= 28 ? usb.getAddress() : ""))) {
+                        return null;
+                    }
+                }
+            } else if (out.getType() == AudioDeviceInfo.TYPE_WIRED_HEADSET
+                    || out.getType() == AudioDeviceInfo.TYPE_WIRED_HEADPHONES) {
+                if (wired == null) wired = out;
+            } else if (out.getType() == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                    || out.getType() == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE) {
+                if (speaker == null) speaker = out;
             }
         }
-        return usb;
+        return usb != null ? usb : (wired != null ? wired : speaker);
     }
 
     private Fingerprint route() {
         boolean linked = linkEnabled.get();
-        boolean apiSupported = Build.VERSION.SDK_INT >= 28;
+        boolean apiSupported = Build.VERSION.SDK_INT >= 26;
         boolean audioAvailable = audio != null && !audio.isVolumeFixed() && audio.getMode() == AudioManager.MODE_NORMAL;
         if (!linked || !apiSupported || !audioAvailable) return null;
         long epoch = physical.mediaVolumeEpoch();
@@ -150,26 +192,26 @@ final class UsbMediaVolume implements UsbVolume.SystemVolume {
             routeCount = devices.size();
             device = routeCount == 1 ? devices.get(0) : null;
         } else {
-            device = legacyUsbRoute();
+            device = legacyMediaRoute();
             routeCount = device != null ? 1 : 0;
         }
 
         RouteKind kind = device == null ? RouteKind.NONE : routeKind(device.getType());
-        String address = device != null ? device.getAddress() : null;
-        boolean sinkAndValid = device != null && device.isSink() && device.getId() > 0 && address != null;
+        String address = (device != null && Build.VERSION.SDK_INT >= 28) ? device.getAddress() : "";
+        boolean sinkAndValid = device != null && device.isSink() && device.getId() > 0;
         UsbAudioDeviceController.Attachment exactUsb = null;
         int alsaCard = -1;
         Boolean kernelBusMatches = null;
         boolean soleUsbAndUniqueCard = false;
         if (routeCount == 1 && sinkAndValid && kind == RouteKind.USB) {
-            exactUsb = physical.captureSystemAttachment(device);
+            exactUsb = Build.VERSION.SDK_INT >= 28 ? physical.captureSystemAttachment(device) : null;
             if (exactUsb == null) {
                 alsaCard = UsbVolumeRoutePolicy.parseAlsaCard(address);
                 if (alsaCard >= 0) {
                     kernelBusMatches = UsbBroadcastHelper.probeAlsaUsbBusMatch(alsaCard, direct.path);
-                    if (kernelBusMatches == null) {
-                        soleUsbAndUniqueCard = physical.matchesSoleAlsaVolumePort(direct, device, alsaCard);
-                    }
+                }
+                if (kernelBusMatches == null) {
+                    soleUsbAndUniqueCard = physical.matchesSoleAlsaVolumePort(direct, device, alsaCard);
                 }
             }
         }
@@ -189,8 +231,9 @@ final class UsbMediaVolume implements UsbVolume.SystemVolume {
                 soleUsbAndUniqueCard,
                 soleUsbAndUniqueCard));
         if (!resolution.linksToSystem()) return null;
-        UsbAudioDeviceController.Attachment resolvedUsb = resolution.matchesDirectUsb() ? direct : null;
-        return epoch == physical.mediaVolumeEpoch() ? new Fingerprint(direct, resolvedUsb, device, epoch) : null;
+        return epoch == physical.mediaVolumeEpoch()
+                ? new Fingerprint(direct, resolution.isWritableSystemRoute(), device, epoch)
+                : null;
     }
 
     @Override public synchronized UsbVolume.Reading read() {
@@ -198,19 +241,27 @@ final class UsbMediaVolume implements UsbVolume.SystemVolume {
         if (!linkEnabled.get()) {
             return UsbVolume.Reading.independent();
         }
+        if (audio == null) {
+            return null;
+        }
         Fingerprint before = route();
         int value = audio.getStreamVolume(MUSIC);
         boolean muted = audio.isStreamMute(MUSIC);
         int min = Build.VERSION.SDK_INT >= 28 ? audio.getStreamMinVolume(MUSIC) : 0;
         int max = audio.getStreamMaxVolume(MUSIC);
         if (before != null && before.equals(route())) observedRoute = before;
-        return new UsbVolume.Reading(observedRoute, observedRoute == null ? null : localTarget(observedRoute.type),
-                min, max, value, muted, writable(observedRoute));
+        return new UsbVolume.Reading(
+                observedRoute,
+                observedRoute == null ? null : localTarget(observedRoute.type),
+                min,
+                max,
+                value,
+                muted,
+                writable(observedRoute));
     }
 
     private boolean writable(Fingerprint route) {
-        return route != null && route.usb != null && route.owner.equals(route.usb)
-                && physical.writableVolumeOwner(route.owner);
+        return route != null && route.writableRoute && physical.writableVolumeOwner(route.owner);
     }
 
     @Override public synchronized void write(int index, BooleanSupplier current) {
@@ -219,9 +270,13 @@ final class UsbMediaVolume implements UsbVolume.SystemVolume {
 
     @Override public synchronized void write(int index, UsbVolume.Reading expected, BooleanSupplier current) {
         Fingerprint now = route();
-        if (!linkEnabled.get() || expected == null || !expected.writable || !writable(now) || !expected.route.equals(now)
-                || !current.getAsBoolean())
-            throw new IllegalStateException("当前媒体路由不是同一个已确认 USB 设备");
+        if (!linkEnabled.get() || expected == null || !expected.writable || !writable(now)
+                || !Objects.equals(expected.route, now) || !current.getAsBoolean()) {
+            throw new IllegalStateException("媒体路由已变化");
+        }
         audio.setStreamVolume(MUSIC, index, 0);
+        if (index > 0 && audio.isStreamMute(MUSIC)) {
+            audio.adjustStreamVolume(MUSIC, AudioManager.ADJUST_UNMUTE, 0);
+        }
     }
 }

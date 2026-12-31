@@ -86,7 +86,7 @@
     "src/com/excent/audioenhancer/PlaybackSession.java": 1371,
     "src/com/excent/audioenhancer/PlayerBadgeBinder.kt": 965,
     "src/com/excent/audioenhancer/QualityPlugin.java": 635,
-    "src/com/excent/audioenhancer/SettingsModulePage.kt": 878,
+    "src/com/excent/audioenhancer/SettingsModulePage.kt": 874,
     "src/com/excent/audioenhancer/SingController.kt": 845,
     "src/com/excent/audioenhancer/SingM3eComponents.kt": 1443,
     "src/com/excent/audioenhancer/SingModelCatalog.kt": 747,
@@ -97,8 +97,8 @@
     "src/com/excent/audioenhancer/SingRuntimeManager.kt": 568,
     "src/com/excent/audioenhancer/SingSeparationEngine.kt": 1083,
     "src/com/excent/audioenhancer/StreamSelection.java": 1880,
-    "src/com/excent/audioenhancer/UsbAudioDeviceController.java": 2296,
-    "src/com/excent/audioenhancer/UsbExclusiveOutput.java": 1564,
+    "src/com/excent/audioenhancer/UsbAudioDeviceController.java": 2262,
+    "src/com/excent/audioenhancer/UsbExclusiveOutput.java": 1563,
     "src/com/excent/audioenhancer/UsbOutput34.java": 1020
   },
   "legacy_reflection_files": {
@@ -137,8 +137,7 @@
     "com/excent/audioenhancer/SingSeparationEngine": 25,
     "com/excent/audioenhancer/StreamSelection": 18,
     "com/excent/audioenhancer/UsbAudioDeviceController": 18,
-    "com/excent/audioenhancer/UsbAudioDeviceController$ActiveStream": 20,
-    "com/excent/audioenhancer/UsbVolume": 12
+    "com/excent/audioenhancer/UsbAudioDeviceController$ActiveStream": 20
   },
   "legacy_mutable_static_fields": {},
   "legacy_impure_policy_classes": [

@@ -1,4 +1,6 @@
 #include <jni.h>
+#include <sched.h>
+#include "usb/exclusive/usb_work_hint.h"
 #include <android/log.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -86,6 +88,13 @@ bool configureTransferPlan(UsbExclusiveHandle* handle) {
     transfer.transferCount = device.explicitFeedbackEnabled
         ? transfer.baseTransferCount
         : transferWindow.reserveTransferCount;
+#if AE_OUT_PACKETS > 0
+    // A/B only. Do not change Full-Speed, adaptive or other service intervals.
+    if (device.explicitFeedbackEnabled && transfer.intervalsPerSecond == 8000) {
+        transfer.packetsPerTransfer = AE_OUT_PACKETS;
+        transfer.baseTransferCount = transfer.transferCount = AE_OUT_REQUESTS;
+    }
+#endif
     transfer.targetTransferCount.store(transfer.baseTransferCount);
     const int frameBytes = device.frameBytes.load(std::memory_order_acquire);
     transfer.bytesPerUsbFrame = computeMaxPacketBytes(
@@ -161,14 +170,18 @@ bool shouldStopTransferSubmission(const UsbExclusiveHandle* handle) {
         handle->recovery.transportFailed.load();
 }
 
-void configureUsbEventThreadPriority() {
+void configureUsbEventThreadPriority(UsbTransferTiming& timing) {
     errno = 0;
     const int rc = setpriority(PRIO_PROCESS, 0, kUrgentAudioThreadPriority);
+    const int error = errno;
+    timing.priorityError = rc == 0 ? 0 : error;
+    timing.nice = getpriority(PRIO_PROCESS, 0);
+    timing.policy = sched_getscheduler(0);
     if (rc == 0) {
         LOGI("USB event thread priority raised for audio stability");
         return;
     }
-    LOGW("USB event thread priority unchanged: errno=%d %s", errno, strerror(errno));
+    LOGW("USB event thread priority unchanged: errno=%d %s", error, strerror(error));
 }
 
 int64_t steadyClockMillis() {
@@ -285,7 +298,21 @@ bool configureExplicitFeedbackRuntime(
         handle->device.feedbackEndpoint,
         static_cast<uint32_t>(std::max(1, handle->device.feedbackEndpointMaxPacketBytes)),
         kExplicitFeedbackTransferCount,
-        generation
+        generation,
+        &handle->transfer.trace,
+#if AE_USB_ADPF
+        handle,
+        [](void* context, int64_t elapsedNs) noexcept {
+            auto* h = static_cast<UsbExclusiveHandle*>(context);
+            if (h != nullptr && elapsedNs > 0 &&
+                gettid() == h->transfer.timing.eventTid.load(std::memory_order_relaxed)) {
+                h->transfer.timing.loopAudioWorkNs += elapsedNs;
+            }
+        }
+#else
+        nullptr,
+        nullptr
+#endif
     };
     std::string transferError;
     if (!handle->transfer.feedbackInTransferSet.allocate(
@@ -431,7 +458,8 @@ bool startStreamingInternal(
     handle->transfer.submitErrors.store(0);
     handle->transfer.isoPacketErrors.store(0);
     handle->transfer.isoPacketErrorTransfers.store(0);
-    handle->transfer.isoPacketErrorScore.store(0);
+    handle->transfer.loss = {};
+    handle->transfer.timing.reset();
     handle->transfer.scheduledPackets.store(0);
     handle->transfer.scheduledFrames.store(0);
     handle->transfer.packetFramesMin.store(std::numeric_limits<int>::max());
@@ -464,6 +492,7 @@ bool startStreamingInternal(
         return false;
     }
     assignNewNativeStreamGeneration(handle);
+    handle->transfer.trace.reset(handle->recovery.nativeStreamGeneration.load(std::memory_order_acquire));
     if (handle->device.explicitFeedbackEnabled) {
         std::string feedbackError;
         if (!configureExplicitFeedbackRuntime(handle, &feedbackError)) {
@@ -709,6 +738,17 @@ int applyIsoPacketLengths(
     int totalAssigned = 0;
     const bool explicitFeedback = handle->device.explicitFeedbackEnabled;
     bool allowRealPayload = false;
+    if (packetCount <= 0 || packetCount > neri::usb::kMaximumIsoPacketsPerTransfer) {
+        setError(handle, "invalid_iso_packet_count");
+        markTransportFailed(handle);
+        return -1;
+    }
+#if AE_USB_BATCH
+    std::array<neri::usb::feedback::StreamGatePacket, neri::usb::kMaximumIsoPacketsPerTransfer> plans;
+#endif
+    int totalFrames = 0;
+    int minimumFrames = std::numeric_limits<int>::max();
+    int maximumFrames = 0;
     if (explicitFeedback) {
         const auto snapshot = handle->transfer.feedbackRuntime.snapshot();
         const auto clockState = snapshot.gate.clock.state;
@@ -725,11 +765,20 @@ int applyIsoPacketLengths(
         if (userData != nullptr) {
             userData->forceSilence = !allowRealPayload;
         }
+#if AE_USB_BATCH
+        if (!handle->transfer.feedbackRuntime.nextBatch(allowRealPayload, plans.data(), packetCount)) {
+            failForExplicitFeedbackRuntime(handle);
+            return -1;
+        }
+#endif
     }
     for (int packetIndex = 0; packetIndex < packetCount; ++packetIndex) {
         int packetBytes = 0;
         int packetFrames = 0;
         if (explicitFeedback) {
+#if AE_USB_BATCH
+            const auto& plan = plans[packetIndex];
+#else
             const auto plan = handle->transfer.feedbackRuntime.nextPacket(allowRealPayload);
             if (plan.status ==
                     neri::usb::feedback::StreamGatePacketStatus::TerminalFailure ||
@@ -745,6 +794,7 @@ int applyIsoPacketLengths(
                 markTransportFailed(handle);
                 return -1;
             }
+#endif
             if (plan.allZero && userData != nullptr) {
                 userData->forceSilence = true;
             }
@@ -762,11 +812,14 @@ int applyIsoPacketLengths(
         }
         transfer->iso_packet_desc[packetIndex].length = packetBytes;
         totalAssigned += packetBytes;
-        handle->transfer.scheduledPackets.fetch_add(1);
-        handle->transfer.scheduledFrames.fetch_add(packetFrames);
-        updateAtomicMinimum(handle->transfer.packetFramesMin, packetFrames);
-        updateAtomicMaximum(handle->transfer.packetFramesMax, packetFrames);
+        totalFrames += packetFrames;
+        minimumFrames = std::min(minimumFrames, packetFrames);
+        maximumFrames = std::max(maximumFrames, packetFrames);
     }
+    handle->transfer.scheduledPackets.fetch_add(packetCount, std::memory_order_relaxed);
+    handle->transfer.scheduledFrames.fetch_add(totalFrames, std::memory_order_relaxed);
+    updateAtomicMinimum(handle->transfer.packetFramesMin, minimumFrames);
+    updateAtomicMaximum(handle->transfer.packetFramesMax, maximumFrames);
     transfer->length = totalAssigned;
     handle->transfer.lastTransferBytes.store(totalAssigned);
     return totalAssigned;
@@ -837,59 +890,63 @@ void LIBUSB_CALL transferCallback(libusb_transfer* transfer) noexcept {
     ) {
         handle->transfer.transferStatuses[static_cast<size_t>(userData->slot)] = transfer->status;
     }
+    auto& timing = handle->transfer.timing;
+    const int64_t callbackNs = steadyClockNanoseconds();
+    const bool active = !staleGeneration && !shouldStopTransferSubmission(handle);
+    if (active) timing.callback(callbackNs);
+    const int flight = handle->transfer.inFlightTransfers.load(std::memory_order_relaxed);
+    const int status = transfer->status;
+    const auto generation = userData->generation;
+    neri::usb::IsoTrace::Batch batch{};
+    const auto record = [&](int64_t submitUs, bool fatal) {
+        if (active && status != LIBUSB_TRANSFER_CANCELLED)
+            handle->transfer.trace.output(generation, callbackNs, flight, status, batch, submitUs, fatal);
+    };
     TransferCallbackCompletion completion { handle, userData->slot, false };
     try {
         const bool transferCompleted = transfer->status == LIBUSB_TRANSFER_COMPLETED;
         const bool transferCancelled = transfer->status == LIBUSB_TRANSFER_CANCELLED;
         bool packetsCompleted = transferCompleted;
         bool packetReportedNoDevice = false;
-        bool completedPacketPrefixOpen = true;
         int failedPacketCount = 0;
         int firstFailedPacketIndex = -1;
         int firstFailedPacketStatus = LIBUSB_TRANSFER_COMPLETED;
-        int64_t completedPacketBytes = 0;
-        int64_t completedPacketPrefixBytes = 0;
+        const int frameBytes = handle->device.frameBytes.load(std::memory_order_acquire);
+        const uint64_t realAudioBytes = neri::usb::isoRealAudioBytesLimit(
+            userData->queuedPlayerFrames,
+            frameBytes
+        );
+        neri::usb::IsoRealAudioSettlement settlement;
         if (transferCompleted || transferCancelled) {
             for (int packetIndex = 0; packetIndex < transfer->num_iso_packets; ++packetIndex) {
                 const libusb_iso_packet_descriptor& packet = transfer->iso_packet_desc[packetIndex];
-                if (packet.status != LIBUSB_TRANSFER_COMPLETED) {
-                    completedPacketPrefixOpen = false;
-                    if (transferCompleted) {
-                        packetsCompleted = false;
-                        failedPacketCount += 1;
-                        if (firstFailedPacketIndex < 0) {
-                            firstFailedPacketIndex = packetIndex;
-                            firstFailedPacketStatus = packet.status;
-                        }
+                const bool packetOk = packet.status == LIBUSB_TRANSFER_COMPLETED;
+                if (active && transferCompleted)
+                    batch.observe(packetIndex, packet.status, packet.length, packet.actual_length, frameBytes);
+                if (!packetOk && transferCompleted) {
+                    packetsCompleted = false;
+                    failedPacketCount += 1;
+                    if (firstFailedPacketIndex < 0) {
+                        firstFailedPacketIndex = packetIndex;
+                        firstFailedPacketStatus = packet.status;
                     }
                 }
                 if (packet.status == LIBUSB_TRANSFER_NO_DEVICE) {
                     packetReportedNoDevice = true;
                 }
-                if (packet.status == LIBUSB_TRANSFER_COMPLETED) {
-                    const unsigned int completedBytes = neri::usb::completedIsoPacketBytes(
-                        true,
-                        packet.length,
-                        packet.actual_length
-                    );
-                    completedPacketBytes += static_cast<int64_t>(completedBytes);
-                    if (completedPacketPrefixOpen) {
-                        if (completedBytes == 0) {
-                            completedPacketPrefixOpen = false;
-                        } else {
-                            completedPacketPrefixBytes += static_cast<int64_t>(completedBytes);
-                        }
-                    }
-                }
+                settlement = neri::usb::accumulateIsoPacketRealAudio(
+                    settlement,
+                    packetOk,
+                    packet.length,
+                    packet.actual_length,
+                    realAudioBytes,
+                    frameBytes
+                );
             }
         }
-        const int frameBytes = handle->device.frameBytes.load(std::memory_order_acquire);
-        const int64_t completedPacketFrames = frameBytes > 0
-            ? completedPacketBytes / frameBytes
-            : 0;
-        const int64_t completedPacketPrefixFrames = frameBytes > 0
-            ? completedPacketPrefixBytes / frameBytes
-            : 0;
+        const int64_t queued = userData->queuedPlayerFrames;
+        const int64_t completedPacketFrames = settlement.completedFrames;
+        const int64_t completedPacketPrefixFrames = settlement.completedPrefixFrames;
         const size_t payloadCapacity = userData->slot >= 0 &&
                 userData->slot < static_cast<int>(handle->transfer.transferBuffers.size())
             ? handle->transfer.transferBuffers[static_cast<size_t>(userData->slot)].size()
@@ -910,61 +967,38 @@ void LIBUSB_CALL transferCallback(libusb_transfer* transfer) noexcept {
         if (staleGeneration) {
             return;
         }
-        if (packetsCompleted) {
-            const int currentScore = handle->transfer.isoPacketErrorScore.load();
-            handle->transfer.isoPacketErrorScore.store(
-                neri::usb::updateIsoPacketErrorScore(currentScore, 0)
-            );
-            handle->transfer.lastTransferCompletionAtMs.store(steadyClockMillis());
-            const int completedBefore = handle->transfer.completedTransfers.fetch_add(1);
-            if (completedBefore == 0) {
-                LOGI(
-                    "first USB transfer completed: packets=%d requested=%d actual=%d",
-                    transfer->num_iso_packets,
-                    transfer->length,
-                    transfer->actual_length
-                );
+        if (transferCompleted && !packetReportedNoDevice) {
+            if (!active) return;
+            auto& state = handle->transfer;
+            neri::usb::IsoFrameBudget health;
+            {
+                std::lock_guard<std::mutex> guard(state.transferRefillLock);
+                if (shouldStopTransferSubmission(handle)) return;
+                health = state.loss.next(settlement, queued, handle->device.sampleRate,
+                                         callbackNs / 1000000);
+                state.loss = health;
             }
-        } else if (transferCompleted && !packetReportedNoDevice) {
-            const int errorTransfers = handle->transfer.isoPacketErrorTransfers.fetch_add(1) + 1;
-            const int totalPacketErrors = handle->transfer.isoPacketErrors.fetch_add(failedPacketCount) +
-                failedPacketCount;
-            const int errorScore = neri::usb::updateIsoPacketErrorScore(
-                handle->transfer.isoPacketErrorScore.load(),
-                failedPacketCount,
-                transfer->num_iso_packets,
-                handle->transfer.intervalsPerSecond
-            );
-            handle->transfer.isoPacketErrorScore.store(errorScore);
-            const bool fatalPacketBurst = neri::usb::shouldFailForIsoPacketErrors(errorScore);
-            if (errorTransfers <= 3 || (errorTransfers & (errorTransfers - 1)) == 0 ||
-                fatalPacketBurst) {
-                LOGW(
-                    "USB isochronous packet error: failedPackets=%d totalPackets=%d intervals=%d "
-                    "firstPacket=%d firstStatus=%d score=%d/%d errorTransfers=%d totalPacketErrors=%d "
-                    "completed=%d inFlight=%d actual=%d fatal=%d",
-                    failedPacketCount,
-                    transfer->num_iso_packets,
-                    handle->transfer.intervalsPerSecond,
-                    firstFailedPacketIndex,
-                    firstFailedPacketStatus,
-                    errorScore,
-                    neri::usb::kIsoPacketErrorFailureScore,
-                    errorTransfers,
-                    totalPacketErrors,
-                    handle->transfer.completedTransfers.load(),
-                    handle->transfer.inFlightTransfers.load(),
-                    transfer->actual_length,
-                    fatalPacketBurst ? 1 : 0
-                );
+            if (!packetsCompleted) {
+                state.isoPacketErrorTransfers.fetch_add(1);
+                state.isoPacketErrors.fetch_add(failedPacketCount);
             }
-            if (fatalPacketBurst) {
-                handle->transfer.submitErrors.fetch_add(1);
+            if (health.failed()) {
+                record(-1, true);
+                timing.capture(static_cast<int>(health.runUs / 1000), firstFailedPacketStatus,
+                    failedPacketCount, health.recentFrames() * 1000000 / std::max(1, handle->device.sampleRate));
+                state.submitErrors.fetch_add(1);
                 markTransportFailed(handle);
                 setError(handle, "iso_packet_status_failed");
+                LOGW("ISO loss limit: reason=%s firstPacket=%d status=%d errors=%d music=%lld",
+                    health.reason(), firstFailedPacketIndex, firstFailedPacketStatus,
+                    failedPacketCount, static_cast<long long>(health.lost));
                 return;
             }
+            // A short completion still proves liveness. Only clean requests count as successful.
+            state.lastTransferCompletionAtMs.store(steadyClockMillis());
+            if (packetsCompleted && settlement.wireLost == 0) state.completedTransfers.fetch_add(1);
         } else if (transfer->status != LIBUSB_TRANSFER_CANCELLED) {
+            record(-1, true);
             if (transfer->status == LIBUSB_TRANSFER_NO_DEVICE || packetReportedNoDevice) {
                 requestNoDeviceStop(handle);
             }
@@ -995,6 +1029,7 @@ void LIBUSB_CALL transferCallback(libusb_transfer* transfer) noexcept {
         {
             std::lock_guard<std::mutex> refillGuard(handle->transfer.transferRefillLock);
             if (!refillTransfer(handle, transfer)) {
+                record(-1, true);
                 handle->transfer.submitErrors.fetch_add(1);
                 markTransportFailed(handle);
                 return;
@@ -1011,7 +1046,18 @@ void LIBUSB_CALL transferCallback(libusb_transfer* transfer) noexcept {
                 }
             }
         }
+        if (rc == LIBUSB_SUCCESS) {
+            const int64_t elapsed = steadyClockNanoseconds() - callbackNs;
+            record(elapsed / 1000, false);
+            UsbTransferTiming::recordMax(timing.maxSubmitUs, elapsed);
+#if AE_USB_ADPF
+            if (gettid() == timing.eventTid.load(std::memory_order_relaxed)) {
+                timing.loopAudioWorkNs += elapsed;
+            }
+#endif
+        }
         if (rc != LIBUSB_SUCCESS) {
+            record(-1, true);
             settlePreparedPlayerFrames(handle, userData, false);
             handle->transfer.submitErrors.fetch_add(1);
             markTransportFailed(handle);
@@ -1141,10 +1187,26 @@ void freeTransfers(UsbExclusiveHandle* handle) {
 
 void eventLoopThread(UsbExclusiveHandle* handle) noexcept {
     try {
-        configureUsbEventThreadPriority();
+        auto& timing = handle->transfer.timing;
+        configureUsbEventThreadPriority(timing);
+#if AE_USB_ADPF
+        timing.eventTid = gettid();
+        const auto targetNs = usbWorkTargetNs(handle->transfer.packetsPerTransfer,
+            handle->transfer.intervalsPerSecond, handle->device.explicitFeedbackEnabled
+                ? handle->device.feedbackTimingProfile.feedbackExpectedPeriodNanoseconds : 0);
+        timing.hintTargetNs = targetNs;
+        UsbWorkHint hint(timing.hintStatus, targetNs);
+#endif
+        int64_t lastLoopNs = steadyClockNanoseconds();
         int consecutiveErrors = 0;
         LOGI("USB event loop entered");
         while (handle->recovery.deviceOnline.load() && !handle->recovery.stopRequested.load()) {
+            const int64_t now = steadyClockNanoseconds();
+            UsbTransferTiming::recordMax(timing.maxLoopUs, now - lastLoopNs);
+            lastLoopNs = now;
+#if AE_USB_ADPF
+            timing.loopAudioWorkNs = 0;
+#endif
             int eventWaitTimeoutMs = kEventLoopWaitTimeoutMs;
             if (handle->device.explicitFeedbackEnabled &&
                 handle->device.feedbackTimingProfile.feedbackExpectedPeriodNanoseconds > 0) {
@@ -1160,6 +1222,12 @@ void eventLoopThread(UsbExclusiveHandle* handle) noexcept {
             }
             timeval timeout = timeoutFromMilliseconds(eventWaitTimeoutMs);
             const int rc = libusb_handle_events_timeout_completed(handle->device.ctx, &timeout, nullptr);
+#if AE_USB_ADPF
+            // Return to the event loop before calling Android. No libusb or transfer lock here.
+            if (rc == LIBUSB_SUCCESS && !shouldStopTransferSubmission(handle)) {
+                hint.report(timing.loopAudioWorkNs);
+            }
+#endif
             if (rc != LIBUSB_SUCCESS && rc != LIBUSB_ERROR_INTERRUPTED) {
                 const int totalErrors = handle->transfer.submitErrors.fetch_add(1) + 1;
                 if (rc == LIBUSB_ERROR_NO_DEVICE) {
@@ -1221,7 +1289,7 @@ void eventLoopThread(UsbExclusiveHandle* handle) noexcept {
             }
             const int64_t firstSubmittedAtMs = handle->transfer.firstTransferSubmittedAtMs.load();
             if (
-                handle->transfer.completedTransfers.load() == 0 &&
+                handle->transfer.lastTransferCompletionAtMs.load() <= firstSubmittedAtMs &&
                 handle->transfer.inFlightTransfers.load() > 0 &&
                 firstSubmittedAtMs > 0 &&
                 steadyClockMillis() - firstSubmittedAtMs >= kFirstTransferCompletionTimeoutMs
@@ -1238,7 +1306,7 @@ void eventLoopThread(UsbExclusiveHandle* handle) noexcept {
             }
             const int64_t lastCompletionAtMs = handle->transfer.lastTransferCompletionAtMs.load();
             if (
-                handle->transfer.completedTransfers.load() > 0 &&
+                lastCompletionAtMs > firstSubmittedAtMs &&
                 handle->transfer.inFlightTransfers.load() > 0 &&
                 lastCompletionAtMs > 0 &&
                 steadyClockMillis() - lastCompletionAtMs >=

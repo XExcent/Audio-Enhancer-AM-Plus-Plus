@@ -21,5 +21,9 @@ fi
 if [[ -f "$repo/vendor/neriplayer-ampp-iso-health.patch" ]]; then
     patch -d "$tmp" -p1 < "$repo/vendor/neriplayer-ampp-iso-health.patch"
 fi
+patch -d "$tmp" -p1 < "$repo/vendor/neriplayer-ampp-performance.patch"
+patch -d "$tmp" -p1 < "$repo/vendor/neriplayer-ampp-trace.patch"
+patch -d "$tmp" -p1 < "$repo/vendor/neriplayer-ampp-frame-budget.patch"
+patch -d "$tmp" -p1 < "$repo/vendor/neriplayer-ampp-idle-adpf.patch"
 mkdir -p "$repo/vendor/neriplayer"
 cp -a "$tmp/." "$repo/vendor/neriplayer/"

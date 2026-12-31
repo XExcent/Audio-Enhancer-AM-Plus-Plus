@@ -202,6 +202,11 @@ Java_moe_ouom_neriplayer_core_player_usb_transport_UsbExclusiveNativeBridge_nati
             feedbackRuntime.terminalFailure;
         const bool terminalFailure = holder->recovery.transportFailed.load() ||
             !holder->recovery.deviceOnline.load() || feedbackTerminalFailure;
+        neri::usb::IsoFrameBudget loss;
+        {
+            std::lock_guard<std::mutex> guard(holder->transfer.transferRefillLock);
+            loss = holder->transfer.loss;
+        }
         if (terminalFailure) {
             refreshTerminalRecoveryAction(holder.get(), feedbackTerminalFailure);
         }
@@ -511,10 +516,16 @@ Java_moe_ouom_neriplayer_core_player_usb_transport_UsbExclusiveNativeBridge_nati
             " inFlight=" + std::to_string(holder->transfer.inFlightTransfers.load()) +
             " completedTransfers=" + std::to_string(holder->transfer.completedTransfers.load()) +
             " submitErrors=" + std::to_string(holder->transfer.submitErrors.load()) +
+            holder->transfer.timing.summary(holder->transfer.packetsPerTransfer, holder->transfer.transferCount) +
+            holder->transfer.trace.summary(terminalFailure) +
+            ",loss:" + std::to_string(loss.lost) + "/" + std::to_string(loss.held) +
+            "/" + std::to_string(loss.recentFrames()) + "/" + std::to_string(loss.limit) +
+            "/" + std::to_string(loss.runUs) + "/" + loss.reason() +
+            " aeLostFrames=" + std::to_string(loss.lost) +
             " isoPacketErrors=" + std::to_string(holder->transfer.isoPacketErrors.load()) +
             " isoPacketErrorTransfers=" +
                 std::to_string(holder->transfer.isoPacketErrorTransfers.load()) +
-            " isoPacketErrorScore=" + std::to_string(holder->transfer.isoPacketErrorScore.load()) +
+            " isoPacketErrorScore=" + std::to_string(loss.runUs / 1000) +
             " scheduledPackets=" + std::to_string(holder->transfer.scheduledPackets.load()) +
             " scheduledFrames=" + std::to_string(holder->transfer.scheduledFrames.load()) +
             " pcmLevel=" + std::to_string(pcm.levelBytes) + "/" +

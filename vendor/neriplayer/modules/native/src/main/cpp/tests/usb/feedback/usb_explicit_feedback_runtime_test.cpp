@@ -414,9 +414,53 @@ void productionTickCadenceGapBeyondHardHoldoverStillFailsClosed() {
     assert(snapshot.longGapReacquisitions == 0U);
 }
 
+// Same observations and payload availability must give identical per-packet plans.
+void batchMatchesSinglePacketScheduling() {
+    using neri::usb::feedback::StreamGatePacket;
+    uint32_t seed = 0x7417c0de;
+    for (int trial = 0; trial < 2048; ++trial) {
+        ExplicitFeedbackRuntime reference, batched;
+        configureRuntime(&reference);
+        configureRuntime(&batched);
+        assert(reference.start(0) && batched.start(0));
+        std::array<StreamGatePacket, 128> packets;
+        assert(!batched.nextBatch(true, nullptr, 1));
+        assert(!batched.nextBatch(true, packets.data(), 0));
+        assert(!batched.nextBatch(true, packets.data(), 129));
+        for (int step = 0; step < 10; ++step) {
+            seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+            if (step != 0 && step != 9) {
+                const std::array<uint8_t, 4> raw{static_cast<uint8_t>(seed), 0, 12, 0};
+                const auto input = completion(7, step, step * 500'000LL, raw.data(), raw.size());
+                assert(reference.onFeedbackInCompletion(input) == batched.onFeedbackInCompletion(input));
+            }
+            if (step == 9) { reference.stop(); batched.stop(); }
+            const bool available = (seed & 256) != 0;
+            const int count = 1 + static_cast<int>(seed % packets.size());
+            const bool ok = batched.nextBatch(available, packets.data(), count);
+            bool expected = true;
+            for (int i = 0; i < count; ++i) {
+                const auto single = reference.nextPacket(available);
+                const auto& actual = packets[i];
+                assert(single.status == actual.status && single.packet.status == actual.packet.status);
+                assert(single.allZero == actual.allZero && single.clockState == actual.clockState);
+                assert(single.packet.frames == actual.packet.frames && single.packet.bytes == actual.packet.bytes);
+                if (single.status != StreamGatePacketStatus::ZeroBootstrap &&
+                    single.status != StreamGatePacketStatus::PlayerPacket) {
+                    expected = false;
+                    break;
+                }
+            }
+            assert(ok == expected);
+            assert(reference.snapshot().state == batched.snapshot().state);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
+    batchMatchesSinglePacketScheduling();
     blocksPlayerUntilFeedbackLocks();
     stoppingBeforeFeedbackLockIsNotReusable();
     toleratesShortErrorsThenFailsClosed();

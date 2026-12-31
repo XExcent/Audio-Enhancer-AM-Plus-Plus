@@ -47,11 +47,12 @@ with tempfile.TemporaryDirectory(prefix="neri-host-tests-") as tmp:
             call(cxx + flags + ["-c", str(cpp / "usb" / name), "-o", str(obj)])
             return str(obj)
         objects = list(pool.map(compile_core, enumerate(sources + extra)))
-        call([os.environ.get("AR", "ar"), "rcs", str(core), *objects])
+        archiver = os.environ.get("AR", "ar")
+        call(([archiver] if Path(archiver).is_file() else shlex.split(archiver)) + ["rcs", str(core), *objects])
         def run_case(pair):
             target, source = pair
-            binary = str(build / target)
-            call(cxx + flags + [str(test / source), str(core), "-o", binary])
+            binary = str(build / (target + (".exe" if os.name == "nt" else "")))
+            call(cxx + flags + [str((test / source).resolve()), str(core), "-o", binary])
             call([binary], cwd=build, env=env, timeout=60)
             return target
         for name in pool.map(run_case, cases + [("usb_port_matrix", str(here / "usb_port_matrix.cpp"))]):

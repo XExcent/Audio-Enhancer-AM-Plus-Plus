@@ -12,14 +12,13 @@ import java.util.Objects;
  *       unplayable open/format failures, or non-playing host tracks.</li>
  *   <li>At-most-once host track rebuild per failed native stream instance.</li>
  *   <li>Bounded waiting while native handle closure and close-barrier verification finish.</li>
- *   <li>Sliding-window rebuild budget ({@value #MAX_REBUILDS_PER_WINDOW} per 30 s) with minimum
- *       150 ms backoff and automatic renewal after 10 s of confirmed advancing playback.</li>
+ *   <li>True sliding-window rebuild budget ({@value #MAX_REBUILDS_PER_WINDOW} per any 30 s)
+ *       with minimum 150 ms backoff, strictly scoped to one confirmed physical DAC attachment.</li>
  * </ul>
  */
 public final class UsbTrackRecoveryStateMachine {
     public static final int MAX_REBUILDS_PER_WINDOW = 3;
     public static final long WINDOW_NS = 30_000_000_000L;
-    public static final long STABLE_RESET_NS = 10_000_000_000L;
     public static final long MIN_BACKOFF_NS = 150_000_000L;
     public static final long MAX_CLOSE_WAIT_NS = 4_000_000_000L;
 
@@ -71,42 +70,70 @@ public final class UsbTrackRecoveryStateMachine {
 
     private record FailedStream(long streamId, FailureKind kind) {}
 
+    /** Immutable 3-slot sliding-window timestamp ledger (chronological: oldest -> newest). */
+    private record RebuildBudget(int count, long oldestNs, long middleNs, long newestNs) {
+        static final RebuildBudget EMPTY = new RebuildBudget(0, 0L, 0L, 0L);
+
+        long lastRebuildNs() {
+            return switch (count) {
+                case 1 -> oldestNs;
+                case 2 -> middleNs;
+                case 3 -> newestNs;
+                default -> 0L;
+            };
+        }
+
+        RebuildBudget prune(long nowNs) {
+            if (count == 0) return EMPTY;
+            int kept = 0;
+            long k0 = 0L, k1 = 0L, k2 = 0L;
+            for (int i = 0; i < count; i++) {
+                long ts = i == 0 ? oldestNs : (i == 1 ? middleNs : newestNs);
+                if (!elapsedAtLeast(nowNs, ts, WINDOW_NS)) {
+                    if (kept == 0) k0 = ts;
+                    else if (kept == 1) k1 = ts;
+                    else k2 = ts;
+                    kept++;
+                }
+            }
+            return kept == count ? this : new RebuildBudget(kept, k0, k1, k2);
+        }
+
+        RebuildBudget record(long nowNs) {
+            return switch (count) {
+                case 0 -> new RebuildBudget(1, nowNs, 0L, 0L);
+                case 1 -> new RebuildBudget(2, oldestNs, nowNs, 0L);
+                case 2 -> new RebuildBudget(3, oldestNs, middleNs, nowNs);
+                default -> throw new IllegalStateException("rebuild budget full");
+            };
+        }
+    }
+
     private record WindowState(
             AttachmentKey attachment,
-            int rebuildsInWindow,
-            long windowStartNs,
-            long lastRebuildNs,
+            RebuildBudget budget,
             long lastRebuiltStreamId,
             long closeWaitStreamId,
-            long closeWaitStartNs,
-            long stableSinceNs,
-            long stableHead) {
+            long closeWaitStartNs) {
 
         static WindowState fresh(AttachmentKey key) {
-            return new WindowState(key, 0, 0L, 0L, 0L, 0L, 0L, 0L, -1L);
+            return new WindowState(key, RebuildBudget.EMPTY, 0L, 0L, 0L);
         }
 
-        WindowState withCounts(int count, long startNs) {
+        WindowState withBudget(RebuildBudget nextBudget) {
             return new WindowState(
-                    attachment, count, startNs, lastRebuildNs, lastRebuiltStreamId,
-                    closeWaitStreamId, closeWaitStartNs, stableSinceNs, stableHead);
+                    attachment, nextBudget, lastRebuiltStreamId, closeWaitStreamId, closeWaitStartNs);
         }
 
-        WindowState withCloseWait(long streamId, long startNs) {
-            return new WindowState(
-                    attachment, rebuildsInWindow, windowStartNs, lastRebuildNs, lastRebuiltStreamId,
-                    streamId, startNs, stableSinceNs, stableHead);
+        WindowState withCloseWait(RebuildBudget nextBudget, long streamId, long startNs) {
+            return new WindowState(attachment, nextBudget, lastRebuiltStreamId, streamId, startNs);
         }
 
-        WindowState clearCloseWait() {
-            if (closeWaitStreamId == 0L && closeWaitStartNs == 0L) return this;
-            return withCloseWait(0L, 0L);
-        }
-
-        WindowState withStable(int count, long winStartNs, long sinceNs, long head) {
-            return new WindowState(
-                    attachment, count, winStartNs, lastRebuildNs, lastRebuiltStreamId,
-                    closeWaitStreamId, closeWaitStartNs, sinceNs, head);
+        WindowState clearCloseWait(RebuildBudget nextBudget) {
+            if (closeWaitStreamId == 0L && closeWaitStartNs == 0L && budget.equals(nextBudget)) {
+                return this;
+            }
+            return new WindowState(attachment, nextBudget, lastRebuiltStreamId, 0L, 0L);
         }
     }
 
@@ -119,7 +146,11 @@ public final class UsbTrackRecoveryStateMachine {
     }
 
     public int rebuildsInWindow() {
-        return window == null ? 0 : window.rebuildsInWindow;
+        return window == null ? 0 : window.budget.count;
+    }
+
+    public int rebuildsInWindow(long nowNs) {
+        return window == null ? 0 : window.budget.prune(nowNs).count;
     }
 
     public void reset() {
@@ -164,26 +195,6 @@ public final class UsbTrackRecoveryStateMachine {
         return FailureKind.TRANSPORT_ERROR;
     }
 
-    public void observeConfirmedProgress(int deviceId, String path, long epoch, long head, long nowNs) {
-        if (head <= 0L) return;
-        AttachmentKey key = new AttachmentKey(deviceId, path, epoch);
-        WindowState cur = window != null && Objects.equals(window.attachment, key)
-                ? window : WindowState.fresh(key);
-        if (cur.stableHead < 0L || cur.stableSinceNs == 0L || head < cur.stableHead) {
-            window = cur.withStable(cur.rebuildsInWindow, cur.windowStartNs, nowNs, head);
-            return;
-        }
-        if (head == cur.stableHead) {
-            window = cur;
-            return;
-        }
-        if (nowNs >= cur.stableSinceNs && nowNs - cur.stableSinceNs >= STABLE_RESET_NS) {
-            window = cur.withStable(0, 0L, nowNs, head);
-        } else {
-            window = cur.withStable(cur.rebuildsInWindow, cur.windowStartNs, cur.stableSinceNs, head);
-        }
-    }
-
     public Decision evaluateAndClaimRebuild(RebuildFacts facts, long nowNs) {
         if (facts == null
                 || !facts.exclusiveEnabled()
@@ -207,36 +218,32 @@ public final class UsbTrackRecoveryStateMachine {
             return Decision.DECLINE_ALREADY_REBUILT;
         }
 
-        int used = cur.rebuildsInWindow;
-        long winStart = cur.windowStartNs;
-        if (used > 0 && nowNs >= winStart && nowNs - winStart >= WINDOW_NS) {
-            used = 0;
-            winStart = 0L;
-        }
-
-        if (used >= MAX_REBUILDS_PER_WINDOW) {
-            window = cur.withCounts(used, winStart);
+        RebuildBudget pruned = cur.budget.prune(nowNs);
+        if (pruned.count >= MAX_REBUILDS_PER_WINDOW) {
+            window = cur.withBudget(pruned);
             return Decision.DECLINE_BUDGET_EXHAUSTED;
         }
 
         if (facts.closeInProgress()) {
             long waitStart = cur.closeWaitStreamId == facts.streamId() ? cur.closeWaitStartNs : nowNs;
-            if (nowNs >= waitStart && nowNs - waitStart >= MAX_CLOSE_WAIT_NS) {
-                window = cur.withCounts(used, winStart).withCloseWait(facts.streamId(), waitStart);
-                return Decision.DECLINE_NOT_RECOVERABLE;
-            }
-            window = cur.withCounts(used, winStart).withCloseWait(facts.streamId(), waitStart);
-            return Decision.WAIT_CLOSE;
+            window = cur.withCloseWait(pruned, facts.streamId(), waitStart);
+            return elapsedAtLeast(nowNs, waitStart, MAX_CLOSE_WAIT_NS)
+                    ? Decision.DECLINE_NOT_RECOVERABLE
+                    : Decision.WAIT_CLOSE;
         }
 
-        if (cur.lastRebuildNs > 0L && nowNs >= cur.lastRebuildNs && nowNs - cur.lastRebuildNs < MIN_BACKOFF_NS) {
-            window = cur.withCounts(used, winStart).clearCloseWait();
+        if (pruned.count > 0 && !elapsedAtLeast(nowNs, pruned.lastRebuildNs(), MIN_BACKOFF_NS)) {
+            window = cur.clearCloseWait(pruned);
             return Decision.WAIT_BACKOFF;
         }
 
-        int nextUsed = used + 1;
-        long nextWinStart = used == 0 ? nowNs : winStart;
-        window = new WindowState(key, nextUsed, nextWinStart, nowNs, facts.streamId(), 0L, 0L, 0L, -1L);
+        window = new WindowState(key, pruned.record(nowNs), facts.streamId(), 0L, 0L);
         return Decision.REBUILD_HOST_TRACK;
+    }
+
+    private static boolean elapsedAtLeast(long nowNs, long startNs, long thresholdNs) {
+        if (nowNs < startNs) return false;
+        long diff = nowNs - startNs;
+        return diff < 0L || diff >= thresholdNs;
     }
 }

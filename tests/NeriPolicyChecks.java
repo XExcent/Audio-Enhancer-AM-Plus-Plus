@@ -87,6 +87,20 @@ public final class NeriPolicyChecks {
                 + "errorCode=FeedbackLost lastError=explicit_feedback_failed "
                 + "sampleRate=44100 negotiatedRate=44100 channels=2 bits=16 subslotBytes=2";
         var fbReport = NeriPolicy.parseReport(fbFailed);
+        check(NeriPolicy.parseReport(valid + " aeLostFrames=13").getLostMusicFrames() == 13
+                && NeriPolicy.parseReport(valid).getLostMusicFrames() == 0
+                && NeriPolicy.parseReport("aeLostFrames=2").getLostMusicFrames() == 0,
+                "music loss requires a valid native report");
+        String timing = "aeUsb=win:64x16,batch:1,adpf:1/2,cbUs:12000,fatal:8/1/17/100";
+        var timed = NeriPolicy.parseReport(fbFailed + " " + timing);
+        check(timed.getValid() && NeriPolicy.recoverySummary("FreshOpen", timed, 0, 0, 0).contains(timing),
+                "timing survives terminal report in plugin-only diagnostics");
+        String history = timing + ",shape:1/2/1/0,out:" + "0/8000/12/16/0/1/3/24/0/ff|".repeat(12)
+                + ",in:-1000/1000/4/0/1/4/0";
+        var traced = NeriPolicy.parseReport(fbFailed + " " + history);
+        String tracedLine = NeriPolicy.recoverySummary("FreshOpen", traced, 0, 0, 0);
+        check(traced.getValid() && tracedLine.contains(history) && tracedLine.length() < 4096,
+                "both IN and OUT histories reach the recovery log");
         String summary = NeriPolicy.recoverySummary("FreshOpen", fbReport, 15944L, 1310720L, 1294742L);
         check(fbReport.getValid() && summary.contains("action=FreshOpen")
                 && summary.contains("err=FeedbackLost/explicit_feedback_failed")

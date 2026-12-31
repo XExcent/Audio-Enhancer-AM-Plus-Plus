@@ -90,11 +90,13 @@ internal object NeriPolicy {
         val subslotBytes: Int,
         val underrunBytes: Long,
         val droppedBytes: Long,
+        val lostMusicFrames: Long,
         val error: String,
         val reusable: Boolean,
         val rateControl: String,
         val uacVersion: Int,
         val pcmCapacityBytes: Long,
+        internal val timing: String?,
         internal val metrics: UsbExclusiveRuntimeMetrics
     ) {
         fun droppedFrames(outputFrameBytes: Int): Long = UsbFrameAccounting.verifiedDroppedFrames(
@@ -128,6 +130,7 @@ internal object NeriPolicy {
             subslotBytes = metrics.subslotBytes ?: 0,
             underrunBytes = metrics.playerUnderrunBytes ?: 0L,
             droppedBytes = metrics.playerDroppedBytes ?: -1L,
+            lostMusicFrames = if (valid) raw.valueAfter("aeLostFrames")?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L else 0L,
             error = metrics.reportInvalidReason ?: firstError,
             reusable = valid && metrics.canReuseNativePlayerSession,
             rateControl = raw.valueAfter("rateControl").orEmpty(),
@@ -137,6 +140,7 @@ internal object NeriPolicy {
                 else -> 0
             },
             pcmCapacityBytes = metrics.pcmCapacityBytes ?: 0L,
+            timing = raw.valueAfter("aeUsb")?.take(3000),
             metrics = metrics
         )
     }
@@ -163,6 +167,7 @@ internal object NeriPolicy {
             append(" inF=").append(m.inFlightTransfers ?: -1)
             append(" isoErr=").append(m.isoPacketErrors ?: -1L)
             append(" score=").append(m.isoPacketErrorScore ?: -1).append(')')
+            report.timing?.let { append(" aeUsb=").append(it) }
             append(" frames=q:").append(queued).append("/acc:").append(accepted)
             append("/head:").append(head).append("/dropB:").append(report.droppedBytes)
             append("/urB:").append(report.underrunBytes)

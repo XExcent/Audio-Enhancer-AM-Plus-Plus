@@ -18,16 +18,15 @@ internal fun UsbVolumeSliderPreference(
     enabled: Boolean,
     onValueChange: (Int) -> Unit,
 ) {
-    val startHint = "首次连接从最低非零档开始，已记住的 DAC 重插时自动恢复；切换设备期间请留意音量"
     val note = when {
-        value == null -> startHint
-        !systemVolumeLink -> if (muted) "系统音量联动已关闭 · 已静音，可拖动滑条明确解除"
-            else "系统音量联动已关闭 · 滑条仅调节 USB（独立刻度）"
-        !following -> if (muted) "系统未联动 · 已静音，可拖动滑条明确解除"
-            else "系统未联动 · 滑条仅调节 USB（独立刻度）"
+        value == null -> "USB 独占播放时可调节"
+        !systemVolumeLink -> if (muted) "系统音量联动已关闭 · 已静音，拖动仅调节当前 USB 设备"
+            else "系统音量联动已关闭 · 仅独立调节当前 USB 设备"
+        !following -> if (muted) "未与系统联动 · 已静音，拖动仅调节当前 USB 设备"
+            else "未与系统联动 · 仅调节当前 USB 设备"
         else -> {
-            val state = if (verified) "系统音量联动" else "相对联动，系统刻度可不同"
-            "$state（$target）· $startHint"
+            val state = if (verified) "已与系统双向联动" else "跟随系统媒体音量"
+            "$state（$target）· 拖动滑条或按音量键将直接同步系统媒体音量"
         }
     }
     key(token) {
@@ -54,23 +53,14 @@ internal fun UsbVolumeSliderPreference(
 @Composable
 internal fun UsbVolumeMemorySection(
     systemVolumeLink: Boolean,
-    capRememberedDacVolume: Boolean,
     controlsEnabled: Boolean,
     onSystemVolumeLinkChanged: (Boolean) -> Unit,
-    onCapChanged: (Boolean) -> Unit,
 ) {
     SwitchPreference(
         title = "系统音量联动",
-        summary = "开启后将手机音量键与系统媒体音量联动至当前 USB DAC；关闭后仅通过上方滑条独立调节 USB 音量。",
+        summary = "开启后与手机音量键及系统媒体音量直接双向绝对同步；关闭后仅通过上方滑条独立调节当前 USB DAC 音量。",
         checked = systemVolumeLink,
         enabled = controlsEnabled,
         onCheckedChange = onSystemVolumeLinkChanged,
-    )
-    SwitchPreference(
-        title = "重插恢复音量上限保护（60%）",
-        summary = "插件默认记住各 USB DAC 音量。开启上限保护后，重插自动恢复不会超过 60%，仅限制自动恢复，不覆盖原始保存音量。",
-        checked = capRememberedDacVolume,
-        enabled = controlsEnabled,
-        onCheckedChange = onCapChanged,
     )
 }

@@ -1,4 +1,5 @@
 #include "usb/feedback/usb_feedback_in_transfer_set.h"
+#include "usb/iso/usb_iso_trace.h"
 
 #include <algorithm>
 #include <array>
@@ -226,13 +227,33 @@ void submitsCompletesAndResubmitsIndependently() {
 }
 
 void rejectsInvalidLengthsWithoutResubmit() {
+    neri::usb::IsoTrace trace;
+    trace.reset(9);
+    int workCalls = 0;
+    auto cfg = config(1);
+    cfg.trace = &trace;
+    cfg.workContext = &workCalls;
+    cfg.onResubmittedWork = [](void* ctx, int64_t elapsedNs) noexcept {
+        *static_cast<int*>(ctx) += (elapsedNs >= 0 ? 1 : 100);
+    };
     FakeBackend backend;
     RecordingConsumer consumer;
-    consumer.allowResubmit = false;
+    consumer.allowResubmit = true;
     FeedbackInTransferSet transfers(&backend);
     std::string error;
-    assert(transfers.allocate(config(1), &consumer, &error));
+    assert(transfers.allocate(cfg, &consumer, &error));
     assert(transfers.submitAll(&error));
+    const uint8_t okPayload[4] = {1, 0, 12, 0};
+    backend.complete(
+        0,
+        LIBUSB_TRANSFER_COMPLETED,
+        LIBUSB_TRANSFER_COMPLETED,
+        okPayload,
+        4,
+        4
+    );
+    assert(workCalls == 1);
+    consumer.allowResubmit = false;
     backend.complete(
         0,
         LIBUSB_TRANSFER_COMPLETED,
@@ -241,10 +262,12 @@ void rejectsInvalidLengthsWithoutResubmit() {
         0,
         5
     );
+    assert(workCalls == 1);
     const auto state = transfers.snapshot();
     assert(state.invalidLengths == 1U);
+    assert(trace.summary(true).find(",in:") != std::string::npos);
     assert(state.inFlight == 0U);
-    assert(consumer.completions.front().status ==
+    assert(consumer.completions.back().status ==
         FeedbackInCompletionStatus::InvalidLength);
     assert(transfers.beginStop(&error));
     assert(transfers.freeDrained(&error));

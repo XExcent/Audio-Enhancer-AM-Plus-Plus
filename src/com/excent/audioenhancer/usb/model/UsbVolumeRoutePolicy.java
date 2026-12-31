@@ -3,11 +3,11 @@ package com.excent.audioenhancer.usb.model;
 /**
  * Pure JVM policy resolving Android system media-volume route correlation for USB exclusive output.
  *
- * <p>Real Android devices report ALSA addresses ({@code card=X;device=Y;}) on
- * {@code AudioDeviceInfo.getAddress()} rather than {@code /dev/bus/usb/BBB/DDD} paths. This policy
- * deterministically decides between independent slider mode, relative local-route linkage, exact or
- * kernel-verified USB linkage, single-DAC ALSA linkage, and strict rejection when multiple DACs or
- * mismatched paths create ambiguity. Zero Android/IO/reflection imports.
+ * <p>When {@code systemLinkEnabled} is active, any valid local Android media sink ({@code USB},
+ * {@code WIRED}, or {@code SPEAKER} when user-space {@code libusb} detaches the kernel USB audio
+ * driver) links bidirectionally and absolutely with {@code AudioManager.STREAM_MUSIC}, matching
+ * v1.5.5 behavior while still rejecting competing external Bluetooth/remote sinks or a proven
+ * different USB DAC in multi-DAC setups. Zero Android/IO/reflection imports.
  */
 public final class UsbVolumeRoutePolicy {
     private UsbVolumeRoutePolicy() {}
@@ -23,13 +23,17 @@ public final class UsbVolumeRoutePolicy {
     public enum Resolution {
         INDEPENDENT,
         REJECT,
-        LOCAL_RELATIVE,
+        LOCAL_ABSOLUTE,
         EXACT_USB,
         KERNEL_VERIFIED_USB,
         SOLE_ALSA_USB;
 
         public boolean linksToSystem() {
-            return this == LOCAL_RELATIVE || matchesDirectUsb();
+            return this == LOCAL_ABSOLUTE || matchesDirectUsb();
+        }
+
+        public boolean isWritableSystemRoute() {
+            return linksToSystem();
         }
 
         public boolean matchesDirectUsb() {
@@ -127,17 +131,6 @@ public final class UsbVolumeRoutePolicy {
     }
 
     /**
-     * Maximum authorized single hardware-key step delta for a given Android media stream range.
-     * Standard 15/25-step scales permit only 1 step; 150-step fine-volume OEM scales (e.g. HyperOS
-     * / MIUI / Samsung Sound Assistant) permit up to {@code max / 15} (10) per key press while
-     * still rejecting large route-switch jumps.
-     */
-    public static int maxAuthorizedStepDelta(int streamMax) {
-        if (streamMax <= 0) return 1;
-        return Math.max(1, streamMax / 15);
-    }
-
-    /**
      * Unrelated Android system media-route changes must not invalidate an already established
      * independent USB volume baseline (physical DAC replugs still rotate the USB lease).
      */
@@ -147,7 +140,7 @@ public final class UsbVolumeRoutePolicy {
 
     /**
      * Pure level-triggered policy deciding whether a volume observation represents a route or
-     * linkage-mode boundary that must rescale safely and rotate the gesture token.
+     * linkage-mode boundary that must rotate the gesture token.
      */
     public static boolean shouldResetRoute(
             boolean mediaRouteInvalidated,
@@ -176,7 +169,7 @@ public final class UsbVolumeRoutePolicy {
             return Resolution.REJECT;
         }
         if (facts.routeKind() == RouteKind.SPEAKER || facts.routeKind() == RouteKind.WIRED) {
-            return Resolution.LOCAL_RELATIVE;
+            return Resolution.LOCAL_ABSOLUTE;
         }
         if (facts.routeKind() != RouteKind.USB) {
             return Resolution.REJECT;
@@ -185,9 +178,6 @@ public final class UsbVolumeRoutePolicy {
             return Resolution.EXACT_USB;
         }
         if (facts.exactUsbMatchesOther()) {
-            return Resolution.REJECT;
-        }
-        if (facts.alsaCard() < 0) {
             return Resolution.REJECT;
         }
         if (facts.kernelBusMatches() != null) {

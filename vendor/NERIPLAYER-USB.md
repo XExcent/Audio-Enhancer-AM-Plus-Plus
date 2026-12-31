@@ -15,8 +15,12 @@ LGPL-2.1 licence text are packaged with the plugin.
    From the plugin checkout run `vendor/sync-neriplayer-usb.sh /path/to/NeriPlayer`.
 2. This restores the source files from the pinned tree and reapplies
    `vendor/neriplayer-ampp-safety.patch`,
-   `vendor/neriplayer-ampp-close-contract.patch`, and
-   `vendor/neriplayer-ampp-iso-health.patch`. The checked-in libusb COPYING text and
+   `vendor/neriplayer-ampp-close-contract.patch`,
+   `vendor/neriplayer-ampp-iso-health.patch`,
+   `vendor/neriplayer-ampp-performance.patch`,
+   `vendor/neriplayer-ampp-trace.patch` (bounded per-stream ISO diagnostics),
+   `vendor/neriplayer-ampp-frame-budget.patch` (PCM completion and recovery limits), then
+   `vendor/neriplayer-ampp-idle-adpf.patch` (feedback-aligned ADPF target, IN+OUT event-thread work duration reporting, and non-fatal ISO anomaly retention). The checked-in libusb COPYING text and
    separately adapted Kotlin bridge/small policies are not changed by the script.
 3. To upgrade, compare the USB, libusb, tests, licences and Kotlin portions between
    pinned versions. Start with a clean vendored directory for the new snapshot
@@ -71,19 +75,36 @@ re-proving the route; no cached route is inherited across that change.
 mocked USB interface operations/cancellation completion on Linux; no physical
 USB driver calls or audio playback occur in this harness.
 
-## High-Speed ISO burst error scoring (`neriplayer-ampp-iso-health.patch`)
+## High-Speed ISO health & real-PCM settlement (`neriplayer-ampp-iso-health.patch`)
 
 On High-Speed UAC2 `interval=1` DACs (`intervalsPerSecond=8000`, 125 µs per
 microframe packet, 64 packets = 8 ms per URB), upstream's raw per-packet count
 (`kIsoPacketErrorFailureScore = 8`) tripped `IsoPacketErrorBurst` (`FreshOpen`)
 on a single 1 ms background scheduling hiccup even when the remaining 56 packets
 and subsequent in-flight transfers succeeded with explicit feedback locked.
-`neriplayer-ampp-iso-health.patch` normalizes per-transfer ISO packet penalties
-by `intervalsPerSecond` (milliseconds-equivalent, overflow-safe) and caps a
-single partial-error transfer at 2 points and a 100%-failed transfer at 3 points
-(still decaying `-1` per clean transfer): transient 1–7 ms partial jitters drop
-only the failed microframes while 3 consecutive completely dead transfers (24 ms)
-or 4 consecutive severe partial transfers (32 ms) still fail fast to `FreshOpen`.
+Conversely, on low-frequency endpoints (`intervalsPerSecond < 1000`) each packet
+lasts > 1 ms, and periodic heavy loss (e.g. `63/64` failed every 3rd transfer)
+decayed back to score 0 without triggering recovery. Additionally, `transferCallback`
+previously summed completed bytes across silence-padded tail packets, allowing
+completed silence packets to mask failed real-audio packets in the same transfer.
+
+`neriplayer-ampp-iso-health.patch` addresses all three in `usb_iso_transfer_health.h`,
+`usb_exclusive_session_state.h`, and `usb_exclusive_transfer_run.cpp`:
+1. **Real-audio interval settlement**: `accumulateIsoPacketRealAudio` computes the
+   intersection of each completed packet's `[offset, offset + min(req, actual))`
+   with `[0, queuedPlayerFrames * frameBytes)`, advancing offset by requested
+   length, counting only complete frames per packet (no cross-packet stitching),
+   and preserving contiguous completed-prefix semantics on cancelled transfers.
+2. **Unified microsecond duration & burst score**: converts packet counts to
+   microseconds via `ceil(count * 1_000_000 / intervalsPerSecond)` across all
+   rates (including `< 1000`), capping a partial-error transfer at 2 points and
+   a 100%-failed transfer at 3 points (`kIsoPacketErrorFailureScore = 8`).
+3. **Sustained-loss leaky bucket**: tracks session-scoped scaled loss debt
+   (5% tolerance, 50 ms excess debt threshold, scaled ×100 for fractional
+   remainder preservation without floats), triggering `IsoPacketErrorBurst → FreshOpen`
+   on periodic/sustained loss (~250 ms at 25% loss, ~1 s at 10% loss) while
+   allowing transient 1–2 ms jitters to drain back to 0.
+
 Upstream `LIBUSB_TRANSFER_NO_DEVICE`, non-completed transfer status, explicit
 feedback clock failure, and 1500 ms completion-stall checks remain unchanged.
 

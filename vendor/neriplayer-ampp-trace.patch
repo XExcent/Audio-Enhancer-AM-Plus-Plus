@@ -1,0 +1,359 @@
+diff --git a/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_transfer_run.cpp b/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_transfer_run.cpp
+--- a/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_transfer_run.cpp
++++ b/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_transfer_run.cpp
+@@ -298,7 +298,8 @@
+         handle->device.feedbackEndpoint,
+         static_cast<uint32_t>(std::max(1, handle->device.feedbackEndpointMaxPacketBytes)),
+         kExplicitFeedbackTransferCount,
+-        generation
++        generation,
++        &handle->transfer.trace
+     };
+     std::string transferError;
+     if (!handle->transfer.feedbackInTransferSet.allocate(
+@@ -479,6 +480,7 @@
+         return false;
+     }
+     assignNewNativeStreamGeneration(handle);
++    handle->transfer.trace.reset(handle->recovery.nativeStreamGeneration.load(std::memory_order_acquire));
+     if (handle->device.explicitFeedbackEnabled) {
+         std::string feedbackError;
+         if (!configureExplicitFeedbackRuntime(handle, &feedbackError)) {
+@@ -878,7 +880,16 @@
+     }
+     auto& timing = handle->transfer.timing;
+     const int64_t callbackNs = steadyClockNanoseconds();
+-    if (!staleGeneration && !shouldStopTransferSubmission(handle)) timing.callback(callbackNs);
++    const bool active = !staleGeneration && !shouldStopTransferSubmission(handle);
++    if (active) timing.callback(callbackNs);
++    const int flight = handle->transfer.inFlightTransfers.load(std::memory_order_relaxed);
++    const int status = transfer->status;
++    const auto generation = userData->generation;
++    neri::usb::IsoTrace::Batch batch{};
++    const auto record = [&](int64_t submitUs, bool fatal) {
++        if (active && status != LIBUSB_TRANSFER_CANCELLED)
++            handle->transfer.trace.output(generation, callbackNs, flight, status, batch, submitUs, fatal);
++    };
+     TransferCallbackCompletion completion { handle, userData->slot, false };
+     try {
+         const bool transferCompleted = transfer->status == LIBUSB_TRANSFER_COMPLETED;
+@@ -898,6 +909,8 @@
+             for (int packetIndex = 0; packetIndex < transfer->num_iso_packets; ++packetIndex) {
+                 const libusb_iso_packet_descriptor& packet = transfer->iso_packet_desc[packetIndex];
+                 const bool packetOk = packet.status == LIBUSB_TRANSFER_COMPLETED;
++                if (active && transferCompleted)
++                    batch.observe(packetIndex, packet.status, packet.length, packet.actual_length, frameBytes);
+                 if (!packetOk && transferCompleted) {
+                     packetsCompleted = false;
+                     failedPacketCount += 1;
+@@ -1006,6 +1019,7 @@
+                 );
+             }
+             if (fatalPacketBurst) {
++                record(-1, true);
+                 timing.capture(health.burstScore, firstFailedPacketStatus, failedPacketCount,
+                                neri::usb::isoLossDebtUs(health.lossDebtScaled));
+                 handle->transfer.submitErrors.fetch_add(1);
+@@ -1014,6 +1028,7 @@
+                 return;
+             }
+         } else if (transfer->status != LIBUSB_TRANSFER_CANCELLED) {
++            record(-1, true);
+             if (transfer->status == LIBUSB_TRANSFER_NO_DEVICE || packetReportedNoDevice) {
+                 requestNoDeviceStop(handle);
+             }
+@@ -1044,6 +1059,7 @@
+         {
+             std::lock_guard<std::mutex> refillGuard(handle->transfer.transferRefillLock);
+             if (!refillTransfer(handle, transfer)) {
++                record(-1, true);
+                 handle->transfer.submitErrors.fetch_add(1);
+                 markTransportFailed(handle);
+                 return;
+@@ -1062,6 +1078,7 @@
+         }
+         if (rc == LIBUSB_SUCCESS) {
+             const int64_t elapsed = steadyClockNanoseconds() - callbackNs;
++            record(elapsed / 1000, false);
+             UsbTransferTiming::recordMax(timing.maxSubmitUs, elapsed);
+ #if AE_USB_ADPF
+             if (gettid() == timing.eventTid.load(std::memory_order_relaxed)) {
+@@ -1070,6 +1087,7 @@
+ #endif
+         }
+         if (rc != LIBUSB_SUCCESS) {
++            record(-1, true);
+             settlePreparedPlayerFrames(handle, userData, false);
+             handle->transfer.submitErrors.fetch_add(1);
+             markTransportFailed(handle);
+diff --git a/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_runtime_report.cpp b/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_runtime_report.cpp
+--- a/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_runtime_report.cpp
++++ b/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_runtime_report.cpp
+@@ -512,6 +512,7 @@
+             " completedTransfers=" + std::to_string(holder->transfer.completedTransfers.load()) +
+             " submitErrors=" + std::to_string(holder->transfer.submitErrors.load()) +
+             holder->transfer.timing.summary(holder->transfer.packetsPerTransfer, holder->transfer.transferCount) +
++            holder->transfer.trace.summary(terminalFailure) +
+             " isoPacketErrors=" + std::to_string(holder->transfer.isoPacketErrors.load()) +
+             " isoPacketErrorTransfers=" +
+                 std::to_string(holder->transfer.isoPacketErrorTransfers.load()) +
+diff --git a/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_session_state.h b/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_session_state.h
+--- a/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_session_state.h
++++ b/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_session_state.h
+@@ -1,6 +1,7 @@
+ #pragma once
+
+ #include "usb/exclusive/usb_transfer_timing.h"
++#include "usb/iso/usb_iso_trace.h"
+ #include <atomic>
+ #include <cstdint>
+ #include <limits>
+@@ -98,6 +99,7 @@
+
+ struct UsbTransferState {
+     neri::usb::exclusive::UsbTransferTiming timing;
++    neri::usb::IsoTrace trace;
+     neri::usb::feedback::FeedbackRateQ32 feedbackNominalRateQ32 = 0;
+     int intervalsPerSecond = 1000;
+     int bytesPerUsbFrame = 0;
+diff --git a/modules/native/src/main/cpp/usb/feedback/usb_feedback_in_transfer_set.h b/modules/native/src/main/cpp/usb/feedback/usb_feedback_in_transfer_set.h
+--- a/modules/native/src/main/cpp/usb/feedback/usb_feedback_in_transfer_set.h
++++ b/modules/native/src/main/cpp/usb/feedback/usb_feedback_in_transfer_set.h
+@@ -7,6 +7,8 @@
+ #include <mutex>
+ #include <string>
+ #include <vector>
++
++namespace neri::usb { class IsoTrace; }
+
+ namespace neri::usb::feedback {
+
+@@ -35,6 +37,7 @@
+     uint32_t packetCapacityBytes = 0;
+     uint32_t transferCount = 0;
+     uint64_t generation = 0;
++    IsoTrace* trace = nullptr; // owned by the enclosing transfer state
+ };
+
+ struct FeedbackInCompletion {
+diff --git a/modules/native/src/main/cpp/usb/feedback/usb_feedback_in_transfer_set.cpp b/modules/native/src/main/cpp/usb/feedback/usb_feedback_in_transfer_set.cpp
+--- a/modules/native/src/main/cpp/usb/feedback/usb_feedback_in_transfer_set.cpp
++++ b/modules/native/src/main/cpp/usb/feedback/usb_feedback_in_transfer_set.cpp
+@@ -1,4 +1,5 @@
+ #include "usb/feedback/usb_feedback_in_transfer_set.h"
++#include "usb/iso/usb_iso_trace.h"
+
+ #include <algorithm>
+ #include <chrono>
+@@ -299,6 +300,15 @@
+             if (completion.status == FeedbackInCompletionStatus::TransferError) {
+                 ++transferErrors_;
+             }
++            if (config_.trace && state_ == FeedbackInTransferSetState::Running &&
++                completion.status != FeedbackInCompletionStatus::StaleGeneration &&
++                completion.status != FeedbackInCompletionStatus::Cancelled) {
++                const auto& packet = transfer->iso_packet_desc[0];
++                const bool valid = transfer->status == LIBUSB_TRANSFER_COMPLETED;
++                config_.trace->feedback(completion.generation, completion.receivedAtNs, inFlight_,
++                    transfer->status, valid ? static_cast<int>(packet.status) : -1,
++                    packet.length, valid ? packet.actual_length : 0);
++            }
+             consumer = consumer_;
+             mayResubmit = state_ == FeedbackInTransferSetState::Running &&
+                 completion.status != FeedbackInCompletionStatus::StaleGeneration;
+diff --git a/modules/native/src/main/cpp/tests/usb/feedback/usb_feedback_in_transfer_set_test.cpp b/modules/native/src/main/cpp/tests/usb/feedback/usb_feedback_in_transfer_set_test.cpp
+--- a/modules/native/src/main/cpp/tests/usb/feedback/usb_feedback_in_transfer_set_test.cpp
++++ b/modules/native/src/main/cpp/tests/usb/feedback/usb_feedback_in_transfer_set_test.cpp
+@@ -1,4 +1,5 @@
+ #include "usb/feedback/usb_feedback_in_transfer_set.h"
++#include "usb/iso/usb_iso_trace.h"
+
+ #include <algorithm>
+ #include <array>
+@@ -226,12 +227,16 @@
+ }
+
+ void rejectsInvalidLengthsWithoutResubmit() {
++    neri::usb::IsoTrace trace;
++    trace.reset(9);
++    auto cfg = config(1);
++    cfg.trace = &trace;
+     FakeBackend backend;
+     RecordingConsumer consumer;
+     consumer.allowResubmit = false;
+     FeedbackInTransferSet transfers(&backend);
+     std::string error;
+-    assert(transfers.allocate(config(1), &consumer, &error));
++    assert(transfers.allocate(cfg, &consumer, &error));
+     assert(transfers.submitAll(&error));
+     backend.complete(
+         0,
+@@ -243,6 +248,7 @@
+     );
+     const auto state = transfers.snapshot();
+     assert(state.invalidLengths == 1U);
++    assert(trace.summary(true).find(",in:") != std::string::npos);
+     assert(state.inFlight == 0U);
+     assert(consumer.completions.front().status ==
+         FeedbackInCompletionStatus::InvalidLength);
+diff --git a/modules/native/src/main/cpp/usb/iso/usb_iso_trace.h b/modules/native/src/main/cpp/usb/iso/usb_iso_trace.h
+new file mode 100644
+--- /dev/null
++++ b/modules/native/src/main/cpp/usb/iso/usb_iso_trace.h
+@@ -0,0 +1,156 @@
++#pragma once
++
++#include <array>
++#include <atomic>
++#include <cstdint>
++#include <mutex>
++#include <string>
++
++namespace neri::usb {
++
++// Diagnostic only. No PCM, ownership or policy. libusb can also dispatch on a
++// control thread. Writers never wait, and contention is visible in the report.
++class IsoTrace {
++public:
++    struct Batch {
++        uint64_t mask[2]{};
++        int index = -1, status = 0;
++        unsigned requested = 0, actual = 0;
++        unsigned zero = 0, shortNonzero = 0, unaligned = 0, over = 0;
++
++        void observe(int i, int code, unsigned length, unsigned bytes, int stride) noexcept {
++            if (code != 0) {
++                if (i >= 0 && i < 128) mask[i / 64] |= uint64_t{1} << (i % 64);
++            } else {
++                if (bytes == length && (stride <= 0 || bytes % stride == 0)) return;
++                zero += length != 0 && bytes == 0;
++                shortNonzero += bytes != 0 && bytes < length;
++                unaligned += stride > 0 && bytes % stride != 0;
++                over += bytes > length;
++            }
++            if (index < 0) {
++                index = i;
++                status = code;
++                requested = length;
++                actual = bytes;
++            }
++        }
++    };
++
++    // Called only at the existing drained generation boundary.
++    void reset(uint64_t generation) {
++        std::lock_guard<std::mutex> guard(lock_);
++        generation_ = generation;
++        data_ = {};
++        frozen_ = false;
++        missed_ = 0;
++        zero_ = short_ = unaligned_ = over_ = 0;
++    }
++
++    void output(uint64_t generation, int64_t ns, int flight, int transfer,
++                const Batch& batch, int64_t submitUs, bool fatal) noexcept {
++        std::unique_lock<std::mutex> guard(lock_, std::try_to_lock);
++        if (!guard) { ++missed_; return; }
++        if (generation == 0 || generation != generation_ || frozen_) return;
++        auto& d = data_;
++        d.out.push({ns, gap(ns, d.lastOut), flight, transfer, batch, submitUs});
++        if (batch.zero) zero_ += batch.zero;
++        if (batch.shortNonzero) short_ += batch.shortNonzero;
++        if (batch.unaligned) unaligned_ += batch.unaligned;
++        if (batch.over) over_ += batch.over;
++        frozen_ = fatal;
++    }
++
++    void feedback(uint64_t generation, int64_t ns, int flight, int transfer,
++                  int packet, unsigned requested, unsigned actual) noexcept {
++        std::unique_lock<std::mutex> guard(lock_, std::try_to_lock);
++        if (!guard) { ++missed_; return; }
++        if (generation == 0 || generation != generation_ || frozen_) return;
++        auto& d = data_;
++        const auto interval = gap(ns, d.lastIn);
++        // A valid feedback payload can be shorter than endpoint capacity.
++        if (transfer || packet || actual > requested || !actual) {
++            d.in.push({ns, interval, flight, transfer, packet, requested, actual});
++        }
++    }
++
++    // Invoked only by the existing native report. Keep normal reports compact.
++    std::string summary(bool terminal) const {
++        using std::to_string;
++        std::string text = ",shape:" + to_string(zero_.load()) + "/" + to_string(short_.load())
++            + "/" + to_string(unaligned_.load()) + "/" + to_string(over_.load())
++            + ",miss:" + to_string(missed_.load());
++        if (!terminal) return text;
++        History d;
++        {
++            std::lock_guard<std::mutex> guard(lock_);
++            d = data_;
++        }
++        const int64_t base = d.lastOut > d.lastIn ? d.lastOut : d.lastIn;
++        text += ",atUs:" + to_string(base / 1000);
++        text += ",lastIn:" + to_string(d.lastIn ? (d.lastIn - base) / 1000 : INT64_MIN);
++        d.out.each([&](const Out& o, bool first) {
++            const auto& b = o.batch;
++            text += first ? ",out:" : "|";
++            text += to_string((o.ns-base)/1000) + "/" + to_string(o.interval) + "/"
++                + to_string(o.submitUs) + "/" + to_string(o.flight) + "/" + to_string(o.transfer)
++                + "/" + to_string(b.status) + "/" + to_string(b.index) + "/"
++                + to_string(b.requested) + "/" + to_string(b.actual) + "/";
++            if (b.mask[1]) appendHex(text, b.mask[1]);
++            if (b.mask[0] || b.mask[1]) appendHex(text, b.mask[0]);
++            else text += '0';
++        });
++        d.in.each([&](const In& i, bool first) {
++            text += first ? ",in:" : "|";
++            text += to_string((i.ns-base)/1000) + "/" + to_string(i.interval) + "/"
++                + to_string(i.flight) + "/" + to_string(i.transfer) + "/"
++                + to_string(i.packet) + "/" + to_string(i.requested) + "/" + to_string(i.actual);
++        });
++        return text;
++    }
++
++private:
++    struct Out {
++        int64_t ns, interval;
++        int flight, transfer;
++        Batch batch;
++        int64_t submitUs;
++    };
++    struct In {
++        int64_t ns, interval;
++        int flight, transfer, packet;
++        unsigned requested, actual;
++    };
++    template<class T, size_t N> struct Ring {
++        std::array<T, N> values{};
++        size_t cursor = 0, size = 0;
++        void push(const T& event) {
++            values[cursor] = event;
++            cursor = (cursor + 1) % N;
++            if (size < N) ++size;
++        }
++        template<class F> void each(F emit) const {
++            for (size_t i = 0; i < size; ++i) emit(values[(cursor + N - size + i) % N], i == 0);
++        }
++    };
++    struct History {
++        Ring<Out, 12> out;
++        Ring<In, 8> in;
++        int64_t lastOut = 0, lastIn = 0;
++    };
++    static int64_t gap(int64_t now, int64_t& previous) {
++        const int64_t elapsed = previous ? (now - previous) / 1000 : -1;
++        previous = now;
++        return elapsed;
++    }
++    static void appendHex(std::string& text, uint64_t bits) {
++        for (int i = 60; i >= 0; i -= 4) text += "0123456789abcdef"[(bits >> i) & 15];
++    }
++
++    mutable std::mutex lock_;
++    uint64_t generation_ = 0;
++    History data_{};
++    bool frozen_ = false;
++    std::atomic<unsigned> zero_{0}, short_{0}, unaligned_{0}, over_{0}, missed_{0};
++};
++} // namespace neri::usb

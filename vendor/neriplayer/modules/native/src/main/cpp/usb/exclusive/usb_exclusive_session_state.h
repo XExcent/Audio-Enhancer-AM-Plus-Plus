@@ -1,5 +1,8 @@
 #pragma once
 
+#include "usb/exclusive/usb_transfer_timing.h"
+#include "usb/iso/usb_iso_trace.h"
+#include "usb/iso/usb_iso_transfer_health.h"
 #include <atomic>
 #include <cstdint>
 #include <limits>
@@ -96,6 +99,8 @@ struct UsbDeviceState {
 };
 
 struct UsbTransferState {
+    neri::usb::exclusive::UsbTransferTiming timing;
+    neri::usb::IsoTrace trace;
     neri::usb::feedback::FeedbackRateQ32 feedbackNominalRateQ32 = 0;
     int intervalsPerSecond = 1000;
     int bytesPerUsbFrame = 0;
@@ -128,7 +133,7 @@ struct UsbTransferState {
     std::atomic<int> submitErrors { 0 };
     std::atomic<int> isoPacketErrors { 0 };
     std::atomic<int> isoPacketErrorTransfers { 0 };
-    std::atomic<int> isoPacketErrorScore { 0 };
+    neri::usb::IsoFrameBudget loss; // transferRefillLock, reset only after drain
     std::atomic<int64_t> scheduledPackets { 0 };
     std::atomic<int64_t> scheduledFrames { 0 };
     std::atomic<int> packetFramesMin { std::numeric_limits<int>::max() };

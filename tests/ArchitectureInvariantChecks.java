@@ -54,6 +54,10 @@ import com.excent.audioenhancer.usb.model.UsbDacVolumeMemoryStateMachine.Restore
 import com.excent.audioenhancer.usb.model.UsbDacVolumeSyncStateMachine;
 import com.excent.audioenhancer.usb.model.UsbDacVolumeSyncStateMachine.CommitPlan;
 import com.excent.audioenhancer.usb.model.UsbDacVolumeSyncStateMachine.LoadStatus;
+import com.excent.audioenhancer.usb.model.UsbAbsoluteVolumeStateMachine;
+import com.excent.audioenhancer.usb.model.UsbAbsoluteVolumeStateMachine.Evaluation;
+import com.excent.audioenhancer.usb.model.UsbAbsoluteVolumeStateMachine.Snapshot;
+import com.excent.audioenhancer.usb.model.UsbAbsoluteVolumeStateMachine.SystemReading;
 import com.excent.audioenhancer.usb.model.UsbVolumeEchoStateMachine;
 import com.excent.audioenhancer.usb.model.UsbVolumeEchoStateMachine.ObservationKind;
 import com.excent.audioenhancer.core.DiagnosticRecorderStateMachine;
@@ -126,6 +130,7 @@ public final class ArchitectureInvariantChecks {
         testUsbDacVolumeMemoryInvariants();
         testUsbSignalPathPolicyInvariants();
         testUsbVolumeRoutePolicyInvariants();
+        testUsbAbsoluteVolumeStateMachineInvariants();
         sequences("volume sync fault isolation", 0xDAC055L, VolumeSyncTrace::new, UsbDacVolumeSyncStateMachine.class);
         sequences("volume echo sync", 0xDAC0E0L, VolumeEchoTrace::new, UsbVolumeEchoStateMachine.class);
         sequences("volume receipts", 0xDAC048L, VolumeReceiptTrace::new);
@@ -1494,8 +1499,10 @@ public final class ArchitectureInvariantChecks {
                     }
                     public void checkLiveness(GainModel m, List<GainEvent> history) {
                         m.tail.hardwareVerified(m.epoch);
-                        if (m.tail.verificationDue(true, true, m.epoch + 999_999_999L)
-                                || !m.tail.verificationDue(true, true, m.epoch + 1_000_000_000L))
+                        if (m.tail.verificationDue(true, true,
+                                        m.epoch + UsbVolumeSafetyStateMachine.HARDWARE_VERIFY_INTERVAL_NS - 1L)
+                                || !m.tail.verificationDue(true, true,
+                                        m.epoch + UsbVolumeSafetyStateMachine.HARDWARE_VERIFY_INTERVAL_NS))
                             throw new AssertionError("verification interval");
                         m.tail.muteTail();
                         if (m.tail.tailLimit() != 0) throw new AssertionError("mute did not settle");
@@ -1533,7 +1540,7 @@ public final class ArchitectureInvariantChecks {
 
     private record UsbObservation(int kind, int value) {}
     private record SettledUsb(boolean quarantine, boolean pending, boolean waiting, boolean extended,
-                              boolean announced, int ceiling, boolean muted) {}
+                              boolean announced, int ceiling, boolean muted, boolean lost) {}
 
     private static void testIndependentUsbObservations() {
         checks += InvariantFuzzRunner.verifyOrderIndependence("usb-independent-observations",
@@ -1543,7 +1550,8 @@ public final class ArchitectureInvariantChecks {
                         new UsbObservation(2, rng.nextBoolean() ? 750 : 250),
                         new UsbObservation(3, rng.nextInt(2)),
                         new UsbObservation(4, rng.nextInt(16)), new UsbObservation(4, rng.nextInt(16)),
-                        new UsbObservation(5, rng.nextInt(2)), new UsbObservation(6, rng.nextInt(2))),
+                        new UsbObservation(5, rng.nextInt(2)), new UsbObservation(6, rng.nextInt(2)),
+                        new UsbObservation(7, rng.nextInt(2)), new UsbObservation(7, 0)),
                 events -> {
                     var barrier = new UsbCloseBarrierStateMachine();
                     var health = new UsbTransportHealthStateMachine();
@@ -1561,11 +1569,17 @@ public final class ArchitectureInvariantChecks {
                             case 5 -> gain.safety.commitMuteIntent(event.value == 1, 1, 2,
                                     gain.zero, gain.one, null, 1, true, gain.token, .01f);
                             case 6 -> health.sample(700_000_001L, true, 0, 0, event.value == 1);
+                            case 7 -> health.observeMusicLoss(event.value);
                         }
                     }
                     if (!gain.safety.explicitMute()) throw new AssertionError("stale raw gain cleared mute");
+                    boolean lost = events.stream().anyMatch(e -> e.kind == 7 && e.value > 0);
+                    if (health.hasMusicLoss() != lost || health.observeMusicLoss(0)
+                            || health.observeMusicLoss(-1) || health.hasMusicLoss() != lost
+                            || new UsbTransportHealthStateMachine().hasMusicLoss())
+                        throw new AssertionError("USB loss escaped its stream or cleared prematurely");
                     return new SettledUsb(barrier.quarantined(), barrier.pending(), health.waitingForInput(),
-                            health.extendedBuffer(), announced, gain.tail.tailLimit(), gain.safety.explicitMute());
+                            health.extendedBuffer(), announced, gain.tail.tailLimit(), gain.safety.explicitMute(), health.hasMusicLoss());
                 });
     }
 
@@ -2952,39 +2966,38 @@ public final class ArchitectureInvariantChecks {
         final int[] saved = {-1, -1};
         final UsbDacVolumeCoordinator memory = new UsbDacVolumeCoordinator(null, true, false, () -> 1L);
         long now;
-        int index = 1;
+        int index = 5;
         boolean enabled = true;
-        public UsbVolume.Reading read() { return new UsbVolume.Reading(1L, "USB", 0, 15, index, false); }
+        public UsbVolume.Reading read() { return new UsbVolume.Reading(1L, "USB", 0, 15, index, index == 0); }
         public void write(int value, java.util.function.BooleanSupplier current) { index = value; }
 
         public void step(int a) {
             int owner = a % 2;
             now += 1_000_000_000L;
-            int event = (a / 2) % 10;
+            int event = (a / 2) % 8;
             var id = ids[owner];
             var volume = new UsbVolume(() -> now);
-            index = 1;
-            var start = volume.update(this, null, 0, () -> true);
-            int previous = (a / 20) % 12 + 1;
-            var prior = volume.update(this, start, previous, () -> true);
+            volume.beginTrack(1L);
+            index = (a / 16) % 16;
+            var prior = volume.update(this, null, 0, () -> true);
+            check(prior.value == index && prior.muted == (index == 0), "direct absolute startup sync");
             long epoch = memory.epoch();
-            index = event == 1 ? previous + 1 : previous - 1;
-            var step = new UsbVolume.Step(prior, event == 2 ? previous + 1 : previous,
-                    event == 3 ? index + 1 : index, event == 4 ? now - 350_000_001L : now);
-            if (event == 5) volume.beginTrack(2);
-            if (event == 6) {
+            int target = (index + 3) % 16;
+            if (event == 3) volume.beginTrack(2L);
+            if (event == 4) {
                 memory.clearAll(null);
                 java.util.Arrays.fill(saved, -1);
             }
-            if (event == 7) memory.updatePolicy(enabled = !enabled, false);
-            var next = volume.update(this, null, 0, () -> true, step);
-            boolean verified = event != 8;
-            float gain = event == 9 ? (next.muted ? 1f : 0f) : next.ratio();
-            boolean committed = memory.recordLiveCommit(id, verified, fact(prior), fact(next), null, 0,
-                    step.confirmed, prior.token, epoch, gain, null);
-            boolean allowed = enabled && (event == 0 || event == 1);
-            check(committed == allowed, "system receipt accepted without matching proof or lost valid input");
-            if (allowed) saved[owner] = index;
+            if (event == 5) memory.updatePolicy(enabled = !enabled, false);
+            var gesture = prior.command(epoch);
+            var next = volume.update(this, gesture, target, () -> true);
+            boolean verified = event != 6;
+            float gain = event == 7 ? (next.muted ? 1f : 0f) : (next.muted ? 0f : Math.max(0.01f, next.ratio()));
+            boolean committed = memory.recordLiveCommit(id, verified, fact(prior), fact(next),
+                    fact(gesture), target, false, null, gesture.commandEpoch, gain, null);
+            boolean allowed = enabled && (event == 0 || event == 1 || event == 2);
+            check(committed == allowed, "slider receipt commit mismatch: event=" + event + " got=" + committed);
+            if (allowed) saved[owner] = target;
         }
 
         private Level fact(UsbVolume.View v) { return new Level(v.token, v.value, v.max, v.muted); }
@@ -2993,15 +3006,16 @@ public final class ArchitectureInvariantChecks {
             for (int i = 0; i < ids.length; i++) {
                 var decision = memory.resolveInitialLevel(ids[i], 15, true, false);
                 boolean seen = enabled && saved[i] >= 0;
-                check(decision.restoredFromMemory() == seen && decision.level() == (seen ? saved[i] : 1),
+                check(decision.restoredFromMemory() == seen
+                        && decision.level() == (seen ? saved[i] : 1),
                         "user receipt crossed a serial number or policy generation");
             }
         }
         public void settle() {
             memory.clearAll(null);
-            memory.updatePolicy(true, true);
-            check(memory.rememberedCount() == 0 && memory.resolveInitialLevel(ids[0], 15, true, false).level() == 1,
-                    "clear did not restore safe first step");
+            memory.updatePolicy(true, false);
+            check(memory.rememberedCount() == 0 && !memory.resolveInitialLevel(ids[0], 15, true, false).restoredFromMemory(),
+                    "clear did not reset remembered entries");
         }
     }
 
@@ -3830,9 +3844,6 @@ public final class ArchitectureInvariantChecks {
         check(UsbVolumeRoutePolicy.parseAlsaCard("card=-1;device=0") == -1, "reject negative card");
         check(UsbVolumeRoutePolicy.kernelUsbBusMatchesPath("001/007\n", "/dev/bus/usb/001/007"), "kernel usbbus matches");
         check(!UsbVolumeRoutePolicy.kernelUsbBusMatchesPath("001/008\n", "/dev/bus/usb/001/007"), "kernel usbbus mismatch");
-        check(UsbVolumeRoutePolicy.maxAuthorizedStepDelta(15) == 1
-                && UsbVolumeRoutePolicy.maxAuthorizedStepDelta(25) == 1
-                && UsbVolumeRoutePolicy.maxAuthorizedStepDelta(150) == 10, "step delta bounds");
         check(!UsbVolumeRoutePolicy.shouldInvalidateOnMediaEpochChange(true)
                 && UsbVolumeRoutePolicy.shouldInvalidateOnMediaEpochChange(false),
                 "media epoch invalidation only applies outside independent mode");
@@ -3878,7 +3889,6 @@ public final class ArchitectureInvariantChecks {
                     @Override public void checkInvariants(RoutePolicyState st, List<UsbVolumeRoutePolicy.Facts> history) {
                         var f = st.facts();
                         var r = st.resolution();
-                        // Pure determinism check
                         if (r != UsbVolumeRoutePolicy.resolve(f)) {
                             throw new AssertionError("Non-deterministic route resolution");
                         }
@@ -3889,6 +3899,9 @@ public final class ArchitectureInvariantChecks {
                             throw new AssertionError("Enabled link cannot return INDEPENDENT");
                         }
                         if (r.linksToSystem()) {
+                            if (!r.isWritableSystemRoute()) {
+                                throw new AssertionError("All linked routes in bidirectional mode must be writable: " + r);
+                            }
                             if (!f.systemLinkEnabled() || !f.apiSupported() || !f.audioAvailable()
                                     || !f.directOwnerActive() || f.activeRouteCount() != 1 || !f.sinkAndValidId()) {
                                 throw new AssertionError("Linked despite invalid preconditions: " + f + " -> " + r);
@@ -3897,7 +3910,7 @@ public final class ArchitectureInvariantChecks {
                         if (f.routeKind() == UsbVolumeRoutePolicy.RouteKind.SPEAKER
                                 || f.routeKind() == UsbVolumeRoutePolicy.RouteKind.WIRED) {
                             if (r.matchesDirectUsb()) {
-                                throw new AssertionError("Speaker/wired must never authorize writable direct USB: " + r);
+                                throw new AssertionError("Speaker/wired must resolve to LOCAL_ABSOLUTE, not direct USB: " + r);
                             }
                         }
                         if (f.routeKind() == UsbVolumeRoutePolicy.RouteKind.UNSUPPORTED
@@ -3910,15 +3923,12 @@ public final class ArchitectureInvariantChecks {
                             if (f.exactUsbMatchesOther() && r.linksToSystem()) {
                                 throw new AssertionError("Proven other USB DAC must always be rejected: " + r);
                             }
-                            if (f.alsaCard() < 0 && r.linksToSystem()) {
-                                throw new AssertionError("Non-ALSA unmatched USB address must be rejected: " + r);
-                            }
                             if (Boolean.FALSE.equals(f.kernelBusMatches()) && r.linksToSystem()) {
                                 throw new AssertionError("Kernel usbbus mismatch must always be rejected: " + r);
                             }
                             if (f.kernelBusMatches() == null && (!f.soleUsbIsDirect() || !f.portVisibleAndUniqueAlsaCard())
                                     && r.linksToSystem()) {
-                                throw new AssertionError("Ambiguous multi-DAC ALSA route must be rejected: " + r);
+                                throw new AssertionError("Ambiguous multi-DAC USB route must be rejected: " + r);
                             }
                         }
                     }
@@ -3928,6 +3938,12 @@ public final class ArchitectureInvariantChecks {
                         if (UsbVolumeRoutePolicy.resolve(soleAlsa) != UsbVolumeRoutePolicy.Resolution.SOLE_ALSA_USB) {
                             throw new AssertionError("Sole ALSA USB DAC must resolve to SOLE_ALSA_USB");
                         }
+                        var speakerLocal = new UsbVolumeRoutePolicy.Facts(true, true, true, true, 1,
+                                UsbVolumeRoutePolicy.RouteKind.SPEAKER, true, false, false, -1, null, false, false);
+                        if (UsbVolumeRoutePolicy.resolve(speakerLocal) != UsbVolumeRoutePolicy.Resolution.LOCAL_ABSOLUTE
+                                || !UsbVolumeRoutePolicy.Resolution.LOCAL_ABSOLUTE.isWritableSystemRoute()) {
+                            throw new AssertionError("Speaker media route must resolve to writable LOCAL_ABSOLUTE");
+                        }
                         var unlinked = new UsbVolumeRoutePolicy.Facts(false, true, true, true, 1,
                                 UsbVolumeRoutePolicy.RouteKind.USB, true, true, false, 1, Boolean.TRUE, true, true);
                         if (UsbVolumeRoutePolicy.resolve(unlinked) != UsbVolumeRoutePolicy.Resolution.INDEPENDENT) {
@@ -3936,6 +3952,422 @@ public final class ArchitectureInvariantChecks {
                     }
                 },
                 UsbVolumeRoutePolicy.class);
+    }
+
+    private enum AbsVolOp {
+        BACKGROUND_POLL_JUMP,
+        BACKGROUND_DROP_TO_ZERO,
+        BACKGROUND_RECOVER_FROM_ZERO,
+        SYSTEM_MUTE_FLAG_TOGGLE,
+        SLIDER_WRITE_IMMEDIATE,
+        SLIDER_WRITE_DELAYED_ASYNC,
+        SLIDER_WRITE_CLAMPED,
+        SLIDER_WRITE_DND_REFUSED,
+        STALE_SLIDER_TOKEN,
+        SWITCH_LOCAL_ROUTE,
+        BLUETOOTH_UNLINK_TEMP,
+        TOGGLE_INDEPENDENT_MODE,
+        SAME_LEASE_TRACK_SWITCH,
+        NEW_LEASE_REPLUG,
+        ADVANCE_SETTLE_CLOCK,
+        TAIL_CEILING_PROBE
+    }
+
+    private static final class AbsVolModel {
+        static final int[] SCALES = {15, 25, 150};
+        final UsbAbsoluteVolumeStateMachine sm = new UsbAbsoluteVolumeStateMachine();
+        long lease = 1L;
+        long nowNs = 1_000_000_000L;
+        String routeKey = "speaker-1";
+        String targetLabel = "扬声器";
+        int scaleMax = 15;
+        int sysIndex = 8;
+        boolean sysMuted = false;
+        boolean independentMode = false;
+        boolean btTempUnlinked = false;
+        Integer rememberedIndependent = null;
+        Integer asyncTarget = null;
+        int asyncOrigin = 0;
+        int asyncLast = 0;
+        long asyncDeadlineNs = 0L;
+        boolean dndOverrideActive = false;
+        int dndSysBaseline = 0;
+        int dndOverrideValue = 0;
+        Snapshot lastSnap;
+
+        AbsVolModel() {
+            sm.beginTrack(lease);
+            lastSnap = sm.evaluate(currentReading(), null, -1, 0, rememberedIndependent, nowNs).snapshot();
+        }
+
+        int effectiveSys() {
+            return sysMuted || sysIndex <= 0 ? 0 : sysIndex;
+        }
+
+        void clearOverrides() {
+            asyncTarget = null;
+            asyncDeadlineNs = 0L;
+            dndOverrideActive = false;
+        }
+
+        void observeSameLinkedRouteInShadow() {
+            int cur = effectiveSys();
+            if (asyncTarget != null) {
+                if (nowNs - asyncDeadlineNs >= 0L) {
+                    if (cur != asyncOrigin || cur != asyncLast) {
+                        clearOverrides();
+                    } else {
+                        dndOverrideActive = true;
+                        dndSysBaseline = cur;
+                        dndOverrideValue = asyncTarget;
+                        asyncTarget = null;
+                        asyncDeadlineNs = 0L;
+                    }
+                    return;
+                }
+                if (cur == asyncLast) {
+                    return;
+                }
+                if (sysMuted && asyncTarget > 0) {
+                    clearOverrides();
+                    return;
+                }
+                if (asyncLast < asyncTarget && cur > asyncLast && cur <= asyncTarget) {
+                    if (cur == asyncTarget) {
+                        clearOverrides();
+                    } else {
+                        asyncLast = cur;
+                    }
+                    return;
+                }
+                if (asyncLast > asyncTarget && cur < asyncLast && cur == asyncTarget) {
+                    clearOverrides();
+                    return;
+                }
+                clearOverrides();
+                return;
+            }
+            if (dndOverrideActive && cur != dndSysBaseline) {
+                dndOverrideActive = false;
+            }
+        }
+
+        SystemReading currentReading() {
+            if (independentMode) {
+                return new SystemReading(null, null, 0, UsbAbsoluteVolumeStateMachine.LOCAL_MAX, 0, false, false, true);
+            }
+            if (btTempUnlinked) {
+                return new SystemReading(null, null, 0, scaleMax, sysIndex, sysMuted, false, false);
+            }
+            return new SystemReading(routeKey, targetLabel, 0, scaleMax, sysIndex, sysMuted, true, false);
+        }
+    }
+
+    private static void testUsbAbsoluteVolumeStateMachineInvariants() {
+        // 1. Order-independence: permuting arrival order of STREAM_MUTE_CHANGED, VOLUME_CHANGED,
+        //    and periodic 350 ms background poll from 0 -> target always converges to exact target!
+        checks += InvariantFuzzRunner.verifyOrderIndependence(
+                "usb-abs-volume-unmute-order",
+                0xAB50155L,
+                500,
+                6,
+                rng -> {
+                    int max = rng.pick(new Integer[]{15, 25, 150});
+                    int target = rng.nextIntRange(1, max);
+                    List<Integer> ops = new ArrayList<>(List.of(0, 1, 2));
+                    return ops.stream().map(op -> new int[]{op, target, max}).toList();
+                },
+                events -> {
+                    int max = events.get(0)[2];
+                    int target = events.get(0)[1];
+                    var sm = new UsbAbsoluteVolumeStateMachine();
+                    sm.beginTrack(1L);
+                    // Start muted at 0 in background
+                    sm.evaluate(new SystemReading("usb-1", "USB", 0, max, 0, true, true, false), null, -1, 0, null, 100L);
+                    boolean unmutedFlag = false;
+                    int observedIdx = 0;
+                    long t = 200L;
+                    Snapshot snap = sm.currentSnapshot();
+                    for (int[] ev : events) {
+                        t += 50_000_000L;
+                        switch (ev[0]) {
+                            case 0 -> unmutedFlag = true; // STREAM_MUTE_CHANGED(false)
+                            case 1 -> observedIdx = target; // VOLUME_CHANGED(0 -> target)
+                            default -> {} // 350 ms background sample() poll
+                        }
+                        boolean mutedNow = !unmutedFlag || observedIdx == 0;
+                        snap = sm.evaluate(
+                                new SystemReading("usb-1", "USB", 0, max, observedIdx, mutedNow, true, false),
+                                null, -1, 0, null, t).snapshot();
+                    }
+                    if (snap.value() != target || snap.muted() || !snap.following() || !snap.verified()) {
+                        throw new AssertionError("Background 0->target failed to unmute cleanly: " + snap);
+                    }
+                    return List.of(snap.value(), snap.max(), snap.following(), snap.verified(), snap.muted());
+                },
+                UsbAbsoluteVolumeStateMachine.class);
+
+        // 2. 2,400 seeded randomized action sequences asserting Safety & Liveness (never stuck at 0,
+        //    bidirectional absolute convergence in foreground & background, independent mode isolation).
+        checks += InvariantFuzzRunner.runSequences(
+                "usb-absolute-volume-state-machine",
+                0x155AB50L,
+                2400,
+                40,
+                new InvariantFuzzRunner.ModelSpec<AbsVolModel, Integer>() {
+                    @Override public AbsVolModel initialState(DeterministicRng rng) { return new AbsVolModel(); }
+                    @Override public Integer randomAction(AbsVolModel m, DeterministicRng rng) { return rng.nextInt(1024); }
+                    @Override public AbsVolModel step(AbsVolModel m, Integer code) {
+                        AbsVolOp[] ops = AbsVolOp.values();
+                        AbsVolOp op = ops[code % ops.length];
+                        int arg = (code >>> 4);
+                        m.nowNs += 40_000_000L;
+                        switch (op) {
+                            case BACKGROUND_POLL_JUMP -> {
+                                boolean wasLinked = !m.independentMode && !m.btTempUnlinked;
+                                m.sysIndex = arg % (m.scaleMax + 1);
+                                m.sysMuted = m.sysIndex == 0;
+                                if (wasLinked) m.observeSameLinkedRouteInShadow();
+                                m.lastSnap = m.sm.evaluate(m.currentReading(), null, -1, 0, m.rememberedIndependent, m.nowNs).snapshot();
+                            }
+                            case BACKGROUND_DROP_TO_ZERO -> {
+                                boolean wasLinked = !m.independentMode && !m.btTempUnlinked;
+                                m.sysIndex = 0;
+                                m.sysMuted = true;
+                                if (wasLinked) m.observeSameLinkedRouteInShadow();
+                                m.lastSnap = m.sm.evaluate(m.currentReading(), null, -1, 0, m.rememberedIndependent, m.nowNs).snapshot();
+                            }
+                            case BACKGROUND_RECOVER_FROM_ZERO -> {
+                                // Simulate background drop to 0 followed by 350 ms sample()/key raise 0 -> target.
+                                boolean wasLinked = !m.independentMode && !m.btTempUnlinked;
+                                m.sysIndex = 0;
+                                m.sysMuted = true;
+                                if (wasLinked) m.observeSameLinkedRouteInShadow();
+                                m.sm.evaluate(m.currentReading(), null, -1, 0, m.rememberedIndependent, m.nowNs);
+                                m.nowNs += 350_000_000L;
+                                m.sysIndex = 1 + (arg % m.scaleMax);
+                                m.sysMuted = false;
+                                if (wasLinked) m.observeSameLinkedRouteInShadow();
+                                m.lastSnap = m.sm.evaluate(m.currentReading(), null, -1, 0, m.rememberedIndependent, m.nowNs).snapshot();
+                                if (wasLinked) {
+                                    if (m.lastSnap.value() != m.sysIndex || m.lastSnap.muted()) {
+                                        throw new AssertionError("Background recovery from 0 stuck: expected="
+                                                + m.sysIndex + " got=" + m.lastSnap);
+                                    }
+                                }
+                            }
+                            case SYSTEM_MUTE_FLAG_TOGGLE -> {
+                                boolean wasLinked = !m.independentMode && !m.btTempUnlinked;
+                                m.sysMuted = !m.sysMuted;
+                                if (wasLinked) m.observeSameLinkedRouteInShadow();
+                                m.lastSnap = m.sm.evaluate(m.currentReading(), null, -1, 0, m.rememberedIndependent, m.nowNs).snapshot();
+                            }
+                            case SLIDER_WRITE_IMMEDIATE -> {
+                                boolean wasLinked = !m.independentMode && !m.btTempUnlinked;
+                                if (wasLinked) m.observeSameLinkedRouteInShadow();
+                                var cur = m.sm.currentSnapshot();
+                                int req = arg % (cur.max() + 1);
+                                SystemReading before = m.currentReading();
+                                Evaluation ev = m.sm.evaluate(before, cur.token(), cur.max(), req, m.rememberedIndependent, m.nowNs);
+                                if (ev.needsSystemWrite()) {
+                                    m.sysIndex = ev.systemWriteIndex();
+                                    m.sysMuted = m.sysIndex == 0;
+                                    m.lastSnap = m.sm.onSystemWriteCompleted(before, req, true, m.currentReading(), m.nowNs);
+                                } else {
+                                    m.lastSnap = ev.snapshot();
+                                    if (m.independentMode) m.rememberedIndependent = req;
+                                }
+                                m.clearOverrides();
+                            }
+                            case SLIDER_WRITE_DELAYED_ASYNC -> {
+                                boolean wasLinked = !m.independentMode && !m.btTempUnlinked;
+                                if (wasLinked) m.observeSameLinkedRouteInShadow();
+                                var cur = m.sm.currentSnapshot();
+                                int req = arg % (cur.max() + 1);
+                                SystemReading before = m.currentReading();
+                                Evaluation ev = m.sm.evaluate(before, cur.token(), cur.max(), req, m.rememberedIndependent, m.nowNs);
+                                if (ev.needsSystemWrite()) {
+                                    // Readback has not caught up yet
+                                    m.lastSnap = m.sm.onSystemWriteCompleted(before, req, true, before, m.nowNs);
+                                    m.dndOverrideActive = false;
+                                    m.asyncOrigin = before.effectiveSystemLevel();
+                                    m.asyncLast = m.asyncOrigin;
+                                    m.asyncTarget = req;
+                                    m.asyncDeadlineNs = m.nowNs + UsbAbsoluteVolumeStateMachine.PENDING_WRITE_SETTLE_NS;
+                                    if (m.lastSnap.value() != req) {
+                                        throw new AssertionError("Async write bounced slider back before settle: " + m.lastSnap);
+                                    }
+                                } else {
+                                    m.clearOverrides();
+                                    m.lastSnap = ev.snapshot();
+                                }
+                            }
+                            case SLIDER_WRITE_CLAMPED -> {
+                                if (!m.independentMode && !m.btTempUnlinked && m.sysIndex < m.scaleMax - 1) {
+                                    m.observeSameLinkedRouteInShadow();
+                                    var cur = m.sm.currentSnapshot();
+                                    int req = m.scaleMax;
+                                    int clamped = Math.max(1, m.scaleMax * 3 / 5);
+                                    if (clamped != m.effectiveSys()) {
+                                        SystemReading before = m.currentReading();
+                                        Evaluation ev = m.sm.evaluate(before, cur.token(), cur.max(), req, null, m.nowNs);
+                                        if (ev.needsSystemWrite()) {
+                                            m.sysIndex = clamped;
+                                            m.sysMuted = false;
+                                            m.lastSnap = m.sm.onSystemWriteCompleted(before, req, true, m.currentReading(), m.nowNs);
+                                            m.clearOverrides();
+                                            if (m.lastSnap.value() != clamped) {
+                                                throw new AssertionError("Clamped write failed to align with system: " + m.lastSnap);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            case SLIDER_WRITE_DND_REFUSED -> {
+                                boolean wasLinked = !m.independentMode && !m.btTempUnlinked;
+                                if (wasLinked) m.observeSameLinkedRouteInShadow();
+                                var cur = m.sm.currentSnapshot();
+                                int req = arg % (cur.max() + 1);
+                                SystemReading before = m.currentReading();
+                                Evaluation ev = m.sm.evaluate(before, cur.token(), cur.max(), req, m.rememberedIndependent, m.nowNs);
+                                if (ev.needsSystemWrite()) {
+                                    m.lastSnap = m.sm.onSystemWriteCompleted(before, req, false, before, m.nowNs);
+                                    m.asyncTarget = null;
+                                    m.asyncDeadlineNs = 0L;
+                                    m.dndOverrideActive = true;
+                                    m.dndSysBaseline = before.effectiveSystemLevel();
+                                    m.dndOverrideValue = req;
+                                    if (m.lastSnap.value() != req) {
+                                        throw new AssertionError("DND refused write must still apply user drag locally: " + m.lastSnap);
+                                    }
+                                } else {
+                                    m.clearOverrides();
+                                    m.lastSnap = ev.snapshot();
+                                }
+                            }
+                            case STALE_SLIDER_TOKEN -> {
+                                boolean wasLinked = !m.independentMode && !m.btTempUnlinked;
+                                if (wasLinked) m.observeSameLinkedRouteInShadow();
+                                var beforeSnap = m.sm.currentSnapshot();
+                                m.lastSnap = m.sm.evaluate(m.currentReading(), new Object(), beforeSnap.max(),
+                                        beforeSnap.max(), m.rememberedIndependent, m.nowNs).snapshot();
+                            }
+                            case SWITCH_LOCAL_ROUTE -> {
+                                String prevKey = m.routeKey;
+                                int prevMax = m.scaleMax;
+                                boolean wasLinked = !m.independentMode && !m.btTempUnlinked;
+                                int pick = arg % 3;
+                                m.routeKey = pick == 0 ? "usb-1" : (pick == 1 ? "speaker-1" : "wired-1");
+                                m.targetLabel = pick == 0 ? "USB" : (pick == 1 ? "扬声器" : "有线耳机");
+                                m.scaleMax = AbsVolModel.SCALES[(arg / 3) % AbsVolModel.SCALES.length];
+                                m.sysIndex = Math.min(m.scaleMax, arg % (m.scaleMax + 1));
+                                m.sysMuted = m.sysIndex == 0;
+                                m.btTempUnlinked = false;
+                                if (!wasLinked || !m.routeKey.equals(prevKey) || m.scaleMax != prevMax) {
+                                    m.clearOverrides();
+                                } else {
+                                    m.observeSameLinkedRouteInShadow();
+                                }
+                                m.lastSnap = m.sm.evaluate(m.currentReading(), null, -1, 0, m.rememberedIndependent, m.nowNs).snapshot();
+                            }
+                            case BLUETOOTH_UNLINK_TEMP -> {
+                                m.btTempUnlinked = !m.btTempUnlinked;
+                                m.clearOverrides();
+                                m.lastSnap = m.sm.evaluate(m.currentReading(), null, -1, 0, m.rememberedIndependent, m.nowNs).snapshot();
+                            }
+                            case TOGGLE_INDEPENDENT_MODE -> {
+                                m.independentMode = !m.independentMode;
+                                m.clearOverrides();
+                                m.lastSnap = m.sm.evaluate(m.currentReading(), null, -1, 0, m.rememberedIndependent, m.nowNs).snapshot();
+                            }
+                            case SAME_LEASE_TRACK_SWITCH -> {
+                                boolean wasLinked = !m.independentMode && !m.btTempUnlinked;
+                                var oldTok = m.sm.currentSnapshot().token();
+                                m.sm.beginTrack(m.lease);
+                                if (m.sm.currentSnapshot().token() == oldTok) {
+                                    throw new AssertionError("beginTrack must always rotate gesture token");
+                                }
+                                if (wasLinked) m.observeSameLinkedRouteInShadow();
+                                m.lastSnap = m.sm.evaluate(m.currentReading(), null, -1, 0, m.rememberedIndependent, m.nowNs).snapshot();
+                            }
+                            case NEW_LEASE_REPLUG -> {
+                                m.lease++;
+                                m.sm.beginTrack(m.lease);
+                                m.clearOverrides();
+                                m.lastSnap = m.sm.evaluate(m.currentReading(), null, -1, 0, m.rememberedIndependent, m.nowNs).snapshot();
+                            }
+                            case ADVANCE_SETTLE_CLOCK -> {
+                                boolean wasLinked = !m.independentMode && !m.btTempUnlinked;
+                                m.nowNs += UsbAbsoluteVolumeStateMachine.PENDING_WRITE_SETTLE_NS + 10_000_000L;
+                                if (wasLinked) m.observeSameLinkedRouteInShadow();
+                                m.lastSnap = m.sm.evaluate(m.currentReading(), null, -1, 0, m.rememberedIndependent, m.nowNs).snapshot();
+                            }
+                            case TAIL_CEILING_PROBE -> {
+                                SystemReading r = m.currentReading();
+                                int ceil = m.sm.tailCeiling(r);
+                                if (!m.independentMode && !m.btTempUnlinked && m.lastSnap.following()) {
+                                    if (ceil > m.lastSnap.value()) {
+                                        throw new AssertionError("Tail ceiling amplified above current value: " + ceil + " > " + m.lastSnap.value());
+                                    }
+                                    if (r.effectiveSystemLevel() == 0 && ceil != 0) {
+                                        throw new AssertionError("System mute must zero tail ceiling, got " + ceil);
+                                    }
+                                }
+                            }
+                        }
+                        return m;
+                    }
+                    @Override public void checkInvariants(AbsVolModel m, List<Integer> history) {
+                        Snapshot s = m.sm.currentSnapshot();
+                        if (s.max() <= 0 || s.value() < 0 || s.value() > s.max()) {
+                            throw new AssertionError("Volume snapshot out of bounds: " + s);
+                        }
+                        if (s.muted() != (s.value() == 0)) {
+                            throw new AssertionError("Muted flag desynchronized from value==0: " + s);
+                        }
+                        if (m.independentMode || m.btTempUnlinked) {
+                            if (s.following() || s.verified() || s.max() != UsbAbsoluteVolumeStateMachine.LOCAL_MAX) {
+                                throw new AssertionError("Unlinked/independent mode leaked following state: " + s);
+                            }
+                        } else {
+                            int expected = m.asyncTarget != null
+                                    ? m.asyncTarget
+                                    : (m.dndOverrideActive ? m.dndOverrideValue : m.effectiveSys());
+                            boolean expectedVerified = (m.asyncTarget == null && !m.dndOverrideActive);
+                            if (!s.following() || s.max() != m.scaleMax || s.value() != expected
+                                    || s.verified() != expectedVerified) {
+                                throw new AssertionError("Linked mode diverged from expected level: expected="
+                                        + expected + "/" + m.scaleMax + " (verified=" + expectedVerified + ") got=" + s);
+                            }
+                        }
+                    }
+                    @Override public void checkLiveness(AbsVolModel m, List<Integer> history) {
+                        // Liveness: from ANY reachable state (even muted 0, DND suppressed, independent, or BT unlinked),
+                        // enabling system link on a local route and lowering to 0 then raising in background to 7
+                        // MUST converge in 1 observation to 7/max unmuted!
+                        m.independentMode = false;
+                        m.btTempUnlinked = false;
+                        m.routeKey = "speaker-live";
+                        m.targetLabel = "扬声器";
+                        m.scaleMax = 15;
+                        m.sysIndex = 0;
+                        m.sysMuted = true;
+                        m.nowNs += 500_000_000L;
+                        Snapshot atZero = m.sm.evaluate(m.currentReading(), null, -1, 0, null, m.nowNs).snapshot();
+                        if (atZero.value() != 0 || !atZero.muted()) {
+                            throw new AssertionError("Failed to mute at 0 in liveness check: " + atZero);
+                        }
+                        m.sysIndex = 7;
+                        m.sysMuted = false;
+                        m.nowNs += 350_000_000L;
+                        Snapshot recovered = m.sm.evaluate(m.currentReading(), null, -1, 0, null, m.nowNs).snapshot();
+                        if (recovered.value() != 7 || recovered.max() != 15 || recovered.muted()
+                                || !recovered.following() || !recovered.verified()) {
+                            throw new AssertionError("Liveness failure: stuck after 0->7 in background: " + recovered);
+                        }
+                    }
+                },
+                UsbAbsoluteVolumeStateMachine.class);
     }
 
     private enum DiagnosticOp {
@@ -4085,7 +4517,8 @@ public final class ArchitectureInvariantChecks {
     }
 
     private enum RecoveryOp {
-        RECOVERABLE_REBUILD,
+        RECOVERABLE_REBUILD_SHORT_STEP,
+        RECOVERABLE_REBUILD_NEAR_WINDOW_EDGE,
         CLOSE_PENDING_SHORT,
         CLOSE_PENDING_EXPIRED,
         BACKOFF_STEP,
@@ -4096,24 +4529,34 @@ public final class ArchitectureInvariantChecks {
         UNSAFE_DOLBY,
         UNSAFE_NON_RECOVERABLE,
         UNSAFE_PAUSED,
-        STABLE_PROGRESS_SHORT,
-        STABLE_PROGRESS_RESET,
+        SAME_ATTACHMENT_OBSERVE,
+        ADVANCE_HALF_WINDOW,
         WINDOW_EXPIRE,
-        REPLUG_ATTACHMENT
+        REPLUG_ATTACHMENT,
+        SWITCH_OTHER_DAC
     }
 
     private static final class RecoveryModel {
         final UsbTrackRecoveryStateMachine sm = new UsbTrackRecoveryStateMachine();
         long nowNs = 1_000_000_000L;
+        int deviceId = 7;
+        String devicePath = "/dev/bus/usb/001/007";
         long epoch = 1L;
         long currentStreamId = sm.nextStreamId();
         long lastRebuiltStreamId = 0L;
-        long head = 0L;
-        long windowStartNs = 0L;
-        long lastRebuildNs = 0L;
-        long stableSinceNs = 0L;
-        long stableHead = -1L;
-        int usedInWindow = 0;
+        final List<Long> approvedNs = new ArrayList<>();
+
+        int activeCountAt(long tNs) {
+            int count = 0;
+            for (long ts : approvedNs) {
+                if (tNs >= ts && tNs - ts < UsbTrackRecoveryStateMachine.WINDOW_NS) count++;
+            }
+            return count;
+        }
+
+        long newestApprovedNs() {
+            return approvedNs.isEmpty() ? 0L : approvedNs.get(approvedNs.size() - 1);
+        }
     }
 
     private static void testTrackRecovery() {
@@ -4125,7 +4568,79 @@ public final class ArchitectureInvariantChecks {
                 UsbTrackRecoveryStateMachine.FailureKind.HARDWARE_VOLUME_FAILED,
                 UsbTrackRecoveryStateMachine.FailureKind.TRANSPORT_ERROR
         };
-        checks += InvariantFuzzRunner.runSequences("usb-track-recovery", 0x71AC5EEDL, 2400, 44,
+
+        // Deterministic regression for the fixed-window boundary loophole:
+        // Rebuilds at t=0s, 29s, 29.5s -> at t=30.0s only t=0s expired (so t=30.0s is 3rd in [0.001s..30.0s]),
+        // then t=30.2s MUST be declined until t=59.0s (when t=29.0s expires).
+        {
+            var sm = new UsbTrackRecoveryStateMachine();
+            long t0 = 10_000_000_000L;
+            long[] approveTimes = {
+                    t0,
+                    t0 + 29_000_000_000L,
+                    t0 + 29_500_000_000L,
+                    t0 + 30_000_000_000L
+            };
+            for (long t : approveTimes) {
+                long sid = sm.nextStreamId();
+                var f = new UsbTrackRecoveryStateMachine.RebuildFacts(
+                        7, "/dev/bus/usb/001/007", 1L, sid,
+                        UsbTrackRecoveryStateMachine.FailureKind.FRESH_OPEN_BLOCKED,
+                        true, true, false, false, false, true, false);
+                if (sm.evaluateAndClaimRebuild(f, t) != UsbTrackRecoveryStateMachine.Decision.REBUILD_HOST_TRACK)
+                    throw new AssertionError("sliding window should allow rebuild at t=" + (t - t0));
+            }
+            long blockedSid = sm.nextStreamId();
+            var blockedFacts = new UsbTrackRecoveryStateMachine.RebuildFacts(
+                    7, "/dev/bus/usb/001/007", 1L, blockedSid,
+                    UsbTrackRecoveryStateMachine.FailureKind.FRESH_OPEN_BLOCKED,
+                    true, true, false, false, false, true, false);
+            if (sm.evaluateAndClaimRebuild(blockedFacts, t0 + 30_200_000_000L)
+                    != UsbTrackRecoveryStateMachine.Decision.DECLINE_BUDGET_EXHAUSTED)
+                throw new AssertionError("sliding window loophole: 4th rebuild inside 30s was approved");
+            // Still blocked at t0 + 58.999s; becomes live at t0 + 59.0s when t=29.0s expires.
+            if (sm.evaluateAndClaimRebuild(blockedFacts, t0 + 58_999_000_000L)
+                    != UsbTrackRecoveryStateMachine.Decision.DECLINE_BUDGET_EXHAUSTED)
+                throw new AssertionError("budget expired before oldest active timestamp reached 30s");
+            if (sm.evaluateAndClaimRebuild(blockedFacts, t0 + 59_000_000_000L)
+                    != UsbTrackRecoveryStateMachine.Decision.REBUILD_HOST_TRACK)
+                throw new AssertionError("budget failed to renew when oldest timestamp expired at 59s");
+            checks += 7;
+        }
+
+        // Order-independence check: permuting independent unsafe/observation facts produces identical decisions.
+        {
+            var a = new UsbTrackRecoveryStateMachine();
+            var b = new UsbTrackRecoveryStateMachine();
+            long t = 5_000_000_000L;
+            var paused = new UsbTrackRecoveryStateMachine.RebuildFacts(
+                    7, "/dev/bus/usb/001/007", 1L, 10L,
+                    UsbTrackRecoveryStateMachine.FailureKind.FRESH_OPEN_BLOCKED,
+                    true, true, false, false, false, false, false);
+            var dolby = new UsbTrackRecoveryStateMachine.RebuildFacts(
+                    7, "/dev/bus/usb/001/007", 1L, 11L,
+                    UsbTrackRecoveryStateMachine.FailureKind.FRESH_OPEN_BLOCKED,
+                    true, true, false, true, false, true, false);
+            var valid = new UsbTrackRecoveryStateMachine.RebuildFacts(
+                    7, "/dev/bus/usb/001/007", 1L, 12L,
+                    UsbTrackRecoveryStateMachine.FailureKind.FRESH_OPEN_BLOCKED,
+                    true, true, false, false, false, true, false);
+            a.observeAttachment(7, "/dev/bus/usb/001/007", 1L);
+            a.evaluateAndClaimRebuild(paused, t);
+            a.evaluateAndClaimRebuild(dolby, t);
+            var decA = a.evaluateAndClaimRebuild(valid, t);
+
+            b.evaluateAndClaimRebuild(dolby, t);
+            b.evaluateAndClaimRebuild(paused, t);
+            b.observeAttachment(7, "/dev/bus/usb/001/007", 1L);
+            var decB = b.evaluateAndClaimRebuild(valid, t);
+            if (decA != decB || decA != UsbTrackRecoveryStateMachine.Decision.REBUILD_HOST_TRACK
+                    || a.rebuildsInWindow(t) != b.rebuildsInWindow(t))
+                throw new AssertionError("order-independence violated: " + decA + " vs " + decB);
+            checks += 1;
+        }
+
+        checks += InvariantFuzzRunner.runSequences("usb-track-recovery", 0x71AC5EEDL, 2400, 48,
                 new InvariantFuzzRunner.ModelSpec<RecoveryModel, RecoveryOp>() {
                     @Override public RecoveryModel initialState(DeterministicRng rng) { return new RecoveryModel(); }
                     @Override public RecoveryOp randomAction(RecoveryModel m, DeterministicRng rng) {
@@ -4135,75 +4650,63 @@ public final class ArchitectureInvariantChecks {
                     @Override public RecoveryModel step(RecoveryModel m, RecoveryOp op) {
                         var kind = recoverableKinds[(int) (m.currentStreamId % recoverableKinds.length)];
                         switch (op) {
-                            case RECOVERABLE_REBUILD -> {
-                                m.nowNs += UsbTrackRecoveryStateMachine.MIN_BACKOFF_NS + 1_000_000L;
-                                if (m.usedInWindow > 0 && m.nowNs - m.windowStartNs >= UsbTrackRecoveryStateMachine.WINDOW_NS) {
-                                    m.usedInWindow = 0;
-                                    m.windowStartNs = 0L;
-                                }
+                            case RECOVERABLE_REBUILD_SHORT_STEP, RECOVERABLE_REBUILD_NEAR_WINDOW_EDGE -> {
+                                m.nowNs += op == RecoveryOp.RECOVERABLE_REBUILD_SHORT_STEP
+                                        ? UsbTrackRecoveryStateMachine.MIN_BACKOFF_NS + 1_000_000L
+                                        : 14_500_000_000L;
                                 m.currentStreamId = m.sm.nextStreamId();
                                 m.sm.recordFailure(m.currentStreamId, kind);
                                 var facts = new UsbTrackRecoveryStateMachine.RebuildFacts(
-                                        7, "/dev/bus/usb/001/007", m.epoch, m.currentStreamId,
+                                        m.deviceId, m.devicePath, m.epoch, m.currentStreamId,
                                         m.sm.failureKindFor(m.currentStreamId, true, true, false),
                                         true, true, false, false, false, true, false);
+                                int active = m.activeCountAt(m.nowNs);
                                 var dec = m.sm.evaluateAndClaimRebuild(facts, m.nowNs);
-                                if (m.usedInWindow >= UsbTrackRecoveryStateMachine.MAX_REBUILDS_PER_WINDOW) {
+                                if (active >= UsbTrackRecoveryStateMachine.MAX_REBUILDS_PER_WINDOW) {
                                     if (dec != UsbTrackRecoveryStateMachine.Decision.DECLINE_BUDGET_EXHAUSTED)
                                         throw new AssertionError("expected budget exhaustion, got " + dec);
                                 } else {
                                     if (dec != UsbTrackRecoveryStateMachine.Decision.REBUILD_HOST_TRACK)
                                         throw new AssertionError("expected REBUILD_HOST_TRACK, got " + dec);
-                                    if (m.usedInWindow == 0) m.windowStartNs = m.nowNs;
-                                    m.usedInWindow++;
-                                    m.lastRebuildNs = m.nowNs;
+                                    m.approvedNs.add(m.nowNs);
                                     m.lastRebuiltStreamId = m.currentStreamId;
-                                    m.stableSinceNs = 0L;
-                                    m.stableHead = -1L;
                                 }
                             }
                             case CLOSE_PENDING_SHORT -> {
                                 m.nowNs += 50_000_000L;
-                                if (m.usedInWindow > 0 && m.nowNs - m.windowStartNs >= UsbTrackRecoveryStateMachine.WINDOW_NS) {
-                                    m.usedInWindow = 0;
-                                    m.windowStartNs = 0L;
-                                }
                                 long sid = m.sm.nextStreamId();
                                 var facts = new UsbTrackRecoveryStateMachine.RebuildFacts(
-                                        7, "/dev/bus/usb/001/007", m.epoch, sid, kind,
+                                        m.deviceId, m.devicePath, m.epoch, sid, kind,
                                         true, true, false, false, false, true, true);
                                 var dec = m.sm.evaluateAndClaimRebuild(facts, m.nowNs);
-                                var expected = m.usedInWindow >= UsbTrackRecoveryStateMachine.MAX_REBUILDS_PER_WINDOW
+                                var expected = m.activeCountAt(m.nowNs) >= UsbTrackRecoveryStateMachine.MAX_REBUILDS_PER_WINDOW
                                         ? UsbTrackRecoveryStateMachine.Decision.DECLINE_BUDGET_EXHAUSTED
                                         : UsbTrackRecoveryStateMachine.Decision.WAIT_CLOSE;
                                 if (dec != expected) throw new AssertionError("close-wait mismatch: " + dec + " vs " + expected);
                             }
                             case CLOSE_PENDING_EXPIRED -> {
                                 long sid = m.sm.nextStreamId();
-                                if (m.usedInWindow > 0 && m.nowNs - m.windowStartNs >= UsbTrackRecoveryStateMachine.WINDOW_NS) {
-                                    m.usedInWindow = 0;
-                                    m.windowStartNs = 0L;
-                                }
                                 var facts = new UsbTrackRecoveryStateMachine.RebuildFacts(
-                                        7, "/dev/bus/usb/001/007", m.epoch, sid, kind,
+                                        m.deviceId, m.devicePath, m.epoch, sid, kind,
                                         true, true, false, false, false, true, true);
-                                m.sm.evaluateAndClaimRebuild(facts, m.nowNs);
-                                m.nowNs += UsbTrackRecoveryStateMachine.MAX_CLOSE_WAIT_NS;
-                                if (m.usedInWindow > 0 && m.nowNs - m.windowStartNs >= UsbTrackRecoveryStateMachine.WINDOW_NS) {
-                                    m.usedInWindow = 0;
-                                    m.windowStartNs = 0L;
+                                var first = m.sm.evaluateAndClaimRebuild(facts, m.nowNs);
+                                if (first == UsbTrackRecoveryStateMachine.Decision.WAIT_CLOSE) {
+                                    m.nowNs += UsbTrackRecoveryStateMachine.MAX_CLOSE_WAIT_NS;
+                                    var dec = m.sm.evaluateAndClaimRebuild(facts, m.nowNs);
+                                    if (dec != UsbTrackRecoveryStateMachine.Decision.DECLINE_NOT_RECOVERABLE
+                                            && dec != UsbTrackRecoveryStateMachine.Decision.DECLINE_BUDGET_EXHAUSTED)
+                                        throw new AssertionError("expired close wait did not fail closed: " + dec);
+                                } else if (first != UsbTrackRecoveryStateMachine.Decision.DECLINE_BUDGET_EXHAUSTED) {
+                                    throw new AssertionError("unexpected initial close-wait decision: " + first);
                                 }
-                                var dec = m.sm.evaluateAndClaimRebuild(facts, m.nowNs);
-                                if (dec != UsbTrackRecoveryStateMachine.Decision.DECLINE_NOT_RECOVERABLE
-                                        && dec != UsbTrackRecoveryStateMachine.Decision.DECLINE_BUDGET_EXHAUSTED)
-                                    throw new AssertionError("expired close wait did not fail closed: " + dec);
                             }
                             case BACKOFF_STEP -> {
-                                if (m.lastRebuildNs > 0L && m.nowNs - m.lastRebuildNs < UsbTrackRecoveryStateMachine.MIN_BACKOFF_NS
-                                        && m.usedInWindow < UsbTrackRecoveryStateMachine.MAX_REBUILDS_PER_WINDOW) {
+                                int active = m.activeCountAt(m.nowNs);
+                                if (active > 0 && active < UsbTrackRecoveryStateMachine.MAX_REBUILDS_PER_WINDOW
+                                        && m.nowNs - m.newestApprovedNs() < UsbTrackRecoveryStateMachine.MIN_BACKOFF_NS) {
                                     long sid = m.sm.nextStreamId();
                                     var facts = new UsbTrackRecoveryStateMachine.RebuildFacts(
-                                            7, "/dev/bus/usb/001/007", m.epoch, sid, kind,
+                                            m.deviceId, m.devicePath, m.epoch, sid, kind,
                                             true, true, false, false, false, true, false);
                                     var dec = m.sm.evaluateAndClaimRebuild(facts, m.nowNs);
                                     if (dec != UsbTrackRecoveryStateMachine.Decision.WAIT_BACKOFF)
@@ -4214,7 +4717,7 @@ public final class ArchitectureInvariantChecks {
                                 if (m.lastRebuiltStreamId > 0L) {
                                     m.nowNs += UsbTrackRecoveryStateMachine.MIN_BACKOFF_NS;
                                     var facts = new UsbTrackRecoveryStateMachine.RebuildFacts(
-                                            7, "/dev/bus/usb/001/007", m.epoch, m.lastRebuiltStreamId, kind,
+                                            m.deviceId, m.devicePath, m.epoch, m.lastRebuiltStreamId, kind,
                                             true, true, false, false, false, true, false);
                                     var dec = m.sm.evaluateAndClaimRebuild(facts, m.nowNs);
                                     if (dec != UsbTrackRecoveryStateMachine.Decision.DECLINE_ALREADY_REBUILT)
@@ -4227,7 +4730,7 @@ public final class ArchitectureInvariantChecks {
                                 var fk = op == RecoveryOp.UNSAFE_NON_RECOVERABLE
                                         ? UsbTrackRecoveryStateMachine.FailureKind.NON_RECOVERABLE : kind;
                                 var facts = new UsbTrackRecoveryStateMachine.RebuildFacts(
-                                        7, "/dev/bus/usb/001/007", m.epoch, sid, fk,
+                                        m.deviceId, m.devicePath, m.epoch, sid, fk,
                                         op != RecoveryOp.UNSAFE_DISABLED,
                                         op != RecoveryOp.UNSAFE_DETACHED,
                                         op == RecoveryOp.UNSAFE_QUARANTINED,
@@ -4239,55 +4742,50 @@ public final class ArchitectureInvariantChecks {
                                 if (dec != UsbTrackRecoveryStateMachine.Decision.DECLINE_NOT_RECOVERABLE)
                                     throw new AssertionError("unsafe rebuild granted for " + op + ": " + dec);
                             }
-                            case STABLE_PROGRESS_SHORT -> {
-                                m.nowNs += 1_000_000_000L;
-                                m.head += 1024L;
-                                m.sm.observeConfirmedProgress(7, "/dev/bus/usb/001/007", m.epoch, m.head, m.nowNs);
-                                if (m.stableHead < 0L || m.stableSinceNs == 0L || m.head < m.stableHead) {
-                                    m.stableSinceNs = m.nowNs;
-                                    m.stableHead = m.head;
-                                } else if (m.nowNs - m.stableSinceNs >= UsbTrackRecoveryStateMachine.STABLE_RESET_NS) {
-                                    m.usedInWindow = 0;
-                                    m.windowStartNs = 0L;
-                                    m.stableSinceNs = m.nowNs;
-                                    m.stableHead = m.head;
-                                } else {
-                                    m.stableHead = m.head;
-                                }
+                            case SAME_ATTACHMENT_OBSERVE -> {
+                                m.sm.observeAttachment(m.deviceId, m.devicePath, m.epoch);
                             }
-                            case STABLE_PROGRESS_RESET -> {
-                                m.head += 1024L;
-                                m.sm.observeConfirmedProgress(7, "/dev/bus/usb/001/007", m.epoch, m.head, m.nowNs);
-                                m.nowNs += UsbTrackRecoveryStateMachine.STABLE_RESET_NS;
-                                m.head += 1024L;
-                                m.sm.observeConfirmedProgress(7, "/dev/bus/usb/001/007", m.epoch, m.head, m.nowNs);
-                                m.usedInWindow = 0;
-                                m.windowStartNs = 0L;
-                                m.stableSinceNs = m.nowNs;
-                                m.stableHead = m.head;
+                            case ADVANCE_HALF_WINDOW -> {
+                                m.nowNs += 15_000_000_000L;
                             }
                             case WINDOW_EXPIRE -> {
                                 m.nowNs += UsbTrackRecoveryStateMachine.WINDOW_NS;
                             }
                             case REPLUG_ATTACHMENT -> {
                                 m.epoch++;
-                                m.sm.observeAttachment(7, "/dev/bus/usb/001/007", m.epoch);
-                                m.usedInWindow = 0;
-                                m.windowStartNs = 0L;
-                                m.lastRebuildNs = 0L;
+                                m.sm.observeAttachment(m.deviceId, m.devicePath, m.epoch);
+                                m.approvedNs.clear();
                                 m.lastRebuiltStreamId = 0L;
-                                m.stableSinceNs = 0L;
-                                m.stableHead = -1L;
+                            }
+                            case SWITCH_OTHER_DAC -> {
+                                m.deviceId = m.deviceId == 7 ? 9 : 7;
+                                m.devicePath = "/dev/bus/usb/001/00" + m.deviceId;
+                                m.epoch++;
+                                m.sm.observeAttachment(m.deviceId, m.devicePath, m.epoch);
+                                m.approvedNs.clear();
+                                m.lastRebuiltStreamId = 0L;
                             }
                         }
                         return m;
                     }
                     @Override public void checkInvariants(RecoveryModel m, List<RecoveryOp> history) {
-                        int used = m.sm.rebuildsInWindow();
-                        if (used < 0 || used > UsbTrackRecoveryStateMachine.MAX_REBUILDS_PER_WINDOW)
-                            throw new AssertionError("rebuildsInWindow out of bounds: " + used);
-                        // Unrecorded unready streams and detached streams must NEVER classify as recoverable,
-                        // while an already-recorded recoverable failure survives closeHandle() clearing ready=false.
+                        int expectedActive = m.activeCountAt(m.nowNs);
+                        int actualActive = m.sm.rebuildsInWindow(m.nowNs);
+                        if (actualActive != expectedActive
+                                || actualActive < 0
+                                || actualActive > UsbTrackRecoveryStateMachine.MAX_REBUILDS_PER_WINDOW)
+                            throw new AssertionError("sliding-window count drift: actual="
+                                    + actualActive + " expected=" + expectedActive);
+                        // Verify EVERY sliding 30s interval in the attachment's approved history has <= 3 rebuilds!
+                        for (int i = 0; i < m.approvedNs.size(); i++) {
+                            long end = m.approvedNs.get(i);
+                            int inWindow = 0;
+                            for (int j = i; j >= 0 && end - m.approvedNs.get(j) < UsbTrackRecoveryStateMachine.WINDOW_NS; j--) {
+                                inWindow++;
+                            }
+                            if (inWindow > UsbTrackRecoveryStateMachine.MAX_REBUILDS_PER_WINDOW)
+                                throw new AssertionError("sliding-window safety violated: " + inWindow + " in 30s");
+                        }
                         if (m.sm.failureKindFor(999_999L, true, false, false).recoverable()
                                 || m.sm.failureKindFor(m.currentStreamId, true, false, true).recoverable())
                             throw new AssertionError("unready or detached stream classified recoverable");
@@ -4300,7 +4798,7 @@ public final class ArchitectureInvariantChecks {
                         long sid = m.sm.nextStreamId();
                         m.sm.recordFailure(sid, UsbTrackRecoveryStateMachine.FailureKind.FRESH_OPEN_BLOCKED);
                         var facts = new UsbTrackRecoveryStateMachine.RebuildFacts(
-                                7, "/dev/bus/usb/001/007", m.epoch, sid,
+                                m.deviceId, m.devicePath, m.epoch, sid,
                                 m.sm.failureKindFor(sid, true, true, false),
                                 true, true, false, false, false, true, false);
                         if (m.sm.evaluateAndClaimRebuild(facts, t) != UsbTrackRecoveryStateMachine.Decision.REBUILD_HOST_TRACK)

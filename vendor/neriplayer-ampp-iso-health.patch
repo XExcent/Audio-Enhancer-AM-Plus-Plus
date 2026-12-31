@@ -1,21 +1,45 @@
 diff --git a/modules/native/src/main/cpp/tests/usb/iso/usb_iso_transfer_health_test.cpp b/modules/native/src/main/cpp/tests/usb/iso/usb_iso_transfer_health_test.cpp
-index 9fc062a..5605205 100644
+index 9fc062a..769d4aa 100644
 --- a/modules/native/src/main/cpp/tests/usb/iso/usb_iso_transfer_health_test.cpp
 +++ b/modules/native/src/main/cpp/tests/usb/iso/usb_iso_transfer_health_test.cpp
-@@ -6,6 +6,7 @@
- int main() {
-     using neri::usb::kIsoPacketErrorFailureScore;
-     using neri::usb::completedIsoPacketBytes;
-+    using neri::usb::isoPacketErrorPenalty;
-     using neri::usb::shouldFailForIsoPacketErrors;
-     using neri::usb::updateIsoPacketErrorScore;
+@@ -4,10 +4,21 @@
+ #include <limits>
  
-@@ -25,6 +26,47 @@ int main() {
+ int main() {
+-    using neri::usb::kIsoPacketErrorFailureScore;
++    using neri::usb::IsoRealAudioSettlement;
++    using neri::usb::IsoTransferHealthState;
++    using neri::usb::accumulateIsoPacketRealAudio;
+     using neri::usb::completedIsoPacketBytes;
++    using neri::usb::isoLossDebtUs;
++    using neri::usb::isoPacketDurationUs;
++    using neri::usb::isoPacketErrorPenalty;
++    using neri::usb::isoRealAudioBytesLimit;
++    using neri::usb::kIsoPacketErrorFailureScore;
++    using neri::usb::kIsoSustainedLossFailureScaled;
++    using neri::usb::kIsoSustainedLossFailureUs;
+     using neri::usb::shouldFailForIsoPacketErrors;
++    using neri::usb::updateIsoLossDebtScaled;
+     using neri::usb::updateIsoPacketErrorScore;
++    using neri::usb::updateIsoTransferHealth;
+ 
+     int score = updateIsoPacketErrorScore(0, 1);
+     assert(score == 1);
+@@ -25,6 +36,160 @@ int main() {
      score = updateIsoPacketErrorScore(kIsoPacketErrorFailureScore, 0);
      assert(score == kIsoPacketErrorFailureScore - 1);
  
++    // Unified microsecond packet duration across High-Speed, Full-Speed, and low-frequency endpoints.
++    assert(isoPacketDurationUs(1, 8000) == 125ULL);
++    assert(isoPacketDurationUs(1, 4000) == 250ULL);
++    assert(isoPacketDurationUs(1, 2000) == 500ULL);
++    assert(isoPacketDurationUs(1, 1000) == 1000ULL);
++    assert(isoPacketDurationUs(1, 500) == 2000ULL);
++    assert(isoPacketDurationUs(1, 250) == 4000ULL);
++    assert(isoPacketDurationUs(1, 125) == 8000ULL);
++
 +    // High-Speed interval=1 (8000 intervals/s, 64 packets = 8 ms per transfer):
-+    // a 1 ms (8-packet) or 2 ms (16-packet) partial jitter must not kill a healthy stream.
++    // a 1 ms (8-packet) or 2 ms (17-packet) partial jitter must not kill a healthy stream.
 +    assert(isoPacketErrorPenalty(0, 64, 8000) == 0);
 +    assert(isoPacketErrorPenalty(1, 64, 8000) == 1);
 +    assert(isoPacketErrorPenalty(8, 64, 8000) == 1);
@@ -23,14 +47,71 @@ index 9fc062a..5605205 100644
 +    assert(isoPacketErrorPenalty(63, 64, 8000) == 2);
 +    assert(isoPacketErrorPenalty(64, 64, 8000) == 3);
 +
-+    int hsScore = updateIsoPacketErrorScore(0, 16, 64, 8000);
-+    assert(hsScore == 2 && !shouldFailForIsoPacketErrors(hsScore));
-+    hsScore = updateIsoPacketErrorScore(hsScore, 0, 64, 8000);
-+    assert(hsScore == 1);
-+    hsScore = updateIsoPacketErrorScore(hsScore, 0, 64, 8000);
-+    assert(hsScore == 0);
++    // Low-frequency endpoints (<1000 intervals/s): 1 failed packet > 1 ms scores 2.
++    assert(isoPacketErrorPenalty(1, 8, 500) == 2);
++    assert(isoPacketErrorPenalty(1, 8, 250) == 2);
++    assert(isoPacketErrorPenalty(1, 8, 125) == 2);
 +
-+    // 4 consecutive severe partial High-Speed transfers (32 ms storm) fail fast.
++    // Single 17/64 burst followed by 6 healthy transfers recovers both burstScore and lossDebt to 0.
++    IsoTransferHealthState singleBurst = updateIsoTransferHealth({}, 17, 64, 8000);
++    assert(singleBurst.burstScore == 2);
++    assert(isoLossDebtUs(singleBurst.lossDebtScaled) == 1725);
++    assert(!shouldFailForIsoPacketErrors(singleBurst.burstScore, singleBurst.lossDebtScaled));
++    for (int i = 0; i < 6; ++i) {
++        singleBurst = updateIsoTransferHealth(singleBurst, 0, 64, 8000);
++    }
++    assert(singleBurst.burstScore == 0 && singleBurst.lossDebtScaled == 0);
++
++    // Periodic 63/64 -> clean -> clean (~33% loss): burstScore resets to 0 every cycle,
++    // but sustained loss leaky bucket trips terminal failure.
++    IsoTransferHealthState periodic63;
++    bool tripped63 = false;
++    for (int cycle = 0; cycle < 12; ++cycle) {
++        periodic63 = updateIsoTransferHealth(periodic63, 63, 64, 8000);
++        if (shouldFailForIsoPacketErrors(periodic63.burstScore, periodic63.lossDebtScaled)) {
++            tripped63 = true;
++            assert(periodic63.burstScore == 2);
++            assert(periodic63.lossDebtScaled == kIsoSustainedLossFailureScaled);
++            break;
++        }
++        periodic63 = updateIsoTransferHealth(periodic63, 0, 64, 8000);
++        periodic63 = updateIsoTransferHealth(periodic63, 0, 64, 8000);
++        assert(periodic63.burstScore == 0);
++    }
++    assert(tripped63);
++
++    // Periodic 17/64 -> clean -> clean (~8.85% loss) also trips sustained loss debt.
++    IsoTransferHealthState periodic17;
++    bool tripped17 = false;
++    for (int cycle = 0; cycle < 80; ++cycle) {
++        periodic17 = updateIsoTransferHealth(periodic17, 17, 64, 8000);
++        if (shouldFailForIsoPacketErrors(periodic17.burstScore, periodic17.lossDebtScaled)) {
++            tripped17 = true;
++            break;
++        }
++        periodic17 = updateIsoTransferHealth(periodic17, 0, 64, 8000);
++        periodic17 = updateIsoTransferHealth(periodic17, 0, 64, 8000);
++    }
++    assert(tripped17);
++
++    // Periodic 64/64 -> 3x clean (25% loss): burstScore returns to 0, sustained loss trips in ~250 ms.
++    IsoTransferHealthState periodic64;
++    int cycles64 = 0;
++    bool tripped64 = false;
++    for (; cycles64 < 12; ++cycles64) {
++        periodic64 = updateIsoTransferHealth(periodic64, 64, 64, 8000);
++        if (shouldFailForIsoPacketErrors(periodic64.burstScore, periodic64.lossDebtScaled)) {
++            tripped64 = true;
++            break;
++        }
++        for (int g = 0; g < 3; ++g) {
++            periodic64 = updateIsoTransferHealth(periodic64, 0, 64, 8000);
++        }
++    }
++    assert(tripped64 && cycles64 <= 8);
++
++    // 4 consecutive severe partial High-Speed transfers (32 ms storm) fail fast via burstScore.
++    int hsScore = 0;
 +    for (int i = 0; i < 3; ++i) {
 +        hsScore = updateIsoPacketErrorScore(hsScore, 16, 64, 8000);
 +        assert(!shouldFailForIsoPacketErrors(hsScore));
@@ -38,7 +119,7 @@ index 9fc062a..5605205 100644
 +    hsScore = updateIsoPacketErrorScore(hsScore, 16, 64, 8000);
 +    assert(shouldFailForIsoPacketErrors(hsScore));
 +
-+    // 3 consecutive completely dead 8 ms transfers (24 ms) fail fast.
++    // 3 consecutive completely dead 8 ms transfers (24 ms) fail fast via burstScore.
 +    int deadScore = 0;
 +    deadScore = updateIsoPacketErrorScore(deadScore, 64, 64, 8000);
 +    assert(deadScore == 3 && !shouldFailForIsoPacketErrors(deadScore));
@@ -54,44 +135,236 @@ index 9fc062a..5605205 100644
 +    assert(isoPacketErrorPenalty(std::numeric_limits<int>::max(), 64, 8000) == 3);
 +    assert(isoPacketErrorPenalty(1, 0, 0) == 1);
 +    assert(updateIsoPacketErrorScore(-5, 0, 64, 8000) == 0);
++    assert(updateIsoLossDebtScaled(-100, 0, 64, 8000) == 0);
++    assert(updateIsoLossDebtScaled(std::numeric_limits<int64_t>::max(), 64, 64, 8000)
++        == kIsoSustainedLossFailureScaled);
++    assert(isoLossDebtUs(kIsoSustainedLossFailureScaled) == kIsoSustainedLossFailureUs);
++
++    // Real-audio interval settlement (192 real frames = 32 x 24B packets, followed by 32 x 24B silence).
++    const int frameBytes = 4;
++    const uint64_t real192 = isoRealAudioBytesLimit(192, frameBytes);
++    assert(real192 == 768ULL);
++
++    // 1) First 17 music packets fail (102 frames), remaining 15 music (90 frames) + 32 silence succeed.
++    IsoRealAudioSettlement frontFail;
++    for (int i = 0; i < 64; ++i) {
++        frontFail = accumulateIsoPacketRealAudio(frontFail, i >= 17, 24U, 24U, real192, frameBytes);
++    }
++    assert(frontFail.completedFrames == 90 && frontFail.completedPrefixFrames == 0);
++
++    // 2) Last 17 silence packets fail, all music packets succeed -> 192 confirmed, 0 dropped.
++    IsoRealAudioSettlement tailFail;
++    for (int i = 0; i < 64; ++i) {
++        tailFail = accumulateIsoPacketRealAudio(tailFail, i < 47, 24U, 24U, real192, frameBytes);
++    }
++    assert(tailFail.completedFrames == 192 && tailFail.completedPrefixFrames == 192);
++
++    // 3) All silence transfer (queuedPlayerFrames == 0) -> 0 confirmed, 0 dropped.
++    IsoRealAudioSettlement allSilence;
++    for (int i = 0; i < 64; ++i) {
++        allSilence = accumulateIsoPacketRealAudio(allSilence, i >= 17, 24U, 24U, 0ULL, frameBytes);
++    }
++    assert(allSilence.completedFrames == 0 && allSilence.completedPrefixFrames == 0);
++
++    // 4) Short packets confirm only whole frames and never stitch across packet boundaries;
++    //    short packet also closes cancel-replay contiguous prefix.
++    IsoRealAudioSettlement shortPkts;
++    shortPkts = accumulateIsoPacketRealAudio(shortPkts, true, 24U, 22U, real192, frameBytes);
++    shortPkts = accumulateIsoPacketRealAudio(shortPkts, true, 24U, 22U, real192, frameBytes);
++    assert(shortPkts.completedFrames == 10 && shortPkts.completedPrefixFrames == 5);
++    assert(!shortPkts.prefixOpen && shortPkts.nextOffsetBytes == 48ULL);
++
++    // 5) Cancelled transfer preserves contiguous completed prefix only.
++    IsoRealAudioSettlement cancelled;
++    for (int i = 0; i < 10; ++i) {
++        cancelled = accumulateIsoPacketRealAudio(cancelled, true, 24U, 24U, real192, frameBytes);
++    }
++    cancelled = accumulateIsoPacketRealAudio(cancelled, false, 24U, 0U, real192, frameBytes);
++    cancelled = accumulateIsoPacketRealAudio(cancelled, true, 24U, 24U, real192, frameBytes);
++    assert(cancelled.completedPrefixFrames == 60 && cancelled.completedFrames == 66);
 +
      assert(completedIsoPacketBytes(true, 192, 192) == 192);
      assert(completedIsoPacketBytes(true, 192, 96) == 96);
      assert(completedIsoPacketBytes(true, 192, 384) == 192);
+diff --git a/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_session_state.h b/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_session_state.h
+index 8ac0378..9e50200 100644
+--- a/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_session_state.h
++++ b/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_session_state.h
+@@ -129,6 +129,7 @@ struct UsbTransferState {
+     std::atomic<int> isoPacketErrors { 0 };
+     std::atomic<int> isoPacketErrorTransfers { 0 };
+     std::atomic<int> isoPacketErrorScore { 0 };
++    std::atomic<int64_t> isoPacketLossDebtScaled { 0 };
+     std::atomic<int64_t> scheduledPackets { 0 };
+     std::atomic<int64_t> scheduledFrames { 0 };
+     std::atomic<int> packetFramesMin { std::numeric_limits<int>::max() };
 diff --git a/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_transfer_run.cpp b/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_transfer_run.cpp
-index 0192d7f..6fe13fa 100644
+index 0192d7f..03654e8 100644
 --- a/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_transfer_run.cpp
 +++ b/modules/native/src/main/cpp/usb/exclusive/usb_exclusive_transfer_run.cpp
-@@ -931,17 +931,21 @@ void LIBUSB_CALL transferCallback(libusb_transfer* transfer) noexcept {
-                 failedPacketCount;
-             const int errorScore = neri::usb::updateIsoPacketErrorScore(
-                 handle->transfer.isoPacketErrorScore.load(),
--                failedPacketCount
-+                failedPacketCount,
+@@ -432,6 +432,7 @@ bool startStreamingInternal(
+     handle->transfer.isoPacketErrors.store(0);
+     handle->transfer.isoPacketErrorTransfers.store(0);
+     handle->transfer.isoPacketErrorScore.store(0);
++    handle->transfer.isoPacketLossDebtScaled.store(0);
+     handle->transfer.scheduledPackets.store(0);
+     handle->transfer.scheduledFrames.store(0);
+     handle->transfer.packetFramesMin.store(std::numeric_limits<int>::max());
+@@ -843,53 +844,42 @@ void LIBUSB_CALL transferCallback(libusb_transfer* transfer) noexcept {
+         const bool transferCancelled = transfer->status == LIBUSB_TRANSFER_CANCELLED;
+         bool packetsCompleted = transferCompleted;
+         bool packetReportedNoDevice = false;
+-        bool completedPacketPrefixOpen = true;
+         int failedPacketCount = 0;
+         int firstFailedPacketIndex = -1;
+         int firstFailedPacketStatus = LIBUSB_TRANSFER_COMPLETED;
+-        int64_t completedPacketBytes = 0;
+-        int64_t completedPacketPrefixBytes = 0;
++        const int frameBytes = handle->device.frameBytes.load(std::memory_order_acquire);
++        const uint64_t realAudioBytes = neri::usb::isoRealAudioBytesLimit(
++            userData->queuedPlayerFrames,
++            frameBytes
++        );
++        neri::usb::IsoRealAudioSettlement settlement;
+         if (transferCompleted || transferCancelled) {
+             for (int packetIndex = 0; packetIndex < transfer->num_iso_packets; ++packetIndex) {
+                 const libusb_iso_packet_descriptor& packet = transfer->iso_packet_desc[packetIndex];
+-                if (packet.status != LIBUSB_TRANSFER_COMPLETED) {
+-                    completedPacketPrefixOpen = false;
+-                    if (transferCompleted) {
+-                        packetsCompleted = false;
+-                        failedPacketCount += 1;
+-                        if (firstFailedPacketIndex < 0) {
+-                            firstFailedPacketIndex = packetIndex;
+-                            firstFailedPacketStatus = packet.status;
+-                        }
++                const bool packetOk = packet.status == LIBUSB_TRANSFER_COMPLETED;
++                if (!packetOk && transferCompleted) {
++                    packetsCompleted = false;
++                    failedPacketCount += 1;
++                    if (firstFailedPacketIndex < 0) {
++                        firstFailedPacketIndex = packetIndex;
++                        firstFailedPacketStatus = packet.status;
+                     }
+                 }
+                 if (packet.status == LIBUSB_TRANSFER_NO_DEVICE) {
+                     packetReportedNoDevice = true;
+                 }
+-                if (packet.status == LIBUSB_TRANSFER_COMPLETED) {
+-                    const unsigned int completedBytes = neri::usb::completedIsoPacketBytes(
+-                        true,
+-                        packet.length,
+-                        packet.actual_length
+-                    );
+-                    completedPacketBytes += static_cast<int64_t>(completedBytes);
+-                    if (completedPacketPrefixOpen) {
+-                        if (completedBytes == 0) {
+-                            completedPacketPrefixOpen = false;
+-                        } else {
+-                            completedPacketPrefixBytes += static_cast<int64_t>(completedBytes);
+-                        }
+-                    }
+-                }
++                settlement = neri::usb::accumulateIsoPacketRealAudio(
++                    settlement,
++                    packetOk,
++                    packet.length,
++                    packet.actual_length,
++                    realAudioBytes,
++                    frameBytes
++                );
+             }
+         }
+-        const int frameBytes = handle->device.frameBytes.load(std::memory_order_acquire);
+-        const int64_t completedPacketFrames = frameBytes > 0
+-            ? completedPacketBytes / frameBytes
+-            : 0;
+-        const int64_t completedPacketPrefixFrames = frameBytes > 0
+-            ? completedPacketPrefixBytes / frameBytes
+-            : 0;
++        const int64_t completedPacketFrames = settlement.completedFrames;
++        const int64_t completedPacketPrefixFrames = settlement.completedPrefixFrames;
+         const size_t payloadCapacity = userData->slot >= 0 &&
+                 userData->slot < static_cast<int>(handle->transfer.transferBuffers.size())
+             ? handle->transfer.transferBuffers[static_cast<size_t>(userData->slot)].size()
+@@ -911,10 +901,17 @@ void LIBUSB_CALL transferCallback(libusb_transfer* transfer) noexcept {
+             return;
+         }
+         if (packetsCompleted) {
+-            const int currentScore = handle->transfer.isoPacketErrorScore.load();
+-            handle->transfer.isoPacketErrorScore.store(
+-                neri::usb::updateIsoPacketErrorScore(currentScore, 0)
++            const auto health = neri::usb::updateIsoTransferHealth(
++                neri::usb::IsoTransferHealthState {
++                    handle->transfer.isoPacketErrorScore.load(),
++                    handle->transfer.isoPacketLossDebtScaled.load()
++                },
++                0,
 +                transfer->num_iso_packets,
 +                handle->transfer.intervalsPerSecond
              );
-             handle->transfer.isoPacketErrorScore.store(errorScore);
-             const bool fatalPacketBurst = neri::usb::shouldFailForIsoPacketErrors(errorScore);
++            handle->transfer.isoPacketErrorScore.store(health.burstScore);
++            handle->transfer.isoPacketLossDebtScaled.store(health.lossDebtScaled);
+             handle->transfer.lastTransferCompletionAtMs.store(steadyClockMillis());
+             const int completedBefore = handle->transfer.completedTransfers.fetch_add(1);
+             if (completedBefore == 0) {
+@@ -929,23 +926,36 @@ void LIBUSB_CALL transferCallback(libusb_transfer* transfer) noexcept {
+             const int errorTransfers = handle->transfer.isoPacketErrorTransfers.fetch_add(1) + 1;
+             const int totalPacketErrors = handle->transfer.isoPacketErrors.fetch_add(failedPacketCount) +
+                 failedPacketCount;
+-            const int errorScore = neri::usb::updateIsoPacketErrorScore(
+-                handle->transfer.isoPacketErrorScore.load(),
+-                failedPacketCount
++            const auto health = neri::usb::updateIsoTransferHealth(
++                neri::usb::IsoTransferHealthState {
++                    handle->transfer.isoPacketErrorScore.load(),
++                    handle->transfer.isoPacketLossDebtScaled.load()
++                },
++                failedPacketCount,
++                transfer->num_iso_packets,
++                handle->transfer.intervalsPerSecond
++            );
++            handle->transfer.isoPacketErrorScore.store(health.burstScore);
++            handle->transfer.isoPacketLossDebtScaled.store(health.lossDebtScaled);
++            const bool fatalPacketBurst = neri::usb::shouldFailForIsoPacketErrors(
++                health.burstScore,
++                health.lossDebtScaled
+             );
+-            handle->transfer.isoPacketErrorScore.store(errorScore);
+-            const bool fatalPacketBurst = neri::usb::shouldFailForIsoPacketErrors(errorScore);
              if (errorTransfers <= 3 || (errorTransfers & (errorTransfers - 1)) == 0 ||
                  fatalPacketBurst) {
                  LOGW(
 -                    "USB isochronous packet error: failedPackets=%d firstPacket=%d "
 -                    "firstStatus=%d score=%d/%d errorTransfers=%d totalPacketErrors=%d "
+-                    "completed=%d inFlight=%d actual=%d fatal=%d",
 +                    "USB isochronous packet error: failedPackets=%d totalPackets=%d intervals=%d "
-+                    "firstPacket=%d firstStatus=%d score=%d/%d errorTransfers=%d totalPacketErrors=%d "
-                     "completed=%d inFlight=%d actual=%d fatal=%d",
++                    "firstPacket=%d firstStatus=%d score=%d/%d lossDebtUs=%lld/%lld "
++                    "errorTransfers=%d totalPacketErrors=%d completed=%d inFlight=%d actual=%d fatal=%d",
                      failedPacketCount,
 +                    transfer->num_iso_packets,
 +                    handle->transfer.intervalsPerSecond,
                      firstFailedPacketIndex,
                      firstFailedPacketStatus,
-                     errorScore,
+-                    errorScore,
++                    health.burstScore,
+                     neri::usb::kIsoPacketErrorFailureScore,
++                    static_cast<long long>(neri::usb::isoLossDebtUs(health.lossDebtScaled)),
++                    static_cast<long long>(neri::usb::kIsoSustainedLossFailureUs),
+                     errorTransfers,
+                     totalPacketErrors,
+                     handle->transfer.completedTransfers.load(),
 diff --git a/modules/native/src/main/cpp/usb/iso/usb_iso_transfer_health.h b/modules/native/src/main/cpp/usb/iso/usb_iso_transfer_health.h
-index 3c1a9d1..7a27743 100644
+index 3c1a9d1..8447f6a 100644
 --- a/modules/native/src/main/cpp/usb/iso/usb_iso_transfer_health.h
 +++ b/modules/native/src/main/cpp/usb/iso/usb_iso_transfer_health.h
-@@ -5,8 +5,57 @@
+@@ -1,12 +1,105 @@
+ #pragma once
+ 
+ #include <algorithm>
++#include <cstdint>
++#include <limits>
+ 
  namespace neri::usb {
  
  constexpr int kIsoPacketErrorFailureScore = 8;
@@ -99,6 +372,43 @@ index 3c1a9d1..7a27743 100644
 +constexpr int kMaxCompleteTransferIsoErrorPenalty = 3;
  
 -inline int updateIsoPacketErrorScore(
++// Sustained ISO packet loss leaky bucket: 5% tolerance, 50 ms excess loss debt threshold.
++// Scaled by 100 (100 units = 1 us) to preserve fractional remainder in integer arithmetic.
++constexpr int64_t kIsoSustainedLossTolerancePercent = 5;
++constexpr int64_t kIsoSustainedLossScale = 100;
++constexpr int64_t kIsoSustainedLossFailureUs = 50000;
++constexpr int64_t kIsoSustainedLossFailureScaled =
++    kIsoSustainedLossFailureUs * kIsoSustainedLossScale;
++
++constexpr uint64_t ceilDivU64(uint64_t numerator, uint64_t denominator) {
++    if (numerator == 0 || denominator == 0) {
++        return 0;
++    }
++    return (numerator - 1) / denominator + 1;
++}
++
++constexpr int normalizedIsoIntervalsPerSecond(int intervalsPerSecond) {
++    return intervalsPerSecond > 0 ? intervalsPerSecond : 1000;
++}
++
++constexpr uint64_t isoPacketDurationUs(
++    int packetCount,
++    int intervalsPerSecond
++) {
++    if (packetCount <= 0) {
++        return 0;
++    }
++    const uint64_t count = static_cast<uint64_t>(packetCount);
++    const uint64_t rate = static_cast<uint64_t>(
++        normalizedIsoIntervalsPerSecond(intervalsPerSecond)
++    );
++    constexpr uint64_t kUsPerSec = 1000000ULL;
++    if (count > std::numeric_limits<uint64_t>::max() / kUsPerSec) {
++        return std::numeric_limits<uint64_t>::max();
++    }
++    return ceilDivU64(count * kUsPerSec, rate);
++}
++
 +constexpr int isoPacketErrorPenalty(
 +    int failedPacketCount,
 +    int totalPacketCount,
@@ -107,10 +417,15 @@ index 3c1a9d1..7a27743 100644
 +    if (failedPacketCount <= 0) {
 +        return 0;
 +    }
-+    const int packetsPerMs = intervalsPerSecond > 0
-+        ? std::max(1, (intervalsPerSecond - 1) / 1000 + 1)
-+        : 1;
-+    const int failedMs = (failedPacketCount - 1) / packetsPerMs + 1;
++    const uint64_t failedDurationUs = isoPacketDurationUs(
++        failedPacketCount,
++        intervalsPerSecond
++    );
++    const uint64_t failedMsU64 = ceilDivU64(failedDurationUs, 1000ULL);
++    const int failedMs =
++        failedMsU64 > static_cast<uint64_t>(kMaxCompleteTransferIsoErrorPenalty)
++            ? kMaxCompleteTransferIsoErrorPenalty
++            : static_cast<int>(failedMsU64);
 +    const bool completeTransferFailed =
 +        totalPacketCount > 0 && failedPacketCount >= totalPacketCount;
 +    if (completeTransferFailed) {
@@ -150,12 +465,204 @@ index 3c1a9d1..7a27743 100644
      int currentScore,
      int failedPacketCount
  ) {
-@@ -19,7 +68,7 @@ inline int updateIsoPacketErrorScore(
+@@ -19,11 +112,100 @@ inline int updateIsoPacketErrorScore(
      );
  }
  
 -inline bool shouldFailForIsoPacketErrors(int errorScore) {
++constexpr int64_t updateIsoLossDebtScaled(
++    int64_t currentDebtScaled,
++    int failedPacketCount,
++    int totalPacketCount,
++    int intervalsPerSecond
++) {
++    const int64_t clampedDebt = std::clamp<int64_t>(
++        currentDebtScaled,
++        0,
++        kIsoSustainedLossFailureScaled
++    );
++    const int safeFailed = std::max(0, failedPacketCount);
++    const int safeTotal = std::max(totalPacketCount, safeFailed);
++    if (safeTotal <= 0) {
++        return clampedDebt;
++    }
++    const uint64_t rate = static_cast<uint64_t>(
++        normalizedIsoIntervalsPerSecond(intervalsPerSecond)
++    );
++    constexpr uint64_t kScaledUsPerSec =
++        1000000ULL * static_cast<uint64_t>(kIsoSustainedLossScale);
++    constexpr uint64_t kDrainNumPerSec =
++        1000000ULL * static_cast<uint64_t>(kIsoSustainedLossTolerancePercent);
++    const uint64_t failedCount = static_cast<uint64_t>(safeFailed);
++    const uint64_t totalCount = static_cast<uint64_t>(safeTotal);
++    const uint64_t failedScaled =
++        failedCount == 0
++            ? 0ULL
++            : (failedCount > std::numeric_limits<uint64_t>::max() / kScaledUsPerSec
++                ? static_cast<uint64_t>(kIsoSustainedLossFailureScaled)
++                : ceilDivU64(failedCount * kScaledUsPerSec, rate));
++    const uint64_t drainScaled =
++        totalCount > std::numeric_limits<uint64_t>::max() / kDrainNumPerSec
++            ? static_cast<uint64_t>(kIsoSustainedLossFailureScaled)
++            : (totalCount * kDrainNumPerSec) / rate;
++
++    if (failedScaled >= drainScaled) {
++        const uint64_t delta = failedScaled - drainScaled;
++        const uint64_t maxDebt = static_cast<uint64_t>(kIsoSustainedLossFailureScaled);
++        const uint64_t cur = static_cast<uint64_t>(clampedDebt);
++        return delta >= maxDebt - cur
++            ? kIsoSustainedLossFailureScaled
++            : static_cast<int64_t>(cur + delta);
++    }
++    const uint64_t credit = drainScaled - failedScaled;
++    return credit >= static_cast<uint64_t>(clampedDebt)
++        ? 0
++        : static_cast<int64_t>(static_cast<uint64_t>(clampedDebt) - credit);
++}
++
++struct IsoTransferHealthState {
++    int burstScore = 0;
++    int64_t lossDebtScaled = 0;
++};
++
++constexpr int64_t isoLossDebtUs(int64_t lossDebtScaled) {
++    return lossDebtScaled <= 0 ? 0 : lossDebtScaled / kIsoSustainedLossScale;
++}
++
++constexpr IsoTransferHealthState updateIsoTransferHealth(
++    IsoTransferHealthState state,
++    int failedPacketCount,
++    int totalPacketCount,
++    int intervalsPerSecond
++) {
++    return IsoTransferHealthState {
++        updateIsoPacketErrorScore(
++            state.burstScore,
++            failedPacketCount,
++            totalPacketCount,
++            intervalsPerSecond
++        ),
++        updateIsoLossDebtScaled(
++            state.lossDebtScaled,
++            failedPacketCount,
++            totalPacketCount,
++            intervalsPerSecond
++        )
++    };
++}
++
 +constexpr bool shouldFailForIsoPacketErrors(int errorScore) {
      return errorScore >= kIsoPacketErrorFailureScore;
  }
  
+-inline unsigned int completedIsoPacketBytes(
++constexpr bool shouldFailForIsoPacketErrors(
++    int burstScore,
++    int64_t lossDebtScaled
++) {
++    return burstScore >= kIsoPacketErrorFailureScore ||
++        lossDebtScaled >= kIsoSustainedLossFailureScaled;
++}
++
++constexpr unsigned int completedIsoPacketBytes(
+     bool packetCompleted,
+     unsigned int requestedLength,
+     unsigned int actualLength
+@@ -34,4 +216,97 @@ inline unsigned int completedIsoPacketBytes(
+     return std::min(requestedLength, actualLength);
+ }
+ 
++struct IsoRealAudioSettlement {
++    int64_t completedFrames = 0;
++    int64_t completedPrefixFrames = 0;
++    uint64_t nextOffsetBytes = 0;
++    bool prefixOpen = true;
++};
++
++constexpr uint64_t isoRealAudioBytesLimit(
++    int64_t queuedPlayerFrames,
++    int frameBytes
++) {
++    if (queuedPlayerFrames <= 0 || frameBytes <= 0) {
++        return 0;
++    }
++    const uint64_t frames = static_cast<uint64_t>(queuedPlayerFrames);
++    const uint64_t stride = static_cast<uint64_t>(frameBytes);
++    if (frames > std::numeric_limits<uint64_t>::max() / stride) {
++        return std::numeric_limits<uint64_t>::max();
++    }
++    return frames * stride;
++}
++
++constexpr int64_t saturatingAddFrames(int64_t current, uint64_t add) {
++    const uint64_t maxI64 = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
++    const uint64_t base = current > 0 ? static_cast<uint64_t>(current) : 0ULL;
++    if (add >= maxI64 - base) {
++        return std::numeric_limits<int64_t>::max();
++    }
++    return static_cast<int64_t>(base + add);
++}
++
++constexpr IsoRealAudioSettlement accumulateIsoPacketRealAudio(
++    IsoRealAudioSettlement state,
++    bool packetCompleted,
++    unsigned int requestedBytes,
++    unsigned int actualBytes,
++    uint64_t realAudioBytes,
++    int frameBytes
++) {
++    const uint64_t packetStart = state.nextOffsetBytes;
++    const uint64_t requested = static_cast<uint64_t>(requestedBytes);
++    state.nextOffsetBytes =
++        requested > std::numeric_limits<uint64_t>::max() - packetStart
++            ? std::numeric_limits<uint64_t>::max()
++            : packetStart + requested;
++
++    if (!packetCompleted) {
++        state.prefixOpen = false;
++        return state;
++    }
++
++    const uint64_t completed = static_cast<uint64_t>(
++        completedIsoPacketBytes(true, requestedBytes, actualBytes)
++    );
++    const bool fullPacketCompleted = completed == requested && completed > 0;
++    if (frameBytes <= 0 || completed == 0 || packetStart >= realAudioBytes) {
++        if (!fullPacketCompleted) {
++            state.prefixOpen = false;
++        }
++        return state;
++    }
++
++    const uint64_t packetEnd =
++        completed > std::numeric_limits<uint64_t>::max() - packetStart
++            ? std::numeric_limits<uint64_t>::max()
++            : packetStart + completed;
++    const uint64_t realEnd = std::min(packetEnd, realAudioBytes);
++    if (realEnd > packetStart) {
++        const uint64_t stride = static_cast<uint64_t>(frameBytes);
++        const uint64_t rem = packetStart % stride;
++        const uint64_t span = realEnd - packetStart;
++        if (rem == 0 || (stride - rem) <= span) {
++            const uint64_t alignedStart =
++                rem == 0 ? packetStart : packetStart + (stride - rem);
++            const uint64_t wholeFrames = (realEnd - alignedStart) / stride;
++            state.completedFrames = saturatingAddFrames(
++                state.completedFrames,
++                wholeFrames
++            );
++            if (state.prefixOpen) {
++                state.completedPrefixFrames = saturatingAddFrames(
++                    state.completedPrefixFrames,
++                    wholeFrames
++                );
++            }
++        }
++    }
++    if (!fullPacketCompleted) {
++        state.prefixOpen = false;
++    }
++    return state;
++}
++
+ } // namespace neri::usb

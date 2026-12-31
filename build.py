@@ -9,6 +9,10 @@ parser.add_argument('--gradle-cache',type=Path,default=Path.home()/'.gradle/cach
 parser.add_argument('--cmake',type=Path,default=None,help='Path to CMake executable (if not on PATH or in SDK)')
 parser.add_argument('--jdk-bin',type=Path,default=None)
 parser.add_argument('--output-dir',type=Path,default=None,help='Directory for the plugin ZIP (default: project root)')
+parser.add_argument('--usb-adpf',action=argparse.BooleanOptionalAction,default=True,help='Enable Android performance hints for the USB event thread')
+parser.add_argument('--usb-window',choices=['default','32x16','16x16','8x16','8x8'],default='default',
+                    help='Experimental 8000 Hz explicit feedback OUT packets x requests')
+parser.add_argument('--usb-single-plan',action='store_true',help='Use original per-packet feedback locking for comparison')
 args=parser.parse_args()
 root=Path(__file__).resolve().parent
 manifest=json.loads((root/'plugin.json').read_text(encoding='utf8'))
@@ -53,6 +57,8 @@ for abi in ('arm64-v8a','armeabi-v7a'):
  subprocess.run([str(cmake_bin),'-S',str(root/'native'),'-B',str(native_build),'-G','Ninja',
                  f'-DCMAKE_MAKE_PROGRAM={ninja_path}',f"-DCMAKE_TOOLCHAIN_FILE={ndk.resolve() / 'build' / 'cmake' / 'android.toolchain.cmake'}",
                  f'-DANDROID_ABI={abi}','-DANDROID_PLATFORM=android-26','-DANDROID_STL=c++_static',
+                 f'-DAE_USB_WINDOW={args.usb_window}',f'-DAE_USB_ADPF={int(args.usb_adpf)}',
+                 f'-DAE_USB_BATCH={int(not args.usb_single_plan)}',
                  '-DCMAKE_BUILD_TYPE=Release',f'-DCMAKE_LIBRARY_OUTPUT_DIRECTORY={abi_dir}'],check=True)
  subprocess.run([str(cmake_bin),'--build',str(native_build),'--parallel'],check=True)
  subprocess.run([str(strip_bin),'--strip-unneeded',str(so_path)],check=True)

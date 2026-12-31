@@ -71,6 +71,8 @@ public:
     bool start(int64_t startedAtNs);
     bool tick(int64_t nowNs);
     StreamGatePacket nextPacket(bool playerPcmAvailable);
+    // The caller owns count slots. No allocation, I/O or caller callbacks under mutex_.
+    [[nodiscard]] bool nextBatch(bool available, StreamGatePacket* output, int count);
     void stop();
 
     bool onFeedbackInCompletion(
@@ -80,6 +82,7 @@ public:
     [[nodiscard]] ExplicitFeedbackRuntimeSnapshot snapshot() const;
 
 private:
+    StreamGatePacket nextPacketLocked(bool playerPcmAvailable);
     bool failLocked(ExplicitFeedbackRuntimeFailure failure);
     bool shouldReacquireAfterLongGapLocked(int64_t receivedAtNs) const;
     bool restartAcquisitionLocked(int64_t startedAtNs);

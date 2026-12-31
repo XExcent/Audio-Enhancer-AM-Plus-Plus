@@ -1,4 +1,5 @@
 #include "usb/feedback/usb_feedback_in_transfer_set.h"
+#include "usb/iso/usb_iso_trace.h"
 
 #include <algorithm>
 #include <chrono>
@@ -299,6 +300,15 @@ void FeedbackInTransferSet::onTransferCompletion(
             if (completion.status == FeedbackInCompletionStatus::TransferError) {
                 ++transferErrors_;
             }
+            if (config_.trace && state_ == FeedbackInTransferSetState::Running &&
+                completion.status != FeedbackInCompletionStatus::StaleGeneration &&
+                completion.status != FeedbackInCompletionStatus::Cancelled) {
+                const auto& packet = transfer->iso_packet_desc[0];
+                const bool valid = transfer->status == LIBUSB_TRANSFER_COMPLETED;
+                config_.trace->feedback(completion.generation, completion.receivedAtNs, inFlight_,
+                    transfer->status, valid ? static_cast<int>(packet.status) : -1,
+                    packet.length, valid ? packet.actual_length : 0);
+            }
             consumer = consumer_;
             mayResubmit = state_ == FeedbackInTransferSetState::Running &&
                 completion.status != FeedbackInCompletionStatus::StaleGeneration;
@@ -323,7 +333,13 @@ void FeedbackInTransferSet::onTransferCompletion(
             userData->generation == config_.generation &&
             userData->slot < slots_.size()) {
             std::string ignoredError;
-            submitSlotLocked(&slots_[userData->slot], &ignoredError);
+            if (submitSlotLocked(&slots_[userData->slot], &ignoredError) &&
+                config_.onResubmittedWork != nullptr) {
+                config_.onResubmittedWork(
+                    config_.workContext,
+                    steadyClockNanoseconds() - completion.receivedAtNs
+                );
+            }
         }
         if (state_ == FeedbackInTransferSetState::Stopping && inFlight_ == 0 &&
             callbacksInProgress_ == 0) {
